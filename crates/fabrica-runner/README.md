@@ -26,3 +26,5 @@ estimated_reading_time: 1
 * `fabrica pool`: Manages per-agent GitHub App identity pools and the shared read-only context App (`roster`, `provision`, `status`, `mint`, `env`) per ADR 0006.
 * `fabrica backlog`: Backlog inspection and ADR 0019 work-graph migration helpers (`sync-dependencies [--apply]`).
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.
+
+`fabrica doctor` and `fabrica pool status` report the optional GitHub App `statuses: read` permission for Commit Status polling. A missing grant produces a non-fatal warning with the App permissions URL and installation upgrade instructions.

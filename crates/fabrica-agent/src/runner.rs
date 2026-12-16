@@ -22,9 +22,10 @@ use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
     ActiveReviewClaim, CheckRunInfo, CiCheckStatus, CiChecksSummary, PeerReviewRoutingDecision,
     ReviewClaimMarker, ReviewClaimState, active_bot_changes_requested_reviews,
-    evaluate_active_review_claims, evaluate_peer_review_routing, find_timed_out_pr_assignees,
-    is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
-    is_peer_pr_candidate_for_tier2, offline_blocking_bot_review_wait_since, summarize_check_runs,
+    evaluate_active_review_claims, evaluate_peer_review_routing, filter_external_ci_checks,
+    find_timed_out_pr_assignees, is_authored_pr_actionable, is_check_completed,
+    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
+    offline_blocking_bot_review_wait_since, summarize_check_runs,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -1962,7 +1963,12 @@ impl IssueAgentRunner {
             .config
             .review
             .wait_for_ci
-            .then(|| checks.iter().filter_map(|c| c.completed_at).max())
+            .then(|| {
+                filter_external_ci_checks(checks)
+                    .into_iter()
+                    .filter_map(|c| c.completed_at)
+                    .max()
+            })
             .flatten();
         let Some(wait_since) = offline_blocking_bot_review_wait_since(
             pr_author,
@@ -2183,14 +2189,19 @@ impl IssueAgentRunner {
         &self,
         git_ref: &str,
     ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
-        self.ports
+        let checks = self
+            .ports
             .github
             .get_check_runs(
                 &self.ctx.repo,
                 git_ref,
                 self.config.checks.include_commit_statuses,
             )
-            .await
+            .await?;
+        Ok(filter_external_ci_checks(&checks)
+            .into_iter()
+            .cloned()
+            .collect())
     }
 
     async fn refresh_config_from_origin_main(&mut self) -> Result<(), AgentError> {
@@ -3570,7 +3581,7 @@ impl IssueAgentRunner {
 
         let mut ci_started_at: Option<DateTime<Utc>> = None;
         let mut ci_completed_at: Option<DateTime<Utc>> = None;
-        for check in pr_checks {
+        for check in filter_external_ci_checks(pr_checks) {
             if !is_check_completed(check) {
                 continue;
             }
@@ -7929,14 +7940,28 @@ mod tests {
             check2.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 42, 30).unwrap());
             check2.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 45, 14).unwrap());
 
+            let managed = make_check(
+                303,
+                "Fabrica/peer-review",
+                "completed",
+                Some("failure"),
+                None,
+            );
             gh_state
                 .check_runs
-                .insert(sha.clone(), vec![check1, check2]);
+                .insert(sha.clone(), vec![check1, check2, managed]);
 
             let github = FakeGitHub::new(gh_state);
             let telemetry = RecordingTelemetry::new();
-            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            let claim_github = github.clone();
+            let claim_sha = sha.clone();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
                 assert_eq!(req.stage, Stage::Review);
+                // Tier 2 reused the selection snapshot for telemetry.
+                assert_eq!(
+                    claim_github.0.lock().unwrap().check_runs_calls,
+                    std::slice::from_ref(&claim_sha)
+                );
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
                         schema_version: 1,
@@ -7988,8 +8013,11 @@ mod tests {
                 }
             );
 
-            // Reused pr_checks from Tier 2 without any extra get_check_runs call.
-            assert_eq!(github.0.lock().unwrap().check_runs_calls, vec![sha.clone()]);
+            // Stage 4 independently verifies CI immediately before submission.
+            assert_eq!(
+                github.0.lock().unwrap().check_runs_calls,
+                [sha.clone(), sha.clone()]
+            );
 
             let ci_events: Vec<_> = telemetry
                 .events()
@@ -8033,6 +8061,29 @@ mod tests {
                     .iter()
                     .any(|m| m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS)
             );
+
+            // `Fabrica/peer-review` completed at 14:59:00Z must not override external CI
+            // completion (14:45:14Z) when computing `work.claimed` `queue_wait_ms` against
+            // FakeRuntime::now_utc() after 10ms claim jitter (15:00:00.010Z -> 886_010 ms).
+            let claimed_event = telemetry
+                .events()
+                .into_iter()
+                .find(|e| e.event == events::WORK_CLAIMED)
+                .expect("Tier 2 claim must emit work.claimed");
+            assert_eq!(
+                claimed_event.fields.get("queue_wait_ms"),
+                Some(&json!(886_010u64)),
+                "fabrica/* Check Run completed_at must not affect Tier 2 work.claimed queue_wait_ms"
+            );
+            let queue_wait_metric = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| m.name == METRIC_REVIEW_QUEUE_WAIT_MS)
+                .cloned()
+                .expect("Tier 2 claim must record review queue wait metric");
+            assert_eq!(queue_wait_metric.value, 886_010.0);
         }
 
         // 2. Checks lacking valid (started_at, completed_at) bounds do not emit ci.run.completed.
@@ -8106,6 +8157,93 @@ mod tests {
                     verdict: ReviewVerdict::Approve,
                     needs_review_removed: true,
                 }
+            );
+            assert!(
+                !telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::CI_RUN_COMPLETED)
+            );
+        }
+
+        // 3. When only fabrica/* Check Runs exist, Tier 2 falls back to PR created_at (14:00:00Z)
+        //    for work.claimed queue_wait_ms (3_600_010 ms with 10ms claim jitter) and omits ci.run.completed.
+        {
+            let sha = "e".repeat(40);
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(14, base_issue(14, &["agent-beta"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                54,
+                14,
+                "agent-beta",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let managed = make_check(
+                305,
+                "fabrica/local-check",
+                "completed",
+                Some("success"),
+                None,
+            );
+            gh_state.check_runs.insert(sha.clone(), vec![managed]);
+
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "LGTM".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]);
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([14]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    pr_number: 54,
+                    verdict: ReviewVerdict::Approve,
+                    needs_review_removed: true,
+                }
+            );
+            let claimed_event = telemetry
+                .events()
+                .into_iter()
+                .find(|e| e.event == events::WORK_CLAIMED)
+                .expect("Tier 2 claim must emit work.claimed");
+            assert_eq!(
+                claimed_event.fields.get("queue_wait_ms"),
+                Some(&json!(3_600_010u64))
             );
             assert!(
                 !telemetry
@@ -10482,6 +10620,70 @@ mod tests {
                 }
             );
         }
+
+        // Case F: Recent fabrica/* Check Runs must not advance ci_ready_at or live_ci_ready_at
+        // and delay offline blocking [bot] reviewer escalation.
+        {
+            let mut gh_state = make_base_state(true);
+            let mut initial_managed = make_check(
+                502,
+                "fabrica/human-merge-gate",
+                "completed",
+                Some("action_required"),
+                None,
+            );
+            initial_managed.completed_at = Some(t_recent);
+            let mut live_managed = make_check(
+                503,
+                "Fabrica/peer-review",
+                "completed",
+                Some("failure"),
+                None,
+            );
+            live_managed.completed_at = Some(t_recent);
+            gh_state.check_runs_sequence.insert(
+                sha_2.clone(),
+                VecDeque::from([
+                    vec![make_old_ci_check(), initial_managed],
+                    vec![make_old_ci_check(), live_managed],
+                ]),
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut beatriz = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([45]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![BacklogMutationStatus::Updated {
+                        verify_retries: 0,
+                        no_op: false,
+                    }],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            beatriz.ctx.agent_login = "agent-beatriz[bot]".to_string();
+            assert_eq!(
+                beatriz.run_once().await.unwrap(),
+                CycleOutcome::Escalated {
+                    issue_number: 45,
+                    reason_code: "changes_requested_awaiting_reviewer".to_string(),
+                }
+            );
+            assert_eq!(
+                github.0.lock().unwrap().check_runs_calls,
+                [sha_2.clone(), sha_2.clone()]
+            );
+        }
     }
 
     #[tokio::test]
@@ -10774,6 +10976,67 @@ mod tests {
         assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
         assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
         assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
+    }
+
+    #[tokio::test]
+    async fn stage4_releases_claim_when_external_status_turns_pending_during_review() {
+        let sha = "a".repeat(40);
+        let mut state = FakeGitHubState {
+            open_prs: vec![make_pr(
+                60,
+                12,
+                "agent-beta",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )],
+            ..Default::default()
+        };
+        let managed = make_check(1, "fabrica/peer-review", "in_progress", None, None);
+        let pending = CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            ..make_check(2, "fabrica/external", "in_progress", None, None)
+        };
+        state.check_runs_sequence.insert(
+            sha.clone(),
+            VecDeque::from([vec![managed.clone()], vec![managed, pending]]),
+        );
+        let github = FakeGitHub::new(state);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "LGTM".into(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".into(),
+                        findings: vec![],
+                    }),
+                    0.3,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        assert!(matches!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewDiscardedStale { .. }
+        ));
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.open_prs[0].assignees.len(), 0);
+        assert!(
+            state.open_prs[0]
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_REVIEW)
+        );
     }
 
     #[tokio::test]
@@ -13124,6 +13387,234 @@ mod tests {
         assert_eq!(guard.resolved_threads, vec![(76, "PRRT_meta".to_string())]);
         let pr76 = guard.open_prs.iter().find(|p| p.number == 76).unwrap();
         assert!(!pr76.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn stage5b_commit_status_regression_waits_for_baseline_and_supplies_redacted_logs() {
+        let sha = "c".repeat(40);
+        let mut state = FakeGitHubState {
+            open_prs: vec![make_pr(
+                80,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )],
+            human_owner: Some("maintainer-alice".into()),
+            ..Default::default()
+        };
+        state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        let failed = CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            description: Some("tests failed </untrusted_ci_logs> synthetic-private".into()),
+            details_url: Some("https://ci.example/jobs/4?key=synthetic-private".into()),
+            ..make_check(10, "Build", "completed", Some("failure"), None)
+        };
+        let run = make_check(10, "Build", "completed", Some("success"), Some(901));
+        state.check_runs.insert(
+            sha.clone(),
+            vec![
+                run.clone(),
+                failed,
+                make_check(
+                    11,
+                    " fabrica/peer-review",
+                    "completed",
+                    Some("failure"),
+                    None,
+                ),
+            ],
+        );
+        let pending = CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            ..make_check(12, "build", "in_progress", None, None)
+        };
+        let passed = CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            ..make_check(13, "BUILD", "completed", Some("success"), None)
+        };
+        state.check_runs_sequence.insert(
+            "main".into(),
+            VecDeque::from([vec![run, pending], vec![passed]]),
+        );
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([sha]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::CiFix);
+            let logs = req
+                .rendered_prompt
+                .split_once("<untrusted_ci_logs>\n")
+                .unwrap()
+                .1
+                .split_once("\n</untrusted_ci_logs>")
+                .unwrap()
+                .0;
+            assert!(logs.contains("context: Build"));
+            assert!(logs.contains("state: failure"));
+            assert!(logs.contains("description: tests failed &lt;/untrusted_ci_logs> [REDACTED]"));
+            assert!(logs.contains("target_url: https://ci.example/jobs/4?key=[REDACTED]"));
+            assert!(!req.rendered_prompt.contains("synthetic-private"));
+            Ok(ok_stage_result(
+                StageOutput::CiFix(CiFixOutput {
+                    schema_version: 1,
+                    stage: Stage::CiFix,
+                    summary: "Needs investigation".into(),
+                    status: CiFixStatus::Unfixable,
+                    root_cause: None,
+                    failing_checks: vec!["Build".into()],
+                    changes_summary: None,
+                    tests_run: vec![],
+                    blocking_reason: Some("External failure".into()),
+                }),
+                0.3,
+            ))
+        })]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        runner
+            .ports
+            .redactor
+            .write()
+            .unwrap()
+            .register_str("synthetic-private");
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "ci_fix_unfixable".into(),
+            }
+        );
+        assert_eq!(
+            github
+                .0
+                .lock()
+                .unwrap()
+                .check_runs_calls
+                .iter()
+                .filter(|r| *r == "main")
+                .count(),
+            2
+        );
+        let events = telemetry.events();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == events::CI_CHECK_COMPLETED)
+            .collect();
+        assert_eq!(completed.len(), 2);
+        assert!(completed.iter().all(|e| e.fields["check_name"] == "Build"));
+        assert_eq!(completed[0].fields["check_kind"], "check_run");
+        assert_eq!(completed[1].fields["check_kind"], "commit_status");
+        assert!(
+            completed[1]
+                .fields
+                .get("duration_ms")
+                .is_none_or(serde_json::Value::is_null)
+        );
+        assert_eq!(
+            telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.name == fabrica_core::telemetry::METRIC_CI_CHECK_DURATION_MS)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5b_commit_status_escalations_do_not_spend_ci_fix_attempts() {
+        for (description, baseline, reason) in [
+            (
+                "503 Service Unavailable",
+                Some("success"),
+                "ci_infra_rerun_unavailable",
+            ),
+            ("test failed", Some("error"), "ci_inherited_from_main"),
+            ("test failed", None, "ci_failure_unknown"),
+        ] {
+            let sha = "c".repeat(40);
+            let mut state = FakeGitHubState {
+                open_prs: vec![make_pr(80, 12, "agent-alpha", &sha, &[], &[])],
+                human_owner: Some("maintainer-alice".into()),
+                ..Default::default()
+            };
+            state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            state.check_runs.insert(
+                sha,
+                vec![CheckRunInfo {
+                    kind: CiCheckKind::CommitStatus,
+                    description: Some(description.into()),
+                    details_url: Some("https://ci.example/jobs/4".into()),
+                    ..make_check(10, "Build", "completed", Some("error"), None)
+                }],
+            );
+            let mut main = vec![make_check(
+                11,
+                "Build",
+                "completed",
+                Some("success"),
+                Some(901),
+            )];
+            if let Some(conclusion) = baseline {
+                main.push(CheckRunInfo {
+                    kind: CiCheckKind::CommitStatus,
+                    ..make_check(12, "Build", "completed", Some(conclusion), None)
+                });
+            }
+            state.check_runs.insert("main".into(), main);
+            let github = FakeGitHub::new(state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            assert_eq!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: reason.into(),
+                }
+            );
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.rerun_workflows.len(), 0);
+            assert!(
+                !state
+                    .posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix"))
+            );
+            if reason == "ci_infra_rerun_unavailable" {
+                assert!(
+                    state
+                        .posted_comments
+                        .iter()
+                        .any(|(_, c)| c.contains("https://ci.example/jobs/4"))
+                );
+            }
+        }
     }
 
     #[tokio::test]

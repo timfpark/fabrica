@@ -239,6 +239,7 @@ struct SharedGitHubState {
     resolved_threads: Vec<String>,
     comments: HashMap<u64, Vec<Value>>,
     check_runs_by_sha: HashMap<String, Vec<Value>>,
+    statuses_by_sha: HashMap<String, Vec<Value>>,
     submitted_review_payloads: Vec<(String, Value)>,
     tokens_seen: Vec<(String, String)>,
 }
@@ -739,8 +740,10 @@ impl GhExecutor for MultiAgentMockGh {
             })));
         }
 
-        // Check runs for a commit SHA or branch
-        if method == "GET" && endpoint.contains("/check-runs") {
+        // Check runs and commit statuses for a commit SHA or branch
+        if method == "GET"
+            && (endpoint.contains("/check-runs") || endpoint.ends_with("/status?per_page=100"))
+        {
             let git_ref = endpoint
                 .split("/commits/")
                 .nth(1)
@@ -748,15 +751,16 @@ impl GhExecutor for MultiAgentMockGh {
                 .split('/')
                 .next()
                 .unwrap();
+            if endpoint.ends_with("/status?per_page=100") {
+                let statuses = st.statuses_by_sha.get(git_ref).cloned().unwrap_or_default();
+                return Ok(http_ok(json!({ "statuses": statuses })));
+            }
             let runs = st
                 .check_runs_by_sha
                 .get(git_ref)
                 .cloned()
                 .unwrap_or_default();
             return Ok(http_ok(json!({ "check_runs": runs })));
-        }
-        if method == "GET" && endpoint.ends_with("/status?per_page=100") {
-            return Ok(http_ok(json!({ "statuses": [] })));
         }
 
         // Assigned open issues list
@@ -1337,6 +1341,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -1465,6 +1470,23 @@ fi
             "conclusion": "success",
             "started_at": "2026-12-10T21:01:00Z",
             "completed_at": "2026-12-10T21:02:00Z"
+        }), json!({
+            "id": 3, "name": "fabrica/human-merge-gate", "status": "completed", "conclusion": "action_required"
+        }), json!({
+            "id": 4, "name": "fabrica/peer-review", "status": "in_progress"
+        })],
+    );
+    gh_state.lock().unwrap().statuses_by_sha.insert(
+        sha_v2.clone(),
+        vec![json!({
+            "id": 2, "context": "CI", "state": "pending"
+        })],
+    );
+    assert_eq!(peer.run_once().await.unwrap(), CycleOutcome::Idle);
+    gh_state.lock().unwrap().statuses_by_sha.insert(
+        sha_v2.clone(),
+        vec![json!({
+            "id": 2, "context": "CI", "state": "success"
         })],
     );
     assert_eq!(
@@ -1581,6 +1603,8 @@ fi
     assert!(peer_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains("\"event\":\"review.submitted\""));
     assert!(author_log_str.contains("\"event\":\"feedback.completed\""));
+    assert!(author_log_str.contains("\"check_kind\":\"commit_status\""));
+    assert!(!author_log_str.contains("\"check_name\":\"fabrica/"));
     assert!(author_log_str.contains("\"event\":\"pr.merged\""));
     assert!(author_log_str.contains("\"event\":\"backlog.updated\""));
     assert!(author_log_str.contains("\"event\":\"issue.completed\""));
@@ -1698,6 +1722,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -1917,6 +1942,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -2101,6 +2127,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -2307,6 +2334,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -2535,6 +2563,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));
@@ -2735,6 +2764,7 @@ fi
         resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
+        statuses_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
         tokens_seen: vec![],
     }));

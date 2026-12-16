@@ -128,6 +128,16 @@ impl AgentAppCapabilities {
         }
         capabilities
     }
+
+    pub fn statuses_read_detail(self, app_slug: &str) -> String {
+        if self.statuses_read {
+            "statuses: read granted".to_string()
+        } else {
+            format!(
+                "statuses: read missing; enable Commit statuses (Read-only) at https://github.com/settings/apps/{app_slug}/permissions and accept the updated permissions on the repository installation"
+            )
+        }
+    }
 }
 
 /// A short-lived repository-scoped GitHub App installation token minted for an agent actor.

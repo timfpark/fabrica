@@ -9,9 +9,10 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    ReviewSubmissionOutcome, build_review_submission, build_stage4_review_context_entries,
-    evaluate_post_approval_needs_review, format_review_escalation_comment,
-    format_review_failure_comment, parse_diff_commentable_lines,
+    CiCheckStatus, ReviewSubmissionOutcome, build_review_submission,
+    build_stage4_review_context_entries, evaluate_post_approval_needs_review,
+    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -49,7 +50,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Freshness re-check right before submitting (discarding stale reviews if head moved)
+    /// - Freshness re-check right before submitting (PR head and optional external CI gate)
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -302,7 +303,7 @@ impl IssueAgentRunner {
             },
         };
 
-        // 4. Freshness re-check right before submitting: discard stale review if head moved.
+        // 4. CI can change independently of the reviewed SHA while Copilot is running.
         let live_detail = self
             .ports
             .github
@@ -313,6 +314,9 @@ impl IssueAgentRunner {
                 .pr
                 .head_sha
                 .eq_ignore_ascii_case(&reviewed_head_sha)
+            || (self.config.review.wait_for_ci
+                && summarize_check_runs(&self.get_ci_checks(&reviewed_head_sha).await?).status
+                    != CiCheckStatus::Passed)
         {
             self.release_peer_review_claim(pr.number, &reviewed_head_sha)
                 .await;

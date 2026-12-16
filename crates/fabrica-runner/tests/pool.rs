@@ -488,6 +488,11 @@ fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
     let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["ok"], true);
     assert_eq!(status_json["agents"][0]["installation_id"], 901);
+    assert_eq!(status_json["agents"][0]["statuses_read"], false);
+    let detail = status_json["agents"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("statuses: read"));
+    assert!(detail.contains("https://github.com/settings/apps/acme-agent-alejandro/permissions"));
+    assert!(detail.contains("accept"));
     assert_eq!(status_json["read_only_app"]["installation_id"], 902);
 
     // 2. Successful `pool mint --name alejandro` and `pool mint --name readonly`
@@ -1310,6 +1315,8 @@ fn pool_status_and_env_errors_never_leak_telemetry_ingest_token() {
     assert!(status_text_out.status.success());
     let text_stdout = String::from_utf8_lossy(&status_text_out.stdout);
     let text_stderr = String::from_utf8_lossy(&status_text_out.stderr);
+    assert!(text_stdout.contains("[WARN]"));
+    assert!(text_stdout.contains("statuses: read missing"));
     assert!(!text_stdout.contains(secret_token));
     assert!(!text_stderr.contains(secret_token));
     assert!(
