@@ -41,3 +41,9 @@ For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and pos
 Stage 5 reports feedback, CI attribution and reruns, and default-branch sync (`conflict_resolution`) using the same intervals, leaving `stage` unset on shared convergence setup and pre-sync polling phases until a rework stage is entered. Setup is recorded before CI watches begin. Timers stop for remote CI and baseline waits, mergeability polls' idle time, merge retries, and approval-settling sleeps, then resume for active convergence work.
 
 Stages 4, 6, and 7 use the same intervals for review setup and publication, merge eligibility and execution or human handoff, and post-merge backlog preparation, cleanup, follow-up discovery setup, filing, and completion. Timing stops around Copilot attempts and locked backlog mutations so retry and verification sleeps are not billed as runner work. The timeline splits execution at `merged_at`, keeping post-merge work out of Lead Time and Cycle Time.
+
+## Runner tests
+
+Group new runner tests by behavior under `src/runner/tests/`, following [Stage 1 backlog reconciliation](src/runner/tests/backlog_reconciliation.rs). Declare each module inside `#[cfg(test)] mod tests` in [runner.rs](src/runner.rs) and use `use super::*;` to reuse its private doubles and helpers.
+
+For future splits, search `runner.rs` for `stage5a_` (review feedback) or `stage5b_` (CI attribution and retries). Keep test function names so existing substring filters still work.
