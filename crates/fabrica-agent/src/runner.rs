@@ -4035,6 +4035,7 @@ mod tests {
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
         /// Optional override: updates PR mergeability metadata on each `get_pr_uncached` call.
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
+        pr_reviews_on_get: HashMap<u64, VecDeque<Vec<PrReview>>>,
         pr_reviews_calls: u32,
     }
 
@@ -4407,6 +4408,13 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.pr_reviews_calls += 1;
+                if let Some(reviews) = guard
+                    .pr_reviews_on_get
+                    .get_mut(&pr_number)
+                    .and_then(VecDeque::pop_front)
+                {
+                    guard.pr_reviews.insert(pr_number, reviews);
+                }
                 Ok(guard
                     .pr_reviews
                     .get(&pr_number)
@@ -15478,6 +15486,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5c_rechecks_only_preserved_off_head_approvals_before_resuming_ci() {
+        let old = "e".repeat(40);
+        let synced = "f".repeat(40);
+        let review = |state: &str| PrReview {
+            id: 1,
+            author: "agent-beta".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: state.to_string(),
+            commit_id: Some(old.clone()),
+            body: String::new(),
+            submitted_at: None,
+        };
+        for (decision, state, recheck) in [
+            (Some("REVIEW_REQUIRED"), "APPROVED", false),
+            (None, "APPROVED", false),
+            (Some("APPROVED"), "DISMISSED", false),
+            (Some("APPROVED"), "CHANGES_REQUESTED", false),
+            (Some("APPROVED"), "APPROVED", true),
+        ] {
+            let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
+            let mut gh = FakeGitHubState::default();
+            gh.open_prs.push(pr.clone());
+            gh.pr_head_sha_on_get
+                .insert(90, VecDeque::from([old.clone(), synced.clone()]));
+            let state_meta =
+                |state: &str, decision| (Some(true), Some(state.to_string()), decision);
+            gh.pr_mergeable_on_get.insert(
+                90,
+                VecDeque::from([
+                    state_meta("behind", Some("APPROVED".to_string())),
+                    state_meta("clean", decision.map(str::to_string)),
+                    state_meta("clean", Some("REVIEW_REQUIRED".to_string())),
+                ]),
+            );
+            let mut post_push = vec![review(state)];
+            if state == "CHANGES_REQUESTED" {
+                post_push.push(PrReview {
+                    id: 2,
+                    author: "agent-gamma".to_string(),
+                    ..review("APPROVED")
+                });
+            }
+            gh.pr_reviews_on_get.insert(
+                90,
+                VecDeque::from([
+                    vec![review("APPROVED")],
+                    post_push,
+                    // The decision can change before the REST review reflects dismissal.
+                    vec![review("APPROVED")],
+                ]),
+            );
+            gh.check_runs.insert(
+                old.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+            let github = FakeGitHub::new(gh);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+            *git.merge_results.lock().unwrap() =
+                VecDeque::from([MergeOriginMainResult::MergedCleanly {
+                    new_head_sha: synced.clone(),
+                }]);
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([old.clone(), synced.clone(), synced.clone(), synced.clone()]);
+            let runtime = FakeRuntime::new();
+            let runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                git,
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                runtime.clone(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner
+                .execute_stage5_convergence(
+                    base_issue(12, &["agent-alpha"], &[]),
+                    AgentPullRequestDetail {
+                        pr,
+                        mergeable: Some(true),
+                        mergeable_state: Some("behind".to_string()),
+                        review_decision: Some("APPROVED".to_string()),
+                        created_at: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 90,
+                    head_sha: synced.clone(),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(
+                g.added_labels,
+                vec![(90, vec![LABEL_NEEDS_REVIEW.to_string()])]
+            );
+            assert_eq!(g.pr_reviews_calls, 2 + u32::from(recheck));
+            assert_eq!(runtime.sleeps.lock().unwrap().len(), usize::from(recheck));
+        }
+    }
+
+    #[tokio::test]
     async fn stage5c_syncs_conflicts_and_converges_to_ready_for_merge_and_aborts_on_unresolvable() {
         let sha_1 = "e".repeat(40);
         let sha_2 = "f".repeat(40);
@@ -16037,7 +16152,7 @@ mod tests {
             conflict_files: vec!["crates/fabrica-agent/src/runner.rs".to_string()],
         }]);
         *git.head_shas.lock().unwrap() =
-            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), sha_2.clone()]);
 
         let gh_for_cb = github.clone();
         let sha_2_cb = sha_2.clone();

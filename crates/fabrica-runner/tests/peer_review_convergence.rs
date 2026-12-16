@@ -348,6 +348,16 @@ impl GhExecutor for MultiAgentMockGh {
                     }
                 })));
             }
+            if query.contains("reviewDecision") {
+                let pr_num = payload["variables"]["number"].as_u64().unwrap();
+                let pr = st.prs.iter().find(|p| p.number == pr_num).unwrap();
+                return Ok(http_ok(json!({
+                    "data": { "repository": { "pullRequest": {
+                        "headRefOid": st.resolve_branch_sha(&pr.head_ref),
+                        "reviewDecision": pr.review_decision
+                    }}}
+                })));
+            }
             if query.contains("reviewThreads") {
                 let pr_num = payload["variables"]["number"].as_u64().unwrap_or(0);
                 let nodes = st.threads.get(&pr_num).cloned().unwrap_or_default();
@@ -483,7 +493,6 @@ impl GhExecutor for MultiAgentMockGh {
                         "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                         "mergeable": pr.mergeable,
                         "mergeable_state": pr.mergeable_state_for(&head_sha),
-                        "review_decision": pr.review_decision,
                         "created_at": "2026-12-10T20:00:00Z"
                     })
                 })
@@ -726,7 +735,6 @@ impl GhExecutor for MultiAgentMockGh {
                 "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                 "mergeable": pr.mergeable,
                 "mergeable_state": pr.mergeable_state_for(&head_sha),
-                "review_decision": pr.review_decision,
                 "created_at": "2026-12-10T20:00:00Z"
             })));
         }
@@ -1502,6 +1510,11 @@ fi
     // and Stage 7 needs-triage follow-up creation without inserting into Backlog!
     {
         let st = gh_state.lock().unwrap();
+        // The peer approval still points at the pre-sync SHA, even after convergence.
+        let approval = st.reviews[&100].last().unwrap();
+        assert_eq!(approval["state"], "APPROVED");
+        assert_eq!(approval["commit_id"], sha_v2);
+        assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
         if require_up_to_date {
             assert_ne!(merge_commit_sha, sha_v2);

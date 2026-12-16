@@ -1312,6 +1312,7 @@ impl IssueAgentRunner {
                                 pr_number,
                                 &pr_author,
                                 &new_head_sha,
+                                false,
                             )
                             .await?
                         {
@@ -1961,7 +1962,7 @@ impl IssueAgentRunner {
             }
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
-            match self
+            let clean_sync = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -1977,7 +1978,9 @@ impl IssueAgentRunner {
                 )
                 .await?
             {
-                LocalGateOutcome::Passed { .. } => {}
+                LocalGateOutcome::Passed {
+                    local_fix_attempts, ..
+                } => conflict_output.is_none() && local_fix_attempts == 0,
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -1999,7 +2002,7 @@ impl IssueAgentRunner {
                         )
                         .await;
                 }
-            }
+            };
 
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
             // Validate and format the attempt marker before pushing so a marker
@@ -2069,6 +2072,7 @@ impl IssueAgentRunner {
                     pr_number,
                     &pr_author,
                     &new_head_sha,
+                    clean_sync,
                 )
                 .await?
             {
@@ -2197,27 +2201,53 @@ impl IssueAgentRunner {
         pr_number: u64,
         pr_author: &str,
         new_head_sha: &str,
+        clean_sync: bool,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        let post_detail = self
-            .ports
-            .github
-            .get_pr_uncached(&self.ctx.repo, pr_number)
-            .await?;
-        let post_reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr_number)
-            .await?;
-        let has_needs_review = has_any_label_ci(&post_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
-        let approvals_still_valid = are_required_approvals_met(
-            pr_author,
-            new_head_sha,
-            self.config.review.required_approvals,
-            post_detail.review_decision.as_deref(),
-            &post_reviews,
-        );
+        let required = self.config.review.required_approvals;
+        let mut can_settle = clean_sync;
+        loop {
+            let detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, pr_number)
+                .await?;
+            let reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr_number)
+                .await?;
+            let has_needs_review = has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
+            let approvals_met = are_required_approvals_met(
+                pr_author,
+                new_head_sha,
+                required,
+                detail.review_decision.as_deref(),
+                &reviews,
+            );
 
-        if has_needs_review || !approvals_still_valid {
+            // After a clean sync, GitHub can still be updating review commit IDs or
+            // dismissing stale approvals. Confirm the off-head APPROVED fallback once.
+            if !has_needs_review && approvals_met {
+                if can_settle
+                    && count_distinct_peer_approvals(pr_author, new_head_sha, &reviews).len()
+                        < usize::from(required)
+                {
+                    if self
+                        .ports
+                        .runtime
+                        .sleep_or_shutdown(Duration::from_secs(1))
+                        .await
+                    {
+                        return Ok(Some(CycleOutcome::Shutdown));
+                    }
+                    can_settle = false;
+                    continue;
+                }
+                if detail.pr.head_sha.eq_ignore_ascii_case(new_head_sha) {
+                    return Ok(None);
+                }
+            }
+
             if !has_needs_review {
                 self.ports
                     .github
@@ -2230,8 +2260,6 @@ impl IssueAgentRunner {
                 head_sha: new_head_sha.to_string(),
             }));
         }
-
-        Ok(None)
     }
 
     async fn watch_pr_ci_until_terminal(
