@@ -433,17 +433,8 @@ eval "$EXPORTS"
     );
 }
 
-#[test]
-fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
-    let dir = tempdir().unwrap();
-    let alejandro_key = dir.path().join("alejandro.pem");
-    let ro_key = dir.path().join("readonly.pem");
-    generate_test_rsa_pem(&alejandro_key);
-    generate_test_rsa_pem(&ro_key);
-    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
-
-    // 1. Passing `pool status --json`
-    let (base_url, server) = spawn_mock_github(vec![
+fn mock_pool_status() -> (String, thread::JoinHandle<()>) {
+    spawn_mock_github(vec![
         (
             "GET /app ",
             200,
@@ -464,7 +455,77 @@ fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
             200,
             r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#,
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn pool_status_respects_commit_status_polling_in_explicit_config() {
+    let dir = tempdir().unwrap();
+    let agent_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    generate_test_rsa_pem(&agent_key);
+    generate_test_rsa_pem(&ro_key);
+    write_legacy_pool_json(dir.path(), &agent_key, &ro_key);
+
+    let config = dir.path().join("policy.yml");
+    let run = |args: &[&str]| {
+        let (base_url, server) = mock_pool_status();
+        let output = fabrica_bin()
+            .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
+            .arg(dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .env("FABRICA_GITHUB_API_BASE_URL", base_url)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        server.join().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Isolate Commit Status diagnostics from the missing Checks grant.
+    let policy = "version: 1\nchecks:\n  github_check_runs:\n    mode: off\n";
+    std::fs::write(&config, policy).unwrap();
+    let text = run(&[]);
+    assert_eq!(text.matches("[WARN]").count(), 2);
+    assert_eq!(text.matches("statuses: read missing").count(), 2);
+    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    for app in [&report["agents"][0], &report["read_only_app"]] {
+        assert_eq!(app["statuses_read"], false);
+    }
+
+    std::fs::write(
+        &config,
+        format!("{policy}  include_commit_statuses: false\n"),
+    )
+    .unwrap();
+    let text = run(&[]);
+    assert_eq!(text.matches("[PASS]").count(), 2, "{text}");
+    assert!(!text.contains("[WARN]"));
+    assert!(!text.contains("statuses: read"));
+    assert!(!text.contains("/permissions"));
+    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    for app in [&report["agents"][0], &report["read_only_app"]] {
+        assert!(app.get("statuses_read").is_none());
+        assert!(app.get("checks_write").is_none());
+        let detail = app["detail"].as_str().unwrap();
+        assert!(detail.contains("Commit Status polling disabled"));
+        assert!(!detail.contains("statuses: read"));
+    }
+}
+
+#[test]
+fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
+    let dir = tempdir().unwrap();
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    generate_test_rsa_pem(&alejandro_key);
+    generate_test_rsa_pem(&ro_key);
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    // 1. Passing `pool status --json`
+    let (base_url, server) = mock_pool_status();
 
     let status_out = fabrica_bin()
         .args([
@@ -1409,34 +1470,9 @@ fn pool_status_does_not_inherit_unrelated_checkout_config() {
     )
     .unwrap();
 
-    let mock_responses = || {
-        vec![
-            (
-                "GET /app ",
-                200,
-                r#"{"id":20001,"slug":"acme-agent-alejandro","name":"acme-agent-alejandro"}"#,
-            ),
-            (
-                "GET /repos/acme/demo/installation ",
-                200,
-                r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
-            ),
-            (
-                "GET /app ",
-                200,
-                r#"{"id":10001,"slug":"acme-agent-readonly","name":"acme-agent-readonly"}"#,
-            ),
-            (
-                "GET /repos/acme/demo/installation ",
-                200,
-                r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#,
-            ),
-        ]
-    };
-
     // 1. Targeting a different --repo without --config must ignore cwd's `mode: enforce`
     // and fall back to the built-in `auto` default.
-    let (base_url, server) = spawn_mock_github(mock_responses());
+    let (base_url, server) = mock_pool_status();
     let unrelated = fabrica_bin()
         .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
         .arg(pool_dir.path())
@@ -1477,7 +1513,7 @@ fn pool_status_does_not_inherit_unrelated_checkout_config() {
             .unwrap()
             .success()
     );
-    let (base_url, server) = spawn_mock_github(mock_responses());
+    let (base_url, server) = mock_pool_status();
     let matching = fabrica_bin()
         .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
         .arg(pool_dir.path())
