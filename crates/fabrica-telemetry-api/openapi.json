@@ -2573,6 +2573,16 @@
             "format": "int64",
             "minimum": 0
           },
+          "backward_loop_cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "backward_loop_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "closed_at": {
             "type": [
               "string",
@@ -2600,6 +2610,11 @@
             ],
             "format": "date-time"
           },
+          "first_pass_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "handoff_at": {
             "type": [
               "string",
@@ -2607,7 +2622,20 @@
             ],
             "format": "date-time"
           },
+          "has_runner_telemetry": {
+            "type": "boolean"
+          },
           "human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "intra_phase_loop_cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "intra_phase_loop_ms": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -2634,6 +2662,12 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "loop_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssueLoopSummary"
+            }
           },
           "merged_at": {
             "type": [
@@ -2675,6 +2709,11 @@
             "format": "date-time"
           },
           "pre_claim_backlog_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pre_claim_human_wait_ms": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -2754,6 +2793,37 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        }
+      },
+      "IssueLoopSummary": {
+        "type": "object",
+        "description": "Compact per-loop summary stored on `issue_lifecycles.loop_summary_json` and returned on\n`GET /v1/issues` so the Longitudinal Issue Execution View requires zero N+1 requests.",
+        "required": [
+          "loop_id",
+          "kind",
+          "cycles",
+          "wall_clock_ms"
+        ],
+        "properties": {
+          "cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TopologyLoopKind"
+          },
+          "loop_id": {
+            "type": "string"
+          },
+          "wall_clock_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -2772,6 +2842,12 @@
               "$ref": "#/components/schemas/TimelineEntry"
             }
           },
+          "loop_cycles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowLoopCycleItem"
+            }
+          },
           "phase_spans": {
             "type": "array",
             "items": {
@@ -2786,6 +2862,12 @@
           },
           "summary": {
             "$ref": "#/components/schemas/IssueLifecycleSummary"
+          },
+          "transitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowTransitionItem"
+            }
           }
         }
       },
@@ -3721,10 +3803,149 @@
           "git_hub"
         ]
       },
+      "TopologyEdgeKind": {
+        "type": "string",
+        "description": "Directed edge classification inside a [`TopologyDescriptor`] and recorded transitions.",
+        "enum": [
+          "forward",
+          "backward_loop",
+          "intra_phase_loop",
+          "escalation"
+        ]
+      },
+      "TopologyLoopKind": {
+        "type": "string",
+        "description": "Classification separating backward PR rework loops from intra-phase retry loops.",
+        "enum": [
+          "backward",
+          "intra_phase"
+        ]
+      },
       "WorkflowId": {
         "type": "string",
         "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
         "pattern": "^[a-z][a-z0-9_-]*$"
+      },
+      "WorkflowLoopCycleItem": {
+        "type": "object",
+        "description": "Attributed loop cycle projected into `workflow_loop_cycles` and returned on\n`GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).",
+        "required": [
+          "loop_id",
+          "loop_kind",
+          "cycle_number",
+          "trigger_node",
+          "return_node",
+          "started_at",
+          "ended_at",
+          "wall_clock_ms",
+          "active_duration_ms"
+        ],
+        "properties": {
+          "active_duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cycle_number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "loop_id": {
+            "type": "string"
+          },
+          "loop_kind": {
+            "$ref": "#/components/schemas/TopologyLoopKind"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "return_node": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trigger_node": {
+            "type": "string"
+          },
+          "wall_clock_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "WorkflowTransitionItem": {
+        "type": "object",
+        "description": "Directed node-to-node transition projected into `workflow_transitions` and returned on\n`GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).",
+        "required": [
+          "transition_index",
+          "from_node",
+          "to_node",
+          "edge_kind",
+          "occurred_at"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge_kind": {
+            "$ref": "#/components/schemas/TopologyEdgeKind"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "loop_cycle": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loop_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to_node": {
+            "type": "string"
+          },
+          "transition_index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       }
     },
     "securitySchemes": {
