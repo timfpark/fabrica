@@ -1,5 +1,6 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
+use crate::convergence::{CiCheckStatus, CiChecksSummary};
 use crate::marker::{MarkerRejectedEvent, MarkerRejectionDedupKey};
 use crate::secret::SecretRedactor;
 use crate::stage::StageId;
@@ -316,6 +317,64 @@ pub enum CacheState {
     Cold,
     Warm,
     Unknown,
+}
+
+/// Terminal `ci.run.completed` outcome. A polling timeout is a separate flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiRunOutcome {
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+impl CiRunOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl From<&CiChecksSummary> for CiRunOutcome {
+    fn from(summary: &CiChecksSummary) -> Self {
+        match summary.status {
+            CiCheckStatus::Passed => Self::Passed,
+            CiCheckStatus::Failed
+                if !summary.failed_checks.is_empty()
+                    && summary.failed_checks.iter().all(|check| {
+                        check
+                            .conclusion
+                            .as_deref()
+                            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("cancelled"))
+                    }) =>
+            {
+                Self::Cancelled
+            }
+            CiCheckStatus::Failed | CiCheckStatus::Pending => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiBranchContext {
+    Pr,
+    Main,
+    /// Only the time spent polling the default branch during PR failure attribution.
+    MainBaseline,
+}
+
+impl CiBranchContext {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pr => "pr",
+            Self::Main => "main",
+            Self::MainBaseline => "main_baseline",
+        }
+    }
 }
 
 static BUILTIN_CHECK_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
