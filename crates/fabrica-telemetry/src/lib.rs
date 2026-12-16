@@ -12,8 +12,10 @@ pub mod reviews;
 pub mod stream;
 pub mod ui;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support;
+#[cfg(feature = "test-support")]
+pub use test_support::InMemoryTelemetryStore;
 
 pub use agents::AgentAnalyticsService;
 pub use baselines::{

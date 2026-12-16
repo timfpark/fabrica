@@ -1,22 +1,23 @@
 use chrono::{DateTime, Utc};
-use fabrica_core::TELEMETRY_SCHEMA_VERSION;
-use fabrica_core::config::LogLevel;
-use fabrica_core::stage::Stage;
+#[cfg(test)]
 use fabrica_core::telemetry::{
-    CorrelationContext, DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricKind, MetricRecord,
-    RunnerHeartbeatFields, RunnerState, RunnerStopReason, RunnerStoppedFields, WorkflowId,
-    event_fields, events, fields_from_serialize,
+    CorrelationContext, HostProfile, MetricKind, RunnerHeartbeatFields, RunnerState,
+    RunnerStopReason, RunnerStoppedFields, event_fields, events, fields_from_serialize,
 };
+use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
     IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
     MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
-    SECURITY_REVIEW_WORKFLOW, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyProjectionPage,
-    TopologyQuery, TopologyStatus, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    TopologyStatus, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
+#[cfg(test)]
+use fabrica_core::{TELEMETRY_SCHEMA_VERSION, config::LogLevel, stage::Stage};
+#[cfg(test)]
 use serde_json::{Map, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -47,9 +48,7 @@ impl IndexedUnit {
         mut observe_model: impl FnMut(&str),
     ) -> Option<DateTime<Utc>> {
         if let Some(p) = &self.projection
-            && !(p.stage_executions.is_empty()
-                && p.transitions.is_empty()
-                && p.loop_cycles.is_empty())
+            && p.has_rows()
         {
             let visits = p
                 .stage_executions
@@ -105,27 +104,21 @@ struct StoreState {
 
 impl StoreState {
     fn index_event(&mut self, record: &LogRecord) {
-        let run_id = record
-            .fields
-            .get("workflow_run_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.trim().is_empty());
-        let Some(id) = run_id.or_else(|| record.issue_number.and(record.issue_trace_id.as_deref()))
-        else {
+        let Some(event) = TopologyEventUnit::from_record(record) else {
             return;
         };
         let unit = self
             .topology
-            .entry((record.workflow.clone(), record.repo.clone(), id.to_string()))
+            .entry((
+                record.workflow.clone(),
+                record.repo.clone(),
+                event.key.to_string(),
+            ))
             .or_default();
         unit.latest_activity = unit.latest_activity.max(Some(record.ts));
-        if run_id.is_some() {
+        if event.workflow_run_id().is_some() {
             unit.run_event_indices.push(self.events.len());
-            unit.completed |= record.workflow.as_str() == SECURITY_REVIEW_WORKFLOW
-                && matches!(
-                    record.event.as_str(),
-                    "security_review.completed" | "security_review.failed"
-                );
+            unit.completed |= event.completed;
         } else {
             unit.issue_number = record.issue_number;
         }
@@ -163,10 +156,11 @@ impl StoreState {
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
 /// without any database driver dependencies.
 #[derive(Default)]
-pub(crate) struct InMemoryTelemetryStore {
+pub struct InMemoryTelemetryStore {
     inner: Mutex<StoreState>,
 }
 
+#[cfg(test)]
 impl InMemoryTelemetryStore {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -479,15 +473,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
             if let Some(summary) = lifecycle {
-                if projection.repo != summary.repo
-                    || projection.workflow != summary.workflow
-                    || projection.unit_key != summary.issue_trace_id
-                    || projection.issue_number != Some(summary.issue_number)
-                {
-                    return Err(TelemetryStoreError::Validation(
-                        "projection and lifecycle unit keys differ".into(),
-                    ));
-                }
+                projection.validate_lifecycle(summary)?;
                 state.upsert_lifecycle(summary)?;
             }
             let key = (
@@ -892,7 +878,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                         existing.last_seen_at = participant.last_seen_at;
                     }
                     if !participant.issue_trace_id.trim().is_empty() {
-                        existing.issue_trace_id = participant.issue_trace_id.clone();
+                        existing
+                            .issue_trace_id
+                            .clone_from(&participant.issue_trace_id);
                     }
                 } else {
                     state.participants.insert(key, participant.clone());
@@ -1085,12 +1073,14 @@ impl TelemetryStore for InMemoryTelemetryStore {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dt(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339)
         .unwrap()
         .with_timezone(&Utc)
 }
 
+#[cfg(test)]
 pub(crate) fn sample_log_record(event_id: &str, event: &str, ts: DateTime<Utc>) -> LogRecord {
     let corr = CorrelationContext {
         agent: "octo-agent-alejandro[bot]".to_string(),
@@ -1105,6 +1095,7 @@ pub(crate) fn sample_log_record(event_id: &str, event: &str, ts: DateTime<Utc>) 
     rec
 }
 
+#[cfg(test)]
 pub(crate) fn sample_metric(
     event_id: &str,
     value: f64,
@@ -1123,6 +1114,7 @@ pub(crate) fn sample_metric(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn sample_heartbeat_event(
     event_id: &str,
     repo: &str,
@@ -1170,6 +1162,7 @@ pub(crate) fn sample_heartbeat_event(
     rec
 }
 
+#[cfg(test)]
 pub(crate) fn sample_stopped_event(
     event_id: &str,
     repo: &str,
@@ -1200,6 +1193,7 @@ pub(crate) fn sample_stopped_event(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn sample_command_event(
     event_id: &str,
     repo: &str,
@@ -1240,6 +1234,7 @@ pub(crate) fn sample_command_event(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn sample_ci_check_event(
     event_id: &str,
     repo: &str,
@@ -1277,6 +1272,7 @@ pub(crate) fn sample_ci_check_event(
     rec
 }
 
+#[cfg(test)]
 pub(crate) fn sample_ci_run_event(
     event_id: &str,
     repo: &str,

@@ -9,8 +9,8 @@ use crate::telemetry::{
 pub use crate::topology::{
     IssueLoopSummary, IssuesSortMode, SECURITY_REVIEW_WORKFLOW, SpanPassKind,
     TOPOLOGY_DESCRIPTOR_VERSION, TopologyDescriptor, TopologyDescriptorSource,
-    TopologyEdgeDescriptor, TopologyEdgeKind, TopologyLoopDescriptor, TopologyLoopKind,
-    TopologyNodeDescriptor, TopologyNodeKind, TopologyNodeLane, TopologyUnitKind,
+    TopologyEdgeDescriptor, TopologyEdgeKind, TopologyEventUnit, TopologyLoopDescriptor,
+    TopologyLoopKind, TopologyNodeDescriptor, TopologyNodeKind, TopologyNodeLane, TopologyUnitKind,
     UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
     WorkflowTransitionItem, WorkflowUnitAttributionInput, attribute_workflow_unit,
     builtin_topology_descriptor, builtin_topology_descriptors,
@@ -3068,17 +3068,6 @@ pub struct TopologyBackfillUnit {
     pub issue_number: Option<u64>,
 }
 
-// Temporary until both SQL stores implement the projection migration (#573).
-fn unsupported_topology<T>(
-    operation: &'static str,
-) -> BoxFuture<'static, Result<T, TelemetryStoreError>> {
-    Box::pin(async move {
-        Err(TelemetryStoreError::Query(format!(
-            "{operation} requires topology projection support"
-        )))
-    })
-}
-
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 ///
@@ -3190,50 +3179,40 @@ pub trait TelemetryStore: Send + Sync {
     /// Read all batches via the indexed run ID captured at ingest, ordered by `(ts, seq)`.
     fn get_workflow_run_events<'a>(
         &'a self,
-        _repo: &'a str,
-        _workflow: &'a WorkflowId,
-        _workflow_run_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        unsupported_topology("get_workflow_run_events")
-    }
+        repo: &'a str,
+        workflow: &'a WorkflowId,
+        workflow_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
 
     /// Replace all three row sets for `(repo, workflow, unit_key)` and optionally
     /// upsert the corresponding lifecycle in the same transaction.
     fn replace_unit_topology_projection<'a>(
         &'a self,
-        _projection: &'a UnitTopologyProjection,
-        _lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        unsupported_topology("replace_unit_topology_projection")
-    }
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
     /// Count distinct observed units per workflow in the requested scope.
     fn list_observed_workflows<'a>(
         &'a self,
-        _range: &'a TimeRangeQuery,
-    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
-        unsupported_topology("list_observed_workflows")
-    }
+        range: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>>;
 
     /// Filter visits/cycles by start and transitions by occurrence (inclusive bounds),
     /// agent and model. Return matching rows grouped by tracked unit, most recent
     /// activity first, limited to `min(unit_limit, MAX_TOPOLOGY_UNITS)`.
     fn query_topology_projections<'a>(
         &'a self,
-        _query: &'a TopologyQuery,
-        _unit_limit: usize,
-    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
-        unsupported_topology("query_topology_projections")
-    }
+        query: &'a TopologyQuery,
+        unit_limit: usize,
+    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>>;
 
     /// Return a deterministic batch of issue traces and workflow runs not yet projected.
     fn list_topology_backfill_units<'a>(
         &'a self,
-        _repo: Option<&'a str>,
-        _limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        unsupported_topology("list_topology_backfill_units")
-    }
+        repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
     fn get_issue_github_timeline<'a>(
         &'a self,
@@ -7960,6 +7939,46 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn get_workflow_run_events<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a WorkflowId,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn replace_unit_topology_projection<'a>(
+                &'a self,
+                _: &'a UnitTopologyProjection,
+                _: Option<&'a IssueLifecycleSummary>,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn list_observed_workflows<'a>(
+                &'a self,
+                _: &'a TimeRangeQuery,
+            ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn query_topology_projections<'a>(
+                &'a self,
+                _: &'a TopologyQuery,
+                _: usize,
+            ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
+                Box::pin(ready(Ok(TopologyProjectionPage::default())))
+            }
+
+            fn list_topology_backfill_units<'a>(
+                &'a self,
+                _: Option<&'a str>,
+                _: usize,
+            ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
             fn backend_name(&self) -> &'static str {
                 "stub-store"
             }

@@ -22,6 +22,46 @@ pub const TOPOLOGY_DESCRIPTOR_VERSION: u32 = 1;
 /// Canonical [`WorkflowId`] string for the periodic security review workflow (ADR 0015).
 pub const SECURITY_REVIEW_WORKFLOW: &str = "security_review";
 
+/// Unit identity captured when a raw event is accepted, before attribution.
+#[derive(Debug, Clone, Copy)]
+pub struct TopologyEventUnit<'a> {
+    pub key: &'a str,
+    pub issue_number: Option<u64>,
+    pub completed: bool,
+}
+
+impl<'a> TopologyEventUnit<'a> {
+    #[must_use]
+    pub fn from_record(record: &'a LogRecord) -> Option<Self> {
+        if let Some(key) = record
+            .fields
+            .get("workflow_run_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        {
+            return Some(Self {
+                key,
+                issue_number: None,
+                completed: record.workflow.as_str() == SECURITY_REVIEW_WORKFLOW
+                    && matches!(
+                        record.event.as_str(),
+                        SECURITY_REVIEW_COMPLETED | SECURITY_REVIEW_FAILED
+                    ),
+            });
+        }
+        Some(Self {
+            key: record.issue_trace_id.as_deref()?,
+            issue_number: Some(record.issue_number?),
+            completed: false,
+        })
+    }
+
+    #[must_use]
+    pub fn workflow_run_id(self) -> Option<&'a str> {
+        self.issue_number.is_none().then_some(self.key)
+    }
+}
+
 // ---------- Read-side topology descriptor contracts (ADR 0017 §1) ----------
 
 /// Origin of a [`TopologyDescriptor`].
@@ -471,6 +511,31 @@ pub struct UnitTopologyProjection {
     pub transitions: Vec<WorkflowTransitionItem>,
     #[serde(default)]
     pub loop_cycles: Vec<WorkflowLoopCycleItem>,
+}
+
+impl UnitTopologyProjection {
+    #[must_use]
+    pub fn has_rows(&self) -> bool {
+        !self.stage_executions.is_empty()
+            || !self.transitions.is_empty()
+            || !self.loop_cycles.is_empty()
+    }
+
+    pub fn validate_lifecycle(
+        &self,
+        summary: &crate::telemetry_api::IssueLifecycleSummary,
+    ) -> Result<(), TelemetryStoreError> {
+        if self.repo != summary.repo
+            || self.workflow != summary.workflow
+            || self.unit_key != summary.issue_trace_id
+            || self.issue_number != Some(summary.issue_number)
+        {
+            return Err(TelemetryStoreError::Validation(
+                "projection and lifecycle unit keys differ".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 // ---------- Built-in workflow topology catalog (ADR 0017 §1) ----------

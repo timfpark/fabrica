@@ -41,10 +41,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_issue_lifecycle_recency_indexes",
         sql: include_str!("../migrations/0005_issue_lifecycle_recency_indexes.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_topology_projections",
+        sql: include_str!("../migrations/0006_topology_projections.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
