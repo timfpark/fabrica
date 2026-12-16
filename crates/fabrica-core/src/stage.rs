@@ -121,6 +121,12 @@ impl StageId {
         }
     }
 
+    /// Returns the canonical `merge` stage identifier for Stage 6 merge/handoff
+    /// orchestration intervals.
+    pub fn merge() -> Self {
+        Self("merge".to_string())
+    }
+
     /// Returns `true` if `s` matches `^[a-z][a-z0-9_]*$`.
     pub fn is_valid(s: &str) -> bool {
         let mut bytes = s.bytes();
@@ -238,6 +244,17 @@ mod tests {
             let parsed: StageId = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, id);
         }
+
+        let merge_id = StageId::merge();
+        assert_eq!(merge_id.as_str(), "merge");
+        assert_eq!(merge_id, "merge");
+        assert_eq!(merge_id.as_known_stage(), None);
+        let merge_json = serde_json::to_string(&merge_id).unwrap();
+        assert_eq!(merge_json, "\"merge\"");
+        assert_eq!(
+            serde_json::from_str::<StageId>(&merge_json).unwrap(),
+            merge_id
+        );
     }
 
     #[test]
