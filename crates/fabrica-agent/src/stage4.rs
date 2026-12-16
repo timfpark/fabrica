@@ -1,3 +1,4 @@
+use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     StageAttemptOutcome,
@@ -660,6 +661,14 @@ impl IssueAgentRunner {
                 .comment_issue(&self.ctx.repo, pr.number, &esc_comment)
                 .await?;
 
+            if let Some(issue_number) = linked_issue_number {
+                self.request_human_review(
+                    &corr,
+                    pr,
+                    HumanReviewRequest::PeerEscalation { issue_number },
+                )
+                .await;
+            }
             self.emit_escalation_triggered(
                 &corr,
                 LABEL_NEEDS_HUMAN,

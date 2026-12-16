@@ -954,6 +954,9 @@ pub mod events {
     pub const PR_OPENED: &str = "pr.opened";
     pub const PR_DRAFT_STATE_CHANGED: &str = "pr.draft_state_changed";
     pub const PR_DRAFT_UNSUPPORTED: &str = "pr.draft_unsupported";
+    pub const PR_REVIEW_REQUESTED: &str = "pr.review_requested";
+    pub const PR_REVIEW_REQUEST_SKIPPED: &str = "pr.review_request_skipped";
+    pub const PR_REVIEW_REQUEST_FAILED: &str = "pr.review_request_failed";
     pub const REVIEW_SUBMITTED: &str = "review.submitted";
     pub const FEEDBACK_COMPLETED: &str = "feedback.completed";
     pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";
