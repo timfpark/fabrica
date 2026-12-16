@@ -667,19 +667,19 @@ pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bo
     !active_changes_requested_reviews(pr_author, reviews).is_empty()
 }
 
-/// Returns each non-author automated (`[bot]`) reviewer's latest decisive review when it is
-/// `CHANGES_REQUESTED`, ordered deterministically by `(submitted_at, id)`.
+/// Returns active `CHANGES_REQUESTED` reviews by `[bot]` accounts and trusted pool members
+/// (including the current agent), ordered deterministically by `(submitted_at, id)`.
 ///
-/// Human (non-bot) reviewers are excluded so human `CHANGES_REQUESTED` reviews continue to
-/// escalate via Stage 5a (`changes_requested_awaiting_reviewer`) rather than stalling in
-/// `needs-review`.
+/// Write permission alone does not identify an agent. Human blockers escalate via Stage 5a
+/// (`changes_requested_awaiting_reviewer`) rather than stalling in `needs-review`.
 pub fn active_bot_changes_requested_reviews<'a>(
     pr_author: &str,
     reviews: &'a [PrReview],
+    policy: &TrustedActorPolicy,
 ) -> Vec<&'a PrReview> {
     active_changes_requested_reviews(pr_author, reviews)
         .into_iter()
-        .filter(|r| is_bot_login(&r.author))
+        .filter(|r| is_bot_login(&r.author) || policy.is_in_trusted_pool(&r.author))
         .collect()
 }
 
@@ -688,15 +688,14 @@ pub fn active_bot_changes_requested_reviews<'a>(
 pub enum PeerReviewRoutingDecision {
     /// Proceed with Stage 4 peer review (claim in Tier 2 or resume in Tier 1a).
     Proceed,
-    /// Approval quorum is met and no automated (`[bot]`) reviewer holds an active
+    /// Approval quorum is met and no automated reviewer holds an active
     /// `CHANGES_REQUESTED` review; skip Stage 4 and remove stale `needs-review`.
     SkipAndRemoveNeedsReview,
     /// `@me` already approved `head_sha` or approval quorum is already met while an automated
-    /// (`[bot]`) reviewer holds an active `CHANGES_REQUESTED` review; skip Stage 4 and keep
+    /// reviewer holds an active `CHANGES_REQUESTED` review; skip Stage 4 and keep
     /// `needs-review`.
     SkipAlreadySatisfiedKeepNeedsReview,
-    /// `@me` is not an active blocking `[bot]` reviewer and active blocking `[bot]`
-    /// `CHANGES_REQUESTED` reviewers cover the remaining required approval slots; defer to them
+    /// Other automated blockers cover the remaining required approval slots; defer to them
     /// and keep `needs-review`.
     DeferToBlockingBotReviewers,
 }
@@ -711,16 +710,16 @@ pub struct PeerReviewRouting {
 
 /// Evaluates Stage 1 Tier 1a / Tier 2 peer-review routing and stale `needs-review` reconciliation.
 ///
-/// - An active `[bot]` `CHANGES_REQUESTED` reviewer remains eligible (`Proceed`) even when other
+/// - An automated `CHANGES_REQUESTED` reviewer remains eligible (`Proceed`) even when other
 ///   peers already satisfied `required_approvals` on `head_sha`, so it can clear its own blocking
 ///   review.
-/// - Non-blocking peers never strip `needs-review` while another `[bot]` reviewer holds an active
+/// - Non-blocking peers never strip `needs-review` while another automated reviewer holds an active
 ///   `CHANGES_REQUESTED` review, and defer when existing approvals plus distinct active blocking
-///   `[bot]` reviewers already cover `required_approvals`.
-/// - When only human (non-bot) `CHANGES_REQUESTED` reviews remain and `required_approvals` is met,
+///   automated reviewers already cover `required_approvals`.
+/// - When only human `CHANGES_REQUESTED` reviews remain and `required_approvals` is met,
 ///   returns `SkipAndRemoveNeedsReview` so Stage 5a escalates `changes_requested_awaiting_reviewer`.
 pub fn evaluate_peer_review_routing(
-    agent_login: &str,
+    policy: &TrustedActorPolicy,
     pr_author: &str,
     head_sha: &str,
     required_approvals: u8,
@@ -728,15 +727,10 @@ pub fn evaluate_peer_review_routing(
 ) -> PeerReviewRouting {
     let approvers = count_distinct_peer_approvals(pr_author, head_sha, reviews);
     let approvals_count = approvers.len();
-    let active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews);
+    let active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews, policy);
     let active_blocking_bot_reviewers: Vec<String> =
         active_bot_cr.iter().map(|r| r.author.clone()).collect();
-    let agent_trimmed = agent_login.trim();
-    let agent_lower = agent_trimmed.to_ascii_lowercase();
-
-    let self_is_active_bot_cr = active_bot_cr
-        .iter()
-        .any(|r| r.author.trim().eq_ignore_ascii_case(agent_trimmed));
+    let self_is_active_bot_cr = active_bot_cr.iter().any(|r| policy.is_self(&r.author));
     if self_is_active_bot_cr {
         return PeerReviewRouting {
             decision: PeerReviewRoutingDecision::Proceed,
@@ -772,7 +766,7 @@ pub fn evaluate_peer_review_routing(
         };
     }
 
-    if approvers.contains(&agent_lower) {
+    if approvers.contains(policy.self_login()) {
         return PeerReviewRouting {
             decision: PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview,
             approvals_count,
@@ -804,32 +798,31 @@ pub fn evaluate_peer_review_routing(
 /// Evaluates Stage 4 Step 7 (`ReviewVerdict::Approve`) approval count and whether `needs-review`
 /// should be removed.
 ///
-/// Counts `approving_agent`'s just-submitted approval even under GitHub API read lag, treats
-/// `approving_agent`'s own prior `CHANGES_REQUESTED` review (if any) as superseded, and preserves
-/// `needs-review` whenever any other automated (`[bot]`) reviewer still holds an active
+/// Counts the current agent's just-submitted approval even under GitHub API read lag, treats
+/// its own prior `CHANGES_REQUESTED` review (if any) as superseded, and preserves
+/// `needs-review` whenever any other automated reviewer still holds an active
 /// `CHANGES_REQUESTED` review. Human `CHANGES_REQUESTED` reviews do not hold `needs-review` once
 /// `required_approvals` is satisfied so Stage 5a can escalate cleanly.
 pub fn evaluate_post_approval_needs_review(
-    approving_agent: &str,
+    policy: &TrustedActorPolicy,
     pr_author: &str,
     reviewed_head_sha: &str,
     required_approvals: u8,
     reviews: &[PrReview],
 ) -> (usize, bool) {
     let mut approvers = count_distinct_peer_approvals(pr_author, reviewed_head_sha, reviews);
-    let approving_trimmed = approving_agent.trim();
-    if !approving_trimmed.is_empty() && !approving_trimmed.eq_ignore_ascii_case(pr_author.trim()) {
-        approvers.insert(approving_trimmed.to_ascii_lowercase());
+    if !policy.self_login().is_empty() && !policy.is_self(pr_author) {
+        approvers.insert(policy.self_login().to_string());
     }
     let count = approvers.len();
-    let other_active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews)
+    let other_active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews, policy)
         .into_iter()
-        .any(|r| !r.author.trim().eq_ignore_ascii_case(approving_trimmed));
+        .any(|r| !policy.is_self(&r.author));
     let remove_needs_review = count >= usize::from(required_approvals) && !other_active_bot_cr;
     (count, remove_needs_review)
 }
 
-/// Computes the reference start timestamp for bounded waiting on offline active `[bot]`
+/// Computes the reference start timestamp for bounded waiting on offline automated
 /// `CHANGES_REQUESTED` reviewers while a PR carries `needs-review`.
 ///
 /// Uses the PR author's latest `type=feedback` `AttemptMarker` comment within the active
@@ -2828,7 +2821,56 @@ mod tests {
     }
 
     #[test]
+    fn peer_review_routing_keeps_trusted_machine_user_eligible_after_quorum() {
+        let gamma = TrustedActorPolicy::new("agent-gamma", ["agent-beta"])
+            .with_write_authorized_logins(["human-reviewer"]);
+        let beta = TrustedActorPolicy::new("agent-beta", ["agent-gamma"]);
+        let review = |id, author: &str, state: &str, sha: &str| PrReview {
+            id,
+            author: author.to_string(),
+            author_association: AuthorAssociation::Member,
+            state: state.to_string(),
+            commit_id: Some(sha.to_string()),
+            body: String::new(),
+            submitted_at: None,
+        };
+        let mut reviews = vec![
+            review(1, "Agent-Beta", "CHANGES_REQUESTED", SHA_1),
+            review(2, "human-reviewer", "CHANGES_REQUESTED", SHA_1),
+            review(3, "agent-gamma", "APPROVED", SHA_2),
+        ];
+
+        let routing = evaluate_peer_review_routing(&gamma, "agent-alpha", SHA_2, 1, &reviews);
+        assert_eq!(routing.active_blocking_bot_reviewers, ["Agent-Beta"]);
+        assert_eq!(
+            routing.decision,
+            PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(&gamma, "agent-alpha", SHA_2, 1, &reviews),
+            (1, false)
+        );
+        assert_eq!(
+            evaluate_peer_review_routing(&beta, "agent-alpha", SHA_2, 1, &reviews).decision,
+            PeerReviewRoutingDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(&beta, "agent-alpha", SHA_2, 1, &reviews),
+            (2, true)
+        );
+
+        reviews.push(review(4, "agent-beta", "APPROVED", SHA_2));
+        assert_eq!(
+            evaluate_peer_review_routing(&gamma, "agent-alpha", SHA_2, 1, &reviews).decision,
+            PeerReviewRoutingDecision::SkipAndRemoveNeedsReview
+        );
+    }
+
+    #[test]
     fn peer_review_routing_and_post_approval_preserve_needs_review_for_bot_blockers_only() {
+        let carlos = TrustedActorPolicy::new("agent-carlos[bot]", Vec::<String>::new());
+        let alejandro = TrustedActorPolicy::new("agent-alejandro[bot]", Vec::<String>::new());
+        let diego = TrustedActorPolicy::new("agent-diego[bot]", Vec::<String>::new());
         let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
         let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
 
@@ -2864,25 +2906,13 @@ mod tests {
         // Carlos defers, Alejandro proceeds.
         let cr_only = vec![alejandro_cr.clone()];
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                1,
-                &cr_only,
-            )
-            .decision,
+            evaluate_peer_review_routing(&carlos, "agent-beatriz[bot]", SHA_2, 1, &cr_only,)
+                .decision,
             PeerReviewRoutingDecision::DeferToBlockingBotReviewers
         );
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-alejandro[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                1,
-                &cr_only,
-            )
-            .decision,
+            evaluate_peer_review_routing(&alejandro, "agent-beatriz[bot]", SHA_2, 1, &cr_only,)
+                .decision,
             PeerReviewRoutingDecision::Proceed
         );
 
@@ -2890,19 +2920,13 @@ mod tests {
         // Carlos skips WITHOUT removing needs-review; Alejandro remains eligible to Proceed.
         let race_reviews = vec![alejandro_cr.clone(), carlos_approve.clone()];
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                1,
-                &race_reviews,
-            )
-            .decision,
+            evaluate_peer_review_routing(&carlos, "agent-beatriz[bot]", SHA_2, 1, &race_reviews,)
+                .decision,
             PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
         );
         assert_eq!(
             evaluate_peer_review_routing(
-                "agent-alejandro[bot]",
+                &alejandro,
                 "agent-beatriz[bot]",
                 SHA_2,
                 1,
@@ -2915,18 +2939,12 @@ mod tests {
         // Stage 4 post-approval: Carlos approving keeps needs-review while Alejandro blocks;
         // Alejandro approving supersedes own CR (even under read lag) and removes needs-review.
         assert_eq!(
-            evaluate_post_approval_needs_review(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                1,
-                &cr_only,
-            ),
+            evaluate_post_approval_needs_review(&carlos, "agent-beatriz[bot]", SHA_2, 1, &cr_only,),
             (1, false)
         );
         assert_eq!(
             evaluate_post_approval_needs_review(
-                "agent-alejandro[bot]",
+                &alejandro,
                 "agent-beatriz[bot]",
                 SHA_2,
                 1,
@@ -2939,40 +2957,22 @@ mod tests {
         // keeps needs-review on approval; once Carlos approved, Diego defers (1 + 1 >= 2);
         // Alejandro approves (2/2) and clears needs-review.
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                2,
-                &cr_only,
-            )
-            .decision,
+            evaluate_peer_review_routing(&carlos, "agent-beatriz[bot]", SHA_2, 2, &cr_only,)
+                .decision,
             PeerReviewRoutingDecision::Proceed
         );
         assert_eq!(
-            evaluate_post_approval_needs_review(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                2,
-                &cr_only,
-            ),
+            evaluate_post_approval_needs_review(&carlos, "agent-beatriz[bot]", SHA_2, 2, &cr_only,),
             (1, false)
         );
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-diego[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                2,
-                &race_reviews,
-            )
-            .decision,
+            evaluate_peer_review_routing(&diego, "agent-beatriz[bot]", SHA_2, 2, &race_reviews,)
+                .decision,
             PeerReviewRoutingDecision::DeferToBlockingBotReviewers
         );
         assert_eq!(
             evaluate_post_approval_needs_review(
-                "agent-alejandro[bot]",
+                &alejandro,
                 "agent-beatriz[bot]",
                 SHA_2,
                 2,
@@ -2985,19 +2985,13 @@ mod tests {
         // satisfied quorum removes stale needs-review so Stage 5a escalates to the human.
         let human_only = vec![human_cr.clone()];
         assert_eq!(
-            evaluate_peer_review_routing(
-                "agent-carlos[bot]",
-                "agent-beatriz[bot]",
-                SHA_2,
-                1,
-                &human_only,
-            )
-            .decision,
+            evaluate_peer_review_routing(&carlos, "agent-beatriz[bot]", SHA_2, 1, &human_only,)
+                .decision,
             PeerReviewRoutingDecision::Proceed
         );
         assert_eq!(
             evaluate_post_approval_needs_review(
-                "agent-carlos[bot]",
+                &carlos,
                 "agent-beatriz[bot]",
                 SHA_2,
                 1,
@@ -3008,7 +3002,7 @@ mod tests {
         let human_and_carlos = vec![human_cr, carlos_approve];
         assert_eq!(
             evaluate_peer_review_routing(
-                "agent-carlos[bot]",
+                &carlos,
                 "agent-beatriz[bot]",
                 SHA_2,
                 1,

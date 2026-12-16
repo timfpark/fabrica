@@ -1150,7 +1150,7 @@ impl IssueAgentRunner {
             let ci_summary = summarize_check_runs(&checks);
 
             // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2,
-            // unless an active blocking `[bot]` reviewer has exceeded the bounded claim timeout.
+            // unless an automated blocker has exceeded the blocking reviewer timeout.
             if !is_authored_pr_actionable(linked_pr, &ci_summary) {
                 if linked_pr.is_draft {
                     continue;
@@ -1807,19 +1807,19 @@ impl IssueAgentRunner {
         Ok(self.ctx.gh_token.clone())
     }
 
-    /// Evaluates existing peer approvals and active `[bot]` `CHANGES_REQUESTED` reviews on
+    /// Evaluates existing peer approvals and active automated `CHANGES_REQUESTED` reviews on
     /// `pr.head_sha` for Stage 1 Tier 1a and Tier 2.
     ///
     /// Returns `Ok(true)` when Stage 4 should be skipped after performing best-effort cleanup:
-    /// - Active `[bot]` `CHANGES_REQUESTED` reviewer (`@me`): always returns `Ok(false)` so `@me`
+    /// - Active `CHANGES_REQUESTED` reviewer (`@me`): always returns `Ok(false)` so `@me`
     ///   can claim/resume Stage 4 and clear its own blocking review even if peers met quorum.
-    /// - Quorum met with no remaining active `[bot]` `CHANGES_REQUESTED` reviewers (including when
+    /// - Quorum met with no remaining automated blockers (including when
     ///   only human `CHANGES_REQUESTED` reviews remain): in [`PeerReviewReconcileMode::Tier2Snapshot`],
     ///   fetches the uncached PR and live reviews first before removing stale `needs-review`
     ///   (logging a warning on failure) and releases `@me`'s stale claim in Tier 1a.
-    /// - Partial quorum already approved by `@me`, quorum met while another `[bot]` still blocks,
-    ///   or deferred to active blocking `[bot]` reviewers covering remaining approval slots:
-    ///   preserves `needs-review`, emits diagnostic telemetry when blocking bots are present, and
+    /// - Partial quorum already approved by `@me`, quorum met while another agent still blocks,
+    ///   or deferred to automated blockers covering remaining approval slots:
+    ///   preserves `needs-review`, emits diagnostic telemetry when automated blockers are present, and
     ///   releases `@me`'s stale claim in Tier 1a.
     async fn reconcile_or_skip_satisfied_peer_review(
         &self,
@@ -1834,8 +1834,9 @@ impl IssueAgentRunner {
             .github
             .get_pr_reviews(&self.ctx.repo, pr.number)
             .await?;
+        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
         let routing = evaluate_peer_review_routing(
-            &self.ctx.agent_login,
+            &policy,
             pr_author,
             &pr.head_sha,
             required_approvals,
@@ -1861,7 +1862,7 @@ impl IssueAgentRunner {
                         .get_pr_reviews(&self.ctx.repo, pr.number)
                         .await?;
                     let live_routing = evaluate_peer_review_routing(
-                        &self.ctx.agent_login,
+                        &policy,
                         live_detail.pr.author.as_deref().unwrap_or(pr_author),
                         &live_detail.pr.head_sha,
                         required_approvals,
@@ -1980,7 +1981,7 @@ impl IssueAgentRunner {
     }
 
     /// Bounded safety net in Stage 1 Tier 1c for authored PRs carrying `needs-review` while an
-    /// active `[bot]` `CHANGES_REQUESTED` reviewer is offline or removed from the pool.
+    /// automated `CHANGES_REQUESTED` reviewer is offline or removed from the pool.
     ///
     /// Preserves CI (`review.wait_for_ci`), active review claim (bot review-claim comments and
     /// PR assignees), and authorized human `needs-human` reset-window guards, and re-verifies
@@ -2007,7 +2008,8 @@ impl IssueAgentRunner {
             .github
             .get_pr_reviews(&self.ctx.repo, linked_pr.number)
             .await?;
-        let active_bot_cr = active_bot_changes_requested_reviews(pr_author, &reviews);
+        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
+        let active_bot_cr = active_bot_changes_requested_reviews(pr_author, &reviews, &policy);
         if active_bot_cr.is_empty() {
             return Ok(None);
         }
@@ -2118,7 +2120,8 @@ impl IssueAgentRunner {
             .github
             .get_pr_reviews(&self.ctx.repo, live_detail.pr.number)
             .await?;
-        let live_active_bot_cr = active_bot_changes_requested_reviews(live_author, &live_reviews);
+        let live_active_bot_cr =
+            active_bot_changes_requested_reviews(live_author, &live_reviews, &policy);
         if live_active_bot_cr.is_empty() {
             return Ok(None);
         }
@@ -2216,7 +2219,7 @@ impl IssueAgentRunner {
             .num_seconds()
             .max(0);
         let detail = format!(
-            "PR #{} (`{}`) waited {}s (exceeding polling.blocking_reviewer_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED bot reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
+            "PR #{} (`{}`) waited {}s (exceeding polling.blocking_reviewer_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED automated reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
             live_detail.pr.number,
             live_detail.pr.head_sha,
             elapsed_secs,
@@ -11384,8 +11387,11 @@ mod tests {
         }
 
         // Case D: Fallback timestamp (no author type=feedback marker yet) escalates after timeout.
-        {
-            let gh_state = make_base_state(false);
+        for reviewer in ["agent-alejandro[bot]", "Agent-Beta"] {
+            let mut gh_state = make_base_state(false);
+            gh_state.pr_reviews.get_mut(&85).unwrap()[0].author = reviewer.to_string();
+            let mut config = FabricaConfig::default();
+            config.agents.trusted_logins = vec!["agent-beta".to_string()];
             let github = FakeGitHub::new(gh_state);
             let backlog = FakeBacklog::new(
                 BacklogScanSnapshot {
@@ -11402,7 +11408,7 @@ mod tests {
             );
             let telemetry = RecordingTelemetry::new();
             let mut beatriz = make_runner(
-                FabricaConfig::default(),
+                config,
                 github.clone(),
                 backlog.clone(),
                 FakeGitWorkspace::new(),
@@ -11425,7 +11431,7 @@ mod tests {
             assert!(!pr85.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
             assert!(
                 guard.posted_comments.iter().any(|(n, b)| *n == 85
-                    && b.contains("agent-alejandro[bot]")
+                    && b.contains(reviewer)
                     && b.contains("review:8501")
                     && b.contains("polling.blocking_reviewer_timeout_seconds=3600s")),
                 "escalation comment must name offline blocking reviewer and blocking_reviewer_timeout_seconds"
@@ -14645,6 +14651,15 @@ mod tests {
     #[tokio::test]
     async fn stage5a_noop_with_active_changes_requested_without_peer_approvals_reapplies_needs_review()
      {
+        assert_noop_requeues_blocker(false).await;
+    }
+
+    #[tokio::test]
+    async fn stage5a_noop_with_trusted_blocker_reapplies_needs_review_despite_quorum() {
+        assert_noop_requeues_blocker(true).await;
+    }
+
+    async fn assert_noop_requeues_blocker(trusted_blocker_with_quorum: bool) {
         let sha_cur = "b".repeat(40);
 
         let mut gh_state = FakeGitHubState::default();
@@ -14652,7 +14667,6 @@ mod tests {
             .issues
             .insert(12, base_issue(12, &["agent-alpha"], &[]));
         gh_state.open_prs = vec![make_pr(74, 12, "agent-alpha", &sha_cur, &[], &[])];
-        // Active CHANGES_REQUESTED with zero approvals on sha_cur -> peer review is still needed.
         gh_state.pr_reviews.insert(
             74,
             vec![PrReview {
@@ -14665,6 +14679,20 @@ mod tests {
                 submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
             }],
         );
+
+        let mut config = FabricaConfig::default();
+        if trusted_blocker_with_quorum {
+            config.agents.trusted_logins = vec!["Agent-Beta".to_string()];
+            gh_state.pr_reviews.get_mut(&74).unwrap().push(PrReview {
+                id: 402,
+                author: "agent-gamma".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()),
+            });
+        }
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
@@ -14694,7 +14722,7 @@ mod tests {
         })]);
 
         let mut runner = make_runner(
-            FabricaConfig::default(),
+            config,
             github.clone(),
             FakeBacklog::new(
                 BacklogScanSnapshot {

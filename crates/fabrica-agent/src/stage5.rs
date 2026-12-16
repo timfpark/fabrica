@@ -913,15 +913,19 @@ impl IssueAgentRunner {
                 }
 
                 // Guard against Stage 4 <-> Stage 5a ping-pong: when Stage 5a made no new commits
-                // on a head SHA that already satisfies required peer approvals yet an active
-                // `CHANGES_REQUESTED` review remains (e.g., from a human reviewer), do not re-apply
+                // on a head SHA that already satisfies required peer approvals and only human
+                // `CHANGES_REQUESTED` reviews remain, do not re-apply
                 // `needs-review` for another redundant peer review; escalate cleanly instead.
                 let peer_approvals_on_head =
                     count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                let has_active_bot_cr =
-                    !active_bot_changes_requested_reviews(&pr_author, &reviews).is_empty();
+                let has_active_bot_cr = !active_bot_changes_requested_reviews(
+                    &pr_author,
+                    &reviews,
+                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                )
+                .is_empty();
                 if !actual_commits_created
                     && changes_requested
                     && peer_approvals_on_head_met
