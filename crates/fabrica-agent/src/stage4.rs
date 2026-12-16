@@ -210,7 +210,7 @@ impl IssueAgentRunner {
             };
 
         let (agents_guide, adr_index, relevant_adrs) =
-            self.load_origin_main_guides(&subsystems, corr);
+            self.load_origin_main_guides(&subsystems, &diff_snapshot.changed_files, corr);
         let scoped_guide_sources = self
             .ports
             .git

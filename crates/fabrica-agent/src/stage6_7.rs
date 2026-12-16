@@ -876,7 +876,7 @@ impl IssueAgentRunner {
 
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
         let (agents_guide, adr_index, relevant_adrs) =
-            self.load_origin_main_guides(&subsystems, s7_corr);
+            self.load_origin_main_guides(&subsystems, changed_files, s7_corr);
 
         let review_entries = build_stage7_followup_review_entries(threads, reviews, pr_comments);
 

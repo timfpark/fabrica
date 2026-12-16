@@ -84,19 +84,21 @@ All templates share a base variable set, and stage templates receive additional 
 
 #### Context-injection budgets and deterministic truncation
 
-To prevent oversized payloads from exhausting model context windows or inflating token cost, the runner enforces deterministic UTF-8 byte budgets per context category before assembling the final prompt. Every truncation inserts an explicit `[truncated: <n> bytes omitted]` marker and records a `prompt.truncated` log event.
+To prevent oversized payloads from exhausting model context windows or inflating token cost, the runner enforces deterministic UTF-8 byte budgets per context category before assembling the final prompt. Every truncation records a `prompt.truncated` log event and inserts an explicit `[truncated: <n> bytes omitted]` marker when space permits.
 
 | Artifact category | Config key            | Default budget | Truncation policy                                                                                      |
 |-------------------|-----------------------|----------------|--------------------------------------------------------------------------------------------------------|
 | Issue body        | `issue_body_bytes`    | `32768`        | Head-preserving; retains specification and acceptance criteria from the start of the body              |
 | Comments/threads  | `comments_bytes`      | `49152`        | Prioritizes unresolved threads and newest comments; drops oldest resolved chatter first                |
-| ADR context       | `adrs_bytes`          | `32768`        | Always includes `docs/adrs/README.md` plus `Decision summary` sections of subsystem-matched ADRs       |
+| ADR context       | `adrs_bytes`          | `32768`        | Keeps `docs/adrs/README.md` first, then packs complete `Decision summary` sections in priority order   |
 | Scoped guides     | `scoped_guides_bytes` | `32768`        | Prioritizes deepest path-matched `AGENTS.md` and `.github/instructions/` from `origin/<default>` first |
 | PR diff           | `pr_diff_bytes`       | `65536`        | Strips binary and lockfile noise first; appends `git diff --stat` and file list when truncated         |
 | Failed CI logs    | `ci_logs_bytes`       | `49152`        | Tail-preserving per failing job so final errors, assertions, and stack traces survive                  |
 | Total prompt cap  | `total_prompt_bytes`  | `196608`       | Hard ceiling across the assembled prompt; trims lowest-priority artifacts proportionally if needed     |
 
-When `pr_diff` or `relevant_adrs` is truncated, the prompt informs Copilot that full files and Git history remain directly inspectable inside its local working directory.
+The shared guide loader reads only accepted, numbered ADR files listed in `docs/adrs/README.md` on `origin/<default>`, once per number. Issue text never supplies a Git path. `ADR NNNN` references and links to indexed filenames rank first in order of first mention across the issue title, body, then comments, regardless of tags. Unknown and inactive decisions are ignored. Next come subsystem matches (including tags matched by changed path components and edits to indexed ADRs in review and follow-up), direct amendment relationships from the matched or cited decisions' `Status` lines, then remaining decisions. Ties and missing context use index order.
+
+The index, summary headings, separators and notices share one ADR budget. Preserve the index unless it alone exceeds the available bytes, in which case retain a UTF-8-safe prefix. Skip any summary that cannot fit and continue trying later entries. Apply the same packing rule when the total prompt cap reduces ADR space. The `adrs` event counts omitted source bytes before adding notices. Use remaining space for the truncation marker, omitted ADR numbers and a reminder that full files are inspectable locally. Truncated `pr_diff` also points to local files and Git history.
 
 #### Downstream repository overrides
 

@@ -71,8 +71,10 @@ static CLOSING_FOOTER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^issue/([1-9][0-9]*)(?:-|$)").expect("valid branch regex"));
 
-static ADR_MD_LINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[[^\]]+\]\(([^)]+\.md)\)").expect("valid adr link regex"));
+static ADR_MD_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[[^\]]+\]\((?:\./)?(?:docs/adrs/)?([0-9]{4}(?:-[-a-zA-Z0-9_.]+)?\.md)\)$")
+        .expect("valid adr link regex")
+});
 
 static LOCAL_GATE_CRASH_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -725,29 +727,44 @@ pub fn verify_sole_ownership(
 
 // ---------- ADR context extraction helpers ----------
 
-/// Selects ADR relative file paths (e.g., `docs/adrs/0002-issue-agent-lifecycle.md`) from
-/// `docs/adrs/README.md` matching `subsystems`, falling back to all accepted ADRs if `subsystems`
-/// is empty or matches none.
-pub fn select_relevant_adr_paths(adr_index_md: &str, subsystems: &[String]) -> Vec<String> {
-    select_relevant_adrs(adr_index_md, subsystems).paths
+/// Returns unique accepted paths in trusted index order, marking scope matches without
+/// discarding candidates that may be cited, amend another decision, or fit as fallback.
+pub fn select_relevant_adr_paths(
+    adr_index_md: &str,
+    subsystems: &[String],
+    changed_files: &[String],
+) -> Vec<(String, bool)> {
+    select_relevant_adrs(adr_index_md, subsystems, changed_files).paths
 }
 
 pub struct AdrSelection {
-    pub paths: Vec<String>,
-    /// Nonzero only when supplied tags failed to match any active ADR.
+    pub paths: Vec<(String, bool)>,
+    /// Nonzero only when supplied subsystem tags failed to match any accepted ADR.
     pub unmatched_subsystem_count: usize,
 }
 
-/// Distinguishes an unmatched selection from the normal unfiltered, empty-input case.
-pub fn select_relevant_adrs(adr_index_md: &str, subsystems: &[String]) -> AdrSelection {
-    let want: BTreeSet<String> = subsystems
+/// Returns accepted ADR paths with scope-match flags while distinguishing unmatched
+/// subsystem input from the normal unfiltered, empty-input case.
+pub fn select_relevant_adrs(
+    adr_index_md: &str,
+    subsystems: &[String],
+    changed_files: &[String],
+) -> AdrSelection {
+    let want_subsystems: BTreeSet<String> = subsystems
         .iter()
         .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let want_files: BTreeSet<String> = changed_files
+        .iter()
+        .flat_map(|path| path.split(['/', '-', '.']))
+        .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    let mut matched = Vec::new();
-    let mut all_accepted = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    let mut any_subsystem_matched = false;
 
     for line in adr_index_md.lines() {
         let trimmed = line.trim();
@@ -759,45 +776,50 @@ pub fn select_relevant_adrs(adr_index_md: &str, subsystems: &[String]) -> AdrSel
             .split('|')
             .map(str::trim)
             .collect();
-        if cells.len() < 5 {
+        if cells.len() < 5
+            || !cells
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case("accepted"))
+        {
             continue;
         }
         let Some(caps) = ADR_MD_LINK_RE.captures(cells[0]) else {
             continue;
         };
-        let raw_link = caps[1].trim();
-        let rel_path = if let Some(stripped) = raw_link.strip_prefix("./") {
-            format!("docs/adrs/{stripped}")
-        } else if raw_link.starts_with("docs/adrs/") {
-            raw_link.to_string()
-        } else {
-            format!("docs/adrs/{raw_link}")
-        };
-
-        let status = cells.last().copied().unwrap_or("").to_ascii_lowercase();
-        let is_active = !status.contains("superseded") && !status.contains("rejected");
-        if !is_active {
+        let filename = caps.get(1).unwrap().as_str();
+        if !seen.insert(&filename[..4]) {
             continue;
         }
-
-        all_accepted.push(rel_path.clone());
-
-        if !want.is_empty() {
-            let row_subsystems: BTreeSet<String> = cells[2]
-                .split(',')
-                .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if row_subsystems.intersection(&want).next().is_some() {
-                matched.push(rel_path);
+        let path = format!("docs/adrs/{filename}");
+        let mut matches_subsystem = false;
+        let mut matches_file_token = false;
+        for raw in cells[2].split(',') {
+            let tag = raw.trim().trim_matches('`').to_ascii_lowercase();
+            if tag.is_empty() {
+                continue;
+            }
+            if want_subsystems.contains(&tag) {
+                matches_subsystem = true;
+            }
+            if want_files.contains(&tag) {
+                matches_file_token = true;
             }
         }
+        if matches_subsystem {
+            any_subsystem_matched = true;
+        }
+        let matches_scope =
+            matches_subsystem || matches_file_token || changed_files.contains(&path);
+        paths.push((path, matches_scope));
     }
 
-    let fallback = matched.is_empty();
     AdrSelection {
-        paths: if fallback { all_accepted } else { matched },
-        unmatched_subsystem_count: if fallback { want.len() } else { 0 },
+        paths,
+        unmatched_subsystem_count: if any_subsystem_matched {
+            0
+        } else {
+            want_subsystems.len()
+        },
     }
 }
 
@@ -2417,13 +2439,43 @@ _No response_
 | [0002](./0002-issue-agent-lifecycle.md) | Lifecycle | `agent`, `backlog` | Summary 2 | Accepted |
 | [0003](./0003-stage-prompts-contracts-observability.md) | Prompts | `agent` | Summary 3 | Accepted |
 | [0004](./0004-old.md) | Old | `agent` | Old | Superseded |
+| [0005](./0005-no.md) | No | `agent` | No | Rejected |
+| [0006](./0006-draft.md) | Draft | `agent` | Draft | Proposed |
+| [0007](../../other.md) | Outside | `agent` | Invalid | Accepted |
+| [0002](docs/adrs/0002-duplicate.md) | Duplicate | `agent` | Duplicate | Accepted |
 ";
-        let paths = select_relevant_adr_paths(index, &["agent".to_string()]);
+        let selection = select_relevant_adrs(index, &["agent".to_string()], &[]);
+        assert_eq!(selection.unmatched_subsystem_count, 0);
         assert_eq!(
-            paths,
+            selection.paths,
             vec![
-                "docs/adrs/0002-issue-agent-lifecycle.md",
-                "docs/adrs/0003-stage-prompts-contracts-observability.md"
+                ("docs/adrs/0001-monorepo-structure.md".into(), false),
+                ("docs/adrs/0002-issue-agent-lifecycle.md".into(), true),
+                (
+                    "docs/adrs/0003-stage-prompts-contracts-observability.md".into(),
+                    true
+                ),
+            ]
+        );
+        assert_eq!(
+            select_relevant_adrs(index, &[], &[]).unmatched_subsystem_count,
+            0
+        );
+        let unmatched = select_relevant_adrs(
+            index,
+            &["custom".to_string(), "other".to_string()],
+            &["crates/fabrica-agent/src/runner.rs".to_string()],
+        );
+        assert_eq!(unmatched.unmatched_subsystem_count, 2);
+        assert_eq!(
+            unmatched.paths,
+            vec![
+                ("docs/adrs/0001-monorepo-structure.md".into(), false),
+                ("docs/adrs/0002-issue-agent-lifecycle.md".into(), true),
+                (
+                    "docs/adrs/0003-stage-prompts-contracts-observability.md".into(),
+                    true
+                ),
             ]
         );
 

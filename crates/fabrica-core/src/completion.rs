@@ -628,23 +628,31 @@ mod tests {
 
     #[test]
     fn followup_subsystems_round_trip_to_matching_adrs() {
-        use crate::agent::{extract_subsystems_from_issue_body, select_relevant_adr_paths};
+        use crate::agent::{extract_subsystems_from_issue_body, select_relevant_adrs};
 
         let index = "\
 | [0001](./0001-repo.md) | Repo | `repo` | Layout | Accepted |
 | [0002](./0002-tools.md) | Tools | `tools`, `agent` | Helpers | Accepted |
 | [0003](./0003-ui.md) | UI | `webapp` | Views | Accepted |
 ";
-        for (subsystems, expected, paths) in [
+        for (subsystems, expected, expected_selection) in [
             (
                 vec!["tools"],
                 vec!["tools"],
-                vec!["docs/adrs/0002-tools.md"],
+                vec![
+                    ("docs/adrs/0001-repo.md".to_string(), false),
+                    ("docs/adrs/0002-tools.md".to_string(), true),
+                    ("docs/adrs/0003-ui.md".to_string(), false),
+                ],
             ),
             (
                 vec![" `Tools` ", "tools", "", "webapp", "New Platform"],
                 vec!["Tools", "webapp", "New Platform"],
-                vec!["docs/adrs/0002-tools.md", "docs/adrs/0003-ui.md"],
+                vec![
+                    ("docs/adrs/0001-repo.md".to_string(), false),
+                    ("docs/adrs/0002-tools.md".to_string(), true),
+                    ("docs/adrs/0003-ui.md".to_string(), true),
+                ],
             ),
         ] {
             let proposal = FollowupProposal {
@@ -660,7 +668,9 @@ mod tests {
             let body = format_followup_issue_body(&proposal, 13, 42, "abcdef1234");
             let tags = extract_subsystems_from_issue_body(&body);
             assert_eq!(tags, expected);
-            assert_eq!(select_relevant_adr_paths(index, &tags), paths);
+            let selection = select_relevant_adrs(index, &tags, &[]);
+            assert_eq!(selection.unmatched_subsystem_count, 0);
+            assert_eq!(selection.paths, expected_selection);
             assert!(body.contains(&format!("## Subsystems\n\n`{}`\n", expected.join("`, `"))));
             assert!(!body.contains("### Subsystems"));
             assert!(body.contains("## Scope\n\nKeep this scope.\n\n> ## Subsystems\n> example"));

@@ -182,7 +182,7 @@ impl IssueAgentRunner {
             })
             .collect();
         let (agents_guide, adr_index, relevant_adrs) =
-            self.load_origin_main_guides(&subsystems, &init_setup_corr);
+            self.load_origin_main_guides(&subsystems, &[], &init_setup_corr);
 
         let mut seen_completed_checks = HashSet::new();
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
