@@ -4181,6 +4181,7 @@ mod tests {
     mod stage3_remote_branch;
     mod stage4_check_runs;
     mod stage5_check_runs;
+    mod stage5_inherited_ci;
 
     // ---------- Contract test doubles ----------
 
@@ -15937,6 +15938,7 @@ mod tests {
                 VecDeque::from([
                     vec![failed.clone()],
                     vec![failed.clone()],
+                    vec![failed.clone()], // PR refresh after main recovers
                     vec![passed.clone()],
                 ]),
             );
@@ -16590,7 +16592,18 @@ mod tests {
                             Some(931),
                         ),
                     ],
-                    // Stage 5b poll after verified recovery + rerun: PR checks pass
+                    // After verified recovery both PR workflows still need a rerun.
+                    vec![
+                        make_check(80, "Rust CI", "completed", Some("failure"), Some(930)),
+                        make_check(
+                            81,
+                            "Webapp validation",
+                            "completed",
+                            Some("failure"),
+                            Some(931),
+                        ),
+                    ],
+                    // Stage 5b poll after rerun: PR checks pass
                     vec![
                         make_check(82, "Rust CI", "completed", Some("success"), Some(930)),
                         make_check(
@@ -17238,6 +17251,8 @@ mod tests {
                     // Stage 1 Tier 1 resume poll
                     vec![webapp_pass.clone(), rust_v1_fail.clone()],
                     // Stage 5b attempt 1 poll -> InheritedFromMain -> wait for main -> rerun 971
+                    vec![webapp_pass.clone(), rust_v1_fail.clone()],
+                    // Same failures at the pre-rerun refresh, not another completed CI interval.
                     vec![webapp_pass.clone(), rust_v1_fail.clone()],
                     // Post-rerun poll 1 (watch_start = 15:00:30): rerun in progress alongside
                     // historical attempt-1 checks (no filter=latest on GitHub API)
@@ -18246,6 +18261,8 @@ mod tests {
                     vec![stale_fail.clone()],
                     // Stage 5b initial poll -> InheritedFromMain
                     vec![stale_fail.clone()],
+                    // Still failed when main recovers
+                    vec![stale_fail.clone()],
                     // Post-rerun poll 1: still stale pre-rerun completed failure
                     vec![stale_fail.clone()],
                     // Post-rerun poll 2: transient empty response while GitHub schedules rerun
@@ -18639,6 +18656,8 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.rerun_workflows, vec![990]);
+            // Tier 1, Stage 5b, pre-rerun refresh, and confirmation after rejection.
+            assert_eq!(g.check_runs_calls.iter().filter(|r| **r == sha).count(), 4);
             assert!(g.posted_comments.iter().any(|(_, body)| {
                 body.contains("HTTP 403 Resource not accessible by integration")
             }));
