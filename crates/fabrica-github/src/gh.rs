@@ -294,7 +294,8 @@ pub struct GhPullRequest {
     pub mergeable: Option<bool>,
     #[serde(default)]
     pub mergeable_state: Option<String>,
-    #[serde(default)]
+    // Only GraphQL exposes this field; REST list and detail responses omit it.
+    #[serde(skip)]
     pub review_decision: Option<String>,
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
@@ -412,23 +413,28 @@ struct CollaboratorPermissionResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphqlReviewThreadsResponse {
-    #[serde(default)]
-    data: Option<GraphqlRepoData>,
+struct GraphqlPullRequestResponse<T> {
+    data: Option<GraphqlRepoData<T>>,
     #[serde(default)]
     errors: Vec<GraphqlErrorItem>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphqlRepoData {
-    #[serde(default)]
-    repository: Option<GraphqlPrData>,
+struct GraphqlRepoData<T> {
+    repository: Option<GraphqlPrData<T>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphqlPrData {
-    #[serde(rename = "pullRequest", default)]
-    pull_request: Option<GraphqlReviewThreadsNode>,
+struct GraphqlPrData<T> {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<T>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlReviewDecision {
+    head_ref_oid: String,
+    review_decision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2264,16 +2270,74 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(())
     }
 
-    /// Fetches a pull request bypassing conditional `ETag` caching (for Stage 4 freshness checks
-    /// and Stage 5c mergeability inspection).
+    async fn query_pull_request<T: serde::de::DeserializeOwned>(
+        &self,
+        payload: &serde_json::Value,
+        field: &str,
+    ) -> Result<Option<T>, GhError> {
+        let resp = self
+            .api_request("POST", "/graphql", Some(payload), false)
+            .await?;
+        let parsed: GraphqlPullRequestResponse<T> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        if !parsed.errors.is_empty() {
+            let is_forbidden = parsed
+                .errors
+                .iter()
+                .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+            let messages: Vec<&str> = parsed
+                .errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .filter(|m| !m.is_empty())
+                .collect();
+            let combined = if messages.is_empty() {
+                format!("GraphQL {field} query returned errors")
+            } else {
+                messages.join("; ")
+            };
+            return Err(GhError::ApiStatus {
+                status_code: if is_forbidden { 403 } else { 422 },
+                message: self.redact(&combined),
+            });
+        }
+        Ok(parsed
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request))
+    }
+
+    /// Fetches uncached REST mergeability and the GraphQL review decision for the same head.
     pub async fn get_pr_uncached(
         &self,
         repo: &str,
         pr_number: u64,
     ) -> Result<GhPullRequest, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
         let endpoint = format!("/repos/{repo}/pulls/{pr_number}");
         let resp = self.api_request("GET", &endpoint, None, false).await?;
-        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+        let mut pr: GhPullRequest = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let payload = serde_json::json!({
+            "query": "query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                    pullRequest(number: $number) { headRefOid reviewDecision }
+                }
+            }",
+            "variables": { "owner": owner, "name": name, "number": pr_number }
+        });
+        let decision = self
+            .query_pull_request::<GraphqlReviewDecision>(&payload, "reviewDecision")
+            .await?
+            .ok_or_else(|| {
+                GhError::Json(format!("missing GraphQL pull request '{repo}#{pr_number}'"))
+            })?;
+        if decision.head_ref_oid.eq_ignore_ascii_case(&pr.head.sha) {
+            pr.review_decision = decision.review_decision;
+        }
+        Ok(pr)
     }
 
     /// Removes a label from an issue or PR, treating HTTP `404` as a benign no-op.
@@ -2421,38 +2485,9 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                 }
             });
 
-            let resp = self
-                .api_request("POST", "/graphql", Some(&payload), false)
-                .await?;
-            let parsed: GraphqlReviewThreadsResponse = serde_json::from_str(&resp.body)
-                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-
-            if !parsed.errors.is_empty() {
-                let is_forbidden = parsed
-                    .errors
-                    .iter()
-                    .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
-                let messages: Vec<&str> = parsed
-                    .errors
-                    .iter()
-                    .map(|e| e.message.as_str())
-                    .filter(|m| !m.is_empty())
-                    .collect();
-                let combined = if messages.is_empty() {
-                    "GraphQL reviewThreads query returned errors".to_string()
-                } else {
-                    messages.join("; ")
-                };
-                return Err(GhError::ApiStatus {
-                    status_code: if is_forbidden { 403 } else { 422 },
-                    message: self.redact(&combined),
-                });
-            }
-
-            let Some(review_threads) = parsed
-                .data
-                .and_then(|d| d.repository)
-                .and_then(|r| r.pull_request)
+            let Some(review_threads) = self
+                .query_pull_request::<GraphqlReviewThreadsNode>(&payload, "reviewThreads")
+                .await?
                 .and_then(|pr| pr.review_threads)
             else {
                 return Ok(all_threads);
@@ -3560,6 +3595,73 @@ X-RateLimit-Remaining: 4990\r\n\
                 .args
                 .contains(&"/repos/example-org/example-repo/issues".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn get_pr_uncached_combines_rest_mergeability_with_graphql_decision_for_same_head() {
+        let rest = || {
+            http_200_with_headers(
+                "",
+                r#"{"number":42,"title":"Example","state":"open",
+                    "head":{"ref":"topic","sha":"abc"},"base":{"ref":"main","sha":"def"},
+                    "mergeable":true,"mergeable_state":"behind"}"#,
+            )
+        };
+        let graphql = |head: &str, decision: Option<&str>| {
+            http_200_with_headers(
+                "",
+                &serde_json::json!({"data":{"repository":{"pullRequest":{
+                    "headRefOid":head,"reviewDecision":decision
+                }}}})
+                .to_string(),
+            )
+        };
+        let mock = MockGhExecutor::new(vec![
+            rest(),
+            graphql("abc", Some("APPROVED")),
+            rest(),
+            graphql("abc", None),
+            rest(),
+            graphql("old", Some("APPROVED")),
+            rest(),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"FORBIDDEN","message":"Denied"}]}"#,
+            ),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let repo = "example-org/example-repo";
+        let pr = client.get_pr_uncached(repo, 42).await.unwrap();
+        assert_eq!(pr.review_decision.as_deref(), Some("APPROVED"));
+        assert_eq!(pr.mergeable, Some(true));
+        assert_eq!(pr.mergeable_state.as_deref(), Some("behind"));
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .get_pr_uncached(repo, 42)
+                    .await
+                    .unwrap()
+                    .review_decision,
+                None
+            );
+        }
+        assert!(matches!(
+            client.get_pr_uncached(repo, 42).await,
+            Err(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            })
+        ));
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(calls[1].args.contains(&"/graphql".to_string()));
+        let payload: serde_json::Value =
+            serde_json::from_str(calls[1].input_body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            payload["variables"],
+            serde_json::json!({"owner":"example-org","name":"example-repo","number":42})
+        );
+        let query = payload["query"].as_str().unwrap();
+        assert!(query.contains("reviewDecision") && query.contains("headRefOid"));
     }
 
     #[tokio::test]
