@@ -658,10 +658,23 @@ impl Default for ChecksConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanReviewRequestMode {
+    #[default]
+    All,
+    HandoffOnly,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReviewConfig {
     pub wait_for_ci: bool,
     pub required_approvals: u8,
+    pub draft_pr_lifecycle: bool,
+    pub request_human_reviewers: HumanReviewRequestMode,
+    pub auto_apply_peer_suggestions: bool,
 }
 
 impl Default for ReviewConfig {
@@ -669,6 +682,9 @@ impl Default for ReviewConfig {
         Self {
             wait_for_ci: true,
             required_approvals: 1,
+            draft_pr_lifecycle: true,
+            request_human_reviewers: HumanReviewRequestMode::default(),
+            auto_apply_peer_suggestions: true,
         }
     }
 }
@@ -1101,6 +1117,9 @@ struct RawChecksConfig {
 struct RawReviewConfig {
     wait_for_ci: Option<bool>,
     required_approvals: Option<u8>,
+    draft_pr_lifecycle: Option<bool>,
+    request_human_reviewers: Option<HumanReviewRequestMode>,
+    auto_apply_peer_suggestions: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1583,6 +1602,15 @@ impl FabricaConfig {
             }
             if let Some(v) = review.required_approvals {
                 self.review.required_approvals = v;
+            }
+            if let Some(v) = review.draft_pr_lifecycle {
+                self.review.draft_pr_lifecycle = v;
+            }
+            if let Some(v) = review.request_human_reviewers {
+                self.review.request_human_reviewers = v;
+            }
+            if let Some(v) = review.auto_apply_peer_suggestions {
+                self.review.auto_apply_peer_suggestions = v;
             }
         }
 
@@ -2443,6 +2471,39 @@ mod tests {
         ] {
             assert!(load(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn draft_review_settings_preserve_legacy_yaml_and_accept_explicit_overrides() {
+        let load = |review: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\nreview: {{ {review} }}\n")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .map(|cfg| cfg.review)
+        };
+        let legacy = load("wait_for_ci: false, required_approvals: 2").unwrap();
+        assert!(!legacy.wait_for_ci);
+        assert_eq!(legacy.required_approvals, 2);
+        assert!(legacy.draft_pr_lifecycle);
+        assert_eq!(legacy.request_human_reviewers, HumanReviewRequestMode::All);
+        assert!(legacy.auto_apply_peer_suggestions);
+
+        for (value, mode) in [
+            ("all", HumanReviewRequestMode::All),
+            ("handoff_only", HumanReviewRequestMode::HandoffOnly),
+            ("off", HumanReviewRequestMode::Off),
+        ] {
+            let review = load(&format!(
+                "draft_pr_lifecycle: false, request_human_reviewers: {value}, auto_apply_peer_suggestions: false"
+            ))
+            .unwrap();
+            assert!(!review.draft_pr_lifecycle);
+            assert_eq!(review.request_human_reviewers, mode);
+            assert!(!review.auto_apply_peer_suggestions);
+        }
+        assert!(load("request_human_reviewers: sometimes").is_err());
     }
 
     #[test]
