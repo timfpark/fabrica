@@ -209,7 +209,8 @@ impl IssueAgentRunner {
                 (pr.title.clone(), pr.body.clone(), Vec::new(), Vec::new())
             };
 
-        let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
+        let (agents_guide, adr_index, relevant_adrs) =
+            self.load_origin_main_guides(&subsystems, &diff_snapshot.changed_files);
         let scoped_guide_sources = self
             .ports
             .git

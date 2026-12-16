@@ -3,7 +3,7 @@ use crate::stage::Stage;
 use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub const OUTPUT_START_SENTINEL: &str = "<!-- fabrica:output:start -->";
@@ -23,6 +23,12 @@ static VALID_VAR_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_]*$").expect("valid regex"));
 static CLOSING_UNTRUSTED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)</untrusted_").expect("valid regex"));
+static ADR_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i:\bADR\s+([0-9]{4})\b)|(?:\bdocs/adrs/|\]\((?:\./)?)([0-9]{4}[-a-zA-Z0-9_.]*\.md)\b",
+    )
+    .expect("valid ADR reference regex")
+});
 
 const LOCKFILE_BASENAMES: &[&str] = &[
     "Cargo.lock",
@@ -104,6 +110,17 @@ pub struct FailedJobLog {
 pub struct AdrSummaryEntry {
     pub path: String,
     pub decision_summary: String,
+    pub matches_scope: bool,
+}
+
+impl AdrSummaryEntry {
+    fn filename(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    fn id(&self) -> &str {
+        self.filename().get(..4).unwrap_or(self.filename())
+    }
 }
 
 /// Inputs from `origin/main` for assembling Stage 4 `scoped_guides`.
@@ -641,7 +658,7 @@ pub fn render_stage_prompt(
     if assembled.len() > budgets.total_prompt_bytes {
         let original_total = assembled.len();
         let excess = original_total - budgets.total_prompt_bytes;
-        trim_variables_for_total_budget(&mut vars, excess);
+        trim_variables_for_total_budget(&mut vars, excess, &template_body, ctx, &mut truncations);
         interpolated = interpolate_single_pass(stage, &template_body, &vars)?;
         assembled = format!("{preamble}\n\n{interpolated}\n\n{output_contract}");
 
@@ -746,8 +763,7 @@ fn build_stage_variables(
         wrap_untrusted("issue_comments", &issue_comments),
     );
 
-    let (adr_index, relevant_adrs, rec) =
-        format_adrs_with_budget(&ctx.adr_index, &ctx.relevant_adrs, budgets.adrs_bytes);
+    let (adr_index, relevant_adrs, rec) = format_adrs_with_budget(ctx, budgets.adrs_bytes);
     if let Some(r) = rec {
         truncations.push(r);
     }
@@ -1070,59 +1086,170 @@ fn format_comments_with_budget(
     )
 }
 
-/// Always preserves `docs/adrs/README.md` (`adr_index`) first and budgets `relevant_adrs`
-/// within `adrs_bytes`, adding a local-inspection notice if truncated.
+/// Resolve numbers and exact link targets only against files loaded from the trusted index.
+fn adr_references<'a>(
+    text: &str,
+    indexed: &BTreeMap<&'a str, &str>,
+) -> impl Iterator<Item = &'a str> {
+    ADR_REFERENCE_RE.captures_iter(text).filter_map(|caps| {
+        if let Some(number) = caps.get(1) {
+            return indexed.get_key_value(number.as_str()).map(|(&id, _)| id);
+        }
+        let file = caps.get(2)?.as_str();
+        let (&id, &filename) = indexed.get_key_value(&file[..4])?;
+        (file == filename).then_some(id)
+    })
+}
+
+fn prioritized_adrs(ctx: &PromptContext) -> Vec<&AdrSummaryEntry> {
+    let indexed: BTreeMap<_, _> = ctx
+        .relevant_adrs
+        .iter()
+        .map(|a| (a.id(), a.filename()))
+        .collect();
+    let mut cited = BTreeMap::new();
+    for text in [ctx.issue_title.as_str(), ctx.issue_body.as_str()]
+        .into_iter()
+        .chain(ctx.issue_comments.iter().map(|c| c.body.as_str()))
+    {
+        for id in adr_references(text, &indexed) {
+            let rank = cited.len();
+            cited.entry(id).or_insert(rank);
+        }
+    }
+
+    let relevant: BTreeSet<_> = ctx
+        .relevant_adrs
+        .iter()
+        .filter(|a| a.matches_scope || cited.contains_key(a.id()))
+        .map(AdrSummaryEntry::id)
+        .collect();
+    // Only follow direct Status links. Ordinary citations in the summary are not amendments.
+    let mut related = BTreeSet::new();
+    for adr in &ctx.relevant_adrs {
+        for status in adr.decision_summary.lines().filter(|line| {
+            line.trim_start_matches([' ', '*', '-'])
+                .starts_with("Status:")
+                && line.contains("amend")
+        }) {
+            for other in adr_references(status, &indexed) {
+                if relevant.contains(adr.id()) {
+                    related.insert(other);
+                }
+                if relevant.contains(other) {
+                    related.insert(adr.id());
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<_> = ctx.relevant_adrs.iter().collect();
+    ordered.sort_by_key(|adr| {
+        if let Some(&rank) = cited.get(adr.id()) {
+            (0, rank)
+        } else if adr.matches_scope {
+            (1, 0)
+        } else if related.contains(adr.id()) {
+            (2, 0)
+        } else {
+            (3, 0)
+        }
+    });
+    ordered
+}
+
+/// Pack complete summaries after the index. Count omitted source bytes, not the size of
+/// the replacement notice, and never let a notice displace a summary that would fit.
 fn format_adrs_with_budget(
-    adr_index: &str,
-    relevant_adrs: &[AdrSummaryEntry],
+    ctx: &PromptContext,
     budget_bytes: usize,
 ) -> (String, String, Option<TruncationRecord>) {
-    let adrs_full = if relevant_adrs.is_empty() {
-        "(none)".to_string()
+    let index = &ctx.adr_index;
+    let mut original_bytes = index.len();
+    let mut out = String::new();
+    let mut skipped = Vec::new();
+    for (i, adr) in prioritized_adrs(ctx).into_iter().enumerate() {
+        let heading = format!("#### {}\n\n", adr.path);
+        let summary = adr.decision_summary.trim();
+        let size = heading.len() + summary.len();
+        original_bytes += size + if i == 0 { 0 } else { 2 };
+        let separator = if out.is_empty() { "" } else { "\n\n" };
+        if index.len() + out.len() + separator.len() + size <= budget_bytes {
+            out.push_str(separator);
+            out.push_str(&heading);
+            out.push_str(summary);
+        } else {
+            skipped.push(adr.id());
+        }
+    }
+    if ctx.relevant_adrs.is_empty() {
+        original_bytes += "(none)".len();
+        if original_bytes <= budget_bytes {
+            out.push_str("(none)");
+        }
+    }
+    if original_bytes <= budget_bytes {
+        return (index.clone(), out, None);
+    }
+
+    let mut head = index.clone();
+    if index.len() > budget_bytes {
+        let marker_size = format!("\n[truncated: {original_bytes} bytes omitted]").len();
+        let keep = if budget_bytes > marker_size {
+            budget_bytes - marker_size
+        } else {
+            budget_bytes
+        };
+        head.truncate(floor_char_boundary(index, keep));
+    }
+    let omitted_bytes = original_bytes - head.len() - out.len();
+    let room = budget_bytes - head.len() - out.len();
+    let marker = format!("[truncated: {omitted_bytes} bytes omitted]");
+    if head.len() < index.len() {
+        if room > marker.len() {
+            head.push('\n');
+            head.push_str(&marker);
+        }
     } else {
-        relevant_adrs
-            .iter()
-            .map(|a| format!("#### {}\n\n{}", a.path, a.decision_summary.trim()))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    };
-
-    let total_orig = adr_index.len() + adrs_full.len();
-    if total_orig <= budget_bytes {
-        return (adr_index.to_string(), adrs_full, None);
+        append_adr_notice(&mut out, room, &marker, &skipped);
     }
-
-    let note =
-        "\nNote: Full ADR files remain directly inspectable inside your local working directory.";
-    if adr_index.len() >= budget_bytes {
-        let (clipped_index, _) =
-            truncate_head_with_record("adrs", adr_index, budget_bytes, Some(note));
-        let omitted = total_orig.saturating_sub(clipped_index.len());
-        return (
-            clipped_index,
-            format!("[truncated: {omitted} bytes omitted]{note}"),
-            Some(TruncationRecord {
-                category: "adrs".to_string(),
-                original_bytes: total_orig,
-                budget_bytes,
-                omitted_bytes: omitted,
-            }),
-        );
-    }
-
-    let remaining = budget_bytes - adr_index.len();
-    let (clipped_adrs, _) = truncate_head_with_record("adrs", &adrs_full, remaining, Some(note));
-    let omitted = total_orig.saturating_sub(adr_index.len() + clipped_adrs.len());
     (
-        adr_index.to_string(),
-        clipped_adrs,
+        head,
+        out,
         Some(TruncationRecord {
             category: "adrs".to_string(),
-            original_bytes: total_orig,
+            original_bytes,
             budget_bytes,
-            omitted_bytes: omitted,
+            omitted_bytes,
         }),
     )
+}
+
+fn append_adr_notice(out: &mut String, room: usize, marker: &str, skipped: &[&str]) {
+    let separator = if out.is_empty() { "" } else { "\n\n" };
+    let Some(first) = skipped.first() else { return };
+    let ids = skipped.join(", ");
+    let compact = if skipped.len() == 1 {
+        format!("[omitted {first}]")
+    } else {
+        format!("[omitted {first} +{} more]", skipped.len() - 1)
+    };
+    let Some(notice) = [
+        format!("{marker}\nADRs omitted: {ids}"),
+        format!("{marker}\n{compact}"),
+        marker.to_string(),
+        compact,
+    ]
+    .into_iter()
+    .find(|s| separator.len() + s.len() <= room) else {
+        return;
+    };
+    out.push_str(separator);
+    out.push_str(&notice);
+    let note =
+        "\nNote: Full ADR files remain directly inspectable inside your local working directory.";
+    if separator.len() + notice.len() + note.len() <= room {
+        out.push_str(note);
+    }
 }
 
 /// Strips binary and lockfile diff noise first; appends `git diff --stat` and file list
@@ -1297,7 +1424,13 @@ fn format_ci_logs_with_budget(
     )
 }
 
-fn trim_variables_for_total_budget(vars: &mut BTreeMap<String, String>, mut excess: usize) {
+fn trim_variables_for_total_budget(
+    vars: &mut BTreeMap<String, String>,
+    mut excess: usize,
+    template: &str,
+    ctx: &PromptContext,
+    truncations: &mut Vec<TruncationRecord>,
+) {
     // Lower-priority artifact categories trimmed first when total_prompt_bytes is exceeded.
     const TRIM_ORDER: &[&str] = &[
         "pr_diff",
@@ -1309,6 +1442,7 @@ fn trim_variables_for_total_budget(vars: &mut BTreeMap<String, String>, mut exce
         "agents_guide",
         "issue_body",
         "pr_body",
+        "adr_index",
     ];
 
     for &key in TRIM_ORDER {
@@ -1318,15 +1452,33 @@ fn trim_variables_for_total_budget(vars: &mut BTreeMap<String, String>, mut exce
         let Some(val) = vars.get(key) else {
             continue;
         };
-        let min_keep = 256usize;
+        let occurrences = template.matches(&format!("{{{{{key}}}}}")).count();
+        if occurrences == 0 {
+            continue;
+        }
+        let is_adr = matches!(key, "relevant_adrs" | "adr_index");
+        let min_keep = if is_adr { 0 } else { 256 };
         if val.len() <= min_keep {
             continue;
         }
         let reducible = val.len() - min_keep;
-        let to_cut = reducible.min(excess);
+        let to_cut = reducible.min(excess.div_ceil(occurrences));
         let target = val.len() - to_cut;
-        let (clipped, _) = truncate_head_with_record(key, val, target, None);
-        let actual_saved = val.len().saturating_sub(clipped.len());
+        let clipped = if is_adr {
+            let trim_index = key == "adr_index";
+            let cap = if trim_index {
+                target
+            } else {
+                ctx.adr_index.len() + target
+            };
+            let (index, summaries, record) = format_adrs_with_budget(ctx, cap);
+            truncations.retain(|r| r.category != "adrs");
+            truncations.extend(record);
+            if trim_index { index } else { summaries }
+        } else {
+            truncate_head_with_record(key, val, target, None).0
+        };
+        let actual_saved = val.len().saturating_sub(clipped.len()) * occurrences;
         vars.insert(key.to_string(), clipped);
         excess = excess.saturating_sub(actual_saved);
     }
@@ -1443,6 +1595,7 @@ mod tests {
             relevant_adrs: vec![AdrSummaryEntry {
                 path: "docs/adrs/0003.md".to_string(),
                 decision_summary: "Use single-pass interpolation.".to_string(),
+                matches_scope: false,
             }],
             agents_guide: "Follow conventions.".to_string(),
             pr_number: Some(42),
@@ -1653,6 +1806,175 @@ mod tests {
             assert!(logs.len() <= budgets.ci_logs_bytes);
             assert_eq!(rest.matches("</untrusted_ci_logs>").count(), 1);
         }
+    }
+
+    #[test]
+    fn adr_ranking_uses_only_indexed_references_scope_and_direct_amendments() {
+        let index = "\
+| [0001](./0001-base.md) | Base | `repo` | Base | Accepted |
+| [0002](./0002-update.md) | Update | `repo` | Update | Accepted |
+| [0003](./0003-scope.md) | Scope | `widget` | Scope | Accepted |
+| [0004](./0004-old.md) | Old | `widget` | Old | Superseded |
+| [0005](./0005-cited.md) | Cited | `other` | Cited | Accepted |
+| [0005](./0005-cited.md) | Duplicate | `other` | Cited | Accepted |";
+        let entries = |files: &[String]| {
+            crate::agent::select_relevant_adr_paths(index, &[], files)
+                .into_iter()
+                .map(|(path, matches_scope)| AdrSummaryEntry {
+                    decision_summary: match path.as_str() {
+                        "docs/adrs/0002-update.md" => {
+                            "* Status: Accepted; amends [ADR 0005](./0005-cited.md)".into()
+                        }
+                        "docs/adrs/0005-cited.md" => "Cited rule. See also ADR 0001.".into(),
+                        _ => "Other rule.".into(),
+                    },
+                    path,
+                    matches_scope,
+                })
+                .collect()
+        };
+        let mut ctx = PromptContext {
+            adr_index: index.into(),
+            relevant_adrs: entries(&[]),
+            ..Default::default()
+        };
+        let headings = |ctx: &PromptContext| {
+            let rendered = render_stage_prompt(
+                Stage::Review,
+                ctx,
+                &PromptOverrides::default(),
+                &PromptBudgetsConfig::default(),
+            )
+            .unwrap();
+            rendered
+                .content
+                .lines()
+                .filter_map(|line| line.strip_prefix("#### docs/adrs/"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            headings(&ctx),
+            [
+                "0001-base.md",
+                "0002-update.md",
+                "0003-scope.md",
+                "0005-cited.md"
+            ]
+        );
+        ctx.issue_body = "ADR 0004, ADR 9999, ADR 00010, [fake](docs/adrs/0001-wrong.md), [other](../../other.md), [rule](./0005-cited.md#decision-summary)".into();
+        ctx.relevant_adrs = entries(&["crates/demo-widget/src/lib.rs".into()]);
+        assert_eq!(
+            headings(&ctx),
+            [
+                "0005-cited.md",
+                "0003-scope.md",
+                "0002-update.md",
+                "0001-base.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn adr_budget_skips_oversized_citations_and_accounts_for_whole_entries() {
+        let mut ctx = sample_context();
+        ctx.issue_title = "ADR 0099 and ADR 0098".into();
+        ctx.issue_body = "[third](./docs/adrs/0097-other.md#decision-summary) and ADR 0099".into();
+        ctx.relevant_adrs = [
+            ("0001", "fallback"),
+            ("0097", "third"),
+            ("0098", "second"),
+            ("0099", "oversized"),
+        ]
+        .into_iter()
+        .map(|(id, text)| AdrSummaryEntry {
+            path: format!("docs/adrs/{id}-other.md"),
+            decision_summary: text.repeat(if id == "0099" { 100 } else { 15 }),
+            matches_scope: false,
+        })
+        .collect();
+        let budgets = PromptBudgetsConfig {
+            adrs_bytes: ctx.adr_index.len() + 310,
+            ..Default::default()
+        };
+        let rendered = render_stage_prompt(
+            Stage::Implementation,
+            &ctx,
+            &PromptOverrides::default(),
+            &budgets,
+        )
+        .unwrap();
+        assert!(rendered.content.contains(&ctx.adr_index));
+        assert!(!rendered.content.contains("#### docs/adrs/0099"));
+        assert!(!rendered.content.contains("#### docs/adrs/0001"));
+        let second = rendered.content.find(&"second".repeat(15)).unwrap();
+        let third = rendered.content.find(&"third".repeat(15)).unwrap();
+        assert!(second < third);
+        let notice = rendered.content[third..]
+            .split("## Issue context")
+            .next()
+            .unwrap();
+        assert!(notice.contains("0099") && notice.contains("0001"));
+        let rec = rendered
+            .truncations
+            .iter()
+            .find(|r| r.category == "adrs")
+            .unwrap();
+        let section = rendered
+            .content
+            .split_once("### Relevant ADRs\n\n")
+            .unwrap()
+            .1
+            .split_once("\n\n## Issue context")
+            .unwrap()
+            .0;
+        assert!(ctx.adr_index.len() + section.len() <= budgets.adrs_bytes);
+        let omitted = format!(
+            "#### docs/adrs/0099-other.md\n\n{}\n\n#### docs/adrs/0001-other.md\n\n{}\n\n",
+            "oversized".repeat(100),
+            "fallback".repeat(15)
+        );
+        assert_eq!(rec.omitted_bytes, omitted.len());
+        assert!(notice.contains(&format!("[truncated: {} bytes omitted]", omitted.len())));
+    }
+
+    #[test]
+    fn adr_index_and_notices_share_one_utf8_budget() {
+        let mut ctx = sample_context();
+        ctx.adr_index = "é".repeat(100);
+        let index = &ctx.adr_index;
+        for cap in [0, 1, 33, 129, 199, 200, 201] {
+            let (head, summaries, rec) = format_adrs_with_budget(&ctx, cap);
+            assert!(head.len() + summaries.len() <= cap);
+            if cap >= index.len() {
+                assert_eq!(&head, index);
+            }
+            let rec = rec.unwrap();
+            assert_eq!(rec.budget_bytes, cap);
+            let kept = head.split('\n').next().unwrap();
+            assert_eq!(rec.omitted_bytes, rec.original_bytes - kept.len());
+        }
+    }
+
+    #[test]
+    fn total_budget_repacks_adrs_instead_of_cutting_a_summary() {
+        let mut ctx = sample_context();
+        ctx.relevant_adrs[0].decision_summary = "long summary ".repeat(60);
+        let overrides = PromptOverrides::default();
+        let mut budgets = PromptBudgetsConfig::default();
+        let full = render_stage_prompt(Stage::Readiness, &ctx, &overrides, &budgets).unwrap();
+        budgets.total_prompt_bytes = full.rendered_bytes - 100;
+        let packed = render_stage_prompt(Stage::Readiness, &ctx, &overrides, &budgets).unwrap();
+        assert!(packed.rendered_bytes <= budgets.total_prompt_bytes);
+        assert!(!packed.content.contains("long summary"));
+        assert!(packed.content.contains(&ctx.adr_index));
+        assert!(packed.truncations.iter().any(|r| r.category == "adrs"));
+        assert!(
+            packed
+                .truncations
+                .iter()
+                .any(|r| r.category == "total_prompt")
+        );
     }
 
     #[test]

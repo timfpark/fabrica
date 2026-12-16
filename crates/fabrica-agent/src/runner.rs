@@ -2393,7 +2393,8 @@ impl IssueAgentRunner {
             })
             .collect();
 
-        let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
+        let (agents_guide, adr_index, relevant_adrs) =
+            self.load_origin_main_guides(&subsystems, &[]);
 
         let readiness_prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),
@@ -3514,6 +3515,7 @@ impl IssueAgentRunner {
     pub(crate) fn load_origin_main_guides(
         &self,
         subsystems: &[String],
+        changed_files: &[String],
     ) -> (String, String, Vec<AdrSummaryEntry>) {
         let agents_guide = self
             .ports
@@ -3531,12 +3533,13 @@ impl IssueAgentRunner {
                 )
             });
 
-        let relevant_paths = select_relevant_adr_paths(&adr_index, subsystems);
+        let relevant_paths = select_relevant_adr_paths(&adr_index, subsystems, changed_files);
         let mut relevant_adrs = Vec::new();
-        for rel_path in relevant_paths {
+        for (rel_path, matches_scope) in relevant_paths {
             if let Some(content) = self.ports.git.read_origin_main_file(&rel_path) {
                 relevant_adrs.push(AdrSummaryEntry {
                     path: rel_path,
+                    matches_scope,
                     decision_summary: extract_decision_summary(&content),
                 });
             }
@@ -5414,9 +5417,17 @@ mod tests {
             match relative_path {
                 "AGENTS.md" => Some("Synthetic AGENTS guide".to_string()),
                 "docs/adrs/README.md" => Some(
-                    "| ADR | Title | Subsystems | Summary | Status |\n|---|---|---|---|---|\n| [0002](./0002-life.md) | Lifecycle | `agent` | Summary | Accepted |\n".to_string(),
+                    "| ADR | Title | Subsystems | Summary | Status |\n|---|---|---|---|---|\n\
+                     | [0002](./0002-life.md) | Lifecycle | `agent` | Summary | Accepted |\n\
+                     | [0099](./0099-late.md) | Late | `other` | Summary | Accepted |\n"
+                        .to_string(),
                 ),
-                "docs/adrs/0002-life.md" => Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string()),
+                "docs/adrs/0002-life.md" => {
+                    Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string())
+                }
+                "docs/adrs/0099-late.md" => Some(
+                    "## Decision summary\n\n* Late decision.\n## Context\nNot a rule.".to_string(),
+                ),
                 _ => None,
             }
         }
@@ -6026,9 +6037,9 @@ mod tests {
             human_owner: Some("maintainer-alice".to_string()),
             ..Default::default()
         };
-        gh_state
-            .issues
-            .insert(11, base_issue(11, &[], &["enhancement"]));
+        let mut issue = base_issue(11, &[], &["enhancement"]);
+        issue.body.push_str("\n\nSee ADR 0099.");
+        gh_state.issues.insert(11, issue);
         let github = FakeGitHub::new(gh_state);
         let backlog = FakeBacklog::new(
             BacklogScanSnapshot {
@@ -6047,6 +6058,8 @@ mod tests {
         let stages = FakeStageRunner::new(vec![
             Box::new(|_, req, budget| {
                 assert_eq!(req.stage, Stage::Readiness);
+                assert!(req.rendered_prompt.contains("* Late decision."));
+                assert!(!req.rendered_prompt.contains("Not a rule."));
                 budget.record_spend(1.0);
                 Ok(ok_stage_result(
                     StageOutput::Readiness(ReadinessOutput {
@@ -6066,6 +6079,8 @@ mod tests {
             }),
             Box::new(|_, req, budget| {
                 assert_eq!(req.stage, Stage::Implementation);
+                assert!(req.rendered_prompt.contains("* Late decision."));
+                assert!(!req.rendered_prompt.contains("* Follow ADR 0002."));
                 budget.record_spend(2.0);
                 let mut res = ok_stage_result(
                     StageOutput::Implementation(ImplementationOutput {
@@ -6102,8 +6117,10 @@ mod tests {
         let telemetry = RecordingTelemetry::new();
         let hb = Arc::new(RecordingHeartbeat::default());
 
+        let mut config = FabricaConfig::default();
+        config.prompts.budgets.adrs_bytes = 260;
         let mut runner = make_runner(
-            FabricaConfig::default(),
+            config,
             github.clone(),
             backlog.clone(),
             git.clone(),
