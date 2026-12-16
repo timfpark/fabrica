@@ -4145,6 +4145,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     mod backlog_reconciliation;
+    mod stage5_check_runs;
 
     // ---------- Contract test doubles ----------
 

@@ -9,14 +9,14 @@ use crate::runner::{
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
-    AgentIssue, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
-    clean_pr_title, extract_subsystems_from_issue_body, format_escalation_comment,
-    has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
+    AgentIssue, AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
+    LocalGateCommandResult, StageRunRequest, clean_pr_title, extract_subsystems_from_issue_body,
+    format_escalation_comment, has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::PrMergeFailureKind;
-use fabrica_core::config::LogLevel;
+use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
     CiFailureClass, MergeOriginMainResult, RerunCheckBaseline,
@@ -45,11 +45,26 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
 const MAX_MERGEABILITY_RETRIES: u32 = 3;
 const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
+
+enum PushChecks {
+    Complete(Option<String>),
+    Failed(String),
+}
+
+impl PushChecks {
+    fn validation(&self) -> Option<&str> {
+        match self {
+            Self::Complete(line) => line.as_deref(),
+            Self::Failed(_) => Some("Check Run publication failed."),
+        }
+    }
+}
 
 enum CiFlakeRerunOutcome {
     RerunTriggered(PostRerunExpectation),
@@ -711,7 +726,7 @@ impl IssueAgentRunner {
                 };
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
-                let validation = if actual_commits_created {
+                let checks = if actual_commits_created {
                     let push_token = self.resolve_git_push_token().await?;
                     self.change_draft_state(
                         &mut live_detail.pr,
@@ -737,20 +752,20 @@ impl IssueAgentRunner {
                             )
                             .await;
                     }
-                    let validation = self
-                        .publish_push_checks(
+                    let checks = self
+                        .publish_stage5_checks(
                             &fb_corr,
                             worktree.path(),
                             &issue,
-                            Some(&live_detail.pr),
+                            &live_detail.pr,
                             local.as_ref(),
                         )
                         .await?;
                     drop(publication);
                     publication = self.stage_phase(&fb_corr, "convergence");
-                    validation
+                    checks
                 } else {
-                    None
+                    PushChecks::Complete(None)
                 };
 
                 let (pr_title_updated, pr_body_updated) = self
@@ -758,7 +773,7 @@ impl IssueAgentRunner {
                         &mut live_detail.pr,
                         fb_output.pr_title.as_deref(),
                         fb_output.pr_summary_bullets.as_deref(),
-                        validation.as_deref(),
+                        checks.validation(),
                     )
                     .await?;
 
@@ -880,6 +895,21 @@ impl IssueAgentRunner {
                             now,
                         ));
                     }
+                }
+
+                if let PushChecks::Failed(detail) = checks {
+                    let _ = worktree.cleanup();
+                    drop(publication);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &live_detail.pr,
+                            Stage::Feedback,
+                            "check_run_publish_failed",
+                            &detail,
+                            &issue_budget,
+                        )
+                        .await;
                 }
 
                 // Guard against Stage 4 <-> Stage 5a ping-pong: when Stage 5a made no new commits
@@ -1489,12 +1519,12 @@ impl IssueAgentRunner {
                                 .await;
                         }
 
-                        let validation = self
-                            .publish_push_checks(
+                        let checks = self
+                            .publish_stage5_checks(
                                 &ci_corr,
                                 worktree.path(),
                                 &issue,
-                                Some(&live_detail.pr),
+                                &live_detail.pr,
                                 local.as_ref(),
                             )
                             .await?;
@@ -1502,7 +1532,7 @@ impl IssueAgentRunner {
                             &mut live_detail.pr,
                             None,
                             None,
-                            validation.as_deref(),
+                            checks.validation(),
                         )
                         .await?;
 
@@ -1512,6 +1542,20 @@ impl IssueAgentRunner {
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
+                        if let PushChecks::Failed(detail) = checks {
+                            let _ = worktree.cleanup();
+                            drop(push);
+                            return self
+                                .escalate_pr_to_human(
+                                    issue.number,
+                                    &live_detail.pr,
+                                    Stage::CiFix,
+                                    "check_run_publish_failed",
+                                    &detail,
+                                    &issue_budget,
+                                )
+                                .await;
+                        }
                         self.change_draft_state(
                             &mut live_detail.pr,
                             DraftChange::Stage5PushNoCiWait,
@@ -2318,12 +2362,12 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            let validation = self
-                .publish_push_checks(
+            let checks = self
+                .publish_stage5_checks(
                     &sync_corr,
                     worktree.path(),
                     &issue,
-                    Some(&merge_detail.pr),
+                    &merge_detail.pr,
                     local.as_ref(),
                 )
                 .await?;
@@ -2333,7 +2377,7 @@ impl IssueAgentRunner {
                 conflict_output
                     .as_ref()
                     .and_then(|o| o.pr_summary_bullets.as_deref()),
-                validation.as_deref(),
+                checks.validation(),
             )
             .await?;
 
@@ -2346,6 +2390,20 @@ impl IssueAgentRunner {
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
+            if let PushChecks::Failed(detail) = checks {
+                let _ = worktree.cleanup();
+                drop(push);
+                return self
+                    .escalate_pr_to_human(
+                        issue.number,
+                        &merge_detail.pr,
+                        Stage::ConflictResolution,
+                        "check_run_publish_failed",
+                        &detail,
+                        &issue_budget,
+                    )
+                    .await;
+            }
             self.change_draft_state(
                 &mut merge_detail.pr,
                 DraftChange::Stage5PushNoCiWait,
@@ -2389,6 +2447,31 @@ impl IssueAgentRunner {
             &issue_budget,
         )
         .await
+    }
+
+    // The push is durable. Defer only enforced publication failures until the
+    // normal attempt comment and any feedback dispositions have been recorded.
+    async fn publish_stage5_checks(
+        &self,
+        corr: &CorrelationContext,
+        workdir: &Path,
+        issue: &AgentIssue,
+        pr: &AgentPullRequest,
+        local: Option<&LocalGateCommandResult>,
+    ) -> Result<PushChecks, AgentError> {
+        match self
+            .publish_push_checks(corr, workdir, issue, Some(pr), local)
+            .await
+        {
+            Ok(line) => Ok(PushChecks::Complete(line)),
+            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+                if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
+            {
+                let head = corr.head_sha.as_deref().expect("pushed head");
+                Ok(PushChecks::Failed(format!("Pushed `{head}`.\n\n{detail}")))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn apply_pr_metadata(
