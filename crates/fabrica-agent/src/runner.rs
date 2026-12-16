@@ -16020,13 +16020,14 @@ mod tests {
             gh.open_prs.push(pr.clone());
             gh.pr_head_sha_on_get
                 .insert(90, VecDeque::from([old.clone(), synced.clone()]));
-            let clean = |decision| (Some(true), Some("clean".to_string()), decision);
+            let state_meta =
+                |state: &str, decision| (Some(true), Some(state.to_string()), decision);
             gh.pr_mergeable_on_get.insert(
                 90,
                 VecDeque::from([
-                    clean(Some("APPROVED".to_string())),
-                    clean(decision.map(str::to_string)),
-                    clean(Some("REVIEW_REQUIRED".to_string())),
+                    state_meta("behind", Some("APPROVED".to_string())),
+                    state_meta("clean", decision.map(str::to_string)),
+                    state_meta("clean", Some("REVIEW_REQUIRED".to_string())),
                 ]),
             );
             let mut post_push = vec![review(state)];
@@ -16076,7 +16077,7 @@ mod tests {
                     AgentPullRequestDetail {
                         pr,
                         mergeable: Some(true),
-                        mergeable_state: Some("clean".to_string()),
+                        mergeable_state: Some("behind".to_string()),
                         review_decision: Some("APPROVED".to_string()),
                         created_at: None,
                     },
@@ -16652,11 +16653,11 @@ mod tests {
             vec![],
         );
         let git = FakeGitWorkspace::new();
-        // 1st check (before race): true -> enters Stage 6b -> 405 merge conflicts
+        // 1st check: GitHub reports clean despite ancestry -> Stage 6b -> 405 merge conflicts
         // 2nd check (retry iteration): false -> enters Stage 5c conflict_resolution
         // 3rd check (post-merge invariant in 5c): true
-        // 4th check (after push on sha_2): true -> enters Stage 6b -> merges cleanly!
-        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, false, true, true]);
+        // The base advances again on sha_2, but only sha_1 was rejected.
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, false, true, false]);
         *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::Conflicts {
             conflict_files: vec!["crates/fabrica-agent/src/runner.rs".to_string()],
         }]);
@@ -16669,6 +16670,7 @@ mod tests {
             Box::new(move |_, req, _| {
                 assert_eq!(req.stage, Stage::ConflictResolution);
                 let mut g = gh_for_cb.0.lock().unwrap();
+                assert_eq!(g.merge_pr_attempts, 1, "sync must follow the 405");
                 if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
                     p.head_sha = sha_2_cb.clone();
                 }
@@ -16743,6 +16745,7 @@ mod tests {
 
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].2, sha_2);
         assert!(
@@ -16926,11 +16929,181 @@ mod tests {
             g.merge_pr_attempts, 3,
             "expected initial attempt plus 2 bounded merge-race retries before escalating"
         );
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert!(telemetry.events().iter().any(|e| {
             e.event == events::RETRY_CHECKED
                 && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
                 && e.fields.get("exceeded") == Some(&json!(true))
         }));
+        assert!(!telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("sync_attempts"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage6_transient_base_race_retries_and_merges_when_up_to_date_at_max_sync_attempts() {
+        let sha_prev_1 = "1".repeat(40);
+        let sha_prev_2 = "2".repeat(40);
+        let sha_1 = "4".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        // Simulate 3 prior legitimate syncs reaching default `limits.max_sync_attempts == 3`.
+        gh_state.pr_conversation_comments.insert(
+            75,
+            vec![
+                PrConversationComment {
+                    id: "c-sync-1".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 0, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=1 head={sha_prev_1} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-2".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 10, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=2 head={sha_prev_2} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-3".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 20, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=3 head={sha_1} -->"
+                    ),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        // First Stage 6b merge hits a transient HTTP 405 race; retry succeeds without syncing.
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let cfg = FabricaConfig::default();
+        assert_eq!(cfg.limits.max_sync_attempts, 3);
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.merge_origin_main_calls.load(Ordering::SeqCst),
+            0,
+            "up-to-date head must retry Stage 6b directly without entering Stage 5c"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].2, sha_1);
+        assert!(!g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                && e.fields.get("exceeded") == Some(&json!(false))
+        }));
+        assert!(
+            !telemetry.events().iter().any(|e| {
+                e.event == events::RETRY_CHECKED
+                    && e.fields.get("counter") == Some(&json!("sync_attempts"))
+            }),
+            "up-to-date head must not check or consume sync_attempts on a transient Stage 6b race"
+        );
+        assert!(
+            telemetry.events().iter().any(|e| {
+                e.event == events::ISSUE_COMPLETED
+                    && e.fields.get("sync_attempts") == Some(&json!(3))
+            }),
+            "expected all 3 prior sync attempts to be counted while still merging without escalation"
+        );
     }
 
     #[tokio::test]
@@ -17529,7 +17702,7 @@ mod tests {
         assert_eq!(
             g.permission_checks,
             vec!["maintainer-alice".to_string()],
-            "Stage 5c preverification should be reused in Stage 6a without duplicate permission API calls"
+            "only Stage 6a should check the human approver's permission"
         );
         assert!(
             !g.posted_comments
@@ -17549,6 +17722,12 @@ mod tests {
         for (mergeable, mergeable_state) in [
             (Some(true), Some("behind".to_string())),
             (Some(false), Some("dirty".to_string())),
+            (Some(true), Some("dirty".to_string())),
+            (Some(true), Some("conflicting".to_string())),
+            (Some(false), Some("clean".to_string())),
+            (None, Some("unknown".to_string())),
+            (None, Some("clean".to_string())),
+            (Some(true), Some("UNKNOWN".to_string())),
         ] {
             let sha_1 = "e".repeat(40);
             let sha_2 = "f".repeat(40);
@@ -17608,6 +17787,7 @@ mod tests {
                 changed_files: vec![".fabrica/config.yml".to_string()],
             };
 
+            let runtime = FakeRuntime::new();
             let mut runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -17624,7 +17804,7 @@ mod tests {
                 git.clone(),
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
-                FakeRuntime::new(),
+                runtime.clone(),
                 RecordingTelemetry::new(),
             );
 
@@ -17639,6 +17819,9 @@ mod tests {
                 "expected Stage 5c sync for mergeable={mergeable:?}, state={mergeable_state:?}"
             );
             assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
+            if mergeable.is_none() || mergeable_state.as_deref() == Some("UNKNOWN") {
+                assert_eq!(runtime.sleeps.lock().unwrap().len(), 3);
+            }
             let g = github.0.lock().unwrap();
             assert_eq!(g.merge_pr_attempts, 0);
             assert_eq!(g.merged_prs.len(), 0);
@@ -17700,7 +17883,7 @@ mod tests {
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
-        // 1st check (before Stage 6b): false -> skipped eager sync because human approved sha_1
+        // 1st check (before Stage 6b): false -> skipped eager sync because GitHub reports clean
         // 2nd check (retry after Stage 6b BaseConflictOrOutOfDate): false -> forced Stage 5c sync
         // 3rd check (post-merge invariant in 5c): true
         *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, false, true]);
@@ -17773,7 +17956,6 @@ mod tests {
      {
         let sha_unapproved = "1".repeat(40);
         let sha_approved = "2".repeat(40);
-        let sha_synced = "3".repeat(40);
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
             write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
@@ -17846,17 +18028,7 @@ mod tests {
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
-        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
-        *git.merge_results.lock().unwrap() =
-            VecDeque::from([MergeOriginMainResult::MergedCleanly {
-                new_head_sha: sha_synced.clone(),
-            }]);
-        *git.head_shas.lock().unwrap() = VecDeque::from([
-            sha_unapproved.clone(),
-            sha_synced.clone(),
-            sha_synced.clone(),
-            sha_synced.clone(),
-        ]);
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false]);
         *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
             unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
             diff_stat: "1 file changed".to_string(),
@@ -17878,7 +18050,7 @@ mod tests {
             ),
             git.clone(),
             FakeStageRunner::new(vec![]),
-            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
         );
@@ -17886,13 +18058,16 @@ mod tests {
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
             outcome,
-            CycleOutcome::PrAwaitingReview {
+            CycleOutcome::HandedOffForHumanMerge {
                 issue_number: 13,
                 pr_number: 114,
-                head_sha: sha_synced.clone(),
+                matched_paths: vec![".fabrica/config.yml".to_string()],
+                has_label: false,
+                assigned_to: Some("maintainer-alice".to_string()),
             },
             "head change during mergeability polling must restart convergence and never merge unapproved head"
         );
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             git.reconstructed_worktree_count.load(Ordering::SeqCst),
             2,
@@ -17915,13 +18090,13 @@ mod tests {
         );
         assert!(
             g.permission_checks.is_empty(),
-            "must not preverify human approval on stale head or unapproved new head"
+            "must not check permissions for a human approval on the stale head"
         );
     }
 
     #[tokio::test]
-    async fn stage6a_rejects_preverified_human_merge_approval_bound_to_different_head_sha() {
-        use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
+    async fn stage6a_rejects_human_merge_approval_bound_to_different_head_sha() {
+        use crate::stage6_7::{Stage6Context, Stage6Outcome};
 
         let sha_unapproved = "1".repeat(40);
         let sha_approved = "2".repeat(40);
@@ -18000,10 +18175,6 @@ mod tests {
                 sync_attempts: 0,
                 merge_race_retries: 0,
                 max_merge_race_retries: 2,
-                preverified_human_merge_approval: Some(PreverifiedHumanMergeApproval {
-                    head_sha: sha_approved,
-                    approver: "maintainer-alice".to_string(),
-                }),
                 issue_budget: IssueCreditBudget::new(None, 0.0),
                 prev_stage: None,
             })
@@ -18019,7 +18190,7 @@ mod tests {
                     ..
                 })
             ),
-            "Stage 6a must reject preverified approval bound to a different SHA and hand off for human merge"
+            "Stage 6a must reject approval bound to a different SHA and hand off for human merge"
         );
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
