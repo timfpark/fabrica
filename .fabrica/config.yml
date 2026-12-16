@@ -84,6 +84,7 @@ merge:
   delete_branch: true
   require_human_paths:          # Reserved paths that stop before auto-merge and require human sign-off
     - .fabrica/**
+    - .github/CODEOWNERS
     - .github/workflows/**
     - .github/instructions/**
     - "**/AGENTS.md"
