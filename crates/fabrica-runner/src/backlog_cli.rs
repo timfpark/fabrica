@@ -1,10 +1,10 @@
 use crate::cli::{BacklogArgs, BacklogCommand, BacklogSyncDependenciesArgs};
-use crate::config_loader::load_config;
+use crate::config_loader::{load_config, resolve_matching_repo_root};
 use crate::doctor::{AgentAppEnvConfig, parse_origin_remote_repo, resolve_agent_app_env};
 use fabrica_core::backlog::{SyncDependenciesReport, SyncDependenciesSummary};
 use fabrica_core::config::CliOverrides;
 use fabrica_core::secret::{SecretRedactor, SecretString};
-use fabrica_git::worktree::{DEFAULT_BRANCH_NAME, resolve_local_default_branch, resolve_repo_root};
+use fabrica_git::worktree::resolve_repo_root;
 use fabrica_github::app::AgentAppTokenProvider;
 use fabrica_github::backlog::sync_backlog_dependencies;
 use fabrica_github::gh::GhClient;
@@ -23,11 +23,15 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let repo_root = resolve_repo_root(&cwd).ok();
-    let default_branch = repo_root.as_deref().map_or_else(
-        || DEFAULT_BRANCH_NAME.to_string(),
-        resolve_local_default_branch,
-    );
+    let env_repo = std::env::var("FABRICA_REPO").ok();
+    let explicit_repo = args
+        .repo
+        .as_deref()
+        .or_else(|| env_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let repo_root = match explicit_repo {
+        Some(repo) => resolve_matching_repo_root(&cwd, args.config.as_deref(), repo),
+        None => resolve_repo_root(&cwd).ok(),
+    };
 
     let cli_overrides = CliOverrides {
         repo: args.repo.clone(),
@@ -37,7 +41,7 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
     let loaded_config = match load_config(
         repo_root.as_deref(),
         args.config.as_deref(),
-        Some(&default_branch),
+        None,
         true,
         false,
         &cli_overrides,

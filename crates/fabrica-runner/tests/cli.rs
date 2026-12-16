@@ -200,6 +200,11 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/7"* ]]; then
   cat <<'JSON'
 {{"id":90007,"number":7,"title":"Backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
 JSON
+elif [[ "$ARGS" == *"/repos/acme/demo/issues/8"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+{{"id":90008,"number":8,"title":"Configured backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
+JSON
 elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
   hdr "200 OK"
   cat <<'JSON'
@@ -642,6 +647,86 @@ fn doctor_and_run_reject_token_check_run_enforcement_before_startup() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("checks: write"));
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn backlog_sync_dependencies_scopes_implicit_config_to_target_repo() {
+    let dir = tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir(dir.path().join(".fabrica")).unwrap();
+    std::fs::write(
+        dir.path().join(".fabrica/config.yml"),
+        "version: 1\nrepo: acme/demo\nbacklog:\n  issue: 8\n  label: local-backlog\n",
+    )
+    .unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let log = dir.path().join("gh-calls.log");
+    install_fake_cli_tools(&bin_dir, true, &log);
+    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+
+    let check = |args: &[&str], env_repo: Option<&str>, expected: u64| {
+        std::fs::write(&log, "").unwrap();
+        let mut cmd = fabrica_bin();
+        cmd.current_dir(dir.path())
+            .args(["backlog", "sync-dependencies", "--json"])
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("GH_TOKEN")
+            .env_remove("FABRICA_REPO")
+            .env_remove("FABRICA_AGENT_APP_ID")
+            .env_remove("FABRICA_AGENT_APP_KEY_FILE");
+        if let Some(repo) = env_repo {
+            cmd.env("FABRICA_REPO", repo);
+        }
+        let output = cmd.output().unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{report}");
+        assert_eq!(report["repo"], "acme/demo");
+        assert_eq!(
+            report["backlog_issue"], expected,
+            "args={args:?}, env_repo={env_repo:?}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.contains("labels=fabrica%3Abacklog"), expected == 7);
+        assert!(!calls.contains("local-backlog"));
+    };
+
+    let target = &["--repo", "acme/demo"];
+    check(&[], None, 8);
+    check(target, None, 7);
+
+    git(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/other/repo.git",
+    ]);
+    check(target, None, 7);
+    check(&[], Some("acme/demo"), 7);
+    check(
+        &["--repo", "acme/demo", "--config", ".fabrica/config.yml"],
+        None,
+        8,
+    );
+
+    git(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/ACME/DEMO.git",
+    ]);
+    check(target, Some("other/repo"), 8);
+    check(&[], Some(" acme/demo "), 8);
 }
 
 #[cfg(unix)]
