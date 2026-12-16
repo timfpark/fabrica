@@ -6,7 +6,7 @@ use crate::agent::{
 use crate::attempt::parse_trace_anchor;
 use crate::convergence::{PrReview, is_decisive_review_state};
 use crate::diagnostics::is_bot_login;
-use crate::marker::VerifiedTraceAnchor;
+use crate::marker::{TrustedActorPolicy, VerifiedTraceAnchor};
 use crate::output::{FollowupCategory, FollowupProposal};
 use chrono::{DateTime, Utc};
 use globset::GlobBuilder;
@@ -100,7 +100,11 @@ pub fn is_missing_workflows_permission_error(err_msg: &str) -> bool {
         || lower.contains("without workflow scope")
 }
 
-/// Extracts distinct non-author, non-bot reviewer logins whose **latest** decisive review on the
+fn is_automated_reviewer(login: &str, policy: &TrustedActorPolicy) -> bool {
+    is_bot_login(login) || policy.is_in_trusted_pool(login)
+}
+
+/// Extracts distinct human reviewers other than the author whose **latest** decisive review on the
 /// PR (`APPROVED`, `CHANGES_REQUESTED`, or `DISMISSED`) is `APPROVED` pinned to the exact
 /// `head_sha`.
 ///
@@ -111,6 +115,7 @@ pub fn human_merge_approval_candidates(
     pr_author: &str,
     head_sha: &str,
     reviews: &[PrReview],
+    policy: &TrustedActorPolicy,
 ) -> Vec<String> {
     let head_sha = head_sha.trim();
     if head_sha.is_empty() {
@@ -121,7 +126,7 @@ pub fn human_merge_approval_candidates(
         .iter()
         .filter(|r| !r.author.trim().is_empty())
         .filter(|r| !r.author.trim().eq_ignore_ascii_case(pr_author.trim()))
-        .filter(|r| !is_bot_login(&r.author))
+        .filter(|r| !is_automated_reviewer(&r.author, policy))
         .filter(|r| is_decisive_review_state(&r.state))
         .collect();
     ordered.sort_by_key(|r| (r.submitted_at, r.id));
@@ -149,16 +154,17 @@ pub fn human_review_request_target<'a>(
     reviewer: Option<&'a str>,
     pr_author: &str,
     manual_merge: Option<(&str, &[PrReview])>,
+    policy: &TrustedActorPolicy,
 ) -> Result<&'a str, &'static str> {
     let login = reviewer.ok_or("no_human_resolved")?;
     if login.eq_ignore_ascii_case(pr_author.trim()) {
         return Err("pr_author");
     }
-    if is_bot_login(login) {
+    if is_automated_reviewer(login, policy) {
         return Err("bot_actor");
     }
     if let Some((head_sha, reviews)) = manual_merge
-        && human_merge_approval_candidates(pr_author, head_sha, reviews)
+        && human_merge_approval_candidates(pr_author, head_sha, reviews, policy)
             .iter()
             .any(|author| author.eq_ignore_ascii_case(login))
     {
@@ -169,7 +175,7 @@ pub fn human_review_request_target<'a>(
 
 /// Returns the first reviewer login that satisfies the Stage 6 human merge gate on `head_sha`:
 ///
-/// - Reviewer is not `pr_author` and is not a bot account (`!is_bot_login`).
+/// - Reviewer is not `pr_author`, a bot, the runner, or a configured pool peer.
 /// - Reviewer's latest decisive review on the PR is `APPROVED` pinned to `head_sha`.
 /// - Reviewer holds repository `write`, `maintain`, or `admin` permission (present in
 ///   `write_authorized_logins`, compared case-insensitively).
@@ -178,8 +184,9 @@ pub fn find_authorized_human_merge_approver(
     head_sha: &str,
     reviews: &[PrReview],
     write_authorized_logins: &BTreeSet<String>,
+    policy: &TrustedActorPolicy,
 ) -> Option<String> {
-    human_merge_approval_candidates(pr_author, head_sha, reviews)
+    human_merge_approval_candidates(pr_author, head_sha, reviews, policy)
         .into_iter()
         .find(|candidate| {
             write_authorized_logins
@@ -777,18 +784,19 @@ mod tests {
 
     #[test]
     fn human_review_request_only_skips_active_owner_approval_for_manual_merge() {
+        let policy = TrustedActorPolicy::default();
         let mut reviews = vec![
             make_review(1, "owner", "APPROVED", Some("old"), 1),
             make_review(2, "other", "APPROVED", Some("head"), 2),
         ];
         let target = |reviews: &[PrReview]| {
-            human_review_request_target(Some("Owner"), "author", Some(("head", reviews)))
+            human_review_request_target(Some("Owner"), "author", Some(("head", reviews)), &policy)
         };
         assert_eq!(target(&reviews), Ok("Owner"));
         reviews.push(make_review(3, "owner", "APPROVED", Some("head"), 3));
         assert_eq!(target(&reviews), Err("already_approved_head"));
         assert_eq!(
-            human_review_request_target(Some("Owner"), "author", None),
+            human_review_request_target(Some("Owner"), "author", None, &policy),
             Ok("Owner")
         );
         reviews.push(make_review(4, "owner", "DISMISSED", None, 4));
@@ -796,43 +804,89 @@ mod tests {
     }
 
     #[test]
+    fn human_gate_and_review_requests_exclude_self_and_configured_machine_users() {
+        let policy = TrustedActorPolicy::new("agent-alpha", ["agent-beta"]);
+        let reviews = [
+            make_review(1, "Agent-Alpha", "APPROVED", Some("head"), 1),
+            make_review(2, "AGENT-BETA", "APPROVED", Some("head"), 2),
+            make_review(3, "maintainer", "APPROVED", Some("head"), 3),
+        ];
+        let mut writers = BTreeSet::from(["agent-alpha".into(), "agent-beta".into()]);
+        assert_eq!(
+            human_merge_approval_candidates("author", "head", &reviews, &policy),
+            ["maintainer"]
+        );
+        assert_eq!(
+            find_authorized_human_merge_approver("author", "head", &reviews, &writers, &policy),
+            None
+        );
+        writers.insert("maintainer".into());
+        assert_eq!(
+            find_authorized_human_merge_approver("author", "head", &reviews, &writers, &policy),
+            Some("maintainer".into())
+        );
+        for login in ["Agent-Alpha", "AGENT-BETA"] {
+            assert_eq!(
+                human_review_request_target(
+                    Some(login),
+                    "author",
+                    Some(("head", &reviews)),
+                    &policy
+                ),
+                Err("bot_actor")
+            );
+        }
+    }
+
+    #[test]
     fn authorized_human_approval_on_exact_head_sha_satisfies_gate() {
+        let policy = TrustedActorPolicy::new("agent-self", Vec::<String>::new());
         let sha = "a".repeat(40);
         let reviews = vec![
             make_review(1, "agent-reviewer[bot]", "APPROVED", Some(&sha), 1),
             make_review(2, "maintainer-alice", "APPROVED", Some(&sha), 2),
             make_review(3, "maintainer-alice", "COMMENTED", Some(&sha), 3),
+            make_review(4, "Agent-Self", "APPROVED", Some(&sha), 4),
         ];
-        let candidates = human_merge_approval_candidates("agent-author[bot]", &sha, &reviews);
+        let candidates =
+            human_merge_approval_candidates("agent-author[bot]", &sha, &reviews, &policy);
         assert_eq!(candidates, vec!["maintainer-alice".to_string()]);
 
         let writers = BTreeSet::from(["Maintainer-Alice".to_string()]);
         assert_eq!(
-            find_authorized_human_merge_approver("agent-author[bot]", &sha, &reviews, &writers),
+            find_authorized_human_merge_approver(
+                "agent-author[bot]",
+                &sha,
+                &reviews,
+                &writers,
+                &policy
+            ),
             Some("maintainer-alice".to_string())
         );
     }
 
     #[test]
     fn bot_author_and_non_write_approvals_do_not_satisfy_gate() {
+        let policy = TrustedActorPolicy::default();
         let sha = "b".repeat(40);
         let reviews = vec![
             make_review(1, "agent-author", "APPROVED", Some(&sha), 1),
             make_review(2, "fabrica-peer[bot]", "APPROVED", Some(&sha), 2),
             make_review(3, "external-reader", "APPROVED", Some(&sha), 3),
         ];
-        let candidates = human_merge_approval_candidates("agent-author", &sha, &reviews);
+        let candidates = human_merge_approval_candidates("agent-author", &sha, &reviews, &policy);
         assert_eq!(candidates, vec!["external-reader".to_string()]);
 
         let writers = BTreeSet::from(["maintainer-alice".to_string()]);
         assert_eq!(
-            find_authorized_human_merge_approver("agent-author", &sha, &reviews, &writers),
+            find_authorized_human_merge_approver("agent-author", &sha, &reviews, &writers, &policy),
             None
         );
     }
 
     #[test]
     fn stale_sha_or_later_changes_requested_or_dismissed_revokes_human_approval() {
+        let policy = TrustedActorPolicy::default();
         let sha_old = "c".repeat(40);
         let sha_new = "d".repeat(40);
         let writers = BTreeSet::from(["maintainer-alice".to_string()]);
@@ -850,7 +904,8 @@ mod tests {
                 "agent-author",
                 &sha_new,
                 &stale_reviews,
-                &writers
+                &writers,
+                &policy,
             ),
             None
         );
@@ -865,7 +920,8 @@ mod tests {
                 "agent-author",
                 &sha_new,
                 &revoked_by_changes,
-                &writers
+                &writers,
+                &policy,
             ),
             None
         );
@@ -880,7 +936,8 @@ mod tests {
                 "agent-author",
                 &sha_new,
                 &revoked_by_dismiss,
-                &writers
+                &writers,
+                &policy,
             ),
             None
         );

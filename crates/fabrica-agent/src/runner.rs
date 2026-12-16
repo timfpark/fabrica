@@ -20292,6 +20292,8 @@ mod tests {
             (All, None, Some("no_human_resolved"), None),
             (All, Some("Author"), Some("pr_author"), None),
             (All, Some("peer[BOT]"), Some("bot_actor"), None),
+            (All, Some("Agent-Beta"), Some("bot_actor"), None),
+            (All, Some("Agent-Alpha"), Some("bot_actor"), None),
             (All, Some("owner"), None, Some(403)),
             (All, Some("owner"), None, Some(404)),
             (All, Some("owner"), None, Some(422)),
@@ -20319,6 +20321,7 @@ mod tests {
             let telemetry = RecordingTelemetry::new();
             let mut config = FabricaConfig::default();
             config.review.request_human_reviewers = mode;
+            config.agents.trusted_logins.push("agent-beta".into());
             let runner = make_runner(
                 config,
                 github.clone(),
@@ -21756,7 +21759,7 @@ mod tests {
         let sha_1 = "d".repeat(40);
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
-            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            write_permission_users: HashSet::from(["agent-beta".into(), "maintainer-alice".into()]),
             ..Default::default()
         };
         gh_state
@@ -21775,7 +21778,7 @@ mod tests {
             109,
             vec![PrReview {
                 id: 1,
-                author: "agent-beta[bot]".to_string(),
+                author: "Agent-Beta".to_string(),
                 author_association: AuthorAssociation::Member,
                 state: "APPROVED".to_string(),
                 commit_id: Some(sha_1.clone()),
@@ -21821,8 +21824,10 @@ mod tests {
         })]);
 
         let telemetry = RecordingTelemetry::new();
+        let mut config = FabricaConfig::default();
+        config.agents.trusted_logins.push("agent-beta".into());
         let mut runner = make_runner(
-            FabricaConfig::default(),
+            config,
             github.clone(),
             backlog.clone(),
             git.clone(),
@@ -21832,7 +21837,7 @@ mod tests {
             telemetry.clone(),
         );
 
-        // Cycle 1: user-actor `agent-alpha` hits Stage 6a human merge gate and hands off.
+        // The write-authorized pool peer satisfies the peer quorum, not the human gate.
         let handoff_outcome = runner.run_once().await.unwrap();
         assert_eq!(
             handoff_outcome,
@@ -21843,6 +21848,10 @@ mod tests {
                 has_label: false,
                 assigned_to: Some("maintainer-alice".to_string()),
             }
+        );
+        assert_eq!(
+            github.0.lock().unwrap().permission_checks,
+            Vec::<String>::new()
         );
 
         // While `needs-human` remains on PR #109, user-actor `agent-alpha` must NOT resume it.
@@ -21889,6 +21898,7 @@ mod tests {
         let g = github.0.lock().unwrap();
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].0, 109);
+        assert_eq!(g.permission_checks, ["maintainer-alice"]);
         assert!(
             !g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
             "stale needs-human label should be removed from merged issue #13"
