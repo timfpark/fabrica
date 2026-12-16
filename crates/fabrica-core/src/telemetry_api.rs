@@ -2559,8 +2559,8 @@ pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
 /// and return `None`. `ci.run.completed` events with `source == "tier2_review_claim"` are
 /// likewise excluded so Stage 1 Tier 2 peer-review observations do not double-count
 /// `execution_baselines` rows for commits measured by Stage 5b. Only `pr` and `main`
-/// are valid explicit run contexts: `main_baseline` measures a partial polling wait
-/// correlated with the PR head, not a full default-branch run.
+/// are valid explicit run contexts. A timed-out watch or `main_baseline` measures
+/// a partial polling wait, not a full CI run.
 ///
 /// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
 /// aggregate CI wall-clock wait time (`wait_ms`, falling back to `ci_wait_ms` and then
@@ -2710,6 +2710,11 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
 fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
     if baseline_str_field(record, event_fields::SOURCE).as_deref()
         == Some(TIER2_REVIEW_CLAIM_SOURCE)
+        || record
+            .fields
+            .get("timed_out")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
     {
         return None;
     }
@@ -6582,6 +6587,10 @@ mod tests {
             let row = project_execution_baseline(&run).expect("full CI run");
             assert_eq!(row.branch_context.as_deref(), Some(branch));
         }
+        run.fields.insert("branch_context".to_string(), json!("pr"));
+        run.fields.insert("timed_out".to_string(), json!(true));
+        assert!(project_execution_baseline(&run).is_none());
+        run.fields.remove("timed_out");
         for branch in [
             json!("main_baseline"),
             json!("future_context"),
