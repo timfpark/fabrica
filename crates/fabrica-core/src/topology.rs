@@ -7,7 +7,7 @@ use crate::telemetry_api::{
     CiWindow, Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
     TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, extract_ci_window,
     extract_stage_completed_interval, is_pr_review_claim, merge_intervals, ms_to_dt,
-    subtract_intervals, sum_intervals_ms,
+    recover_interrupted_copilot, subtract_intervals, sum_intervals_ms,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -3851,6 +3851,14 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
     };
 
     let claim_floor_ms = first_claimed_ms.map(|c| c.min(window_end_ms));
+    if let Some(floor) = claim_floor_ms {
+        let end_at = input
+            .merged_at
+            .or(input.closed_at)
+            .or(input.as_of)
+            .unwrap_or_else(|| ms_to_dt(window_end_ms));
+        recover_interrupted_copilot(&mut runner_events, floor, end_at);
+    }
 
     // For `feature_delivery` issues without a `work.claimed` event, treat the entire
     // tracked window up to `window_end_ms` as `PreClaim` (matching `decompose_issue_timeline`)

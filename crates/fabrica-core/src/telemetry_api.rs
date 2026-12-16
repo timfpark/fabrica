@@ -1882,10 +1882,11 @@ fn intervals_overlap(target: Interval, sorted: &[Interval]) -> bool {
 /// Coalesces adjacent `active_agent_execution` spans belonging to the same explicit `stage`
 /// when separated by a sub-second sliver (`< ACTIVE_SLIVER_COALESCE_THRESHOLD_MS`) that does
 /// not overlap any higher-precedence wait (`human_wait`, `peer_review_queue_wait`, or
-/// `remote_ci_wait`).
+/// `remote_ci_wait`) or extend an interrupted invocation past its last observation.
 fn coalesce_active_slivers(
     intervals: Vec<StagedInterval>,
     higher_precedence_waits: &[Interval],
+    interruption_points: &[i64],
 ) -> Vec<StagedInterval> {
     let mut coalesced: Vec<StagedInterval> = Vec::with_capacity(intervals.len());
     for item in intervals {
@@ -1894,6 +1895,9 @@ fn coalesce_active_slivers(
             && let Some(sliver) = Interval::new(last.interval.end_ms, item.interval.start_ms)
             && sliver.duration_ms() < ACTIVE_SLIVER_COALESCE_THRESHOLD_MS
             && !intervals_overlap(sliver, higher_precedence_waits)
+            && !interruption_points
+                .iter()
+                .any(|&ms| (sliver.start_ms..sliver.end_ms).contains(&ms))
         {
             last.interval.end_ms = item.interval.end_ms;
             continue;
@@ -1901,6 +1905,78 @@ fn coalesce_active_slivers(
         coalesced.push(item);
     }
     coalesced
+}
+
+/// On the private, sorted attribution copy only, represent interrupted work at its last
+/// heartbeat so stage visits, loop attribution and phase buckets use the same interval.
+/// No completion is persisted and no model time or usage is inferred.
+pub(crate) fn recover_interrupted_copilot(
+    mut records: &mut [LogRecord],
+    claim_ms: i64,
+    end_at: DateTime<Utc>,
+) -> Vec<i64> {
+    let mut interruptions = Vec::new();
+    'invocations: while let Some((invoked, rest)) = records.split_first_mut() {
+        records = rest;
+        if invoked.ts > end_at {
+            break;
+        }
+        let start_ms = invoked.ts.timestamp_millis();
+        if invoked.event != events::COPILOT_INVOKED
+            || invoked.stage.is_none()
+            || invoked.agent.is_empty()
+            || start_ms < claim_ms
+        {
+            continue;
+        }
+
+        // Lookaheads are disjoint: even another agent's invocation starts a new window.
+        let mut last_heartbeat = None;
+        for ev in records.iter_mut() {
+            if ev.ts > end_at
+                || matches!(
+                    ev.event.as_str(),
+                    events::WORK_CLAIMED
+                        | events::STAGE_TRANSITION
+                        | events::COPILOT_INVOKED
+                        | events::PR_MERGED
+                        | events::PR_MERGED_RECONCILED
+                        | events::ISSUE_COMPLETED
+                        | events::ISSUE_COMPLETED_RECONCILED
+                )
+            {
+                break;
+            }
+            if ev.agent == invoked.agent && ev.stage == invoked.stage {
+                match ev.event.as_str() {
+                    events::COPILOT_COMPLETED => continue 'invocations,
+                    events::RUNNER_HEARTBEAT => last_heartbeat = Some(ev),
+                    _ => {}
+                }
+            }
+        }
+        let end_ms = last_heartbeat
+            .as_ref()
+            .map_or(start_ms, |ev| ev.ts.timestamp_millis());
+        interruptions.push(end_ms);
+        if let Some(projected) = last_heartbeat
+            && let Some(interval) = Interval::new(start_ms, end_ms)
+        {
+            projected.event = events::COPILOT_COMPLETED.into();
+            projected.fields.clear();
+            if let Some(model) = invoked.fields.get("model") {
+                projected.fields.insert("model".into(), model.clone());
+            }
+            projected.fields.insert(
+                event_fields::DURATION_MS.into(),
+                interval.duration_ms().into(),
+            );
+            projected
+                .fields
+                .insert(event_fields::COPILOT_LLM_MS.into(), 0.into());
+        }
+    }
+    interruptions
 }
 
 pub(crate) fn sum_intervals_ms(intervals: &[Interval]) -> u64 {
@@ -2133,6 +2209,9 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let mut raw_review_queue = Vec::new();
     let mut raw_human = Vec::new();
 
+    let interruptions = post_claim_window.map_or_default(|window| {
+        recover_interrupted_copilot(&mut runner_events, window.start_ms, end_at)
+    });
     let local_repair_origins = correlate_local_gate_repairs(&runner_events);
 
     for (idx, ev) in runner_events.iter().enumerate() {
@@ -2306,7 +2385,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     // only across pure unattributed gaps, never across higher-precedence waits.
     let waits_claimed =
         merge_intervals([human.as_slice(), review_queue.as_slice(), ci.as_slice()].concat());
-    let active_staged = coalesce_active_slivers(active_staged, &waits_claimed);
+    let active_staged = coalesce_active_slivers(active_staged, &waits_claimed, &interruptions);
     let active = merge_intervals(active_staged.iter().map(|s| s.interval).collect());
     claimed = merge_intervals([active.as_slice(), waits_claimed.as_slice()].concat());
 
@@ -4122,6 +4201,123 @@ mod tests {
             + b.peer_review_queue_wait_ms
             + b.human_wait_ms
             + b.unattributed_gap_ms
+    }
+
+    #[test]
+    fn orphaned_copilot_stops_at_last_matching_heartbeat_before_each_boundary() {
+        let corr = CorrelationContext {
+            agent: "agent-a".into(),
+            stage: Some(Stage::Implementation.into()),
+            ..Default::default()
+        };
+        let event =
+            |name, ms| LogRecord::new(LogLevel::Info, name, &corr, ms_to_dt(ms), Map::new());
+        let mut other_agent = event(events::RUNNER_HEARTBEAT, 6_000);
+        other_agent.agent = "agent-b".into();
+        let mut other_stage = event(events::RUNNER_HEARTBEAT, 7_000);
+        other_stage.stage = Some(Stage::Readiness.into());
+        let mut completed = event(events::COPILOT_COMPLETED, 13_000);
+        completed
+            .fields
+            .insert(event_fields::DURATION_MS.into(), json!(700));
+        let input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(20_000)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                event(events::WORK_CLAIMED, 1_000),
+                event(events::COPILOT_INVOKED, 2_000),
+                event(events::RUNNER_HEARTBEAT, 5_000),
+                event(events::RUNNER_HEARTBEAT, 3_000),
+                other_agent,
+                other_stage,
+                event(events::WORK_CLAIMED, 8_000),
+                event(events::RUNNER_HEARTBEAT, 9_000),
+                event(events::COPILOT_INVOKED, 10_000),
+                event(events::RUNNER_HEARTBEAT, 11_900),
+                event(events::COPILOT_INVOKED, 12_000),
+                event(events::RUNNER_HEARTBEAT, 12_200),
+                completed,
+                event(events::RUNNER_HEARTBEAT, 14_000),
+                event(events::COPILOT_INVOKED, 15_000),
+                event(events::STAGE_TRANSITION, 16_000),
+                event(events::RUNNER_HEARTBEAT, 17_000),
+                event(events::COPILOT_INVOKED, 18_000),
+                event(events::RUNNER_HEARTBEAT, 21_000),
+            ],
+            github_events: Vec::new(),
+        };
+        let result = decompose_issue_timeline(&input);
+        let active: Vec<_> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::ActiveAgentExecution)
+            .map(|s| {
+                assert_eq!(s.stage, corr.stage);
+                (s.start_at.timestamp_millis(), s.end_at.timestamp_millis())
+            })
+            .collect();
+        assert_eq!(active, [(2_000, 5_000), (10_000, 11_900), (12_300, 13_000)]);
+        assert_eq!(result.copilot_llm_ms, 700);
+        assert_eq!(result.unattributed_gap_ms, 13_400);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+    }
+
+    #[test]
+    fn orphaned_copilot_respects_snapshot_and_rework_boundaries() {
+        let corr = CorrelationContext {
+            agent: "agent-a".into(),
+            stage: Some(Stage::Feedback.into()),
+            ..Default::default()
+        };
+        let event =
+            |name, ms| LogRecord::new(LogLevel::Info, name, &corr, ms_to_dt(ms), Map::new());
+        let mut transition = event(events::STAGE_TRANSITION, 2_000);
+        transition.fields.insert("to".into(), json!("feedback"));
+        let mut input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(ms_to_dt(6_000)),
+            runner_events: vec![
+                event(events::WORK_CLAIMED, 1_000),
+                transition,
+                event(events::COPILOT_INVOKED, 3_000),
+                event(events::RUNNER_HEARTBEAT, 5_000),
+                event(events::RUNNER_HEARTBEAT, 7_000),
+                event(events::PR_MERGED, 8_000),
+                event(events::RUNNER_HEARTBEAT, 9_000),
+            ],
+            github_events: Vec::new(),
+        };
+        let open = decompose_issue_timeline(&input);
+        assert_eq!(open.active_agent_execution_ms, 2_000);
+        assert_eq!(open.unattributed_gap_ms, 3_000);
+        input.closed_at = Some(ms_to_dt(10_000));
+        let closed = decompose_issue_timeline(&input);
+        assert_eq!(closed.active_agent_execution_ms, 4_000);
+        assert_eq!(closed.rework_active_agent_execution_ms, 4_000);
+        assert_eq!(closed.rework_ms, 4_000);
+        assert_eq!(Some(sum_seven_buckets(&closed)), closed.lead_time_ms);
+        let unit = crate::topology::attribute_workflow_unit(
+            &crate::topology::WorkflowUnitAttributionInput {
+                repo: "octo/demo".into(),
+                workflow: WorkflowId::feature_delivery(),
+                unit_key: "issue:1".into(),
+                issue_number: Some(1),
+                merged_at: None,
+                closed_at: input.closed_at,
+                as_of: input.as_of,
+                runner_events: input.runner_events,
+                github_events: Vec::new(),
+            },
+        );
+        assert_eq!(unit.stage_executions, closed.stage_executions);
+        assert_eq!(unit.loop_cycles, closed.loop_cycles);
+        assert_eq!(unit.loop_cycles[0].active_duration_ms, 4_000);
     }
 
     #[test]

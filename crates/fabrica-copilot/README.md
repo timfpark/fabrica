@@ -25,3 +25,5 @@ estimated_reading_time: 1
 * `agent_adapter`: Concrete `StageRunnerPort` implementation bridging `CopilotStageHarness` and shutdown cancellation to `fabrica-core` contracts.
 
 For readiness, implementation, and Stage 3 local `ci_fix`, `harness` records `stage.completed` with `phase: harness_setup` through `copilot.invoked`, including ephemeral directory creation, credential acquisition, and `gh` provisioning. This time is separate from the child process duration.
+
+Each `copilot.invoked` has one `copilot.completed` for the primary session, including any repair pass. Spawn failures and shutdowns report `failed` and `cancelled` respectively, with elapsed time and a null exit code. A repair timeout reports `timeout` without changing the stage's schema-error retry policy.
