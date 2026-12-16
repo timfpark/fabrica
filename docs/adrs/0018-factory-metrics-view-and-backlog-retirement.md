@@ -2,7 +2,7 @@
 title: "ADR 0018: Retire /backlog View and Reimagine /kpis as Factory Metrics"
 description: Retires the /backlog dashboard tab, reimagines /kpis as a three-band Factory Metrics view, and specifies CONWIP cap telemetry, server-side time-bucketed throughput, additive Rework phase-wait breakdowns, and multi-status issue filtering
 author: Tim Park
-ms.date: 2026-12-13
+ms.date: 2026-12-16
 ms.topic: concept
 subsystems:
   - observability
@@ -176,7 +176,7 @@ All Factory Metrics data loaders (`KpisPage` summary/CONWIP, throughput chart, `
 
 #### 3.2 Server-side time-bucketed throughput (`GET /v1/kpis/throughput`)
 
-Add a dedicated read-only endpoint `GET /v1/kpis/throughput` computing UTC time-bucketed merge counts directly in SQL over materialized `issue_lifecycles` rows (zero client-side pagination or truncation):
+`GET /v1/kpis/throughput` returns UTC time-bucketed merge counts without client-side pagination or truncation. SQLite and PostgreSQL select the merged lifecycles; `KpisQueryService::get_kpis_throughput` classifies and buckets them server-side.
 
 * **Query parameters:**
   * `bucket`: optional `ThroughputBucketUnit` (`"hour" | "day" | "week"`). When omitted, the server selects the deterministic default for `span = to - from`: `<= 48h` -> `hour`, `> 48h && <= 45d` -> `day`, `> 45d` -> `week`.
@@ -192,12 +192,18 @@ Add a dedicated read-only endpoint `GET /v1/kpis/throughput` computing UTC time-
 * **Maximum bucket ceiling & validation:**
   * Enforce `MAX_THROUGHPUT_BUCKETS = 366` (supporting `hour` up to ~15 days / 360 hours, `day` up to 366 days / 1 full leap year, and `week` up to ~7 years).
   * If the requested `[from, to]` and `bucket` span more than `366` buckets (for example, `bucket=hour` over a 30-day or 90-day range), return **`400 Bad Request`** with an actionable validation message rather than silently clamping or truncating the window.
+* **Two-step query and merge classification:** Apply the same merged-lifecycle rule as `KpisQueryService::get_kpis_summary` so non-`[bot]` `GH_TOKEN` machine users do not inflate human merge counts.
+  1. `TelemetryStore::list_merged_issue_throughput_records` uses the shared recency indexes to select `issue_lifecycles` with `status = 'merged'` and `COALESCE(merged_at, closed_at, updated_at) BETWEEN from AND to`. Apply the requested repository, author, and workflow filters. With `workflow = None`, this query does not join or otherwise read `telemetry_events`.
+  2. `KpisQueryService` classifies each selected lifecycle in precedence order:
+     * A non-null `handoff_at` always counts as **human**, even if a runner merged the PR.
+     * Otherwise, count the merge as **autonomous** if `merged_by` is missing or blank, ends in `[bot]`, or equals `owner_agent`. Trim both logins and use ASCII case-insensitive comparisons for the suffix and owner match.
+     * Only if candidates remain, make one batched `TelemetryStore::list_events_for_work_items(&[events::PR_MERGED], &work_items, None)` call for their deduplicated keys. Match a runner-emitted `pr.merged` by `(repo, issue_number)`, `(repo, pr_number)` when available, or `(repo, issue_trace_id)` when nonblank. Do not restrict events to the author or time window: a peer runner can report the merge after `to`. A match counts as **autonomous**; no match counts as **human**.
 * **UTC alignment, zero-fill, boundary clipping, and exact rate calculation:**
   * Buckets are contiguous **UTC-aligned half-open intervals `[bucket_start, bucket_end)`**:
     * `hour`: `YYYY-MM-DDTHH:00:00Z` (`+1 hour`)
     * `day`: `YYYY-MM-DDT00:00:00Z` (`+1 day`)
     * `week`: ISO 8601 week starting **Monday `00:00:00Z`** (`+7 days`)
-  * Filter rows strictly to `status = 'merged'` and `COALESCE(merged_at, closed_at, updated_at) BETWEEN from AND to` (never counting merges outside `[from, to]` that happen to share a boundary UTC clock bucket; matching `list_issue_lifecycles`'s recency expression so both endpoints share the Option A expression indexes), classifying human merges identically to `KpisQueryService` (`handoff_at IS NOT NULL` or non-bot `merged_by`, with `autonomous_merged_prs = merged_prs - human_merged_prs`).
+  * `build_throughput_series` buckets each selected lifecycle by its effective merge timestamp, never counting merges outside `[from, to]` that share a boundary bucket. In each bucket and across the whole series, `autonomous_merged_prs = merged_prs - human_merged_prs`.
   * Generate every contiguous bucket from `floor_utc(from, bucket)` through `floor_utc(to, bucket)` inclusive server-side, **zero-filling** empty buckets (`0 / 0 / 0`), and mark leading/trailing buckets clipped by `from` or `to` with `is_partial: true`.
   * Compute headline rates (`rate_per_bucket`, `autonomous_rate_per_bucket`, `human_rate_per_bucket`) over the **exact elapsed window duration** `window_units = max((to - from) / unit_duration, 1.0)` (never dividing by the integer count of partial UTC buckets, so a rolling 24h window divides cleanly by `24.0 hours` or `1.0 day`).
 * **Response DTO (`ThroughputSeriesResponse`):**
@@ -259,9 +265,9 @@ To make Band 1's **`In Flight`** click-through (`/issues?status=in_progress,awai
   |------------------------------------|----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
   | `fabrica-core`                     | Contract       | `max_active_backlog_items` on heartbeat/fleet DTOs, `ConwipCapacitySummary` / `RepoConwipCapacity`, `ThroughputBucketUnit` / `ThroughputSeriesResponse`, Option A `PhaseBreakdownSummary` & pure `decompose_issue_timeline` rework sub-totals, `IssuesQuery` multi-status, `TelemetryStore` throughput port |
   | `fabrica-agent` / `fabrica-runner` | Implementation | Populate `max_active_backlog_items` on `runner.heartbeat` from `config.limits.max_active_backlog_items`                                                                                                                                                                                                     |
-  | `fabrica-telemetry-sqlite`         | Implementation | Migrations `0003`–`0005`, persist `max_active_backlog_items` & `rework_*_ms`, `COALESCE` recency expression indexes, indexed UTC-bucketed throughput query, multi-status `IN (...)` issue query                                                                                                             |
-  | `fabrica-telemetry-postgres`       | Implementation | Migrations `0003`–`0005`, persist `max_active_backlog_items` & `rework_*_ms`, `COALESCE` recency expression indexes, indexed UTC-bucketed throughput query, multi-status `IN (...)` issue query                                                                                                             |
-  | `fabrica-telemetry`                | Implementation | Per-repo CONWIP cap rollup + Option A `KpisQueryService`, `GET /v1/kpis/throughput` handler, multi-status `IssuesQueryService`, updated `TelemetryApiDoc` OpenAPI 3.1 schemas                                                                                                                               |
+  | `fabrica-telemetry-sqlite`         | Implementation | Migrations `0003`–`0005`, persist `max_active_backlog_items` & `rework_*_ms`, `COALESCE` recency expression indexes, indexed merged-lifecycle range query, multi-status `IN (...)` issue query                                                                                                              |
+  | `fabrica-telemetry-postgres`       | Implementation | Migrations `0003`–`0005`, persist `max_active_backlog_items` & `rework_*_ms`, `COALESCE` recency expression indexes, indexed merged-lifecycle range query, multi-status `IN (...)` issue query                                                                                                              |
+  | `fabrica-telemetry`                | Implementation | Per-repo CONWIP cap rollup + Option A `KpisQueryService`, throughput classification and UTC bucketing, `GET /v1/kpis/throughput` handler, multi-status `IssuesQueryService`, updated `TelemetryApiDoc` OpenAPI 3.1 schemas                                                                                  |
   | `fabrica-telemetry-api`            | Binary         | Regenerated `openapi.json`, multi-backend SQLite + PostgreSQL `TelemetryStore` conformance tests for CONWIP cap persistence, bucketed throughput, Option A math, and multi-status queries                                                                                                                   |
   | `webapp/`                          | Frontend SPA   | Regenerated `schema.d.ts`, 5-tab `NAV_TABS`, `/backlog` -> `/kpis` redirect, three-band **Factory Metrics** page, `ThroughputBarChart`, 8-bucket `PhaseWaitStackedBar`, simplified `CiBaselinesPanel`                                                                                                       |
 

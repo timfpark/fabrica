@@ -475,21 +475,36 @@ pub fn push_list_issue_lifecycles_query<'a>(
         separated.push_unseparated(")");
     }
     if let Some(agent) = query.range.agent.as_deref() {
-        qb.push(
-            " AND EXISTS (SELECT 1 FROM issue_participants p \
-             WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = ",
-        )
-        .push_bind(agent);
         match query.role.unwrap_or(AgentRoleFilter::Any) {
-            AgentRoleFilter::Any => {}
-            AgentRoleFilter::Author => {
-                qb.push(" AND p.role = 'author'");
-            }
             AgentRoleFilter::Reviewer => {
-                qb.push(" AND p.role = 'reviewer'");
+                qb.push(
+                    " AND EXISTS (SELECT 1 FROM issue_participants p \
+                     WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = ",
+                )
+                .push_bind(agent)
+                .push(" AND p.role = 'reviewer')");
+            }
+            AgentRoleFilter::Author => {
+                qb.push(" AND (l.owner_agent = ")
+                    .push_bind(agent)
+                    .push(
+                        " OR EXISTS (SELECT 1 FROM issue_participants p \
+                         WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = ",
+                    )
+                    .push_bind(agent)
+                    .push(" AND p.role = 'author'))");
+            }
+            AgentRoleFilter::Any => {
+                qb.push(" AND (l.owner_agent = ")
+                    .push_bind(agent)
+                    .push(
+                        " OR EXISTS (SELECT 1 FROM issue_participants p \
+                         WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = ",
+                    )
+                    .push_bind(agent)
+                    .push("))");
             }
         }
-        qb.push(")");
     }
     if let Some(cur) = cursor {
         qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ")
@@ -513,7 +528,8 @@ pub fn push_list_issue_lifecycles_query<'a>(
 }
 
 /// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
-/// `statuses` (`IN (...)`), `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
+/// `statuses` (`IN (...)`), `from`/`to`, and `agent`/`role` filtering via `owner_agent` and
+/// `issue_participants`.
 pub fn build_list_issue_lifecycles_query<'a>(
     query: &'a IssuesQuery,
     cursor: Option<&'a IssuesCursor>,
@@ -1012,6 +1028,15 @@ pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, Tele
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
+        workflow: fabrica_core::telemetry::WorkflowId::default(),
+        has_runner_telemetry: false,
+        pre_claim_human_wait_ms: 0,
+        first_pass_ms: 0,
+        backward_loop_ms: 0,
+        intra_phase_loop_ms: 0,
+        backward_loop_cycles: 0,
+        intra_phase_loop_cycles: 0,
+        loop_breakdown: Vec::new(),
         rework_rounds: get_u32("rework_rounds")?,
         review_rounds: get_u32("review_rounds")?,
         escalation_count: get_u32("escalation_count")?,
@@ -1210,6 +1235,7 @@ mod tests {
         assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= $1"));
         assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= $2"));
         assert!(sql.contains("AND l.status IN ($3)"));
+        assert!(!sql.contains("l.owner_agent ="));
         assert!(sql.contains("EXISTS (SELECT 1 FROM issue_participants p"));
         assert!(sql.contains("AND p.agent = $4"));
         assert!(sql.contains("AND p.role = 'reviewer'"));
@@ -1218,6 +1244,43 @@ mod tests {
         assert!(sql.contains(
             "ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT"
         ));
+
+        let author_query = IssuesQuery {
+            range: TimeRangeQuery {
+                repo: Some("octo/alpha".to_string()),
+                agent: Some("fabrica-agent-1".to_string()),
+                ..Default::default()
+            },
+            statuses: Vec::new(),
+            role: Some(AgentRoleFilter::Author),
+        };
+        let author_qb = build_list_issue_lifecycles_query(&author_query, None, 50);
+        let author_sql = author_qb.sql();
+        assert!(author_sql.contains(
+            "AND (l.owner_agent = $2 OR EXISTS (SELECT 1 FROM issue_participants p \
+             WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = $3 \
+             AND p.role = 'author'))"
+        ));
+        assert!(author_sql.contains("LIMIT $4"));
+
+        for role in [None, Some(AgentRoleFilter::Any)] {
+            let any_query = IssuesQuery {
+                range: TimeRangeQuery {
+                    agent: Some("fabrica-agent-1".to_string()),
+                    ..Default::default()
+                },
+                statuses: Vec::new(),
+                role,
+            };
+            let any_qb = build_list_issue_lifecycles_query(&any_query, None, 25);
+            let any_sql = any_qb.sql();
+            assert!(any_sql.contains(
+                "AND (l.owner_agent = $1 OR EXISTS (SELECT 1 FROM issue_participants p \
+                 WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = $2))"
+            ));
+            assert!(!any_sql.contains("AND p.role ="));
+            assert!(any_sql.contains("LIMIT $3"));
+        }
     }
 
     #[test]

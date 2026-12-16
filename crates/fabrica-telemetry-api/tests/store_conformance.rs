@@ -173,6 +173,15 @@ fn make_lifecycle(
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
+        workflow: fabrica_core::telemetry::WorkflowId::default(),
+        has_runner_telemetry: false,
+        pre_claim_human_wait_ms: 0,
+        first_pass_ms: 0,
+        backward_loop_ms: 0,
+        intra_phase_loop_ms: 0,
+        backward_loop_cycles: 0,
+        intra_phase_loop_cycles: 0,
+        loop_breakdown: Vec::new(),
         rework_rounds: 0,
         review_rounds: 1,
         escalation_count: 0,
@@ -4347,7 +4356,78 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
     assert_eq!(wf_sec.total_merged_prs, 1);
     assert_eq!(wf_sec.total_human_merged_prs, 1);
 
-    // 6. Overflow (> 366 buckets) and inverted range fail with Validation error
+    // 6. Compare merges of the same machine user's PRs in tp-b. Only the peer
+    // merge (#104) has a pr.merged event, outside both the author and time filters.
+    for (issue, merged_at, merger) in [
+        (108, "2026-12-10T12:00:00Z", "  Fabrica-Agent-1 "),
+        (109, "2026-12-11T12:00:00Z", "maintainer-alice"),
+    ] {
+        let mut lc = make_lifecycle(
+            "octo/tp-b",
+            issue,
+            IssueLifecycleStatus::Merged,
+            Some("fabrica-agent-1"),
+            dt(merged_at),
+        );
+        lc.merged_by = Some(merger.to_string());
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+    }
+    let range = TimeRangeQuery {
+        repo: Some("octo/tp-b".to_string()),
+        agent: Some("fabrica-agent-1".to_string()),
+        from: Some(from),
+        to: Some(to),
+    };
+    let summary = service.get_kpis_summary(&range, to).await.unwrap();
+    let series = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                repo: range.repo,
+                agent: range.agent,
+                from: range.from,
+                to: range.to,
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.total_merged_prs, 3);
+    assert_eq!(series.buckets[2].autonomous_merged_prs, 1); // #104 peer
+    assert_eq!(series.buckets[3].autonomous_merged_prs, 1); // #108 owner
+    assert_eq!(series.buckets[4].human_merged_prs, 1); // #109 manual, no handoff
+    assert_eq!(series.total_merged_prs, summary.merged_prs);
+    assert_eq!(series.total_human_merged_prs, summary.human_merged_prs);
+    assert_eq!(
+        series.total_autonomous_merged_prs,
+        summary.merged_prs - summary.human_merged_prs
+    );
+    // Owner-only lifecycles (without issue_participants rows) match Author/Any, not Reviewer.
+    for (role, expected) in [
+        (Some(AgentRoleFilter::Any), 3usize),
+        (Some(AgentRoleFilter::Author), 3usize),
+        (Some(AgentRoleFilter::Reviewer), 0usize),
+    ] {
+        let listed = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/tp-b".to_string()),
+                        agent: Some("fabrica-agent-1".to_string()),
+                        from: Some(from),
+                        to: Some(to),
+                    },
+                    statuses: Vec::new(),
+                    role,
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.issues.len(), expected);
+    }
+
+    // 7. Overflow (> 366 buckets) and inverted range fail with Validation error
     assert!(matches!(
         service
             .get_kpis_throughput(

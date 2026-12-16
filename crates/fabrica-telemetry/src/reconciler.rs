@@ -1151,6 +1151,13 @@ pub(crate) fn materialize_issue_lifecycle(
         repo: repo.to_string(),
         issue_number,
         issue_trace_id: issue_trace_id.to_string(),
+        workflow: sorted_runner
+            .first()
+            .map(|event| &event.workflow)
+            .or_else(|| existing.map(|summary| &summary.workflow))
+            .cloned()
+            .unwrap_or_default(),
+        has_runner_telemetry: !sorted_runner.is_empty(),
         status,
         owner_agent,
         pr_number,
@@ -1176,6 +1183,13 @@ pub(crate) fn materialize_issue_lifecycle(
         rework_remote_ci_wait_ms: breakdown.rework_remote_ci_wait_ms,
         rework_peer_review_queue_wait_ms: breakdown.rework_peer_review_queue_wait_ms,
         rework_rounds: breakdown.rework_rounds,
+        pre_claim_human_wait_ms: breakdown.pre_claim_human_wait_ms,
+        first_pass_ms: breakdown.first_pass_ms,
+        backward_loop_ms: breakdown.backward_loop_ms,
+        intra_phase_loop_ms: breakdown.intra_phase_loop_ms,
+        backward_loop_cycles: breakdown.backward_loop_cycles,
+        intra_phase_loop_cycles: breakdown.intra_phase_loop_cycles,
+        loop_breakdown: breakdown.loop_breakdown,
         review_rounds,
         escalation_count,
         total_ai_credits,
@@ -2898,6 +2912,15 @@ mod tests {
                 rework_active_agent_execution_ms: 0,
                 rework_remote_ci_wait_ms: 0,
                 rework_peer_review_queue_wait_ms: 0,
+                workflow: fabrica_core::telemetry::WorkflowId::default(),
+                has_runner_telemetry: false,
+                pre_claim_human_wait_ms: 0,
+                first_pass_ms: 0,
+                backward_loop_ms: 0,
+                intra_phase_loop_ms: 0,
+                backward_loop_cycles: 0,
+                intra_phase_loop_cycles: 0,
+                loop_breakdown: Vec::new(),
                 rework_rounds: 0,
                 review_rounds: 0,
                 escalation_count: 0,
@@ -3054,6 +3077,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -3436,6 +3468,8 @@ mod tests {
             later_now,
         );
         assert_eq!(first.updated_at, merged);
+        assert!(first.has_runner_telemetry);
+        assert_eq!(first.first_pass_ms, 90 * 60 * 1000);
 
         // Re-reconciling the unchanged issue at a later `now` must not advance `updated_at`.
         let second = materialize_issue_lifecycle(

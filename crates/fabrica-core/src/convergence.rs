@@ -1024,14 +1024,27 @@ pub fn build_stage5a_feedback_entries(
         real_thread_ids.insert(thread.id.clone());
         expected_ids.push(thread.id.clone());
         let mut body = String::new();
-        let loc = match (&thread.path, thread.line) {
-            (Some(p), Some(l)) => format!("{p}:{l}"),
-            (Some(p), None) => p.clone(),
+        let mut loc = match (&thread.path, thread.start_line, thread.line) {
+            (Some(p), Some(start), Some(end)) => format!("{p}:{start}-{end}"),
+            (Some(p), None, Some(l)) => format!("{p}:{l}"),
+            (Some(p), _, None) => p.clone(),
             _ => "(general)".to_string(),
         };
+        let side = |s| match s {
+            DiffSide::Left => "LEFT",
+            DiffSide::Right => "RIGHT",
+        };
+        if let Some(end) = thread.diff_side {
+            let _ = write!(loc, ", side={}", side(end));
+        }
+        if let Some(start) = thread.start_diff_side
+            && Some(start) != thread.diff_side
+        {
+            let _ = write!(loc, ", start_side={}", side(start));
+        }
         let _ = writeln!(body, "Thread `{}` ({loc}):", thread.id);
         for c in &thread.comments {
-            let _ = writeln!(body, "- @{}: {}", c.author, c.body);
+            let _ = writeln!(body, "- @{}:\n{}", c.author, c.body);
         }
         thread_entries.push(CommentEntry {
             id: thread.id.clone(),
@@ -3112,6 +3125,21 @@ mod tests {
             ),
             Some(t_reset)
         );
+    }
+
+    #[test]
+    fn stage5a_hints_keep_range_side_and_verbatim_suggestion_fences() {
+        let body = "````suggestion\n    let ticks = \"```\";\n````";
+        let thread = serde_json::from_value(serde_json::json!({
+            "id":"t","is_resolved":false,"is_outdated":false,"path":"lib.rs","line":9,
+            "start_line":5,"diff_side":"RIGHT","start_diff_side":"RIGHT",
+            "comments":[{"id":"c","author":"human","author_association":"MEMBER","body":body}]
+        }))
+        .unwrap();
+        let entries = build_stage5a_feedback_entries(&[thread], &[]);
+        let hint = &entries.thread_entries[0].body;
+        assert!(hint.contains("lib.rs:5-9, side=RIGHT"));
+        assert!(hint.contains(&format!("\n{body}\n")));
     }
 
     #[test]

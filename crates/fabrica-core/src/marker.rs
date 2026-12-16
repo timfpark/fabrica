@@ -1718,7 +1718,7 @@ fn verify_suggestion_marker(
     }
     let start = parse_positive_u32(field("start")?);
     let end = parse_positive_u32(field("end")?);
-    if !matches!((start, end), (Some(a), Some(b)) if a <= b)
+    if !matches!((start, end), (Some(a), Some(b)) if a <= b && b - a < 25)
         || start != thread.start_line.or(thread.line)
         || end != thread.line
         || field("side")? != "RIGHT"
@@ -1742,11 +1742,11 @@ fn verify_suggestion_marker(
         + marker.span.line_number
         + 1;
     if block.start_line != next_line
-        || block.code.is_empty()
+        || !block.is_bounded_replacement()
         || hash != &sha256_hex(block.code.as_bytes())[..16]
     {
         return Err(mismatch(
-            "suggestion payload is misplaced, empty or has a different hash",
+            "suggestion payload is misplaced, invalid or has a different hash",
         ));
     }
     Ok(())
@@ -3726,6 +3726,18 @@ mod tests {
         let result = verify(&body, &ctx);
         assert_eq!(result.rejections, []);
         assert_eq!(result.markers[0].known_kind, MarkerKind::Suggestion);
+        for code in [
+            "x".repeat(4097),
+            "x\n".repeat(40),
+            "a\x7fb".into(),
+            "a\0b".into(),
+            "@@ -1 +1 @@".into(),
+            "~~~\ntext\n~~~".into(),
+        ] {
+            let marker = format_suggestion_marker(SHA_A, 2, 3, &code).unwrap();
+            let body = format!("{marker}\n```suggestion\n{code}\n```");
+            assert_eq!(verify(&body, &ctx).markers, []);
+        }
         assert_eq!(
             extract_markers(&body, MarkerSurface::PrReview).rejections[0].reason_code,
             MarkerRejectionReason::InvalidSurface

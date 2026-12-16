@@ -213,7 +213,7 @@ fn run_git_raw(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> 
     run_git_with_token_raw(repo_dir, args, None)
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+pub(crate) fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     Ok(run_git_raw(repo_dir, args)?.trim().to_string())
 }
 

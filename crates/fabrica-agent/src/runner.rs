@@ -262,6 +262,11 @@ pub(crate) enum LocalGateOutcome {
     },
 }
 
+pub(crate) enum LocalCheckError {
+    Cancelled,
+    Failed(&'static str, String),
+}
+
 /// Deterministic outer Issue Agent runner implementing Stages 1–7
 /// per ADRs 0002, 0003, 0004, and 0005.
 pub struct IssueAgentRunner {
@@ -2969,7 +2974,6 @@ impl IssueAgentRunner {
             });
         };
 
-        let local_timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
         let mut prev_stage = initial_stage;
         let mut expected_head = match self.ports.git.current_head_sha(workdir) {
             Ok(sha) => sha,
@@ -2985,73 +2989,35 @@ impl IssueAgentRunner {
         };
 
         loop {
-            if self.ports.runtime.is_shutdown() {
-                return Ok(LocalGateOutcome::Cancelled);
-            }
-
             let cache_state = if last_gate_result.is_none() {
                 CacheState::Cold
             } else {
                 CacheState::Warm
             };
-
+            let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
+            gate_corr.pr_number = pr_number;
+            gate_corr.base_sha = Some(base_sha.to_string());
             let gate_res = match self
-                .ports
-                .local_checks
-                .run_local_check(
+                .check_local_head(
                     workdir,
                     &local_cmd,
-                    local_timeout,
+                    &expected_head,
+                    &mut gate_corr,
                     cache_state,
-                    &self.config,
+                    &mut local_flake_retries,
                 )
                 .await
             {
                 Ok(res) => res,
-                Err(err) => {
+                Err(LocalCheckError::Cancelled) => return Ok(LocalGateOutcome::Cancelled),
+                Err(LocalCheckError::Failed(code, detail)) => {
                     return Ok(LocalGateOutcome::Escalated {
                         stage: prev_stage,
-                        reason_code: "local_check_error".to_string(),
-                        detail: err.to_string(),
+                        reason_code: code.into(),
+                        detail,
                     });
                 }
             };
-
-            if gate_res.cancelled {
-                return Ok(LocalGateOutcome::Cancelled);
-            }
-
-            let observed_head = match self.ports.git.current_head_sha(workdir) {
-                Ok(sha) => sha,
-                Err(err) => {
-                    return Ok(LocalGateOutcome::Escalated {
-                        stage: prev_stage,
-                        reason_code: "local_check_error".to_string(),
-                        detail: format!(
-                            "Failed to read HEAD after local verification gate `{local_cmd}`: {err}"
-                        ),
-                    });
-                }
-            };
-            let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
-            gate_corr.pr_number = pr_number;
-            gate_corr.base_sha = Some(base_sha.to_string());
-            gate_corr.head_sha = Some(observed_head.clone());
-            self.emit_runner_gate_completed(&gate_corr, &gate_res);
-
-            // Reject unexpected HEAD drift caused during the local check so a check command
-            // cannot mutate HEAD (e.g., to obtain unbounded flake retries or pass on a different
-            // commit than was pinned before the check ran).
-            if !observed_head.eq_ignore_ascii_case(&expected_head) {
-                return Ok(LocalGateOutcome::Escalated {
-                    stage: prev_stage,
-                    reason_code: "local_check_head_drift".to_string(),
-                    detail: format!(
-                        "Pre-push local verification gate `{local_cmd}` unexpectedly moved HEAD from `{expected_head}` to `{observed_head}`."
-                    ),
-                });
-            }
-
             last_gate_result = Some(gate_res.clone());
             if gate_res.passed {
                 return Ok(LocalGateOutcome::Passed {
@@ -3059,22 +3025,6 @@ impl IssueAgentRunner {
                     last_gate_result,
                     observed_commands,
                 });
-            }
-
-            if is_transient_local_gate_crash(&gate_res) {
-                let flake_limit = self.config.limits.max_local_flake_retries;
-                let flake_exceeded = local_flake_retries >= flake_limit;
-                self.emit_retry_checked(
-                    &gate_corr,
-                    "local_flake_retries",
-                    local_flake_retries,
-                    flake_limit,
-                    flake_exceeded,
-                );
-                if !flake_exceeded {
-                    local_flake_retries = local_flake_retries.saturating_add(1);
-                    continue;
-                }
             }
 
             let limit = self.config.limits.max_local_fix_attempts;
@@ -3245,6 +3195,65 @@ impl IssueAgentRunner {
                     }
                 }
             }
+        }
+    }
+
+    /// Run only the deterministic portion of the gate. Callers decide whether to invoke `ci_fix`.
+    pub(crate) async fn check_local_head(
+        &self,
+        workdir: &Path,
+        command: &str,
+        expected_head: &str,
+        corr: &mut CorrelationContext,
+        mut cache: CacheState,
+        retries: &mut u32,
+    ) -> Result<LocalGateCommandResult, LocalCheckError> {
+        let timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
+        let limit = self.config.limits.max_local_flake_retries;
+        loop {
+            if self.ports.runtime.is_shutdown() {
+                return Err(LocalCheckError::Cancelled);
+            }
+            let result = self
+                .ports
+                .local_checks
+                .run_local_check(workdir, command, timeout, cache, &self.config)
+                .await
+                .map_err(|err| LocalCheckError::Failed("local_check_error", err.to_string()))?;
+            if result.cancelled {
+                return Err(LocalCheckError::Cancelled);
+            }
+            let observed_head = self.ports.git.current_head_sha(workdir).map_err(|err| {
+                LocalCheckError::Failed(
+                    "local_check_error",
+                    format!("Failed to read HEAD after local verification gate `{command}`: {err}"),
+                )
+            })?;
+            corr.head_sha = Some(observed_head.clone());
+            self.emit_runner_gate_completed(corr, &result);
+            if !observed_head.eq_ignore_ascii_case(expected_head) {
+                return Err(LocalCheckError::Failed(
+                    "local_check_head_drift",
+                    format!(
+                        "Pre-push local verification gate `{command}` unexpectedly moved HEAD from `{expected_head}` to `{observed_head}`."
+                    ),
+                ));
+            }
+            if !is_transient_local_gate_crash(&result) {
+                return Ok(result);
+            }
+            self.emit_retry_checked(
+                corr,
+                "local_flake_retries",
+                *retries,
+                limit,
+                *retries >= limit,
+            );
+            if *retries >= limit {
+                return Ok(result);
+            }
+            *retries += 1;
+            cache = CacheState::Warm;
         }
     }
 
@@ -5309,6 +5318,9 @@ mod tests {
         merge_origin_main_calls: AtomicUsize,
         merge_aborted_count: AtomicUsize,
         reconstructed_worktree_count: AtomicUsize,
+        reconstruction_paths: Mutex<VecDeque<PathBuf>>,
+        committed_messages: Mutex<Vec<String>>,
+        commit_error: Mutex<Option<String>>,
         startup_reap_calls: AtomicUsize,
         startup_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
         feature_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
@@ -5334,6 +5346,9 @@ mod tests {
                 merge_origin_main_calls: AtomicUsize::new(0),
                 merge_aborted_count: AtomicUsize::new(0),
                 reconstructed_worktree_count: AtomicUsize::new(0),
+                reconstruction_paths: Mutex::new(VecDeque::new()),
+                committed_messages: Mutex::new(Vec::new()),
+                commit_error: Mutex::new(None),
                 startup_reap_calls: AtomicUsize::new(0),
                 startup_reaped: Mutex::new(Vec::new()),
                 feature_reaped: Mutex::new(Vec::new()),
@@ -5448,7 +5463,13 @@ mod tests {
             self.reconstructed_worktree_count
                 .fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeWorktreeLease::new(
-                PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}")),
+                self.reconstruction_paths
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}"))
+                    }),
                 "a".repeat(40),
                 Some(remote_branch.to_string()),
                 self.live_worktrees.clone(),
@@ -5473,8 +5494,27 @@ mod tests {
                 .unwrap_or_else(|| "b".repeat(40)))
         }
 
-        fn is_working_tree_clean(&self, _workdir: &Path) -> Result<bool, AgentPortError> {
-            Ok(true)
+        fn is_working_tree_clean(&self, workdir: &Path) -> Result<bool, AgentPortError> {
+            Ok(!workdir.join("untracked").exists())
+        }
+
+        fn commit_tracked_paths(
+            &self,
+            workdir: &Path,
+            paths: &[&str],
+            message: &str,
+        ) -> Result<(), AgentPortError> {
+            assert_eq!(paths, ["lib.rs"]);
+            assert_eq!(
+                std::fs::read_to_string(workdir.join(paths[0])).unwrap(),
+                "  fixed\nend\n"
+            );
+            self.committed_messages.lock().unwrap().push(message.into());
+            if let Some(error) = self.commit_error.lock().unwrap().take() {
+                return Err(AgentPortError::Git(error));
+            }
+            self.head_shas.lock().unwrap().push_back("c".repeat(40));
+            Ok(())
         }
 
         fn is_origin_main_ancestor(&self, _workdir: &Path) -> Result<bool, AgentPortError> {
@@ -12026,6 +12066,341 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::ESCALATION_TRIGGERED)
         );
+    }
+
+    fn suggestion_state() -> FakeGitHubState {
+        let sha = "b".repeat(40);
+        let marker = fabrica_core::marker::format_suggestion_marker(&sha, 1, 2, "  fixed").unwrap();
+        let mut state = FakeGitHubState::default();
+        state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        state
+            .open_prs
+            .push(make_pr(70, 12, "agent-alpha", &sha, &[], &[]));
+        state.pr_reviews.insert(
+            70,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".into(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".into(),
+                commit_id: Some(sha.clone()),
+                body: "Please fix inline.".into(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        state.pr_review_threads.insert(
+            70,
+            vec![PrReviewThread {
+                id: "thread".into(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("lib.rs".into()),
+                start_line: Some(1),
+                line: Some(2),
+                diff_side: Some(DiffSide::Right),
+                start_diff_side: Some(DiffSide::Right),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "comment".into(),
+                    database_id: Some(1),
+                    commit_id: Some(sha),
+                    author: "agent-beta".into(),
+                    author_association: AuthorAssociation::Member,
+                    body: format!("{marker}\n```suggestion\n  fixed\n```"),
+                    created_at: None,
+                }],
+            }],
+        );
+        state
+    }
+
+    fn suggestion_runner(
+        github: Arc<FakeGitHub>,
+        git: Arc<FakeGitWorkspace>,
+        stages: Arc<FakeStageRunner>,
+        checks: Arc<FakeLocalChecks>,
+        telemetry: Arc<RecordingTelemetry>,
+    ) -> IssueAgentRunner {
+        let mut config = FabricaConfig::default();
+        config.agents.trusted_logins.push("agent-beta".into());
+        config.limits.max_local_flake_retries = 1;
+        make_runner(
+            config,
+            github,
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git,
+            stages,
+            checks,
+            FakeRuntime::new(),
+            telemetry,
+        )
+    }
+
+    #[tokio::test]
+    async fn stage5a_suggestions_commit_once_without_copilot_and_count_the_round() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "old\nlines\nend\n").unwrap();
+        let git = FakeGitWorkspace::new();
+        git.reconstruction_paths
+            .lock()
+            .unwrap()
+            .push_back(dir.path().to_owned());
+        let github = FakeGitHub::new(suggestion_state());
+        let checks =
+            FakeLocalChecks::new(vec![gate_result(false, 139, ""), gate_result(true, 0, "")]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = suggestion_runner(
+            github.clone(),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            checks.clone(),
+            telemetry.clone(),
+        );
+        let new_head = "c".repeat(40);
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 70,
+                head_sha: new_head.clone()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            "  fixed\nend\n"
+        );
+        assert_eq!(checks.calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            *git.committed_messages.lock().unwrap(),
+            ["fix(review): apply peer review suggestion(s) on PR #70"]
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, [(70, true)]);
+        assert!(
+            state.open_prs[0]
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_REVIEW)
+        );
+        assert!(state.thread_replies[0].2.contains(&new_head));
+        assert_eq!(state.resolved_threads, [(70, "thread".into())]);
+        let attempts = evaluate_pr_attempt_counts(
+            "agent-alpha",
+            &new_head,
+            &state.pr_conversation_comments[&70],
+            &[],
+            &[],
+            &runner.config.trusted_actor_policy("agent-alpha"),
+        );
+        assert_eq!(attempts.counts.feedback_attempts, 1);
+        assert!(attempts.counts.cumulative_credits.abs() < f64::EPSILON);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains(&format!(
+                    "type=feedback count=1 head={new_head} from={}",
+                    "b".repeat(40)
+                )))
+        );
+        let events = telemetry.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_SUGGESTIONS_AUTO_APPLIED
+                    && e.fields["applied_count"] == 1
+                    && e.fields["commit_sha"] == new_head)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_COMPLETED && e.fields["auto_applied"] == true)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_suggestions_fall_back_with_hints_and_only_recreate_after_mutation() {
+        for case in [
+            "disabled",
+            "unconfigured",
+            "human",
+            "human_review",
+            "reserved",
+            "stale",
+            "tampered",
+            "folded",
+            "overlap",
+            "check",
+            "commit",
+            "dirty",
+            "mismatch",
+        ] {
+            let mut state = suggestion_state();
+            let threads = state.pr_review_threads.get_mut(&70).unwrap();
+            let comment = &mut threads[0].comments[0];
+            let review = &mut state.pr_reviews.get_mut(&70).unwrap()[0];
+            match case {
+                "human" => {
+                    comment.author = "maintainer".into();
+                    state.write_permission_users.insert(comment.author.clone());
+                }
+                "human_review" => review.author = "maintainer".into(),
+                "stale" => comment.body = comment.body.replace(&"b".repeat(40), &"a".repeat(40)),
+                "tampered" => {
+                    let hash = comment.body.find("sha256=").unwrap() + "sha256=".len();
+                    comment
+                        .body
+                        .replace_range(hash..hash + 16, "0000000000000000");
+                }
+                "folded" => review.body.push_str("\n\n## Findings\n\nAnother issue."),
+                "overlap" => {
+                    let mut other = threads[0].clone();
+                    other.id = "other".into();
+                    threads.push(other);
+                }
+                _ => {}
+            }
+            let original = tempfile::tempdir().unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            for dir in [&original, &fresh] {
+                std::fs::write(dir.path().join("lib.rs"), "old\nlines\nend\n").unwrap();
+            }
+            if case == "dirty" {
+                std::fs::write(fresh.path().join("untracked"), "").unwrap();
+            }
+            let git = FakeGitWorkspace::new();
+            git.reconstruction_paths
+                .lock()
+                .unwrap()
+                .extend([original.path().to_owned(), fresh.path().to_owned()]);
+            if case == "mismatch" {
+                *git.head_shas.lock().unwrap() =
+                    VecDeque::from(["b".repeat(40), "b".repeat(40), "d".repeat(40)]);
+            }
+            if case == "commit" {
+                *git.commit_error.lock().unwrap() = Some("commit failed".into());
+            }
+            let mutated = matches!(case, "check" | "commit" | "dirty" | "mismatch");
+            let expected = if mutated {
+                fresh.path()
+            } else {
+                original.path()
+            }
+            .to_owned();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::Feedback);
+                assert_eq!(req.workdir, expected);
+                assert_eq!(
+                    std::fs::read_to_string(req.workdir.join("lib.rs")).unwrap(),
+                    "old\nlines\nend\n"
+                );
+                assert!(req.rendered_prompt.contains("lib.rs:1-2, side=RIGHT"));
+                assert!(req.rendered_prompt.contains("```suggestion\n  fixed\n```"));
+                Ok(ok_stage_result(
+                    StageOutput::Feedback(FeedbackOutput {
+                        schema_version: 1,
+                        stage: Stage::Feedback,
+                        summary: "Deferred".into(),
+                        status: FeedbackStatus::Addressed,
+                        dispositions: req
+                            .validation_ctx
+                            .expected_unresolved_thread_ids
+                            .iter()
+                            .map(|id| FeedbackDisposition {
+                                thread_id: id.clone(),
+                                action: DispositionAction::Deferred,
+                                rationale: "Later".into(),
+                                commit_sha: None,
+                            })
+                            .collect(),
+                        commits_created: false,
+                        pr_title: None,
+                        pr_summary_bullets: None,
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            })]);
+            let checks = FakeLocalChecks::new(vec![if case == "commit" {
+                gate_result(true, 0, "")
+            } else {
+                gate_result(false, 1, "failed")
+            }]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = suggestion_runner(
+                FakeGitHub::new(state),
+                git.clone(),
+                stages.clone(),
+                checks.clone(),
+                telemetry.clone(),
+            );
+            match case {
+                "reserved" => runner.config.merge.require_human_paths = vec!["*.rs".into()],
+                "disabled" => runner.config.review.auto_apply_peer_suggestions = false,
+                "unconfigured" => runner.config.checks.local_command = None,
+                _ => {}
+            }
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(git.live_worktree_count(), 0);
+            assert_eq!(
+                git.reconstructed_worktree_count.load(Ordering::SeqCst),
+                1 + usize::from(mutated),
+                "{case}"
+            );
+            assert_eq!(
+                checks.calls.lock().unwrap().len(),
+                usize::from(mutated),
+                "{case}"
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            let events = telemetry.events();
+            if matches!(case, "dirty" | "mismatch") {
+                assert_eq!(
+                    outcome,
+                    CycleOutcome::Escalated {
+                        issue_number: 12,
+                        reason_code: if case == "dirty" {
+                            "worktree_dirty_after_reset"
+                        } else {
+                            "worktree_head_mismatch"
+                        }
+                        .into()
+                    }
+                );
+                assert!(stages.invoked_stages.lock().unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(outcome, CycleOutcome::PrAwaitingReview { .. }),
+                    "{case}: {outcome:?}"
+                );
+                assert!(
+                    events.iter().any(|e| e.event == events::FEEDBACK_COMPLETED
+                        && e.fields["auto_applied"] == false)
+                );
+                let fallback = events
+                    .iter()
+                    .find(|e| e.event == events::FEEDBACK_SUGGESTIONS_FAST_PATH_FALLBACK)
+                    .unwrap();
+                if mutated {
+                    assert_eq!(
+                        fallback.fields["reason_code"],
+                        if case == "commit" {
+                            "commit_failed"
+                        } else {
+                            "local_check_failed"
+                        }
+                    );
+                }
+            }
+            if matches!(case, "human" | "stale" | "tampered") {
+                assert!(
+                    events.iter().any(|e| e.event == events::MARKER_REJECTED),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

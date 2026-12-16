@@ -73,17 +73,14 @@ pub(super) fn render_review_prose(prose: &str) -> String {
     format!("{separator}{sanitized}")
 }
 
+fn suggestion_fence_len(code: &str) -> Option<usize> {
+    let longest = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    (longest < 16).then_some(3.max(longest + 1))
+}
+
 /// Wrap an LF-normalized replacement without allowing any payload line to close the fence.
 pub fn format_github_suggestion_block(normalized: &str) -> Option<String> {
-    let longest = normalized
-        .split(|ch| ch != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    if longest >= 16 {
-        return None;
-    }
-    let ticks = "`".repeat(3.max(longest + 1));
+    let ticks = "`".repeat(suggestion_fence_len(normalized)?);
     let fence = detect_opening_fence(&ticks)?;
     debug_assert!(!normalized.lines().any(|line| fence.is_closed_by(line)));
     Some(format!("{ticks}suggestion\n{normalized}\n{ticks}"))
@@ -152,6 +149,30 @@ pub struct GitHubSuggestionBlock {
     pub end_line: usize,
     /// LF-normalized replacement, excluding the newline separating it from the closing fence.
     pub code: String,
+}
+
+impl GitHubSuggestionBlock {
+    /// Recheck ADR 0022 payload bounds even when the peer's marker hash matches.
+    pub(crate) fn is_bounded_replacement(&self) -> bool {
+        let code = &self.code;
+        !code.is_empty()
+            && code.len() <= 4096
+            && code.split('\n').count() <= 40
+            && !code
+                .bytes()
+                .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'))
+            && suggestion_fence_len(code).is_some()
+            && !code.lines().any(|line| super::DIFF_HUNK_RE.is_match(line))
+            && !code
+                .lines()
+                .next()
+                .and_then(detect_opening_fence)
+                .is_some_and(|fence| {
+                    code.lines()
+                        .next_back()
+                        .is_some_and(|last| fence.is_closed_by(last))
+                })
+    }
 }
 
 /// Only closed, top-level backtick suggestions are actionable. Quoted lines never
