@@ -255,6 +255,29 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         is_working_tree_clean(workdir).map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
+    fn commit_tracked_paths(
+        &self,
+        workdir: &Path,
+        paths: &[&str],
+        message: &str,
+    ) -> Result<(), AgentPortError> {
+        if paths.is_empty() {
+            return Err(AgentPortError::Git("no tracked paths to commit".into()));
+        }
+        let mut args = vec![
+            "--literal-pathspecs",
+            "commit",
+            "--only",
+            "-m",
+            message,
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        crate::worktree::run_git(workdir, &args)
+            .map(|_| ())
+            .map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
     fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError> {
         let token = self.resolve_token()?;
         is_origin_branch_ancestor_with_token(workdir, &self.default_branch, token.as_ref())
@@ -341,6 +364,26 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn commit_tracked_paths_uses_literal_names_and_excludes_unrelated_staged_changes() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager);
+        std::fs::write(repo.join("*.md"), "before").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "chore: seed literal name"]);
+        std::fs::write(repo.join("README.md"), "unrelated").unwrap();
+        git(&repo, &["add", "README.md"]);
+        std::fs::write(repo.join("*.md"), "after").unwrap();
+        adapter
+            .commit_tracked_paths(&repo, &["*.md"], "fix(review): apply suggestion")
+            .unwrap();
+        assert_eq!(git(&repo, &["show", "HEAD:*.md"]), "after");
+        assert_eq!(git(&repo, &["show", "HEAD:README.md"]), "branch=main");
+        assert!(!adapter.is_working_tree_clean(&repo).unwrap());
     }
 
     #[test]

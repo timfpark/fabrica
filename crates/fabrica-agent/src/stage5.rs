@@ -1,8 +1,10 @@
+mod suggestions;
+
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalGateOutcome, StageAttemptOutcome, StagePhase,
+    LocalCheckError, LocalGateOutcome, StageAttemptOutcome, StagePhase,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -39,6 +41,7 @@ use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CiBranchContext, CiRunOutcome, CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS,
     METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
+    fields_from_serialize,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -382,116 +385,213 @@ impl IssueAgentRunner {
                         .await;
                 }
 
-                if changes_requested {
-                    self.change_draft_state(
-                        &mut live_detail.pr,
-                        DraftChange::Stage5Rework,
-                        &fb_corr,
-                    )
-                    .await?;
-                }
                 let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
-
-                let thread_entries = feedback_entries.thread_entries;
-                let expected_ids = feedback_entries.expected_ids;
                 let real_thread_ids = feedback_entries.real_thread_ids;
-
-                let prior_head_sha = self
-                    .ports
-                    .git
-                    .current_head_sha(worktree.path())
-                    .unwrap_or_else(|_| current_head_sha.clone());
-
-                let fb_prompt_ctx = PromptContext {
-                    repo: self.ctx.repo.clone(),
-                    issue_number: issue.number,
-                    issue_title: issue.title.clone(),
-                    issue_body: issue.body.clone(),
-                    issue_comments: issue_comment_entries.clone(),
-                    adr_index: adr_index.clone(),
-                    relevant_adrs: relevant_adrs.clone(),
-                    agents_guide: agents_guide.clone(),
-                    pr_number: Some(pr_number),
-                    pr_title: Some(live_detail.pr.title.clone()),
-                    pr_body: Some(live_detail.pr.body.clone()),
-                    review_threads: thread_entries,
-                    base_branch: Some(self.ctx.default_branch.clone()),
-                    head_branch: Some(pr_branch.clone()),
-                    head_sha: Some(prior_head_sha.clone()),
-                    review_round: Some(review_rounds),
-                    max_review_rounds: Some(self.config.limits.max_review_rounds),
-                    ..Default::default()
-                };
-
-                let fb_rendered =
-                    self.render_prompt_with_telemetry(Stage::Feedback, &fb_prompt_ctx, &fb_corr)?;
-
-                let fb_req = StageRunRequest {
-                    stage: Stage::Feedback,
-                    workdir: worktree.path().to_path_buf(),
-                    base_sha: prior_head_sha.clone(),
-                    rendered_prompt: fb_rendered,
-                    correlation: fb_corr.clone(),
-                    validation_ctx: OutputValidationContext {
-                        expected_unresolved_thread_ids: expected_ids,
-                    },
-                    host_profile: self.ctx.host_profile.clone(),
-                    copilot_home: self.ctx.copilot_home.clone(),
-                    timeout_override: None,
-                };
-
-                drop(setup);
-                let attempt = self
-                    .run_stage_with_retries(&fb_req, &mut issue_budget)
-                    .await;
-                let post_run = self.stage_phase(&fb_corr, "post_run");
-                let fb_output = match attempt {
-                    StageAttemptOutcome::Cancelled => {
-                        let _ = worktree.cleanup();
-                        return Ok(CycleOutcome::Shutdown);
+                let mut setup = Some(setup);
+                let applied = match self.plan_peer_suggestions(
+                    worktree.path(),
+                    &live_detail.pr,
+                    &unresolved_threads,
+                    &active_changes_requested,
+                    &fb_corr,
+                ) {
+                    Err(reason) => {
+                        self.emit_suggestion_fallback(
+                            &fb_corr,
+                            reason,
+                            "Using feedback hints on the original worktree.",
+                        );
+                        None
                     }
-                    StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                        self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
-                        let _ = worktree.cleanup();
-                        drop(post_run);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
+                    Ok(plan) => {
+                        drop(setup.take());
+                        match self
+                            .apply_peer_suggestions(
+                                plan,
+                                worktree.as_ref(),
                                 &live_detail.pr,
-                                Stage::Feedback,
-                                "budget_exceeded",
-                                &format!(
-                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
-                                ),
-                                &issue_budget,
+                                &fb_corr,
                             )
-                            .await;
-                    }
-                    StageAttemptOutcome::Failed {
-                        reason_code,
-                        detail,
-                    } => {
-                        let _ = worktree.cleanup();
-                        drop(post_run);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                &live_detail.pr,
-                                Stage::Feedback,
-                                &reason_code,
-                                &detail,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                    StageAttemptOutcome::Completed(res) => {
-                        if let Some(StageOutput::Feedback(out)) =
-                            res.parsed_output.map(|p| p.output)
+                            .await
                         {
-                            out
-                        } else {
+                            Ok(applied) => Some(applied),
+                            Err(LocalCheckError::Cancelled) => {
+                                let _ = worktree.cleanup();
+                                return Ok(CycleOutcome::Shutdown);
+                            }
+                            Err(LocalCheckError::Failed(reason, detail)) => {
+                                self.emit_suggestion_fallback(&fb_corr, reason, &detail);
+                                setup = Some(self.stage_phase(&fb_corr, "setup"));
+                                worktree = match self.restore_feedback_worktree(
+                                    worktree,
+                                    &pr_branch,
+                                    &current_head_sha,
+                                    &fb_corr,
+                                ) {
+                                    Ok(fresh) => fresh,
+                                    Err((code, detail)) => {
+                                        drop(setup);
+                                        return self
+                                            .escalate_pr_to_human(
+                                                issue.number,
+                                                &live_detail.pr,
+                                                Stage::Feedback,
+                                                code,
+                                                &detail,
+                                                &issue_budget,
+                                            )
+                                            .await;
+                                    }
+                                };
+                                None
+                            }
+                        }
+                    }
+                };
+                let auto_applied = applied.is_some();
+                let (prior_head_sha, fb_output, actual_commits_created, local, new_head_sha) =
+                    if let Some(applied) = applied {
+                        (
+                            current_head_sha.clone(),
+                            applied.feedback(&unresolved_threads),
+                            true,
+                            Some(applied.local),
+                            applied.head,
+                        )
+                    } else {
+                        if changes_requested {
+                            self.change_draft_state(
+                                &mut live_detail.pr,
+                                DraftChange::Stage5Rework,
+                                &fb_corr,
+                            )
+                            .await?;
+                        }
+                        let thread_entries = feedback_entries.thread_entries;
+                        let expected_ids = feedback_entries.expected_ids;
+
+                        let prior_head_sha = self
+                            .ports
+                            .git
+                            .current_head_sha(worktree.path())
+                            .unwrap_or_else(|_| current_head_sha.clone());
+
+                        let fb_prompt_ctx = PromptContext {
+                            repo: self.ctx.repo.clone(),
+                            issue_number: issue.number,
+                            issue_title: issue.title.clone(),
+                            issue_body: issue.body.clone(),
+                            issue_comments: issue_comment_entries.clone(),
+                            adr_index: adr_index.clone(),
+                            relevant_adrs: relevant_adrs.clone(),
+                            agents_guide: agents_guide.clone(),
+                            pr_number: Some(pr_number),
+                            pr_title: Some(live_detail.pr.title.clone()),
+                            pr_body: Some(live_detail.pr.body.clone()),
+                            review_threads: thread_entries,
+                            base_branch: Some(self.ctx.default_branch.clone()),
+                            head_branch: Some(pr_branch.clone()),
+                            head_sha: Some(prior_head_sha.clone()),
+                            review_round: Some(review_rounds),
+                            max_review_rounds: Some(self.config.limits.max_review_rounds),
+                            ..Default::default()
+                        };
+
+                        let fb_rendered = self.render_prompt_with_telemetry(
+                            Stage::Feedback,
+                            &fb_prompt_ctx,
+                            &fb_corr,
+                        )?;
+
+                        let fb_req = StageRunRequest {
+                            stage: Stage::Feedback,
+                            workdir: worktree.path().to_path_buf(),
+                            base_sha: prior_head_sha.clone(),
+                            rendered_prompt: fb_rendered,
+                            correlation: fb_corr.clone(),
+                            validation_ctx: OutputValidationContext {
+                                expected_unresolved_thread_ids: expected_ids,
+                            },
+                            host_profile: self.ctx.host_profile.clone(),
+                            copilot_home: self.ctx.copilot_home.clone(),
+                            timeout_override: None,
+                        };
+
+                        drop(setup);
+                        let attempt = self
+                            .run_stage_with_retries(&fb_req, &mut issue_budget)
+                            .await;
+                        let post_run = self.stage_phase(&fb_corr, "post_run");
+                        let fb_output = match attempt {
+                            StageAttemptOutcome::Cancelled => {
+                                let _ = worktree.cleanup();
+                                return Ok(CycleOutcome::Shutdown);
+                            }
+                            StageAttemptOutcome::BudgetExceeded { spent, limit } => {
+                                self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
+                                let _ = worktree.cleanup();
+                                drop(post_run);
+                                let detail = format!(
+                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                );
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        &live_detail.pr,
+                                        Stage::Feedback,
+                                        "budget_exceeded",
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                            StageAttemptOutcome::Failed {
+                                reason_code,
+                                detail,
+                            } => {
+                                let _ = worktree.cleanup();
+                                drop(post_run);
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        &live_detail.pr,
+                                        Stage::Feedback,
+                                        &reason_code,
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                            StageAttemptOutcome::Completed(res) => {
+                                if let Some(StageOutput::Feedback(out)) =
+                                    res.parsed_output.map(|p| p.output)
+                                {
+                                    out
+                                } else {
+                                    let _ = worktree.cleanup();
+                                    drop(post_run);
+                                    let detail = "Feedback stage did not return a valid FeedbackOutput payload.";
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            Stage::Feedback,
+                                            "schema_error",
+                                            detail,
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                            }
+                        };
+
+                        if fb_output.status == FeedbackStatus::Blocked {
+                            let detail = fb_output
+                                .blocking_reason
+                                .as_deref()
+                                .unwrap_or("Feedback stage reported status=blocked.");
                             let _ = worktree.cleanup();
                             drop(post_run);
                             return self
@@ -499,84 +599,72 @@ impl IssueAgentRunner {
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::Feedback,
-                                    "schema_error",
-                                    "Feedback stage did not return a valid FeedbackOutput payload.",
+                                    "feedback_blocked",
+                                    detail,
                                     &issue_budget,
                                 )
                                 .await;
                         }
-                    }
-                };
 
-                if fb_output.status == FeedbackStatus::Blocked {
-                    let detail = fb_output
-                        .blocking_reason
-                        .as_deref()
-                        .unwrap_or("Feedback stage reported status=blocked.");
-                    let _ = worktree.cleanup();
-                    drop(post_run);
-                    return self
-                        .escalate_pr_to_human(
-                            issue.number,
-                            &live_detail.pr,
-                            Stage::Feedback,
-                            "feedback_blocked",
-                            detail,
-                            &issue_budget,
-                        )
-                        .await;
-                }
-
-                // Independently verify Git commit state (do not trust advisory `commits_created`).
-                let post_fb_sha = self.ports.git.current_head_sha(worktree.path())?;
-                let actual_commits_created = post_fb_sha != prior_head_sha;
-
-                drop(post_run);
-                let local = if actual_commits_created {
-                    match self
-                        .run_local_check_gate(
-                            &issue,
-                            Some(pr_number),
-                            worktree.path(),
-                            &pr_branch,
-                            worktree.base_sha(),
-                            Stage::Feedback,
-                            &issue_comment_entries,
-                            &agents_guide,
-                            &adr_index,
-                            &relevant_adrs,
-                            &mut issue_budget,
-                        )
-                        .await?
-                    {
-                        LocalGateOutcome::Passed {
-                            last_gate_result, ..
-                        } => last_gate_result,
-                        LocalGateOutcome::Cancelled => {
-                            let _ = worktree.cleanup();
-                            return Ok(CycleOutcome::Shutdown);
-                        }
-                        LocalGateOutcome::Escalated {
-                            stage,
-                            reason_code,
-                            detail,
-                        } => {
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    &live_detail.pr,
+                        // Independently verify Git commit state (do not trust advisory `commits_created`).
+                        let post_fb_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        let actual_commits_created = post_fb_sha != prior_head_sha;
+                        drop(post_run);
+                        let local = if actual_commits_created {
+                            match self
+                                .run_local_check_gate(
+                                    &issue,
+                                    Some(pr_number),
+                                    worktree.path(),
+                                    &pr_branch,
+                                    worktree.base_sha(),
+                                    Stage::Feedback,
+                                    &issue_comment_entries,
+                                    &agents_guide,
+                                    &adr_index,
+                                    &relevant_adrs,
+                                    &mut issue_budget,
+                                )
+                                .await?
+                            {
+                                LocalGateOutcome::Passed {
+                                    last_gate_result, ..
+                                } => last_gate_result,
+                                LocalGateOutcome::Cancelled => {
+                                    let _ = worktree.cleanup();
+                                    return Ok(CycleOutcome::Shutdown);
+                                }
+                                LocalGateOutcome::Escalated {
                                     stage,
-                                    &reason_code,
-                                    &detail,
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-                    }
-                } else {
-                    None
-                };
+                                    reason_code,
+                                    detail,
+                                } => {
+                                    let _ = worktree.cleanup();
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            stage,
+                                            &reason_code,
+                                            &detail,
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        (
+                            prior_head_sha,
+                            fb_output,
+                            actual_commits_created,
+                            local,
+                            new_head_sha,
+                        )
+                    };
 
                 let mut publication = self.stage_phase(
                     &fb_corr,
@@ -589,7 +677,6 @@ impl IssueAgentRunner {
                 // Validate and format the canonical `type=feedback` attempt marker before
                 // pushing or mutating PR metadata/review threads so a formatting failure
                 // escalates cleanly without partial remote side effects.
-                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
                 fb_corr.head_sha = Some(new_head_sha.clone());
                 publication.corr.head_sha.clone_from(&fb_corr.head_sha);
                 let now = self.ports.runtime.now_utc();
@@ -742,7 +829,22 @@ impl IssueAgentRunner {
                     .filter(|d| d.action == DispositionAction::Deferred)
                     .count();
 
+                if auto_applied {
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Info,
+                        events::FEEDBACK_SUGGESTIONS_AUTO_APPLIED,
+                        &fb_corr,
+                        now,
+                        fields_from_serialize(&json!({
+                            "applied_count": implemented_count,
+                            "thread_ids": real_thread_ids,
+                            "commit_sha": new_head_sha,
+                            "local_check_duration_ms": local.as_ref().map(|gate| gate.duration_ms),
+                        })),
+                    ));
+                }
                 let mut fb_fields = Map::new();
+                fb_fields.insert("auto_applied".into(), json!(auto_applied));
                 fb_fields.insert("status".to_string(), json!("addressed"));
                 fb_fields.insert("implemented_count".to_string(), json!(implemented_count));
                 fb_fields.insert("declined_count".to_string(), json!(declined_count));
