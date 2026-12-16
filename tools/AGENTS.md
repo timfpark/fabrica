@@ -26,15 +26,16 @@ estimated_reading_time: 2
 | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials | When running the local Observability Web UI and telemetry API alongside agents    |
 | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` | When running or iterating on the Observability Web UI with HMR against local API  |
 | [check](./check)               | Validates branch, commits, Markdown, ADR integrity, webapp, and Cargo              | Before committing changes or opening a pull request                               |
-| [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR   | When branch changes are ready to commit and submit for review                     |
+| [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR   | Interactive publishing only                                                       |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
 
 ## Operating conventions
 
+* Follow the root [execution mode](../AGENTS.md#execution-mode). Managed stages use the supplied worktree and run only stage-permitted tools. Never use `./tools/pr`, push, or mutate GitHub in a managed stage.
 * Always implement changes on a dedicated feature branch; `./tools/check` rejects `main`, `master`, and detached `HEAD` unless `--allow-default-branch` is passed or `GITHUB_ACTIONS=true`.
-* Run `./tools/check` before committing changes and resolve all reported failures before pushing or opening a pull request.
-* Use `./tools/pr` once checks are clean to create a Conventional Commit, push the feature branch, and open a pull request via `gh` (preview with `./tools/pr --dry-run` when needed).
+* Run `./tools/check` before committing changes and resolve all reported failures.
+* **Interactive contributors only:** Use `./tools/pr` once checks are clean to create a Conventional Commit, push the feature branch, and open a pull request via `gh` (preview with `./tools/pr --dry-run` when needed).
 * Preview repository mutations with `./tools/setup --dry-run` before running `./tools/setup` against a live GitHub repository.
 * Use `./tools/backlog-lock` (`acquire`/`verify`/`release` or `exec`) to guard manual or scripted Backlog Issue updates per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md); pass `--gh-user timfpark` (or set `FABRICA_BACKLOG_GH_USER=timfpark`) when using the `timfpark` `gh` keyring profile.
 * Keep scripts in `tools/` self-contained, executable, and deterministic so both humans and agents can invoke them consistently.

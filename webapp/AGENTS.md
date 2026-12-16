@@ -46,7 +46,7 @@ estimated_reading_time: 5
 
 ## Validation commands
 
-Run all local quality gates from `webapp/` before committing changes:
+Follow the root [execution mode](../AGENTS.md#execution-mode). The validation and browser commands below are for interactive development and managed implementation or repair, not read-only stages. Run all local quality gates from `webapp/` before committing changes:
 
 ```bash
 npm ci
@@ -98,7 +98,7 @@ npm run test:e2e
 * Set `PLAYWRIGHT_BROWSERS_PATH` to reuse a shared browser cache directory.
 * `./tools/check` intentionally runs only fast Vitest unit/component tests (`npm run test`) and does not invoke browser E2E tests. The dedicated `webapp-e2e` job in `.github/workflows/ci.yml` executes the full `webapp/` Playwright E2E suite on pull requests and pushes to `main`.
 * On failure, Playwright retains traces and screenshots under `webapp/test-results/` and an HTML report under `webapp/playwright-report/` (inspect traces with `npx playwright show-trace <trace.zip>`). In CI, the `webapp-e2e` job uploads both directories as the `playwright-e2e-artifacts` failure artifact.
-* **macOS `copilot --sandbox` (Seatbelt) limitation:** Automated agents running on macOS under `copilot --sandbox` (Seatbelt) cannot launch local Chromium (`MachPortRendezvousServer` permission denied). Do **not** escalate E2E or `@axe-core/playwright` tasks as `implementation_blocked` due to Seatbelt Chromium launch failures—instead, verify formatting, linting, typechecking, unit tests, and builds locally with `./tools/check`, push the branch with the new or updated specs, and rely on the CI `webapp-e2e` job plus Stage 5b `ci_fix` (and its uploaded `playwright-e2e-artifacts` on failure) for real-browser verification.
+* **macOS `copilot --sandbox` (Seatbelt) limitation:** If Seatbelt prevents Chromium from launching (`MachPortRendezvousServer` permission denied), do **not** mark E2E or `@axe-core/playwright` work as `implementation_blocked` for that reason alone. Verify formatting, linting, typechecking, unit tests, and builds locally with `./tools/check`. Interactive contributors publish normally; managed implementation or repair stages commit new or updated specs locally and leave publishing to the outer runner. CI runs the specs in `webapp-e2e` and uploads `playwright-e2e-artifacts` on failure for Stage 5b `ci_fix`.
 
 ## Security and CSP invariants
 

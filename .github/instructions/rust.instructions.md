@@ -5,6 +5,11 @@ applyTo: "**/*.rs,**/Cargo.toml,**/Cargo.lock,**/rust-toolchain.toml"
 
 # Rust instructions
 
+Follow the [execution mode](../../AGENTS.md#execution-mode) in the root guide.
+Testing and validation commands apply to interactive development and managed
+implementation or repair, not read-only stages. Stage 4 is static review only:
+do not run local build or test scripts, including `./tools/check`.
+
 ## Toolchain and workspace
 
 * Target Rust edition 2024 and the toolchain pinned in `rust-toolchain.toml`.
