@@ -26,7 +26,7 @@ pub enum Command {
     /// Run startup health checks (tool versions, Copilot flags, auth decoupling, config, Backlog discovery).
     Doctor(DoctorArgs),
 
-    /// Dry-run render and validate a stage prompt template with `origin/main` overrides (ADR 0003).
+    /// Preview a stage prompt from origin/<default> or an offline local fixture (ADR 0003).
     RenderPrompt(RenderPromptArgs),
 
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
@@ -213,7 +213,11 @@ pub struct RenderPromptArgs {
     #[arg(long)]
     pub pr: Option<u64>,
 
-    /// Optional changed file paths for assembling Stage 4 `scoped_guides` from `origin/main`.
+    /// Non-production preview: read issue JSON and local guides/ADRs with built-in templates.
+    #[arg(long, value_name = "PATH")]
+    pub fixture: Option<PathBuf>,
+
+    /// Repeatable repository-relative path for scoped guides; appended to fixture `changed_files`.
     #[arg(long = "changed-file")]
     pub changed_files: Vec<String>,
 }

@@ -6,6 +6,7 @@ mod git_auth;
 mod init;
 mod instance_lock;
 mod pool;
+mod prompt_fixture;
 
 use chrono::Utc;
 use clap::Parser;
@@ -182,7 +183,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
 
     let loaded = match load_config(
-        repo_root.as_deref(),
+        repo_root.as_deref().filter(|_| args.fixture.is_none()),
         args.overrides.config.as_deref(),
         Some(&default_branch),
         true,
@@ -200,6 +201,46 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     redactor.register_from_env(&loaded.config.observability.extra_secret_env_vars, |key| {
         std::env::var(key).ok()
     });
+    let repo_name = loaded
+        .config
+        .repo
+        .clone()
+        .unwrap_or_else(|| "owner/repo".to_string());
+    let mut ctx = PromptContext {
+        repo: repo_name.clone(),
+        issue_number: args.issue,
+        issue_title: format!("Dry-run issue #{}", args.issue),
+        issue_body: "(dry-run preview body)".to_string(),
+        pr_number: args.pr,
+        pr_title: args.pr.map(|n| format!("Dry-run PR #{n}")),
+        pr_body: args.pr.map(|_| "(dry-run preview PR body)".to_string()),
+        changed_files: args.changed_files.clone(),
+        base_branch: Some(default_branch.clone()),
+        head_branch: Some(format!("issue/{}-dry-run", args.issue)),
+        head_sha: Some("0000000000000000000000000000000000000000".to_string()),
+        merge_commit_sha: Some("0000000000000000000000000000000000000000".to_string()),
+        ..Default::default()
+    };
+    if let Some(path) = &args.fixture {
+        return match prompt_fixture::render(
+            path,
+            repo_root.as_deref().unwrap_or(&cwd),
+            args.stage,
+            ctx,
+            &loaded,
+            &redactor,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    redactor.redact(&format!("invalid fixture {}: {e}", path.display()))
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let shared_redactor = Arc::new(RwLock::new(redactor));
     let log_format = args
         .overrides
@@ -237,30 +278,9 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         ),
     };
 
-    let repo_name = loaded
-        .config
-        .repo
-        .clone()
-        .unwrap_or_else(|| "owner/repo".to_string());
-
-    let ctx = PromptContext {
-        repo: repo_name.clone(),
-        issue_number: args.issue,
-        issue_title: format!("Dry-run issue #{}", args.issue),
-        issue_body: "(dry-run preview body)".to_string(),
-        adr_index,
-        agents_guide,
-        pr_number: args.pr,
-        pr_title: args.pr.map(|n| format!("Dry-run PR #{n}")),
-        pr_body: args.pr.map(|_| "(dry-run preview PR body)".to_string()),
-        changed_files: args.changed_files.clone(),
-        base_branch: Some(default_branch),
-        head_branch: Some(format!("issue/{}-dry-run", args.issue)),
-        head_sha: Some("0000000000000000000000000000000000000000".to_string()),
-        merge_commit_sha: Some("0000000000000000000000000000000000000000".to_string()),
-        scoped_guide_sources: scoped_guides,
-        ..Default::default()
-    };
+    ctx.adr_index = adr_index;
+    ctx.agents_guide = agents_guide;
+    ctx.scoped_guide_sources = scoped_guides;
 
     match render_stage_prompt(args.stage, &ctx, &overrides, &loaded.config.prompts.budgets) {
         Ok(rendered) => {

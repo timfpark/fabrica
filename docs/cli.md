@@ -129,7 +129,7 @@ fabrica doctor --json
 
 ### `fabrica render-prompt`
 
-Dry-run renders and validates a stage prompt template using `origin/main` `.fabrica/prompts/` overrides and (for `review`) `scoped_guides` assembled from `origin/main`.
+By default, this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and `.fabrica/prompts/` overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
 
 ```bash
 fabrica render-prompt --stage readiness --issue 42
@@ -141,8 +141,36 @@ fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fa
 | `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`)                                 |
 | `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                                          |
 | `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                                               |
-| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                                                        |
+| `--changed-file <path>`   | Repeatable path for Stage 4 scoped guides; in fixture mode, adds to `changed_files` for guide and ADR selection                                                 |
+| `--fixture <path>`        | Offline, non-production preview with a local JSON issue and worktree guides and ADRs                                                                            |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
+
+#### Preview an unmerged guide
+
+Save your edit to `crates/AGENTS.md` without committing it. From the repository root, run:
+
+```bash
+preview=$(mktemp -d)
+cat > "$preview/issue.json" <<'JSON'
+{
+  "issue_title": "Check review suggestions",
+  "issue_body": "Follow ADR 0022.\n\n## Subsystems\nagent",
+  "issue_comments": ["Check how the change handles multiline suggestions."],
+  "changed_files": ["crates/fabrica-core/src/config.rs"]
+}
+JSON
+fabrica render-prompt --stage review --issue 42 --pr 55 \
+  --fixture "$preview/issue.json" > "$preview/prompt.md" 2> "$preview/report.json"
+cat "$preview/report.json"
+```
+
+Check `selection.matched_scoped_guides` for `crates/AGENTS.md` and `.github/instructions/rust.instructions.md`, then look for your edit in `prompt.md`. The explicit citation puts `docs/adrs/0022-native-pull-request-ergonomics.md` first in `selection.packed_adrs` despite its late index position. Try a Markdown path instead of the Rust path to drop the Rust instructions.
+
+`issue_title` and `issue_body` are required nonblank strings. `issue_comments` and `changed_files` are optional arrays of strings. Unknown fields are errors. Use repository-relative paths with `/` separators and no `.` or `..` components. The paths select guides and ADRs; the command does not read changed file contents or generate a diff. PR fields remain synthetic.
+
+Fixture mode reads guides and accepted ADRs from the worktree root (current directory outside Git), including untracked changes. It uses built-in templates without prompt overrides, and skips automatic config lookup; pass `--config .fabrica/config.yml` to exercise local budgets. It never runs Copilot, executes fixture content, contacts GitHub, or changes the checkout. Production Stage 4 still reads policy exclusively from `origin/<default>`.
+
+**Stdout** contains only the shared renderer's prompt, including its normal `origin/<default>` wording. **Stderr** identifies the actual `local-worktree (non-production)` source, fixture, root, branch, and config in one JSON report. It lists scoped matches before clipping, complete ADRs after packing, section byte counts, `rendered_bytes` (excluding the CLI newline), limits and `truncations`. The index and summaries share `adrs_bytes`; lower it under `prompts.budgets` to inspect omissions. Invalid input exits nonzero with an error instead of a prompt.
 
 ### `fabrica pool`
 
