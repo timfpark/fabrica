@@ -140,7 +140,7 @@ pub struct PullRequestParameters {
     pub require_code_owner_review: bool,
     pub require_last_push_approval: bool,
     pub required_review_thread_resolution: bool,
-    pub allowed_merge_methods: Vec<MergeStrategy>,
+    pub allowed_merge_methods: Option<Vec<MergeStrategy>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -322,10 +322,11 @@ impl RulesetAudit {
             }
         }
         let strategy = config.merge.strategy;
-        if reviews
-            .iter()
-            .any(|p| !p.allowed_merge_methods.contains(&strategy))
-        {
+        if reviews.iter().any(|p| {
+            p.allowed_merge_methods
+                .as_deref()
+                .is_some_and(|methods| !methods.is_empty() && !methods.contains(&strategy))
+        }) {
             self.errors.push(format!(
                 "pull_request.allowed_merge_methods must include merge.strategy: {}",
                 json!(strategy)
@@ -436,12 +437,6 @@ fn push_path_overlap(restricted: &str, reserved: &str) -> Option<bool> {
                 dir: Vec::new(),
                 suffix: String::new(),
             }
-        }
-        ParsedPattern::Decidable(DecidablePattern::RootPathOrDir(path)) => {
-            DecidablePattern::ExactFile(path)
-        }
-        ParsedPattern::Decidable(DecidablePattern::AnyDepthPathOrDir(path)) => {
-            DecidablePattern::AnyDepthExact(path)
         }
         ParsedPattern::Decidable(pattern) => pattern,
         ParsedPattern::Indeterminate => return None,
@@ -616,6 +611,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ruleset_allows_omitted_null_and_empty_allowed_merge_methods_in_inherited_pull_request_rules()
+    {
+        let config = FabricaConfig::default();
+        let payload = build_default_branch_ruleset(&config, &RulesetOptions::default()).unwrap();
+        let base_rules = &payload.as_json()["rules"];
+
+        for extra_pr in [
+            json!({"type": "pull_request", "parameters": {"required_approving_review_count": 1}}),
+            json!({"type": "pull_request", "parameters": {"allowed_merge_methods": null}}),
+            json!({"type": "pull_request", "parameters": {"allowed_merge_methods": []}}),
+        ] {
+            let mut layered = base_rules.clone();
+            layered.as_array_mut().unwrap().push(extra_pr);
+            assert_eq!(audit(&config, &layered), RulesetAudit::default());
+        }
+
+        let mut single_null = base_rules.clone();
+        single_null[3]["parameters"]["allowed_merge_methods"] = json!(null);
+        assert_eq!(audit(&config, &single_null), RulesetAudit::default());
+
+        let mut single_omitted = base_rules.clone();
+        single_omitted[3]["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allowed_merge_methods");
+        assert_eq!(audit(&config, &single_omitted), RulesetAudit::default());
+    }
+
     fn inspect(detail: &serde_json::Value) -> RulesetAudit {
         let mut report = RulesetAudit::default();
         report.inspect_ruleset(
@@ -676,5 +700,46 @@ mod tests {
         );
         detail["enforcement"] = json!("disabled");
         assert_eq!(inspect(&detail), RulesetAudit::default());
+    }
+
+    #[test]
+    fn ruleset_push_path_overlap_treats_literal_paths_without_trailing_slash_as_directories() {
+        assert_eq!(push_path_overlap(".fabrica", ".fabrica/**"), Some(true));
+        assert_eq!(
+            push_path_overlap(".github/workflows", ".github/workflows/**"),
+            Some(true)
+        );
+        assert_eq!(
+            push_path_overlap(".github", ".github/CODEOWNERS"),
+            Some(true)
+        );
+        assert_eq!(push_path_overlap("**/.fabrica", ".fabrica/**"), Some(true));
+        assert_eq!(push_path_overlap("docs", ".fabrica/**"), Some(false));
+        assert_eq!(push_path_overlap("docs", ".github/CODEOWNERS"), Some(false));
+
+        let detail = json!({
+            "id": 11,
+            "name": "push-dirs",
+            "source_type": "Repository",
+            "target": "push",
+            "enforcement": "active",
+            "rules": [{
+                "type": "file_path_restriction",
+                "parameters": {
+                    "restricted_file_paths": [".fabrica", ".github", "docs"]
+                }
+            }]
+        });
+        let mut report = RulesetAudit::default();
+        report.inspect_ruleset(
+            &serde_json::from_value(detail).unwrap(),
+            "trunk",
+            &[".fabrica/**".into(), ".github/CODEOWNERS".into()],
+            &[],
+        );
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings.iter().any(|w| w.contains("'.fabrica'")));
+        assert!(report.warnings.iter().any(|w| w.contains("'.github'")));
     }
 }
