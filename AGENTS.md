@@ -12,6 +12,15 @@ keywords:
 estimated_reading_time: 2
 ---
 
+## Execution mode
+
+**Interactive contributors** follow the [development workflow](#development-workflow) below, including publishing the branch and opening a pull request.
+
+**Fabrica-managed stages** follow the active stage prompt and output contract over any conflicting guide. Never run `./tools/pr`, push, or mutate GitHub. The outer runner publishes commits, opens or updates PRs, and handles all GitHub writes. Use `gh` only for permitted reads.
+
+* **Stages 3 and 5:** Run `./tools/check` in the supplied worktree before committing and leave it clean. Make local Conventional Commits for implementation, feedback fixes, and CI fixes; complete the merge commit for conflict resolution. Do not create commits for feedback without file changes or a verified transient CI flake.
+* **Stages 2, 4, and 7:** Stay read-only. Do not edit files or commit. Return a readiness verdict (Stage 2), a static review without running local build or test scripts (Stage 4), or follow-up proposals without filing issues (Stage 7).
+
 ## Repository map
 
 | Path                                                                                     | Contents                                                                                                                                                    |
@@ -35,11 +44,11 @@ estimated_reading_time: 2
 
 ### Development workflow
 
-Follow this branch, validation, commit, and pull request workflow for every change:
+For interactive changes:
 
 1. Always implement changes on a dedicated feature branch (never directly on `main`), using a descriptive name such as `feat/<short-description>`, `fix/<short-description>`, or `issue/<n>-<slug>`.
 2. Run `./tools/check` to confirm branch, Conventional Commit, Markdown, and Rust workspace checks pass before committing or opening a pull request.
-3. Once checks are clean, create a Conventional Commit (for example, `feat(tools): add pull request helper`) and open a pull request targeting `main`.
+3. Once checks are clean, create a Conventional Commit (for example, `feat(tools): add pull request helper`), push the branch, and open a pull request targeting `main`.
 4. Use `./tools/pr` to automate steps 2 and 3 (run `./tools/check`, create a Conventional Commit, push the branch, and open a pull request via `gh`), or preview the steps with `./tools/pr --dry-run`.
 
 * Every Markdown file in the repository must include valid YAML frontmatter (`title` and `description`, or `description` and `applyTo` for `.github/**/*.instructions.md`) and conform to `.markdownlint.json`; `./tools/check` enforces both.
@@ -59,7 +68,7 @@ Read the `Decision summary` of applicable records in [docs/adrs/](./docs/adrs/RE
 
 ### GitHub interactions
 
-Use the `gh` CLI for all repository interactions, including creating or commenting on issues, opening and reviewing pull requests, and inspecting GitHub Actions runs and logs.
+Use the `gh` CLI for repository interactions permitted by your [execution mode](#execution-mode), including creating or commenting on issues, opening and reviewing pull requests, and inspecting GitHub Actions runs and logs.
 
 * Automated agent pools use per-agent GitHub App identities (`FABRICA_AGENT_APP_ID` + `FABRICA_AGENT_APP_KEY_FILE`, provisioned via `fabrica pool`) alongside `GH_TOKEN` machine-user accounts and interactive `gh` keyring profiles per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md).
 * Keep repository authentication decoupled from GitHub Copilot CLI credentials.
@@ -68,10 +77,12 @@ Use the `gh` CLI for all repository interactions, including creating or commenti
 
 ### Backlog protocol
 
+Interactive contributors and the outer runner handle claims and backlog updates.
+
 Fabrica tracks work in GitHub Issues using a central Backlog Issue paired with individual work-item issues (see [ADR 0001](./docs/adrs/0001-monorepo-structure.md), [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md)):
 
 * Read the central Backlog Issue (discovered via `.fabrica/config.yml` or the `fabrica:backlog` label) via `gh issue view` to inspect priority order, owners, and prerequisites.
 * Follow actor-appropriate claiming per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md): GitHub App `[bot]` agents cannot be assigned to issues, so they claim issues directly under the atomic `refs/fabrica/locks/backlog` lease (`Owner: @<slug>[bot]`) and claim peer PR reviews via canonical `<!-- fabrica:review-claim ... -->` comments; human contributors and `GH_TOKEN` user accounts claim issues via native GitHub `assignees` (also preserved for human escalations) and verify sole ownership before editing the Backlog Issue.
 * Guard every edit to the central Backlog Issue with the atomic `refs/fabrica/locks/backlog` lease, surgical row patching, and post-write verification per [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md) and [ADR 0004](./docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
 * Use `./tools/backlog-lock` (`acquire`, `verify`, `release`, `status`, or `exec`) for deterministic locking and unlocking around Backlog Issue updates. When editing `timfpark/fabrica`'s Backlog Issue interactively (or when `GH_TOKEN` lacks `Issues: write`), pass `--gh-user timfpark` (or set `FABRICA_BACKLOG_GH_USER=timfpark`) so `tools/backlog-lock` authenticates through the `timfpark` `gh` keyring profile.
-* File newly discovered follow-up stories as individual issues labeled `needs-triage` and assigned to a human rather than inserting un-triaged items directly into the prioritized Backlog Issue table.
+* Interactive contributors and the outer runner file follow-up stories as individual issues labeled `needs-triage` and assigned to a human rather than inserting un-triaged items directly into the prioritized Backlog Issue table.
