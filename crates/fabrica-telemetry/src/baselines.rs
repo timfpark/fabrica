@@ -1,7 +1,7 @@
 use fabrica_core::telemetry_api::{
     BaselineSourceFilter, CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord,
     TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    compute_ci_baselines, compute_command_baselines,
+    compute_ci_baselines, compute_command_baselines, is_full_ci_run_context,
 };
 pub use fabrica_core::telemetry_api::{
     compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
@@ -101,7 +101,8 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
     /// rows (`source = "ci_run"`) are excluded unless explicitly requested via `filter.source`.
     /// When querying `source = "ci_run"`, reported `duration_ms` values represent aggregate CI
     /// wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is absent)
-    /// rather than individual check execution time.
+    /// rather than individual check execution time. Only full runs (`pr`, `main`) and legacy
+    /// rows without a context qualify, even when a specific context is requested.
     pub async fn query_ci_baselines(
         &self,
         range: &TimeRangeQuery,
@@ -125,6 +126,13 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
             .into_iter()
             .filter(|rec| rec.source != TEST_VALIDITY_SOURCE)
             .filter(|rec| rec.source == source)
+            .filter(|rec| {
+                rec.source != "ci_run"
+                    || rec
+                        .branch_context
+                        .as_deref()
+                        .is_none_or(is_full_ci_run_context)
+            })
             .filter(|rec| rec.check_name.is_some())
             .filter(|rec| {
                 filter
