@@ -1504,6 +1504,68 @@ describe("AgentDetailPage (/agents/{agent})", () => {
     ).toBe(false);
   });
 
+  it.each(["poll", "pagination"])(
+    "retains activity on network failure but clears status, events and cursor on same-scope %s HTTP 404",
+    async (request) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("EventSource", undefined);
+      const activity = vi
+        .fn<() => Promise<Response>>()
+        .mockResolvedValueOnce(Response.json(makeActivityResponse()))
+        .mockRejectedValueOnce(new TypeError("offline"))
+        .mockResolvedValueOnce(Response.json({}, { status: 404 }));
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const { pathname } = new URL(
+          input instanceof Request ? input.url : input,
+        );
+        if (pathname === "/v1/health") {
+          return Promise.resolve(Response.json(makeFreshHealth()));
+        }
+        if (pathname === "/v1/fleet/agents") {
+          return Promise.resolve(Response.json({ agents: [] }));
+        }
+        if (pathname === "/v1/agents/octo-agent-alejandro%5Bbot%5D/activity") {
+          return activity();
+        }
+        throw new Error(`Unexpected request: ${pathname}`);
+      });
+
+      render(
+        <MemoryRouter
+          initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}
+        >
+          <App />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByText("Activity refresh failed")).toBeInTheDocument();
+      expect(screen.getByText("2 instances")).toBeInTheDocument();
+      expect(screen.getByText("stage.completed")).toBeInTheDocument();
+      const more = screen.getByRole("button", { name: "Load older events" });
+      expect(more).toBeEnabled();
+
+      await act(async () => {
+        if (request === "pagination") {
+          fireEvent.click(more);
+        } else {
+          await vi.advanceTimersByTimeAsync(15_000);
+        }
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404");
+      expect(
+        screen.queryByText("Activity refresh failed"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("Active")).not.toBeInTheDocument();
+      expect(screen.queryByText("2 instances")).not.toBeInTheDocument();
+      expect(screen.queryByText("stage.completed")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Load older events" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
   it("discards stale Load older events response when an in-flight same-scope poll refresh commits first", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));

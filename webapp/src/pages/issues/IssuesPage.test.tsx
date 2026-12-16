@@ -1276,6 +1276,56 @@ describe("IssuesPage (/issues)", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["poll", "pagination"])(
+    "retains issues on network failure but clears rows and cursor on same-scope %s HTTP 404",
+    async (request) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("EventSource", undefined);
+      const page: IssuesListResponse = {
+        issues: [makeIssueSummary()],
+        next_cursor: "cursor-2",
+      };
+      stubIssuesFetch(
+        vi
+          .fn<() => Promise<Response>>()
+          .mockResolvedValueOnce(Response.json(page))
+          .mockRejectedValueOnce(new TypeError("offline"))
+          .mockResolvedValueOnce(Response.json({}, { status: 404 })),
+      );
+
+      render(
+        <MemoryRouter initialEntries={["/issues"]}>
+          <App />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(screen.getByText("Issues refresh failed")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "#150" })).toBeInTheDocument();
+      const more = screen.getByRole("button", { name: "Load more issues" });
+      expect(more).toBeEnabled();
+
+      await act(async () => {
+        if (request === "pagination") {
+          fireEvent.click(more);
+        } else {
+          await vi.advanceTimersByTimeAsync(60_000);
+        }
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404");
+      expect(
+        screen.queryByText("Issues refresh failed"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("link", { name: "#150" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Load more issues" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
   it("preserves rows under refresh banner on same-scope failure, then clears them on failing time-window switch and recovers on Retry", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));

@@ -773,6 +773,54 @@ describe("AgentsPage (/agents)", () => {
     expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
   });
 
+  it("retains the roster on network failure but clears rows and counts on same-scope poll HTTP 404", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const agent = makeRosterEntry();
+    const roster = vi
+      .fn<() => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ agents: [agent] }))
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const { pathname } = new URL(
+        input instanceof Request ? input.url : input,
+      );
+      if (pathname === "/v1/health") {
+        return Promise.resolve(Response.json(makeFreshHealth()));
+      }
+      if (pathname === "/v1/fleet/agents") {
+        return Promise.resolve(Response.json({ agents: [] }));
+      }
+      if (pathname === "/v1/agents") {
+        return roster();
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByText("Roster refresh failed")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: agent.agent })).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404");
+    expect(screen.queryByText("Roster refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: agent.agent }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+  });
+
   it("preserves current rows with refresh error banner on same-scope background refresh failure and keeps rows visible during retry", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
