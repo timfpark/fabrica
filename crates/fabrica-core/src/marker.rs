@@ -3098,7 +3098,7 @@ fn is_in_validation_section(body: &str, target: ByteSpan) -> bool {
     false
 }
 
-fn strip_atx_closing_hashes(trimmed: &str) -> &str {
+pub(crate) fn strip_atx_closing_hashes(trimmed: &str) -> &str {
     let without_trailing_hashes = trimmed.trim_end_matches('#');
     if without_trailing_hashes.len() < trimmed.len()
         && (without_trailing_hashes.is_empty()
@@ -3209,7 +3209,7 @@ fn is_blockquote_line(line: &str) -> bool {
 
 /// Strips 0–3 leading ASCII spaces. Returns `None` for 4+ leading spaces or a leading tab
 /// (`CommonMark` indented code block).
-fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
+pub(crate) fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i] == b' ' {
