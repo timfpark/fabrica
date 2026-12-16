@@ -30,24 +30,6 @@ use fabrica_core::telemetry::{
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreverifiedHumanMergeApproval {
-    pub head_sha: String,
-    pub approver: String,
-}
-
-impl PreverifiedHumanMergeApproval {
-    pub(crate) fn approver_for_head(&self, head_sha: &str) -> Option<&str> {
-        let verified_head = self.head_sha.trim();
-        let target_head = head_sha.trim();
-        if !verified_head.is_empty() && verified_head.eq_ignore_ascii_case(target_head) {
-            Some(self.approver.as_str())
-        } else {
-            None
-        }
-    }
-}
-
 pub(crate) struct Stage6Context {
     pub issue: AgentIssue,
     pub merge_detail: AgentPullRequestDetail,
@@ -61,7 +43,6 @@ pub(crate) struct Stage6Context {
     pub sync_attempts: u32,
     pub merge_race_retries: u32,
     pub max_merge_race_retries: u32,
-    pub preverified_human_merge_approval: Option<PreverifiedHumanMergeApproval>,
     pub issue_budget: IssueCreditBudget,
     pub prev_stage: Option<Stage>,
 }
@@ -83,7 +64,7 @@ pub(crate) enum Stage6Outcome {
 impl IssueAgentRunner {
     /// Resolves the first non-author, non-bot reviewer with repository write permission whose
     /// latest decisive PR review is `APPROVED` pinned to `head_sha`.
-    pub(crate) async fn resolve_authorized_human_merge_approver(
+    async fn resolve_authorized_human_merge_approver(
         &self,
         pr_author: &str,
         head_sha: &str,
@@ -359,17 +340,9 @@ impl IssueAgentRunner {
 
         let mut human_merge_approver: Option<String> = None;
         if gate_decision.requires_human_merge {
-            human_merge_approver = match s6
-                .preverified_human_merge_approval
-                .as_ref()
-                .and_then(|verified| verified.approver_for_head(&head_sha))
-            {
-                Some(approver) => Some(approver.to_string()),
-                None => {
-                    self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
-                        .await?
-                }
-            };
+            human_merge_approver = self
+                .resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
+                .await?;
 
             if human_merge_approver.is_none() {
                 return self
