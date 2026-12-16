@@ -42,11 +42,11 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CommandSource,
-    CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort, HostProfile, LogRecord,
-    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS,
-    MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
-    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
+    BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CiBranchContext,
+    CiRunOutcome, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
+    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
+    METRIC_REVIEW_QUEUE_WAIT_MS, MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort,
+    NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
     build_marker_rejected_record, compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
@@ -3481,20 +3481,8 @@ impl IssueAgentRunner {
         };
 
         let summary = summarize_check_runs(pr_checks);
-        let outcome_str = match summary.status {
-            CiCheckStatus::Passed => "passed",
-            CiCheckStatus::Failed => {
-                let all_cancelled = !summary.failed_checks.is_empty()
-                    && summary.failed_checks.iter().all(|c| {
-                        c.conclusion
-                            .as_deref()
-                            .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-                    });
-                if all_cancelled { "cancelled" } else { "failed" }
-            }
-            CiCheckStatus::Pending => "failed",
-        };
-        let level = if summary.status == CiCheckStatus::Passed {
+        let outcome = CiRunOutcome::from(&summary);
+        let level = if outcome == CiRunOutcome::Passed {
             LogLevel::Info
         } else {
             LogLevel::Warn
@@ -3504,7 +3492,7 @@ impl IssueAgentRunner {
         record_corr.head_sha = Some(verified_head_sha.to_string());
 
         let mut fields = Map::new();
-        fields.insert("branch_context".to_string(), json!("pr"));
+        fields.insert("branch_context".to_string(), json!(CiBranchContext::Pr));
         fields.insert(
             event_fields::CI_STARTED_AT.to_string(),
             json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -3513,7 +3501,7 @@ impl IssueAgentRunner {
             event_fields::CI_COMPLETED_AT.to_string(),
             json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
-        fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert("outcome".to_string(), json!(outcome));
         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
         fields.insert("check_count".to_string(), json!(summary.total_checks));
         fields.insert(
