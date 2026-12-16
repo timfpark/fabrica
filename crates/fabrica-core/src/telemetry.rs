@@ -363,7 +363,7 @@ impl From<&CiChecksSummary> for CiRunOutcome {
 pub enum CiBranchContext {
     Pr,
     Main,
-    /// Only the time spent polling the default branch during PR failure attribution.
+    /// Time spent polling the default branch for PR failure attribution or recovery.
     MainBaseline,
 }
 

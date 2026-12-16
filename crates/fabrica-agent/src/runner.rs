@@ -13310,10 +13310,11 @@ mod tests {
                 .insert(12, base_issue(12, &["agent-alpha"], &[]));
             gh_state.open_prs = vec![make_pr(84, 12, "agent-alpha", &sha_fail, &[], &[])];
             gh_state.check_runs.insert(
-                sha_fail,
+                sha_fail.clone(),
                 vec![make_check(50, "Slow CI", "in_progress", None, Some(904))],
             );
             let github = FakeGitHub::new(gh_state);
+            let telemetry = RecordingTelemetry::new();
             let mut cfg = FabricaConfig::default();
             cfg.polling.ci_timeout_seconds = 60;
             cfg.polling.ci_poll_interval_seconds = 30;
@@ -13334,7 +13335,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -13343,6 +13344,128 @@ mod tests {
                     issue_number: 12,
                     reason_code: "ci_timeout".to_string(),
                 }
+            );
+            assert_ci_poll_wait(&telemetry, &sha_fail, "pr", true, 1, 0);
+        }
+    }
+
+    fn assert_ci_poll_wait(
+        telemetry: &RecordingTelemetry,
+        head_sha: &str,
+        branch: &str,
+        timed_out: bool,
+        checks: usize,
+        failures: usize,
+    ) {
+        let outcome = if timed_out { "failed" } else { "passed" };
+        let runs: Vec<_> = telemetry
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.event == events::CI_RUN_COMPLETED
+                    && e.fields.get("branch_context") == Some(&json!(branch))
+            })
+            .collect();
+        assert_eq!(runs.len(), 1, "expected one {branch} CI wait");
+        assert_eq!(runs[0].head_sha.as_deref(), Some(head_sha));
+        let fields = &runs[0].fields;
+        assert_eq!(
+            fields[event_fields::CI_STARTED_AT],
+            "2026-12-10T15:00:00.000Z"
+        );
+        assert_eq!(
+            fields[event_fields::CI_COMPLETED_AT],
+            "2026-12-10T15:01:00.000Z"
+        );
+        assert_eq!(fields[event_fields::WAIT_MS], 60_000);
+        assert_eq!(fields["outcome"], outcome);
+        assert_eq!(fields["timed_out"], timed_out);
+        assert_eq!(fields["check_count"], checks);
+        assert_eq!(fields["failed_count"], failures);
+
+        let metrics = telemetry.metrics.lock().unwrap();
+        let waits: Vec<_> = metrics
+            .iter()
+            .filter(|m| {
+                m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                    && m.labels.get("branch_context").map(String::as_str) == Some(branch)
+            })
+            .map(|m| (m.labels["outcome"].as_str(), m.value))
+            .collect();
+        assert_eq!(waits, [(outcome, 60_000.0)]);
+    }
+
+    #[tokio::test]
+    async fn stage5b_inherited_ci_wait_reports_recovery_or_timeout_for_affected_checks() {
+        let sha = "c".repeat(40);
+        for timed_out in [false, true] {
+            let mut state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            state.open_prs = vec![make_pr(
+                91,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            let failed = make_check(80, "Rust CI", "completed", Some("failure"), Some(930));
+            let passed = make_check(81, "Rust CI", "completed", Some("success"), Some(930));
+            state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![failed.clone()],
+                    vec![failed.clone()],
+                    vec![passed.clone()],
+                ]),
+            );
+            // Only the inherited check matters, even if another check fails at the deadline.
+            let final_check = if timed_out { failed.clone() } else { passed };
+            state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![failed.clone()],
+                    vec![failed],
+                    vec![
+                        final_check,
+                        make_check(82, "Docs", "completed", Some("failure"), Some(931)),
+                    ],
+                ]),
+            );
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        ..Default::default()
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            runner.run_once().await.unwrap();
+            assert_ci_poll_wait(
+                &telemetry,
+                &sha,
+                "main_baseline",
+                timed_out,
+                1,
+                usize::from(timed_out),
             );
         }
     }
@@ -15444,7 +15567,7 @@ mod tests {
         }
 
         // 5. matching main check is cancelled while an unrelated main check remains in_progress ->
-        //    emits outcome="cancelled", timed_out=false derived from the relevant baseline check.
+        //    the cancelled attribution wait is followed by a separate recovery timeout.
         {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
@@ -15528,12 +15651,21 @@ mod tests {
                         && e.fields.get("branch_context") == Some(&json!("main_baseline"))
                 })
                 .collect();
-            assert_eq!(baseline_events.len(), 1);
+            assert_eq!(baseline_events.len(), 2);
             let ev = &baseline_events[0];
             assert_eq!(ev.fields.get("outcome"), Some(&json!("cancelled")));
             assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
             assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
             assert_eq!(ev.fields.get("failed_count"), Some(&json!(1)));
+            assert_eq!(ev.fields[event_fields::WAIT_MS], 30_000);
+            let recovery = &baseline_events[1].fields;
+            assert_eq!(
+                recovery[event_fields::CI_STARTED_AT],
+                ev.fields[event_fields::CI_COMPLETED_AT]
+            );
+            assert_eq!(recovery[event_fields::WAIT_MS], 60_000);
+            assert_eq!(recovery["outcome"], "failed");
+            assert_eq!(recovery["timed_out"], true);
             let baseline_metrics: Vec<_> = telemetry
                 .metrics
                 .lock()
@@ -15546,7 +15678,8 @@ mod tests {
                 })
                 .cloned()
                 .collect();
-            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(baseline_metrics.len(), 2);
+            assert_eq!(baseline_metrics[1].labels["outcome"], "failed");
             assert_eq!(
                 baseline_metrics[0]
                     .labels
