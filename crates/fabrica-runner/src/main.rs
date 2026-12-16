@@ -427,10 +427,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 target_repo.clone(),
                 shared_redactor.clone(),
             ));
-            let client = Arc::new(GhClient::with_agent_app(
-                provider.clone(),
-                outcome.redactor.clone(),
-            ));
+            let client = GhClient::with_agent_app(provider.clone(), outcome.redactor.clone());
             let git_provider = build_app_git_token_provider(provider);
             (None, client, Some(git_provider))
         }
@@ -443,7 +440,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(SecretString::new);
-            let client = Arc::new(GhClient::new(token.clone(), outcome.redactor.clone()));
+            let client = GhClient::new(token.clone(), outcome.redactor.clone());
             let git_provider = token.clone().map(build_static_git_token_provider);
             (token, client, git_provider)
         }
@@ -670,6 +667,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         default_branch.clone()
     };
 
+    let gh_client = Arc::new(gh_client.with_telemetry(logger.clone(), corr));
     let runner_ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
         backlog: Arc::new(GitHubBacklogAdapter::new(

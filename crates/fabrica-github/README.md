@@ -17,10 +17,11 @@ estimated_reading_time: 1
 * **Crate kind:** Implementation (library only)
 * **Workspace dependencies:** `fabrica-core`
 
-`fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, 0004, and 0006:
+`fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, 0004, 0006, and 0020:
 
 * `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching for single-page reads, bounded same-host REST `Link` and GraphQL cursor pagination, batched `get_issue_states_batch` GraphQL `blockedBy` hydration with overflow pagination, `probe_work_graph_capabilities` host capability probing, `add_blocked_by`/`remove_blocked_by` helpers, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure. Uncached PR reads combine REST mergeability with GraphQL `reviewDecision` only when both APIs report the same head SHA.
-* `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, per-agent write App token minting with proactive auto-refresh (`AgentAppTokenProvider`), short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`.
+  * `get_check_runs_info` polls Check Runs and, by default, combined Commit Statuses for the same SHA or branch. Both use bounded pagination and independent ETags. Set `checks.include_commit_statuses: false` to skip the status request. A status permission denial falls back to Check Runs with one `ci.statuses_permission_missing` warning per runner process.
+* `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, per-agent write App token minting with proactive auto-refresh (`AgentAppTokenProvider`), short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`. `AgentAppTokenProvider::capabilities` exposes the optional `checks: write` and `statuses: read` grants from the latest installation verification without another request.
 * `init`: Idempotent GitHub repository provisioning for `fabrica init` (ADR 0002 coordination labels and pinned central Backlog Issue).
 * `pool`: GitHub App Manifest loopback provisioning, installation verification, and token-minting services powering `fabrica pool`.
 * `routing`: GitHub-backed human-owner resolution combining issue author, `needs-triage` timeline unlabel events, and Backlog Issue creator queries.

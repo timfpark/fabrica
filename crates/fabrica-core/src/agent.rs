@@ -1378,6 +1378,7 @@ pub trait GitHubAgentPort: Send + Sync {
         &'a self,
         repo: &'a str,
         git_ref: &'a str,
+        include_commit_statuses: bool,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>>;
 
     fn get_failed_run_logs<'a>(

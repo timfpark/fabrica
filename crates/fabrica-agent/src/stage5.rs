@@ -1333,12 +1333,7 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             slept = true;
-                            match self
-                                .ports
-                                .github
-                                .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
-                                .await
-                            {
+                            match self.get_ci_checks(&self.ctx.default_branch).await {
                                 Ok(refreshed_main) => {
                                     last_poll_error = None;
                                     recovery_checks = refreshed_main;
@@ -2321,12 +2316,7 @@ impl IssueAgentRunner {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let (last_poll_error, waiting_for_rerun) = match self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, head_sha)
-                .await
-            {
+            let (last_poll_error, waiting_for_rerun) = match self.get_ci_checks(head_sha).await {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
@@ -2426,12 +2416,7 @@ impl IssueAgentRunner {
                 return MainBaselineWatchOutcome::Cancelled;
             }
 
-            match self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
-                .await
-            {
+            match self.get_ci_checks(&self.ctx.default_branch).await {
                 Ok(main_checks) => {
                     let now = self.ports.runtime.now_utc();
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();

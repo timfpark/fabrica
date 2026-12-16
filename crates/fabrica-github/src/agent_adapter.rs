@@ -542,10 +542,11 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         &'a self,
         repo: &'a str,
         git_ref: &'a str,
+        include_commit_statuses: bool,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .get_check_runs_info(repo, git_ref)
+                .get_check_runs_info(repo, git_ref, include_commit_statuses)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

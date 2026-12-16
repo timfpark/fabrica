@@ -300,11 +300,7 @@ impl IssueAgentRunner {
         }
 
         // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
-        let live_checks = self
-            .ports
-            .github
-            .get_check_runs(&self.ctx.repo, &head_sha)
-            .await?;
+        let live_checks = self.get_ci_checks(&head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         let approvals_met = are_required_approvals_met(
             &pr_author,
