@@ -23,6 +23,7 @@ use fabrica_github::app::{
 use fabrica_github::gh::{GhClient, GhError, GhExecutor, RulesetForbidden, SystemGhExecutor};
 use semver::Version;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
@@ -412,10 +413,6 @@ where
                                 });
                                 let capabilities =
                                     AgentAppCapabilities::from_permissions(&permissions);
-                                checks.push(evaluate_statuses_read_check(
-                                    &app_info.slug,
-                                    capabilities,
-                                ));
                                 verified_app = Some((app_info.slug, capabilities));
                             }
                             Err(e) => {
@@ -488,20 +485,6 @@ where
         copilot_token_env.as_ref(),
         sandbox_enabled,
     ));
-
-    // 6. Optional read-only GitHub credential validation
-    checks.push(
-        check_read_only_github_credential(
-            if matches!(agent_app_env, AgentAppEnvConfig::Configured { .. }) {
-                None
-            } else {
-                gh_token_env.as_ref()
-            },
-            resolved_repo.as_deref(),
-            &redactor,
-        )
-        .await,
-    );
 
     // Resolve GitHub's authoritative default branch when online; if it differs from the local
     // bootstrap branch (e.g. `origin/HEAD` was unset on a non-`main` repo), reload config from it.
@@ -577,6 +560,29 @@ where
             }
         }
     }
+
+    // 6. Check both App roles against the final default-branch configuration.
+    if let Some((slug, capabilities)) = &verified_app {
+        checks.push(
+            evaluate_statuses_read_check(loaded_config.as_ref(), *capabilities, async {
+                Ok(slug.clone())
+            })
+            .await,
+        );
+    }
+    checks.push(
+        check_read_only_github_credential(
+            if matches!(agent_app_env, AgentAppEnvConfig::Configured { .. }) {
+                None
+            } else {
+                gh_token_env.as_ref()
+            },
+            resolved_repo.as_deref(),
+            loaded_config.as_ref(),
+            &redactor,
+        )
+        .await,
+    );
 
     let rulesets = match (
         loaded_config.as_ref(),
@@ -1015,15 +1021,50 @@ fn evaluate_checks_write_check(
     })
 }
 
-fn evaluate_statuses_read_check(app_slug: &str, capabilities: AgentAppCapabilities) -> CheckResult {
+async fn evaluate_statuses_read_check(
+    config: Option<&FabricaConfig>,
+    capabilities: AgentAppCapabilities,
+    app_slug: impl Future<Output = Result<String, String>>,
+) -> CheckResult {
+    let (status, detail) = if config.is_some_and(|cfg| !cfg.checks.include_commit_statuses) {
+        (
+            CheckStatus::Pass,
+            "Commit Status polling disabled (checks.include_commit_statuses: false)".into(),
+        )
+    } else if capabilities.statuses_read {
+        (CheckStatus::Pass, "statuses: read granted".into())
+    } else {
+        let detail = match app_slug.await {
+            Ok(slug) => capabilities.statuses_read_detail(&slug),
+            Err(err) => format!(
+                "statuses: read missing; enable Commit statuses (Read-only) and accept the updated installation permissions (could not resolve App permissions URL: {err})"
+            ),
+        };
+        (CheckStatus::Warn, detail)
+    };
     CheckResult {
         name: "statuses_read".to_string(),
-        status: if capabilities.statuses_read {
-            CheckStatus::Pass
-        } else {
-            CheckStatus::Warn
-        },
-        detail: capabilities.statuses_read_detail(app_slug),
+        status,
+        detail,
+    }
+}
+
+async fn evaluate_read_only_app_installation(
+    config: Option<&FabricaConfig>,
+    install_id: u64,
+    permissions: &BTreeMap<String, String>,
+    app_slug: impl Future<Output = Result<String, String>>,
+) -> CheckResult {
+    let capabilities = AgentAppCapabilities::from_permissions(permissions);
+    let statuses = evaluate_statuses_read_check(config, capabilities, app_slug).await;
+    CheckResult {
+        name: "read_only_github_credential".into(),
+        status: statuses.status,
+        detail: format!(
+            "verified read-only GitHub App installation {install_id} ({} read-only permissions); {}",
+            permissions.len(),
+            statuses.detail
+        ),
     }
 }
 
@@ -1326,6 +1367,7 @@ fn evaluate_copilot_auth_decoupling(
 async fn check_read_only_github_credential(
     gh_token: Option<&SecretString>,
     target_repo: Option<&str>,
+    config: Option<&FabricaConfig>,
     redactor: &SecretRedactor,
 ) -> CheckResult {
     let name = "read_only_github_credential".to_string();
@@ -1354,14 +1396,18 @@ async fn check_read_only_github_credential(
         if let Some(repo) = target_repo {
             match verify_read_only_app_installation(&id, key_path, repo, redactor).await {
                 Ok((install_id, perms)) => {
-                    return CheckResult {
-                        name,
-                        status: CheckStatus::Pass,
-                        detail: format!(
-                            "verified read-only GitHub App installation {install_id} ({} read-only permissions)",
-                            perms.len()
-                        ),
-                    };
+                    return evaluate_read_only_app_installation(
+                        config,
+                        install_id,
+                        &perms,
+                        async {
+                            fetch_authenticated_app_info(&id, key_path, redactor)
+                                .await
+                                .map(|info| info.slug)
+                                .map_err(|err| redactor.redact(&err.to_string()))
+                        },
+                    )
+                    .await;
                 }
                 Err(e) => {
                     return CheckResult {
@@ -2099,10 +2145,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn statuses_read_is_optional_and_points_to_the_verified_app() {
-        let missing =
-            evaluate_statuses_read_check("example-agent", AgentAppCapabilities::default());
+    #[tokio::test]
+    async fn statuses_read_is_optional_and_points_to_the_verified_app() {
+        let missing = evaluate_statuses_read_check(None, AgentAppCapabilities::default(), async {
+            Ok("example-agent".into())
+        })
+        .await;
         assert_eq!(missing.status, CheckStatus::Warn);
         assert!(missing.detail.contains("statuses: read"));
         assert!(
@@ -2113,15 +2161,76 @@ mod tests {
         assert!(missing.detail.contains("accept"));
 
         let granted = evaluate_statuses_read_check(
-            "example-agent",
+            Some(&FabricaConfig::default()),
             AgentAppCapabilities {
                 statuses_read: true,
                 ..Default::default()
             },
-        );
+            async { panic!("granted permissions need no upgrade URL") },
+        )
+        .await;
         assert_eq!(granted.status, CheckStatus::Pass);
         assert!(granted.detail.contains("statuses: read"));
         assert!(!granted.detail.contains("https://"));
+    }
+
+    #[tokio::test]
+    async fn disabled_commit_status_polling_passes_for_both_apps_without_upgrade_hints() {
+        let mut config = FabricaConfig::default();
+        config.checks.include_commit_statuses = false;
+        let agent =
+            evaluate_statuses_read_check(Some(&config), AgentAppCapabilities::default(), async {
+                Ok("example-agent".into())
+            })
+            .await;
+        let reader =
+            evaluate_read_only_app_installation(Some(&config), 42, &BTreeMap::new(), async {
+                panic!("disabled polling must not look up the read-only App")
+            })
+            .await;
+        for check in [agent, reader] {
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert!(check.detail.contains("Commit Status polling disabled"));
+            assert!(!check.detail.contains("https://"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_app_reports_statuses_read_from_verified_permissions() {
+        let config = FabricaConfig::default();
+        let mut permissions = BTreeMap::from([("contents".into(), "read".into())]);
+        let missing = evaluate_read_only_app_installation(Some(&config), 42, &permissions, async {
+            Ok("example-reader".into())
+        })
+        .await;
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(missing.detail.contains("installation 42"));
+        assert!(missing.detail.contains("statuses: read missing"));
+        assert!(
+            missing
+                .detail
+                .contains("https://github.com/settings/apps/example-reader/permissions")
+        );
+
+        permissions.insert("statuses".into(), "read".into());
+        let granted = evaluate_read_only_app_installation(Some(&config), 42, &permissions, async {
+            panic!("granted permissions need no upgrade URL")
+        })
+        .await;
+        assert_eq!(granted.status, CheckStatus::Pass);
+        assert!(granted.detail.contains("statuses: read granted"));
+    }
+
+    #[tokio::test]
+    async fn read_only_app_slug_lookup_failure_keeps_missing_permission_nonfatal() {
+        let check = evaluate_read_only_app_installation(None, 42, &BTreeMap::new(), async {
+            Err("GET /app unavailable".into())
+        })
+        .await;
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("statuses: read missing"));
+        assert!(check.detail.contains("GET /app unavailable"));
+        assert!(!check.detail.contains("https://"));
     }
 
     #[test]
