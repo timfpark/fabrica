@@ -5,6 +5,7 @@ mod doctor;
 mod git_auth;
 mod init;
 mod instance_lock;
+mod onboard;
 mod pool;
 mod prompt_fixture;
 
@@ -77,6 +78,7 @@ async fn main() -> ExitCode {
         Command::Doctor(args) => handle_doctor(&args).await,
         Command::RenderPrompt(args) => handle_render_prompt(&args),
         Command::Run(args) => handle_run(&args).await,
+        Command::Onboard { stdin } => onboard::handle_onboard(stdin).await,
         Command::Init(args) => handle_init(&args).await,
         Command::Pool(args) => pool::handle_pool(&args).await,
         Command::Backlog(args) => backlog_cli::handle_backlog(&args).await,

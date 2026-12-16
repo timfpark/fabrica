@@ -77,6 +77,14 @@ fabrica run --log-format pretty
 | `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
+### `fabrica onboard`
+
+Run `fabrica onboard` anywhere inside an existing checkout with Git and an authenticated human `gh` account. **Preview only:** confirm the checkout, repository, GitHub default branch and active operator with `y` or `yes`. Confirmation authorizes further reads, not changes. The command requires one GitHub.com HTTPS or SSH `origin` with matching fetch and push targets. It stops on conflicting `FABRICA_REPO`, `GH_REPO`, `GH_HOST` or local `repo` settings, repository redirects or missing access. It never guesses `main`.
+
+The preview uses the working copy of `.fabrica/config.yml` or the `init` starter, not a fetched revision. It asks for a local check command only when disabled and a human `@user` or `@org/team` only when `.github/CODEOWNERS` is absent. Press Enter to defer either choice. Do not enter secrets. It lists local files, proposed GitHub changes and pending operator steps separately, including effective branch rules and shared and repository pool records. Local coverage and pool records do not verify owner access, App installations or launch readiness.
+
+By default redirected input is rejected. `--stdin` accepts one explicit answer per prompt in the same order, skipping existing decisions. Declining confirmation, entering `cancel` or reaching EOF at a prompt exits `1`. Exit `0` means only that the preview was displayed. Nothing is saved or executed from your answers. The command does not provision resources, open a browser, start agents or queue work. For a noninteractive starter-file and GitHub setup report use `fabrica init --dry-run --json`.
+
 ### `fabrica init`
 
 Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the pinned central Backlog Issue (`fabrica:backlog`), `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.

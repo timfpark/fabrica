@@ -20,6 +20,13 @@ pub enum Command {
     /// Start the deterministic seven-stage Issue Agent loop against the resolved target repository.
     Run(RunArgs),
 
+    /// Preview repository onboarding from this checkout without making changes.
+    Onboard {
+        /// Read explicit answers from redirected stdin instead of requiring a terminal.
+        #[arg(long)]
+        stdin: bool,
+    },
+
     /// Provision labels, Backlog Issue, templates, starter config, and optional branch rules.
     Init(InitArgs),
 
