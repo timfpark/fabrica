@@ -26,3 +26,5 @@ estimated_reading_time: 1
 * `stage6_7`: Stage 6 pre-merge verification, human reserved-path (`merge.require_human_paths`) and `require-human-merge` label gate, automated PR merge (`merge.strategy` / `merge.delete_branch`), linked issue close confirmation, locked Backlog completion and prerequisite unblocking, and Stage 7 read-only `followup` discovery (`0..5` `needs-triage` proposals including `conventions`), validation-failure recovery, `issue.completed` lifecycle telemetry, and worktree/branch cleanup.
 * `local_check`: Deterministic pre-push `checks.local_command` runner using POSIX process-group (`setsid`) timeouts and graceful shutdown teardown with credential-scrubbed child environments.
 * `runtime`: Production `AgentRuntimePort` implementation providing UTC clock, randomized claim verification jitter, and shutdown-interruptible sleeps.
+
+For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and post-run work (including local `ci_fix`), push, PR creation, backlog update, and cleanup. These intervals exclude Copilot execution, retry backoff, and local check commands.

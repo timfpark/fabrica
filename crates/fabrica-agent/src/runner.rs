@@ -124,6 +124,43 @@ pub struct RunnerPorts {
     pub redactor: Arc<RwLock<SecretRedactor>>,
 }
 
+/// Close the active phase even on early returns (including readiness bounces and errors).
+struct StagePhase<'a> {
+    ports: &'a RunnerPorts,
+    corr: CorrelationContext,
+    phase: &'static str,
+    started_at: DateTime<Utc>,
+    emitted: bool,
+}
+
+impl StagePhase<'_> {
+    fn finish(mut self) -> DateTime<Utc> {
+        self.emit_now()
+    }
+
+    fn emit_now(&mut self) -> DateTime<Utc> {
+        let completed_at = self.ports.runtime.now_utc();
+        if !self.emitted {
+            self.emitted = true;
+            self.ports.telemetry.emit(LogRecord::stage_completed(
+                &self.corr,
+                self.phase,
+                self.started_at,
+                completed_at,
+            ));
+        }
+        completed_at
+    }
+}
+
+impl Drop for StagePhase<'_> {
+    fn drop(&mut self) {
+        if !self.emitted {
+            let _ = self.emit_now();
+        }
+    }
+}
+
 /// Outcome of a single [`IssueAgentRunner::run_once`] poll/execution cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleOutcome {
@@ -2198,6 +2235,7 @@ impl IssueAgentRunner {
 
         // ---------- Stage 2: Assess Readiness (clean detached origin/main worktree) ----------
         let stage2_corr = self.issue_corr(issue.number, Some(Stage::Readiness));
+        let setup = self.stage_phase(&stage2_corr, "setup");
         self.emit_stage_transition(&stage2_corr, None, Stage::Readiness);
 
         let readiness_wt = match self
@@ -2215,6 +2253,7 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         0,
                         &issue_budget,
+                        Some(setup),
                     )
                     .await;
             }
@@ -2271,9 +2310,11 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
+        drop(setup);
         let readiness_attempt = self
             .run_stage_with_retries(&readiness_req, &mut issue_budget)
             .await;
+        let post_run = self.stage_phase(&readiness_req.correlation, "post_run");
 
         // Always clean up detached readiness worktree immediately after Stage 2 exits.
         let _ = readiness_wt.cleanup();
@@ -2291,6 +2332,7 @@ impl IssueAgentRunner {
                         ),
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2306,6 +2348,7 @@ impl IssueAgentRunner {
                         &detail,
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2320,6 +2363,7 @@ impl IssueAgentRunner {
                             "Readiness stage did not return a valid ReadinessOutput payload.",
                             0,
                             &issue_budget,
+                            Some(post_run),
                         )
                         .await;
                 }
@@ -2340,6 +2384,7 @@ impl IssueAgentRunner {
                         issue.number,
                         &self.ctx.agent_login,
                     ),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2358,6 +2403,7 @@ impl IssueAgentRunner {
                     "already_resolved",
                     &comment,
                     &BacklogMutation::release_already_resolved(issue.number, &self.ctx.agent_login),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2373,6 +2419,7 @@ impl IssueAgentRunner {
                     "too_complex",
                     &comment,
                     &BacklogMutation::release_too_complex(issue.number, &self.ctx.agent_login),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2382,12 +2429,14 @@ impl IssueAgentRunner {
             }
         }
 
+        drop(post_run);
         // ---------- Stage 3: Implement, Locally Verify, and Open PR ----------
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
 
         let stage3_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
+        let setup = self.stage_phase(&stage3_corr, "setup");
         self.emit_stage_transition(&stage3_corr, Some(Stage::Readiness), Stage::Implementation);
 
         let feature_wt = match self
@@ -2412,6 +2461,7 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         0,
                         &issue_budget,
+                        Some(setup),
                     )
                     .await;
             }
@@ -2458,10 +2508,12 @@ impl IssueAgentRunner {
         };
 
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
-        let impl_output: ImplementationOutput = match self
+        drop(setup);
+        let impl_attempt = self
             .run_stage_with_retries(&impl_req, &mut issue_budget)
-            .await
-        {
+            .await;
+        let post_run = self.stage_phase(&impl_req.correlation, "post_run");
+        let impl_output: ImplementationOutput = match impl_attempt {
             StageAttemptOutcome::Cancelled => {
                 let _ = feature_wt.cleanup();
                 return Ok(CycleOutcome::Shutdown);
@@ -2478,6 +2530,7 @@ impl IssueAgentRunner {
                         ),
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2494,6 +2547,7 @@ impl IssueAgentRunner {
                         &detail,
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2512,6 +2566,7 @@ impl IssueAgentRunner {
                             "Implementation stage did not return a valid ImplementationOutput payload.",
                             0,
                             &issue_budget,
+                            Some(post_run),
                         )
                         .await;
                 }
@@ -2532,11 +2587,13 @@ impl IssueAgentRunner {
                     reason,
                     0,
                     &issue_budget,
+                    Some(post_run),
                 )
                 .await;
         }
 
         // ---------- Deterministic pre-push local verification gate (`checks.local_command`) ----------
+        drop(post_run);
         let (local_fix_attempts, last_gate_result) = match self
             .run_local_check_gate(
                 &issue,
@@ -2579,13 +2636,16 @@ impl IssueAgentRunner {
                         &detail,
                         self.config.limits.max_local_fix_attempts,
                         &issue_budget,
+                        None,
                     )
                     .await;
             }
         };
 
         // ---------- Format PR body, push branch, open PR, apply `needs-review`, update Backlog ----------
+        let mut push = self.stage_phase(&impl_req.correlation, "push");
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
+        push.corr.head_sha = Some(head_sha.clone());
         let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
         let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
         let pr_body = match format_pr_body(
@@ -2627,6 +2687,7 @@ impl IssueAgentRunner {
                         &detail,
                         local_fix_attempts,
                         &issue_budget,
+                        Some(push),
                     )
                     .await;
             }
@@ -2647,10 +2708,14 @@ impl IssueAgentRunner {
                     &err.to_string(),
                     local_fix_attempts,
                     &issue_budget,
+                    Some(push),
                 )
                 .await;
         }
 
+        drop(push);
+        let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
+        pr_open.corr.head_sha = Some(head_sha);
         let pr = match self
             .ports
             .github
@@ -2674,40 +2739,27 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         local_fix_attempts,
                         &issue_budget,
+                        Some(pr_open),
                     )
                     .await;
             }
         };
 
+        pr_open.corr.pr_number = Some(pr.number);
+        let pr_corr = pr_open.corr.clone();
         self.ports
             .github
             .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
             .await?;
+        let pr_opened_at = pr_open.finish();
 
-        let now = self.ports.runtime.now_utc();
-        let claim_to_pr_ms =
-            u64::try_from(now.signed_duration_since(claimed_at).num_milliseconds()).unwrap_or(0);
-
-        let mut pr_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
-        pr_corr.pr_number = Some(pr.number);
-        pr_corr.base_sha = Some(base_sha.clone());
-        pr_corr.head_sha = Some(head_sha.clone());
-
-        let mut pr_fields = Map::new();
-        pr_fields.insert("branch".to_string(), json!(branch));
-        pr_fields.insert("local_fix_attempts".to_string(), json!(local_fix_attempts));
-        pr_fields.insert("claim_to_pr_ms".to_string(), json!(claim_to_pr_ms));
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Info,
-            events::PR_OPENED,
-            &pr_corr,
-            now,
-            pr_fields,
-        ));
-
+        // Run Stage 3 housekeeping before emitting `pr.opened` so topology attribution
+        // keeps these `implementation` phases ahead of the `remote_ci` transition, while
+        // still emitting `pr.opened` if the backlog mutation errors.
+        let backlog_phase = self.stage_phase(&pr_corr, "backlog_update");
         let backlog_update =
             BacklogMutation::pr_opened(issue.number, &self.ctx.agent_login, pr.number);
-        let _ = self
+        let backlog_result = self
             .ports
             .backlog
             .apply_mutation(
@@ -2717,9 +2769,33 @@ impl IssueAgentRunner {
                 &backlog_update,
                 &pr_corr,
             )
-            .await?;
+            .await;
+        drop(backlog_phase);
 
+        let cleanup = self.stage_phase(&pr_corr, "cleanup");
         let _ = feature_wt.cleanup();
+        let cleanup_completed_at = cleanup.finish();
+
+        let claim_to_pr_ms = u64::try_from(
+            pr_opened_at
+                .signed_duration_since(claimed_at)
+                .num_milliseconds(),
+        )
+        .unwrap_or(0);
+
+        let mut pr_fields = Map::new();
+        pr_fields.insert("branch".to_string(), json!(branch));
+        pr_fields.insert("local_fix_attempts".to_string(), json!(local_fix_attempts));
+        pr_fields.insert("claim_to_pr_ms".to_string(), json!(claim_to_pr_ms));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::PR_OPENED,
+            &pr_corr,
+            cleanup_completed_at,
+            pr_fields,
+        ));
+
+        let _ = backlog_result?;
 
         Ok(CycleOutcome::PrOpened {
             issue_number: issue.number,
@@ -2890,6 +2966,8 @@ impl IssueAgentRunner {
             local_fix_attempts = local_fix_attempts.saturating_add(1);
             let mut fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
             fix_corr.pr_number = pr_number;
+            let stage3_gate = initial_stage == Stage::Implementation;
+            let setup = stage3_gate.then(|| self.stage_phase(&fix_corr, "setup"));
             self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
             prev_stage = Stage::CiFix;
 
@@ -2936,7 +3014,11 @@ impl IssueAgentRunner {
                 timeout_override: None,
             };
 
-            match self.run_stage_with_retries(&ci_fix_req, issue_budget).await {
+            drop(setup);
+            let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
+            let _post_run =
+                stage3_gate.then(|| self.stage_phase(&ci_fix_req.correlation, "post_run"));
+            match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                     self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
@@ -3117,6 +3199,7 @@ impl IssueAgentRunner {
         reason_code: &str,
         comment: &str,
         backlog_mutation: &BacklogMutation,
+        active_phase: Option<StagePhase<'_>>,
     ) -> Result<(), AgentError> {
         let corr = self.issue_corr(issue_number, Some(Stage::Readiness));
 
@@ -3169,10 +3252,12 @@ impl IssueAgentRunner {
             )
             .await?;
 
+        drop(active_phase);
         self.emit_escalation_triggered(&corr, label, reason_code, human.assignee.as_deref());
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn escalate_to_human(
         &self,
         issue_number: u64,
@@ -3181,6 +3266,7 @@ impl IssueAgentRunner {
         detail: &str,
         local_fix_attempts: u32,
         issue_budget: &IssueCreditBudget,
+        active_phase: Option<StagePhase<'_>>,
     ) -> Result<CycleOutcome, AgentError> {
         let corr = self.issue_corr(issue_number, Some(stage));
         let comment = self.redact(&format_escalation_comment(
@@ -3247,6 +3333,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
+        drop(active_phase);
         self.emit_escalation_triggered(
             &corr,
             LABEL_NEEDS_HUMAN,
@@ -3372,6 +3459,16 @@ impl IssueAgentRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .redact(text)
+    }
+
+    fn stage_phase(&self, corr: &CorrelationContext, phase: &'static str) -> StagePhase<'_> {
+        StagePhase {
+            ports: &self.ports,
+            corr: corr.clone(),
+            phase,
+            started_at: self.ports.runtime.now_utc(),
+            emitted: false,
+        }
     }
 
     pub(crate) fn emit_stage_transition(
@@ -3907,6 +4004,7 @@ mod tests {
 
     struct FakeRuntime {
         now: Mutex<DateTime<Utc>>,
+        tick: chrono::Duration,
         shutdown: AtomicBool,
         sleeps: Mutex<Vec<Duration>>,
         shutdown_after_sleeps: Option<usize>,
@@ -3914,17 +4012,28 @@ mod tests {
 
     impl FakeRuntime {
         fn new() -> Arc<Self> {
+            Self::with_tick(chrono::Duration::zero())
+        }
+
+        fn with_tick(tick: chrono::Duration) -> Arc<Self> {
             Arc::new(Self {
                 now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+                tick,
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: None,
             })
         }
 
+        fn ticking() -> Arc<Self> {
+            // Leave gaps above the same-stage sliver threshold even around the 250 ms gate.
+            Self::with_tick(chrono::Duration::seconds(2))
+        }
+
         fn shutting_down_after(sleeps: usize) -> Arc<Self> {
             Arc::new(Self {
                 now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+                tick: chrono::Duration::zero(),
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: Some(sleeps),
@@ -3938,7 +4047,10 @@ mod tests {
 
     impl AgentRuntimePort for FakeRuntime {
         fn now_utc(&self) -> DateTime<Utc> {
-            *self.now.lock().unwrap()
+            let mut now = self.now.lock().unwrap();
+            let current = *now;
+            *now += self.tick;
+            current
         }
 
         fn is_shutdown(&self) -> bool {
@@ -4715,6 +4827,7 @@ mod tests {
         scan_results: Mutex<VecDeque<BacklogScanResult>>,
         fallback_scan: Mutex<BacklogScanResult>,
         mutation_statuses: Mutex<VecDeque<BacklogMutationStatus>>,
+        mutation_results: Mutex<VecDeque<Result<BacklogMutationStatus, AgentPortError>>>,
         recorded_mutations: Mutex<Vec<BacklogMutation>>,
         recorded_dependency_sources: Mutex<Vec<DependencySource>>,
         probe_results: Mutex<VecDeque<Result<WorkGraphCapabilities, AgentPortError>>>,
@@ -4727,6 +4840,7 @@ mod tests {
                 scan_results: Mutex::new(VecDeque::new()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
                 mutation_statuses: Mutex::new(statuses.into()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),
@@ -4743,11 +4857,20 @@ mod tests {
                 scan_results: Mutex::new(scans.into_iter().map(BacklogScanResult::Ready).collect()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
                 mutation_statuses: Mutex::new(statuses.into()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),
                 probe_calls: AtomicUsize::new(0),
             })
+        }
+
+        fn with_mutation_results(
+            self: Arc<Self>,
+            results: Vec<Result<BacklogMutationStatus, AgentPortError>>,
+        ) -> Arc<Self> {
+            *self.mutation_results.lock().unwrap() = results.into();
+            self
         }
 
         fn with_probe_results(
@@ -4793,6 +4916,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(mutation.clone());
+                if let Some(next) = self.mutation_results.lock().unwrap().pop_front() {
+                    return next;
+                }
                 let next = self
                     .mutation_statuses
                     .lock()
@@ -5385,7 +5511,7 @@ mod tests {
             }),
         ]);
         let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "all checks passed")]);
-        let runtime = FakeRuntime::new();
+        let runtime = FakeRuntime::ticking();
         let telemetry = RecordingTelemetry::new();
         let hb = Arc::new(RecordingHeartbeat::default());
 
@@ -5457,6 +5583,7 @@ mod tests {
             e.event == events::COMMAND_COMPLETED && e.fields["source"] == json!("runner_gate")
         }));
         assert!(evs.iter().any(|e| e.event == events::PR_OPENED));
+        assert_pr_open_intervals(&evs);
         let ingest_json =
             serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
                 events: evs.clone(),
@@ -5490,6 +5617,274 @@ mod tests {
                 && s.issue_number == Some(11)
         }));
         assert_eq!(hb_snaps.last().unwrap().state, RunnerState::Idle);
+    }
+
+    fn assert_pr_open_intervals(evs: &[LogRecord]) {
+        let phases: Vec<_> = evs
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED)
+            .collect();
+        assert_eq!(
+            phases
+                .iter()
+                .map(|e| (
+                    e.stage.as_ref().unwrap().as_str(),
+                    e.fields["phase"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("readiness", "setup"),
+                ("readiness", "post_run"),
+                ("implementation", "setup"),
+                ("implementation", "post_run"),
+                ("implementation", "push"),
+                ("implementation", "pr_open"),
+                ("implementation", "backlog_update"),
+                ("implementation", "cleanup"),
+            ]
+        );
+        let pr_opened_pos = evs
+            .iter()
+            .position(|e| e.event == events::PR_OPENED)
+            .expect("pr.opened emitted");
+        let last_stage_completed_pos = evs
+            .iter()
+            .rposition(|e| e.event == events::STAGE_COMPLETED)
+            .expect("stage.completed emitted");
+        assert!(
+            last_stage_completed_pos < pr_opened_pos,
+            "all Stage 3 stage.completed phases must precede pr.opened"
+        );
+        let pr_open_ts = phases
+            .iter()
+            .find(|e| e.fields["phase"] == "pr_open")
+            .unwrap()
+            .ts;
+        let post_pr_active_ms: u64 = phases
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.fields["phase"].as_str(),
+                    Some("backlog_update" | "cleanup")
+                )
+            })
+            .map(|e| e.fields["duration_ms"].as_u64().unwrap())
+            .sum();
+        let mut active_ms = 0;
+        let mut previous_end = evs
+            .iter()
+            .find(|e| e.event == events::WORK_CLAIMED)
+            .unwrap()
+            .ts;
+        for phase in phases {
+            assert_eq!(phase.issue_number, Some(11));
+            let start: DateTime<Utc> = phase.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(start >= previous_end && start < phase.ts);
+            assert_eq!(phase.fields["completed_at"], json!(phase.ts));
+            assert_eq!(
+                phase.fields["duration_ms"],
+                (phase.ts - start).num_milliseconds()
+            );
+            active_ms += phase.fields["duration_ms"].as_u64().unwrap();
+            previous_end = phase.ts;
+            if matches!(
+                phase.fields["phase"].as_str(),
+                Some("pr_open" | "backlog_update" | "cleanup")
+            ) {
+                assert_eq!(phase.pr_number, Some(100));
+            }
+        }
+        // Simulate GitHub Actions starting remote CI at PR creation while backlog_update/cleanup run.
+        let ci_start = pr_open_ts;
+        let ci_end = ci_start + chrono::Duration::seconds(30);
+        let mut runner_events = evs.to_vec();
+        runner_events.push(LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &CorrelationContext {
+                issue_number: Some(11),
+                pr_number: Some(100),
+                ..Default::default()
+            },
+            ci_end,
+            Map::from_iter([
+                (event_fields::CI_STARTED_AT.into(), json!(ci_start)),
+                (event_fields::CI_COMPLETED_AT.into(), json!(ci_end)),
+                (event_fields::WAIT_MS.into(), json!(30_000)),
+            ]),
+        ));
+        let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+            &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                issue_created_at: evs[0].ts,
+                triage_completed_at: None,
+                merged_at: Some(ci_end),
+                closed_at: None,
+                as_of: None,
+                runner_events,
+                github_events: vec![],
+            },
+        );
+        assert_eq!(timeline.active_agent_execution_ms, active_ms + 250);
+        assert_eq!(timeline.remote_ci_wait_ms, 30_000 - post_pr_active_ms);
+        assert_eq!(timeline.local_checks_ms, 250);
+        assert_eq!(timeline.copilot_llm_ms, 0);
+        assert_eq!(timeline.rework_ms, 0);
+        assert!(
+            !timeline
+                .transitions
+                .iter()
+                .any(|t| t.edge_kind == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+            "clean first-pass PR open must not emit BackwardLoop transitions: {:?}",
+            timeline.transitions
+        );
+        let to_remote_ci: Vec<_> = timeline
+            .transitions
+            .iter()
+            .filter(|t| t.to_node == "remote_ci")
+            .collect();
+        assert_eq!(
+            to_remote_ci.len(),
+            1,
+            "expected a single transition into remote_ci: {:?}",
+            timeline.transitions
+        );
+        assert_eq!(to_remote_ci[0].from_node, "local_checks");
+        let impl_visits: Vec<_> = timeline
+            .stage_executions
+            .iter()
+            .filter(|s| s.node_id == "implementation")
+            .collect();
+        assert_eq!(
+            impl_visits.len(),
+            1,
+            "expected a single implementation visit: {:?}",
+            timeline.stage_executions
+        );
+        assert_eq!(
+            timeline
+                .stage_executions
+                .iter()
+                .filter(|s| matches!(
+                    s.node_id.as_str(),
+                    "readiness" | "implementation" | "local_checks"
+                ))
+                .map(|s| s.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["readiness", "implementation", "local_checks"]
+        );
+        assert!(
+            timeline
+                .stage_executions
+                .iter()
+                .any(|s| s.node_id == "remote_ci"),
+            "ci.run.completed starting at PR creation must be retained in remote_ci: {:?}",
+            timeline.stage_executions
+        );
+        assert_eq!(
+            timeline.lead_time_ms,
+            Some(
+                timeline.pre_claim_triage_wait_ms
+                    + timeline.pre_claim_backlog_wait_ms
+                    + timeline.active_agent_execution_ms
+                    + timeline.remote_ci_wait_ms
+                    + timeline.peer_review_queue_wait_ms
+                    + timeline.human_wait_ms
+                    + timeline.unattributed_gap_ms
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_opened_is_still_emitted_after_housekeeping_when_backlog_update_errors() {
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(11, base_issue(11, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([11]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        )
+        .with_mutation_results(vec![Err(AgentPortError::Backlog(
+            "simulated backlog lock error".to_string(),
+        ))]);
+        let git = FakeGitWorkspace::new();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: None,
+                        pr_title: Some("feat: add feature".to_string()),
+                        pr_summary_bullets: vec![],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ]);
+        let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]);
+        let telemetry = RecordingTelemetry::new();
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            checks,
+            FakeRuntime::ticking(),
+            telemetry.clone(),
+        );
+
+        let err = runner.run_once().await.unwrap_err();
+        assert!(err.to_string().contains("simulated backlog lock error"));
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let evs = telemetry.events();
+        let pr_opened_pos = evs
+            .iter()
+            .position(|e| e.event == events::PR_OPENED)
+            .expect("pr.opened must still be emitted when backlog update errors");
+        let last_stage_completed_pos = evs
+            .iter()
+            .rposition(|e| e.event == events::STAGE_COMPLETED)
+            .expect("stage.completed emitted");
+        assert!(last_stage_completed_pos < pr_opened_pos);
     }
 
     #[tokio::test]
@@ -5686,7 +6081,7 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![]),
-                FakeRuntime::new(),
+                FakeRuntime::ticking(),
                 telemetry.clone(),
             );
 
@@ -5718,12 +6113,62 @@ mod tests {
                 *backlog.recorded_mutations.lock().unwrap(),
                 vec![expected_mutation]
             );
+            let records = telemetry.events();
+            let post = records
+                .iter()
+                .position(|e| {
+                    e.event == events::STAGE_COMPLETED
+                        && e.stage == Some(Stage::Readiness.into())
+                        && e.fields["phase"] == "post_run"
+                })
+                .unwrap();
+            let esc = records
+                .iter()
+                .position(|e| {
+                    e.event == events::ESCALATION_TRIGGERED
+                        && e.fields["label"] == json!(expected_label)
+                })
+                .unwrap();
             assert!(
-                telemetry
-                    .events()
+                post < esc && records[post].ts <= records[esc].ts,
+                "readiness post_run stage.completed must precede escalation.triggered"
+            );
+            let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+                &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                    issue_created_at: records[0].ts,
+                    triage_completed_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                    as_of: Some(records.last().unwrap().ts),
+                    runner_events: records,
+                    github_events: vec![],
+                },
+            );
+            assert_eq!(
+                timeline
+                    .stage_executions
                     .iter()
-                    .any(|e| e.event == events::ESCALATION_TRIGGERED
-                        && e.fields["label"] == json!(expected_label))
+                    .filter(|s| s.node_id != "claim")
+                    .map(|s| s.node_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["readiness"]
+            );
+            assert!(
+                timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.from_node == "readiness" && t.to_node == "human_gate"),
+                "expected readiness -> human_gate transition: {:?}",
+                timeline.transitions
+            );
+            assert!(
+                !timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.edge_kind
+                        == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+                "readiness bounce must not emit BackwardLoop transitions: {:?}",
+                timeline.transitions
             );
         }
     }
@@ -5817,8 +6262,8 @@ mod tests {
             git.clone(),
             stages,
             checks.clone(),
-            FakeRuntime::new(),
-            telemetry,
+            FakeRuntime::ticking(),
+            telemetry.clone(),
         );
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -5830,6 +6275,28 @@ mod tests {
                 local_fix_attempts: 1,
             }
         );
+        let records = telemetry.events();
+        let gates: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::COMMAND_COMPLETED)
+            .collect();
+        let repair: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED && e.stage == Some(Stage::CiFix.into()))
+            .collect();
+        assert_eq!(repair.len(), 2);
+        assert_eq!(repair[0].fields["phase"], "setup");
+        assert_eq!(repair[1].fields["phase"], "post_run");
+        for event in repair {
+            let start: DateTime<Utc> = event.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(start >= gates[0].ts && start < event.ts);
+            assert!(event.ts <= gates[1].ts - chrono::Duration::milliseconds(250));
+            assert_eq!(event.pr_number, None);
+        }
         // Verify first run was Cold and retry was Warm
         {
             let check_calls = checks.calls.lock().unwrap();
@@ -6488,6 +6955,7 @@ mod tests {
                 stage_res_cb,
             ]);
 
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -6495,8 +6963,8 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![]),
-                FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                FakeRuntime::ticking(),
+                telemetry.clone(),
             );
 
             let outcome = runner.run_once().await.unwrap();
@@ -6518,6 +6986,60 @@ mod tests {
             assert_eq!(
                 *backlog.recorded_mutations.lock().unwrap(),
                 vec![BacklogMutation::escalate_needs_human(11, "agent-alpha")]
+            );
+            let records = telemetry.events();
+            let post = records
+                .iter()
+                .position(|e| {
+                    e.event == events::STAGE_COMPLETED
+                        && e.stage == Some(Stage::Implementation.into())
+                        && e.fields["phase"] == "post_run"
+                })
+                .unwrap();
+            let esc = records
+                .iter()
+                .position(|e| e.event == events::ESCALATION_TRIGGERED)
+                .unwrap();
+            assert!(
+                post < esc && records[post].ts <= records[esc].ts,
+                "implementation post_run stage.completed must precede escalation.triggered"
+            );
+            let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+                &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                    issue_created_at: records[0].ts,
+                    triage_completed_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                    as_of: Some(records.last().unwrap().ts),
+                    runner_events: records,
+                    github_events: vec![],
+                },
+            );
+            assert_eq!(
+                timeline
+                    .stage_executions
+                    .iter()
+                    .filter(|s| s.node_id != "claim")
+                    .map(|s| s.node_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["readiness", "implementation"]
+            );
+            assert!(
+                timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.from_node == "implementation" && t.to_node == "human_gate"),
+                "expected implementation -> human_gate transition: {:?}",
+                timeline.transitions
+            );
+            assert!(
+                !timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.edge_kind
+                        == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+                "implementation escalation must not emit BackwardLoop transitions: {:?}",
+                timeline.transitions
             );
         }
     }
@@ -20305,6 +20827,7 @@ mod tests {
                 scan_results: Mutex::new(VecDeque::from([scan_result])),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
                 mutation_statuses: Mutex::new(VecDeque::new()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),

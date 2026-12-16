@@ -752,6 +752,35 @@ const ALWAYS_RESERVED_LOG_RECORD_KEYS: &[&str] = &[
 ];
 
 impl LogRecord {
+    /// One contiguous runner-owned interval, measured at the timeline's millisecond precision.
+    pub fn stage_completed(
+        ctx: &CorrelationContext,
+        phase: &str,
+        started_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> Self {
+        let started_at = started_at.min(completed_at);
+        let duration_ms = completed_at.timestamp_millis() - started_at.timestamp_millis();
+        let mut fields = Map::new();
+        fields.insert(event_fields::PHASE.into(), phase.into());
+        fields.insert(
+            event_fields::STARTED_AT.into(),
+            serde_json::json!(started_at),
+        );
+        fields.insert(
+            event_fields::COMPLETED_AT.into(),
+            serde_json::json!(completed_at),
+        );
+        fields.insert(event_fields::DURATION_MS.into(), duration_ms.into());
+        Self::new(
+            LogLevel::Info,
+            events::STAGE_COMPLETED,
+            ctx,
+            completed_at,
+            fields,
+        )
+    }
+
     pub fn new(
         level: LogLevel,
         event: impl Into<String>,
