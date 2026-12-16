@@ -19,7 +19,9 @@ use fabrica_core::attempt::{
     PrConversationComment, evaluate_pr_attempt_counts,
 };
 use fabrica_core::backlog::{BacklogMutation, DependencySource, WorkGraphCapabilities};
-use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
+use fabrica_core::config::{
+    CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
+};
 use fabrica_core::convergence::{
     ActiveReviewClaim, CheckRunInfo, CiCheckStatus, CiChecksSummary, PeerReviewRoutingDecision,
     ReviewClaimMarker, ReviewClaimState, active_bot_changes_requested_reviews,
@@ -853,8 +855,7 @@ impl IssueAgentRunner {
         // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
         // observe a consistent snapshot without redundant fetches.
         self.refresh_config_from_origin_main().await?;
-        if self.config.checks.github_check_runs.mode
-            == fabrica_core::config::GitHubCheckRunsMode::Enforce
+        if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce
             && !self.check_runs_enabled()
         {
             return Err(AgentError::UnsupportedCapability(
@@ -2832,7 +2833,7 @@ impl IssueAgentRunner {
                 .await;
         }
 
-        let validation = self
+        match self
             .publish_push_checks(
                 &push.corr,
                 feature_wt.path(),
@@ -2840,9 +2841,29 @@ impl IssueAgentRunner {
                 None,
                 last_gate_result.as_ref(),
             )
-            .await?;
-        if let Some(line) = validation {
-            pr_body = refresh_pr_validation(&pr_body, &line);
+            .await
+        {
+            Ok(Some(line)) => pr_body = refresh_pr_validation(&pr_body, &line),
+            Ok(None) => {}
+            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+                if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
+            {
+                let _ = feature_wt.cleanup();
+                return self
+                    .escalate_to_human(
+                        issue.number,
+                        Stage::Implementation,
+                        "check_run_publish_failed",
+                        &format!(
+                            "Pushed branch `{branch}` at `{head_sha}`. No PR was opened.\n\n{detail}"
+                        ),
+                        local_fix_attempts,
+                        &issue_budget,
+                        Some(push),
+                    )
+                    .await;
+            }
+            Err(err) => return Err(err),
         }
         drop(push);
         let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
@@ -4911,7 +4932,7 @@ mod tests {
                 if let Some(status) = state.publish_error {
                     return Err(CheckRunError {
                         http_status: Some(status),
-                        details: "publication denied".into(),
+                        details: "publication denied: synthetic-private-value".into(),
                     });
                 }
                 Ok(CheckRunResult {
@@ -5762,7 +5783,6 @@ mod tests {
     #[tokio::test]
     async fn check_run_enforcement_rejects_failed_writes_and_never_publishes_self_reviews() {
         use fabrica_core::check_run::CheckConclusion;
-        use fabrica_core::config::GitHubCheckRunsMode;
         let github = FakeGitHub::new(FakeGitHubState {
             publish_error: Some(403),
             ..Default::default()
@@ -5811,8 +5831,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage3_check_run_failure_after_push_escalates_and_resumes_polling() {
+        let mut config = FabricaConfig::default();
+        config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        config.limits.max_credits_per_issue = Some(5.0);
+        let github = FakeGitHub::new(FakeGitHubState {
+            issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
+            human_owner: Some("maintainer-alice".into()),
+            publish_error: Some(503),
+            ..Default::default()
+        });
+        let git = FakeGitWorkspace::new();
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            config,
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            ready_and_impl_stage_runner(),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+            FakeRuntime::ticking(),
+            telemetry.clone(),
+        )
+        .with_checks_write(true);
+        runner
+            .ports
+            .redactor
+            .write()
+            .unwrap()
+            .register_str("synthetic-private-value");
+
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 11,
+                reason_code: "check_run_publish_failed".into(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        let state = github.0.lock().unwrap();
+        let pushed = git.pushed_branches.lock().unwrap();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(state.published.len(), 1);
+        assert_eq!(state.created_prs.len(), 0);
+        assert_eq!(state.issues[&11].labels, [LABEL_NEEDS_HUMAN]);
+        assert_eq!(state.issues[&11].assignees, ["maintainer-alice"]);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            [BacklogMutation::escalate_needs_human(11, "agent-alpha")]
+        );
+        let comment = &state
+            .posted_comments
+            .iter()
+            .find(|(n, c)| *n == 11 && c.contains("check_run_publish_failed"))
+            .unwrap()
+            .1;
+        assert!(comment.contains(&pushed[0]));
+        assert!(comment.contains(&"b".repeat(40)));
+        assert!(comment.contains("2.00 / 5.00"));
+        assert!(comment.contains("publication denied: [REDACTED]"));
+        assert!(!comment.contains("synthetic-private-value"));
+        let events = telemetry.events();
+        assert!(events.iter().any(|e| e.event == events::STAGE_COMPLETED
+            && e.fields["phase"] == "push"
+            && e.head_sha == Some("b".repeat(40))));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::ESCALATION_TRIGGERED
+                    && e.fields["reason_code"] == "check_run_publish_failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn check_run_enforcement_without_write_capability_is_fatal_on_reload() {
+        let git = FakeGitWorkspace::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            FakeGitHub::new(FakeGitHubState::default()),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nchecks:\n  github_check_runs: {mode: enforce}\n".into());
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::UnsupportedCapability(detail)) if detail.contains("checks: write")
+        ));
+    }
+
+    #[tokio::test]
     async fn stage3_check_runs_link_validation_and_latch_permission_failures() {
-        for error in [None, Some(403), Some(404), Some(501), Some(503)] {
+        use GitHubCheckRunsMode::{Auto, Enforce};
+        for (mode, error) in [
+            (Enforce, None),
+            (Auto, None),
+            (Auto, Some(403)),
+            (Auto, Some(404)),
+            (Auto, Some(501)),
+            (Auto, Some(503)),
+        ] {
+            let mut config = FabricaConfig::default();
+            config.checks.github_check_runs.mode = mode;
             let github = FakeGitHub::new(FakeGitHubState {
                 issues: HashMap::from([(
                     11,
@@ -5823,7 +5951,7 @@ mod tests {
             });
             let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
-                FabricaConfig::default(),
+                config,
                 github.clone(),
                 FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
                 FakeGitWorkspace::new(),
