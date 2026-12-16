@@ -194,6 +194,12 @@ pub enum DraftTransitionOutcome {
     UnsupportedPlan { details: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRequestOutcome {
+    Requested,
+    Rejected { status_code: u16 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePullRequestResult {
     pub merge_commit_sha: String,
@@ -1365,6 +1371,13 @@ pub trait GitHubAgentPort: Send + Sync {
         &'a self,
         node_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>>;
+
+    fn request_pr_reviewers<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        reviewer: &'a str,
+    ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>>;
 
     fn update_pull_request<'a>(
         &'a self,

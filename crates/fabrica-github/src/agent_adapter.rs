@@ -8,7 +8,7 @@ use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
-    IssueAssignmentEvent, MergePullRequestResult,
+    IssueAssignmentEvent, MergePullRequestResult, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -405,6 +405,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .convert_pr_to_draft(node_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn request_pr_reviewers<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        reviewer: &'a str,
+    ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .request_pr_reviewers(repo, pr_number, reviewer)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

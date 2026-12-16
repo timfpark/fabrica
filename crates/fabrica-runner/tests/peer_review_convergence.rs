@@ -623,6 +623,11 @@ impl GhExecutor for MultiAgentMockGh {
             })));
         }
 
+        if method == "POST" && endpoint.ends_with("/pulls/100/requested_reviewers") {
+            assert_eq!(input.unwrap(), json!({"reviewers": ["maintainer-alice"]}));
+            return Ok(http_ok(json!({})));
+        }
+
         // Submit PR review via Reviews API
         if method == "POST" && endpoint.contains("/pulls/") && endpoint.ends_with("/reviews") {
             let pr_num: u64 = endpoint
