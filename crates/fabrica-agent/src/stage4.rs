@@ -94,17 +94,26 @@ impl IssueAgentRunner {
         let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
         corr.head_sha = Some(pr.head_sha.clone());
         self.emit_stage_transition(&corr, None, Stage::Review);
-        if let Err(err) = self
+        let mut submitted = false;
+        let outcome = match self
             .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
             .await
         {
-            self.release_peer_review_claim(pr.number, &pr.head_sha)
-                .await;
-            return Err(err);
-        }
-        // Even a failed freshness read or submission must close the claimed head's run.
-        let mut submitted = false;
-        let outcome = self.review_claimed_pr(&pr, &corr, &mut submitted).await;
+            Ok(()) => self.review_claimed_pr(&pr, &corr, &mut submitted).await,
+            Err(err) => {
+                self.release_peer_review_claim(pr.number, &pr.head_sha)
+                    .await;
+                self.handle_peer_check_failure(
+                    &pr,
+                    &corr,
+                    err,
+                    &format!("Peer review did not start on `{}`.", pr.head_sha),
+                    0.0,
+                )
+                .await
+            }
+        };
+        // Even a failed start may have created the run before the response was lost.
         if !submitted {
             self.publish_peer_review(
                 &corr,
@@ -561,33 +570,56 @@ impl IssueAgentRunner {
                 verdict: review_output.verdict,
                 needs_review_removed,
             }),
-            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+            Err(err) => {
+                self.handle_peer_check_failure(
+                    pr,
+                    corr,
+                    err,
+                    &format!("Submitted review {review_id} on `{reviewed_head_sha}`."),
+                    issue_budget.spent(),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_peer_check_failure(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        err: AgentError,
+        review_status: &str,
+        credits_spent: f64,
+    ) -> Result<CycleOutcome, AgentError> {
+        let detail = match err {
+            AgentError::Port(AgentPortError::GitHub(detail))
                 if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
             {
-                let reason = "check_run_publish_failed";
-                self.ports
-                    .github
-                    .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
-                    .await?;
-                self.label_peer_review_issue(corr).await;
-                let comment = format_escalation_comment(
-                    reason,
-                    Stage::Review,
-                    &format!("Submitted review {review_id} on `{reviewed_head_sha}`.\n\n{detail}"),
-                    0,
-                    issue_budget.spent(),
-                    issue_budget.limit(),
-                );
-                self.notify_peer_review_escalation(pr, corr, reason, &comment)
-                    .await?;
-                Ok(CycleOutcome::PeerReviewFailed {
-                    pr_number: pr.number,
-                    escalated: true,
-                    reason_code: reason.into(),
-                })
+                detail
             }
-            Err(err) => Err(err),
-        }
+            other => return Err(other),
+        };
+        let reason = "check_run_publish_failed";
+        self.ports
+            .github
+            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+            .await?;
+        self.label_peer_review_issue(corr).await;
+        let comment = format_escalation_comment(
+            reason,
+            Stage::Review,
+            &format!("{review_status}\n\n{detail}"),
+            0,
+            credits_spent,
+            self.config.limits.max_credits_per_issue,
+        );
+        self.notify_peer_review_escalation(pr, corr, reason, &comment)
+            .await?;
+        Ok(CycleOutcome::PeerReviewFailed {
+            pr_number: pr.number,
+            escalated: true,
+            reason_code: reason.into(),
+        })
     }
 
     fn validate_review_suggestions(
