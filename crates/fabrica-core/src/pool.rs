@@ -444,6 +444,8 @@ pub struct PoolAppStatus {
     pub bot_login: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statuses_read: Option<bool>,
     pub ok: bool,
     pub detail: String,
 }
@@ -1171,22 +1173,21 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
         "Agent pool status for {} ({}):\n",
         report.repo, report.pool_dir
     );
-    for agent in &report.agents {
-        let mark = if agent.ok { "PASS" } else { "FAIL" };
+    for agent in report.agents.iter().chain(&report.read_only_app) {
+        let mark = if !agent.ok {
+            "FAIL"
+        } else if agent.statuses_read == Some(false) {
+            "WARN"
+        } else {
+            "PASS"
+        };
         let _ = writeln!(
             out,
             "  [{mark}] {} (@{}, app_id={}): {}",
             agent.name, agent.bot_login, agent.app_id, agent.detail
         );
     }
-    if let Some(ro) = &report.read_only_app {
-        let mark = if ro.ok { "PASS" } else { "FAIL" };
-        let _ = writeln!(
-            out,
-            "  [{mark}] {} (@{}, app_id={}): {}",
-            ro.name, ro.bot_login, ro.app_id, ro.detail
-        );
-    } else {
+    if report.read_only_app.is_none() {
         out.push_str(
             "  [INFO] Read-only context App: not configured (run 'fabrica pool provision --readonly-only' to enable live read-only gh inside Copilot stages)\n",
         );

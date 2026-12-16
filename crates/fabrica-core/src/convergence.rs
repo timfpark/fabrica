@@ -390,7 +390,13 @@ pub fn classify_ci_failure(
             .to_ascii_lowercase()
             .eq_ignore_ascii_case("startup_failure")
     });
-    let is_infra_log = failed_log.is_some_and(|log| {
+    // Commit Statuses have no workflow logs; use only the provider's description,
+    // not the context or target URL, as evidence of an infrastructure failure.
+    let failure_text = match pr_check.kind {
+        CiCheckKind::CommitStatus => pr_check.description.as_deref().or(failed_log),
+        CiCheckKind::CheckRun => failed_log,
+    };
+    let is_infra_log = failure_text.is_some_and(|log| {
         let lower = log.to_ascii_lowercase();
         INFRA_FLAKE_LOG_MARKERS.iter().any(|m| lower.contains(m))
     });
@@ -541,11 +547,9 @@ pub fn is_post_rerun_snapshot_stale(
         if observed_non_terminal.contains(&target) {
             return false;
         }
-        let Some(mc) = latest
-            .iter()
-            .copied()
-            .find(|c| c.name.trim().eq_ignore_ascii_case(&target))
-        else {
+        let Some(mc) = latest.iter().copied().find(|c| {
+            c.kind == CiCheckKind::CheckRun && c.name.trim().eq_ignore_ascii_case(&target)
+        }) else {
             return true;
         };
         is_check_completed(mc)
@@ -2428,6 +2432,14 @@ mod tests {
 
         // Transiently empty or partial check list right after rerun -> stale.
         assert!(is_post_rerun_snapshot_stale(&baselines, &[], &empty_seen));
+        assert!(is_post_rerun_snapshot_stale(
+            &baselines,
+            &[
+                check("Rust CI", "completed", Some("success"), 82),
+                commit_status("Webapp validation", Some("success"), 83),
+            ],
+            &empty_seen,
+        ));
         assert!(is_post_rerun_snapshot_stale(
             &baselines,
             &[check("Rust CI", "completed", Some("success"), 82)],
