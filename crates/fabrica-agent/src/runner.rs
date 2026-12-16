@@ -10564,7 +10564,7 @@ mod tests {
         events: &'a [LogRecord],
         issue: u64,
         pr: u64,
-        expected: &[(&str, &str)],
+        expected: &[(Option<&str>, &str)],
     ) -> Vec<&'a LogRecord> {
         let mut phases = Vec::new();
         let mut previous_end = DateTime::<Utc>::MIN_UTC;
@@ -10598,7 +10598,7 @@ mod tests {
             phases
                 .iter()
                 .map(|e| (
-                    e.stage.as_ref().unwrap().as_str(),
+                    e.stage.as_ref().map(fabrica_core::stage::StageId::as_str),
                     e.fields["phase"].as_str().unwrap()
                 ))
                 .collect::<Vec<_>>(),
@@ -10745,7 +10745,12 @@ mod tests {
         );
 
         let evs = telemetry.events();
-        let phases = assert_pr_phases(&evs, 12, 53, &[("review", "setup"), ("review", "post_run")]);
+        let phases = assert_pr_phases(
+            &evs,
+            12,
+            53,
+            &[(Some("review"), "setup"), (Some("review"), "post_run")],
+        );
         let submitted = evs
             .iter()
             .find(|e| e.event == events::REVIEW_SUBMITTED)
@@ -11106,10 +11111,10 @@ mod tests {
             12,
             70,
             &[
-                ("feedback", "setup"),
-                ("feedback", "post_run"),
-                ("feedback", "push"),
-                ("feedback", "convergence"),
+                (Some("feedback"), "setup"),
+                (Some("feedback"), "post_run"),
+                (Some("feedback"), "push"),
+                (Some("feedback"), "convergence"),
             ],
         );
         assert_eq!(phases[2].head_sha.as_ref(), Some(&sha_after));
@@ -13223,16 +13228,15 @@ mod tests {
                 12,
                 80,
                 &[
-                    ("feedback", "setup"),
-                    ("ci_fix", "pre_watch"),
-                    ("ci_fix", "logs"),
-                    ("ci_fix", "setup"),
-                    ("ci_fix", "post_run"),
-                    ("ci_fix", "push"),
-                    ("ci_fix", "convergence"),
+                    (None, "setup"),
+                    (Some("ci_fix"), "logs"),
+                    (Some("ci_fix"), "setup"),
+                    (Some("ci_fix"), "post_run"),
+                    (Some("ci_fix"), "push"),
+                    (Some("ci_fix"), "convergence"),
                 ],
             );
-            assert_eq!(phases[5].head_sha.as_ref(), Some(&sha_fixed));
+            assert_eq!(phases[4].head_sha.as_ref(), Some(&sha_fixed));
         }
 
         // 2. inherited_from_main -> does NOT invoke ci_fix, escalates cleanly without ci_fix marker
@@ -16364,15 +16368,14 @@ mod tests {
             12,
             90,
             &[
-                ("feedback", "setup"),
-                ("ci_fix", "pre_watch"),
-                ("conflict_resolution", "convergence"),
-                ("conflict_resolution", "convergence"),
-                ("conflict_resolution", "convergence"),
-                ("conflict_resolution", "setup"),
-                ("conflict_resolution", "push"),
-                ("conflict_resolution", "convergence"),
-                ("conflict_resolution", "convergence"),
+                (None, "setup"),
+                (None, "convergence"),
+                (None, "convergence"),
+                (None, "convergence"),
+                (Some("conflict_resolution"), "setup"),
+                (Some("conflict_resolution"), "push"),
+                (Some("conflict_resolution"), "convergence"),
+                (Some("conflict_resolution"), "convergence"),
             ],
         );
         let start = |i: usize| -> DateTime<Utc> {
@@ -16385,13 +16388,13 @@ mod tests {
             .unwrap();
         let watch_start: DateTime<Utc> =
             serde_json::from_value(ci.fields[event_fields::CI_STARTED_AT].clone()).unwrap();
-        assert!(phases[1].ts <= watch_start);
+        assert!(phases[0].ts <= watch_start);
         assert!(ci.ts - watch_start >= chrono::Duration::seconds(60));
-        assert!(start(2) >= ci.ts);
+        assert!(start(1) >= ci.ts);
+        assert!(start(2) - phases[1].ts >= chrono::Duration::seconds(2));
         assert!(start(3) - phases[2].ts >= chrono::Duration::seconds(2));
-        assert!(start(4) - phases[3].ts >= chrono::Duration::seconds(2));
-        assert_eq!(phases[6].head_sha.as_ref(), Some(&synced));
-        assert!(start(8) - phases[7].ts >= chrono::Duration::seconds(1));
+        assert_eq!(phases[5].head_sha.as_ref(), Some(&synced));
+        assert!(start(7) - phases[6].ts >= chrono::Duration::seconds(1));
     }
 
     #[tokio::test]
@@ -16770,12 +16773,11 @@ mod tests {
                 12,
                 91,
                 &[
-                    ("feedback", "setup"),
-                    ("ci_fix", "pre_watch"),
-                    ("conflict_resolution", "convergence"),
-                    ("conflict_resolution", "setup"),
-                    ("conflict_resolution", "post_run"),
-                    ("conflict_resolution", "escalation"),
+                    (None, "setup"),
+                    (None, "convergence"),
+                    (Some("conflict_resolution"), "setup"),
+                    (Some("conflict_resolution"), "post_run"),
+                    (Some("conflict_resolution"), "escalation"),
                 ],
             );
             let escalation = events
@@ -17051,22 +17053,22 @@ mod tests {
 
     fn assert_merge_timeline(evs: &[LogRecord]) {
         use fabrica_core::telemetry_api::{TimelineDecompositionInput, decompose_issue_timeline};
+        use fabrica_core::topology::TopologyEdgeKind;
 
         let phases = assert_pr_phases(
             evs,
             13,
             101,
             &[
-                ("feedback", "setup"),
-                ("ci_fix", "pre_watch"),
-                ("conflict_resolution", "convergence"),
-                ("merge", "eligibility"),
-                ("merge", "merge"),
-                ("followup", "backlog_update"),
-                ("followup", "cleanup"),
-                ("followup", "setup"),
-                ("followup", "post_run"),
-                ("followup", "completion"),
+                (None, "setup"),
+                (None, "convergence"),
+                (Some("merge"), "eligibility"),
+                (Some("merge"), "merge"),
+                (Some("followup"), "backlog_update"),
+                (Some("followup"), "cleanup"),
+                (Some("followup"), "setup"),
+                (Some("followup"), "post_run"),
+                (Some("followup"), "completion"),
             ],
         );
         let merged = evs
@@ -17080,17 +17082,16 @@ mod tests {
             .unwrap()
             .ts;
         assert_eq!(phases.last().unwrap().ts, completed);
-        let (pre_merge, followup) = phases.split_at(5);
+        let (pre_merge, followup) = phases.split_at(4);
         let cleanup_start: DateTime<Utc> =
             serde_json::from_value(followup[1].fields["started_at"].clone()).unwrap();
         assert!(cleanup_start - followup[0].ts >= chrono::Duration::seconds(10));
 
-        // Prepend a feedback round so Option A has non-zero rework to subtract.
+        let duration = |e: &&LogRecord| e.fields["duration_ms"].as_u64().unwrap();
         let claimed = evs[0].ts - chrono::Duration::seconds(30);
         let created = claimed - chrono::Duration::seconds(10);
-        let mut runner_events = evs.to_vec();
-        let mut add = |event, stage: Stage, seconds, fields| {
-            runner_events.push(LogRecord::new(
+        let make_ev = |event, stage: Stage, seconds, fields| {
+            LogRecord::new(
                 LogLevel::Info,
                 event,
                 &CorrelationContext {
@@ -17101,16 +17102,155 @@ mod tests {
                 },
                 claimed + chrono::Duration::seconds(seconds),
                 fields,
-            ));
+            )
         };
-        add(events::WORK_CLAIMED, Stage::Implementation, 0, Map::new());
-        add(
+
+        // Clean first-pass Stage 4 -> Stage 5 -> Stage 6 merge must emit no spurious rework
+        // `stage_executions` or `BackwardLoop` transitions while still crediting `stage: None`
+        // Stage 5 orchestration phases to `active_agent_execution_ms`.
+        let mut clean_events = evs.to_vec();
+        clean_events.push(make_ev(
+            events::WORK_CLAIMED,
+            Stage::Implementation,
+            0,
+            Map::new(),
+        ));
+        clean_events.push(make_ev(
+            events::PR_OPENED,
+            Stage::Implementation,
+            5,
+            Map::new(),
+        ));
+        clean_events.push(make_ev(
+            events::REVIEW_SUBMITTED,
+            Stage::Review,
+            15,
+            Map::from_iter([(event_fields::VERDICT.into(), json!("approve"))]),
+        ));
+        let clean = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: None,
+            as_of: None,
+            runner_events: clean_events.clone(),
+            github_events: vec![],
+        });
+        assert_eq!(
+            clean.active_agent_execution_ms,
+            pre_merge[..3].iter().map(duration).sum::<u64>() + 2_000
+        );
+        assert_eq!(clean.rework_ms, 0);
+        let clean_nodes: Vec<&str> = clean
+            .stage_executions
+            .iter()
+            .map(|e| e.node_id.as_str())
+            .collect();
+        assert_eq!(clean_nodes, vec!["claim", "review", "merge", "followup"]);
+        assert!(
+            clean
+                .transitions
+                .iter()
+                .all(|tr| tr.edge_kind != TopologyEdgeKind::BackwardLoop),
+            "clean Stage 5 -> Stage 6 merge must not emit BackwardLoop transitions: {:?}",
+            clean.transitions
+        );
+        assert!(clean.transitions.iter().any(|tr| {
+            tr.from_node == "review"
+                && tr.to_node == "merge"
+                && tr.edge_kind == TopologyEdgeKind::Forward
+        }));
+
+        // An already-running CI check whose provider `started_at` predates Stage 5 setup must not
+        // be dropped by `topology.rs` when `watch_pr_ci_until_terminal` observes its completion.
+        let mut earlier_ci_events: Vec<LogRecord> = evs
+            .iter()
+            .filter(|e| e.event != events::WORK_CLAIMED)
+            .cloned()
+            .collect();
+        earlier_ci_events.push(make_ev(
+            events::WORK_CLAIMED,
+            Stage::Implementation,
+            0,
+            Map::new(),
+        ));
+        earlier_ci_events.push(LogRecord::stage_completed(
+            &CorrelationContext {
+                stage: Some(Stage::Implementation.into()),
+                issue_number: Some(13),
+                pr_number: Some(101),
+                ..Default::default()
+            },
+            "push",
+            claimed + chrono::Duration::seconds(5),
+            claimed + chrono::Duration::seconds(10),
+        ));
+        let ci_ev = earlier_ci_events
+            .iter_mut()
+            .find(|e| e.event == events::CI_RUN_COMPLETED)
+            .unwrap();
+        ci_ev.fields.insert(
+            event_fields::CI_STARTED_AT.into(),
+            json!(claimed + chrono::Duration::seconds(15)),
+        );
+        ci_ev
+            .fields
+            .insert(event_fields::CI_COMPLETED_AT.into(), json!(ci_ev.ts));
+        let with_ci = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: None,
+            as_of: None,
+            runner_events: earlier_ci_events,
+            github_events: vec![],
+        });
+        assert!(with_ci.stage_executions.iter().all(|e| !matches!(
+            e.node_id.as_str(),
+            "feedback" | "ci_fix" | "conflict_resolution"
+        )));
+        assert!(
+            with_ci
+                .transitions
+                .iter()
+                .all(|tr| tr.edge_kind != TopologyEdgeKind::BackwardLoop),
+            "unexpected backward loop transitions: {:?}",
+            with_ci.transitions
+        );
+        assert!(
+            with_ci.transitions.iter().any(|tr| {
+                tr.from_node == "implementation"
+                    && tr.to_node == "remote_ci"
+                    && tr.edge_kind == TopologyEdgeKind::Forward
+            }),
+            "earlier-started CI run was dropped: {:?}",
+            with_ci.transitions
+        );
+        assert!(
+            with_ci.transitions.iter().any(|tr| {
+                tr.from_node == "remote_ci"
+                    && tr.to_node == "merge"
+                    && tr.edge_kind == TopologyEdgeKind::Forward
+            }),
+            "missing remote_ci -> merge transition: {:?}",
+            with_ci.transitions
+        );
+
+        // Prepend a feedback round so Option A has non-zero rework to subtract.
+        let mut runner_events = evs.to_vec();
+        runner_events.push(make_ev(
+            events::WORK_CLAIMED,
+            Stage::Implementation,
+            0,
+            Map::new(),
+        ));
+        runner_events.push(make_ev(
             events::REVIEW_SUBMITTED,
             Stage::Review,
             5,
             Map::from_iter([(event_fields::VERDICT.into(), json!("request_changes"))]),
-        );
-        add(
+        ));
+        runner_events.push(make_ev(
             events::COMMAND_COMPLETED,
             Stage::Feedback,
             10,
@@ -17118,13 +17258,13 @@ mod tests {
                 (event_fields::SOURCE.into(), json!("runner_gate")),
                 (event_fields::DURATION_MS.into(), json!(2_000)),
             ]),
-        );
-        add(
+        ));
+        runner_events.push(make_ev(
             events::REVIEW_SUBMITTED,
             Stage::Review,
             15,
             Map::from_iter([(event_fields::VERDICT.into(), json!("approve"))]),
-        );
+        ));
         let t = decompose_issue_timeline(&TimelineDecompositionInput {
             issue_created_at: created,
             triage_completed_at: None,
@@ -17135,10 +17275,9 @@ mod tests {
             github_events: vec![],
         });
         // The merge response lands one clock tick before branch deletion finishes.
-        let duration = |e: &&LogRecord| e.fields["duration_ms"].as_u64().unwrap();
         assert_eq!(
             t.active_agent_execution_ms,
-            pre_merge[..4].iter().map(duration).sum::<u64>() + 2_000 + 2_000
+            pre_merge[..3].iter().map(duration).sum::<u64>() + 2_000 + 2_000
         );
         assert_eq!(
             t.post_merge_agent_execution_ms,
@@ -17960,11 +18099,10 @@ mod tests {
                 13,
                 102,
                 &[
-                    ("feedback", "setup"),
-                    ("ci_fix", "pre_watch"),
-                    ("conflict_resolution", "convergence"),
-                    ("merge", "eligibility"),
-                    ("merge", "human_handoff"),
+                    (None, "setup"),
+                    (None, "convergence"),
+                    (Some("merge"), "eligibility"),
+                    (Some("merge"), "human_handoff"),
                 ],
             );
             let handoff = evs

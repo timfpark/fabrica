@@ -67,7 +67,10 @@ impl IssueAgentRunner {
         let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
         let mut init_corr = base_corr.clone();
         init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
-        let mut initial_setup = Some(self.stage_phase(&init_corr, "setup"));
+        let setup_corr = self.pr_corr(Some(issue.number), pr_number, None);
+        let mut init_setup_corr = setup_corr.clone();
+        init_setup_corr.head_sha.clone_from(&init_corr.head_sha);
+        let mut initial_setup = Some(self.stage_phase(&init_setup_corr, "setup"));
         let pr_branch = initial_pr_detail.pr.head_ref.clone();
         let initial_pr_author = initial_pr_detail.pr.author.as_deref().map_or("", str::trim);
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
@@ -185,7 +188,7 @@ impl IssueAgentRunner {
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
             let mut setup = initial_setup
                 .take()
-                .unwrap_or_else(|| self.stage_phase(&base_corr, "setup"));
+                .unwrap_or_else(|| self.stage_phase(&setup_corr, "setup"));
             if self.ports.runtime.is_shutdown() {
                 let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Shutdown);
@@ -264,8 +267,14 @@ impl IssueAgentRunner {
             let active_changes_requested = active_changes_requested_reviews(&pr_author, &reviews);
             let changes_requested = !active_changes_requested.is_empty();
 
+            let post_rerun_baselines = pending_post_rerun
+                .take()
+                .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha))
+                .map_or_default(|exp| exp.baselines);
+
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
+                setup.corr.stage = Some(Stage::Feedback.into());
                 // Before spending a Stage 5a Copilot session (or counting against
                 // `limits.max_review_rounds`), escalate immediately when every active
                 // `CHANGES_REQUESTED` review was already addressed by an author-posted
@@ -814,14 +823,7 @@ impl IssueAgentRunner {
             let mut ci_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::CiFix));
             ci_corr.head_sha = Some(current_head_sha.clone());
 
-            let pre_watch = self.stage_phase(&ci_corr, "pre_watch");
-            let post_rerun_baselines = pending_post_rerun
-                .take()
-                .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha))
-                .map_or_default(|exp| exp.baselines);
-
             // The watchers own the full remote wait, including retries between polls.
-            drop(pre_watch);
             let ci_summary = match self
                 .watch_pr_ci_until_terminal(
                     &current_head_sha,
@@ -1611,13 +1613,9 @@ impl IssueAgentRunner {
             }
 
             // ---------- Sub-phase 5c: Sync with `main` and Check Mergeability ----------
-            let mut sync_corr = self.pr_corr(
-                Some(issue.number),
-                pr_number,
-                Some(Stage::ConflictResolution),
-            );
-            sync_corr.head_sha = Some(current_head_sha.clone());
-            let mut convergence = self.stage_phase(&sync_corr, "convergence");
+            let mut conv_corr = self.pr_corr(Some(issue.number), pr_number, None);
+            conv_corr.head_sha = Some(current_head_sha.clone());
+            let mut convergence = self.stage_phase(&conv_corr, "convergence");
             // Ensure required approvals are satisfied before advancing to Stage 6.
             let approvals_met = are_required_approvals_met(
                 &pr_author,
@@ -1767,7 +1765,7 @@ impl IssueAgentRunner {
                 {
                     Stage6Outcome::Completed(outcome) => return Ok(outcome),
                     Stage6Outcome::RetryConvergence(retry) => {
-                        let mut retry_phase = self.stage_phase(&sync_corr, "convergence");
+                        let mut retry_phase = self.stage_phase(&conv_corr, "convergence");
                         merge_race_retries_by_head.insert(
                             current_head_sha.clone(),
                             merge_race_retries.saturating_add(1),
@@ -1825,6 +1823,12 @@ impl IssueAgentRunner {
             }
 
             drop(convergence);
+            let mut sync_corr = self.pr_corr(
+                Some(issue.number),
+                pr_number,
+                Some(Stage::ConflictResolution),
+            );
+            sync_corr.head_sha = Some(current_head_sha.clone());
             let mut sync = self.stage_phase(&sync_corr, "setup");
 
             let max_syncs = self.config.limits.max_sync_attempts;
