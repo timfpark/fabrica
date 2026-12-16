@@ -957,6 +957,7 @@ pub mod events {
     pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";
     pub const CI_FAILURE_CLASSIFIED: &str = "ci.failure.classified";
     pub const CI_RUN_COMPLETED: &str = "ci.run.completed";
+    pub const CI_STATUSES_PERMISSION_MISSING: &str = "ci.statuses_permission_missing";
     pub const RETRY_CHECKED: &str = "retry.checked";
     pub const BUDGET_EXCEEDED: &str = "budget.exceeded";
     pub const ESCALATION_TRIGGERED: &str = "escalation.triggered";

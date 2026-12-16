@@ -3925,8 +3925,8 @@ mod tests {
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::MergeStrategy;
     use fabrica_core::convergence::{
-        AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
-        PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        AgentPullRequestDetail, CheckRunInfo, CiCheckKind, MergeOriginMainResult, PrDiffSnapshot,
+        PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -7691,6 +7691,7 @@ mod tests {
         CheckRunInfo {
             id,
             name: name.to_string(),
+            kind: CiCheckKind::CheckRun,
             workflow_name: Some("CI".to_string()),
             status: status.to_string(),
             conclusion: conclusion.map(ToString::to_string),
@@ -7703,6 +7704,9 @@ mod tests {
             run_id,
             run_attempt: 1,
             runner_label: Some("ubuntu-latest".to_string()),
+            details_url: None,
+            description: None,
+            app_slug: None,
         }
     }
 
@@ -10165,6 +10169,7 @@ mod tests {
         let make_old_ci_check = || CheckRunInfo {
             id: 501,
             name: "CI".to_string(),
+            kind: CiCheckKind::CheckRun,
             workflow_name: Some("CI".to_string()),
             status: "completed".to_string(),
             conclusion: Some("success".to_string()),
@@ -10173,6 +10178,9 @@ mod tests {
             run_id: Some(45),
             run_attempt: 1,
             runner_label: None,
+            details_url: None,
+            description: None,
+            app_slug: None,
         };
 
         let make_base_state = |include_feedback: bool| {
@@ -12958,6 +12966,7 @@ mod tests {
             vec![CheckRunInfo {
                 id: 1,
                 name: "CI".to_string(),
+                kind: CiCheckKind::CheckRun,
                 workflow_name: Some("CI".to_string()),
                 status: "completed".to_string(),
                 conclusion: Some("success".to_string()),
@@ -12966,6 +12975,9 @@ mod tests {
                 runner_label: None,
                 started_at: None,
                 completed_at: None,
+                details_url: None,
+                description: None,
+                app_slug: None,
             }],
         );
 

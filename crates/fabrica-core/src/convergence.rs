@@ -86,10 +86,22 @@ pub struct PrReviewThread {
     pub comments: Vec<PrReviewThreadComment>,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CiCheckKind {
+    #[default]
+    CheckRun,
+    CommitStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRunInfo {
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub kind: CiCheckKind,
     pub workflow_name: Option<String>,
     pub status: String,
     pub conclusion: Option<String>,
@@ -98,6 +110,18 @@ pub struct CheckRunInfo {
     pub run_id: Option<u64>,
     pub run_attempt: u32,
     pub runner_label: Option<String>,
+    #[serde(default)]
+    pub details_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub app_slug: Option<String>,
+}
+
+impl CheckRunInfo {
+    pub fn same_check_as(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.name.trim().eq_ignore_ascii_case(other.name.trim())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,12 +216,28 @@ pub fn is_check_failing_conclusion(conclusion: Option<&str>) -> bool {
     conclusion.is_some_and(|c| !is_check_passing_conclusion(Some(c)))
 }
 
-/// Returns the latest check run per check name (highest `run_attempt`, then latest
+pub fn is_fabrica_managed_check(check: &CheckRunInfo) -> bool {
+    check.kind == CiCheckKind::CheckRun
+        && check
+            .name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("fabrica/")
+}
+
+pub fn filter_external_ci_checks(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
+    checks
+        .iter()
+        .filter(|check| !is_fabrica_managed_check(check))
+        .collect()
+}
+
+/// Returns the latest external check per kind and normalized name (highest `run_attempt`, then latest
 /// `completed_at`/`started_at`, then highest `id`).
 pub fn latest_check_runs_by_name(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
-    let mut latest: BTreeMap<String, &CheckRunInfo> = BTreeMap::new();
-    for check in checks {
-        let key = check.name.trim().to_ascii_lowercase();
+    let mut latest: BTreeMap<_, &CheckRunInfo> = BTreeMap::new();
+    for check in filter_external_ci_checks(checks) {
+        let key = (check.kind, check.name.trim().to_ascii_lowercase());
         latest
             .entry(key)
             .and_modify(|existing| {
@@ -267,8 +307,11 @@ pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
 }
 
 /// Computes non-negative check run duration in milliseconds (`completed_at - started_at`),
-/// discarding missing or negative intervals per ADR 0003.
+/// discarding missing or negative intervals and synthetic Commit Status times.
 pub fn check_run_duration_ms(check: &CheckRunInfo) -> Option<u64> {
+    if check.kind == CiCheckKind::CommitStatus {
+        return None;
+    }
     let start = check.started_at?;
     let end = check.completed_at?;
     let ms = end.signed_duration_since(start).num_milliseconds();
@@ -333,7 +376,7 @@ pub fn classify_ci_failure(
     let latest_main = latest_check_runs_by_name(main_checks);
     let main_match = latest_main
         .into_iter()
-        .find(|mc| mc.name.eq_ignore_ascii_case(&pr_check.name));
+        .find(|mc| mc.same_check_as(pr_check));
 
     let main_status = match main_match {
         None => "missing",
@@ -427,36 +470,35 @@ pub fn has_pending_main_baseline_for_failures(
     failed_logs_by_run_id: &BTreeMap<u64, String>,
 ) -> bool {
     let main_all_terminal = summarize_check_runs(main_checks).all_terminal;
-    failed_pr_checks.iter().any(|check| {
-        let log_opt = check
-            .run_id
-            .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
-        let cls = classify_ci_failure(check, main_checks, log_opt);
-        cls.classification == CiFailureClass::Unknown
-            && (cls.main_status == "pending"
-                || (cls.main_status == "missing" && !main_all_terminal))
-    })
+    latest_check_runs_by_name(failed_pr_checks)
+        .into_iter()
+        .any(|check| {
+            let log_opt = check
+                .run_id
+                .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
+            let cls = classify_ci_failure(check, main_checks, log_opt);
+            cls.classification == CiFailureClass::Unknown
+                && (cls.main_status == "pending"
+                    || (cls.main_status == "missing" && !main_all_terminal))
+        })
 }
 
-/// Returns `true` when every check run on the default branch has reached a terminal state
-/// **and** every previously failing check name in `failing_names` has a matching latest
-/// check run on the default branch with a passing terminal conclusion.
-pub fn has_main_baseline_recovered_for_checks<S: AsRef<str>>(
-    failing_names: &[S],
+/// Recovery requires a terminal default branch and a passing latest result for
+/// each previously failing check of the same kind and normalized name.
+pub fn has_main_baseline_recovered_for_checks(
+    failing_checks: &[&CheckRunInfo],
     main_checks: &[CheckRunInfo],
 ) -> bool {
-    if failing_names.is_empty() || !summarize_check_runs(main_checks).all_terminal {
+    if failing_checks.is_empty() {
         return false;
     }
     let latest_main = latest_check_runs_by_name(main_checks);
-    failing_names.iter().all(|name| {
-        let target = name.as_ref().trim();
-        latest_main.iter().any(|mc| {
-            mc.name.trim().eq_ignore_ascii_case(target)
-                && is_check_completed(mc)
-                && is_check_passing_conclusion(mc.conclusion.as_deref())
+    latest_main.iter().all(|mc| is_check_completed(mc))
+        && failing_checks.iter().all(|failed| {
+            latest_main.iter().any(|mc| {
+                mc.same_check_as(failed) && is_check_passing_conclusion(mc.conclusion.as_deref())
+            })
         })
-    })
 }
 
 /// Snapshot of a failing PR check run captured immediately before triggering
@@ -2001,6 +2043,7 @@ mod tests {
         CheckRunInfo {
             id,
             name: name.to_string(),
+            kind: CiCheckKind::CheckRun,
             workflow_name: Some("CI".to_string()),
             status: status.to_string(),
             conclusion: conclusion.map(ToString::to_string),
@@ -2009,7 +2052,112 @@ mod tests {
             run_id: Some(100),
             run_attempt: 1,
             runner_label: Some("ubuntu-latest".to_string()),
+            details_url: None,
+            description: None,
+            app_slug: None,
         }
+    }
+
+    fn commit_status(name: &str, conclusion: Option<&str>, id: u64) -> CheckRunInfo {
+        let status = if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        };
+        let run = check(name, status, conclusion, id);
+        CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            run_id: None,
+            workflow_name: None,
+            runner_label: None,
+            completed_at: conclusion.and(run.started_at),
+            ..run
+        }
+    }
+
+    #[test]
+    fn legacy_check_runs_default_to_check_run_and_only_runs_have_durations() {
+        let run: CheckRunInfo = serde_json::from_str(
+            r#"{"id":1,"name":"build","status":"completed","run_attempt":1,
+                "started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:00:01Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(run.kind, CiCheckKind::CheckRun);
+        assert_eq!(
+            (
+                run.details_url.as_ref(),
+                run.description.as_ref(),
+                run.app_slug.as_ref()
+            ),
+            (None, None, None)
+        );
+        assert_eq!(check_run_duration_ms(&run), Some(1000));
+        let status = CheckRunInfo {
+            kind: CiCheckKind::CommitStatus,
+            ..run
+        };
+        assert_eq!(check_run_duration_ms(&status), None);
+    }
+
+    #[test]
+    fn only_check_runs_with_the_reserved_prefix_are_fabrica_managed() {
+        let checks = [
+            check("  FaBrIcA/peer-review ", "in_progress", None, 1),
+            commit_status("fabrica/peer-review", Some("failure"), 1),
+            check("fabrica-ci/build", "completed", Some("success"), 2),
+        ];
+        assert!(is_fabrica_managed_check(&checks[0]));
+        assert_eq!(
+            filter_external_ci_checks(&checks),
+            vec![&checks[1], &checks[2]]
+        );
+        let summary = summarize_check_runs(&checks);
+        assert_eq!(summary.total_checks, 2);
+        assert_eq!(summary.status, CiCheckStatus::Failed);
+    }
+
+    #[test]
+    fn ci_checks_deduplicate_and_match_baselines_by_kind_and_normalized_name() {
+        let main = [
+            check("CI/Build", "completed", Some("success"), 10),
+            commit_status("ci/build", Some("success"), 9),
+            commit_status(" CI/build ", Some("error"), 10),
+        ];
+        let summary = summarize_check_runs(&main);
+        assert_eq!(summary.total_checks, 2);
+        assert_eq!(summary.failed_checks, [main[2].clone()]);
+
+        let failed = commit_status("ci/BUILD", Some("failure"), 11);
+        assert_eq!(
+            classify_ci_failure(&failed, &main, None).classification,
+            CiFailureClass::InheritedFromMain
+        );
+        assert_eq!(
+            classify_ci_failure(&failed, &main[..1], None).main_status,
+            "missing"
+        );
+        assert!(!has_main_baseline_recovered_for_checks(&[&failed], &main));
+        assert!(has_main_baseline_recovered_for_checks(
+            &[&failed],
+            &main[..2]
+        ));
+
+        let pending = [main[0].clone(), commit_status("ci/build", None, 12)];
+        assert!(has_pending_main_baseline_for_failures(
+            &[failed],
+            &pending,
+            &BTreeMap::new()
+        ));
+        let run = check("ci/build", "completed", Some("failure"), 13);
+        assert_eq!(
+            classify_ci_failure(&run, &pending, None).classification,
+            CiFailureClass::PrRegression
+        );
+        assert!(!has_pending_main_baseline_for_failures(
+            &[run],
+            &pending,
+            &BTreeMap::new()
+        ));
     }
 
     #[test]
@@ -2181,11 +2329,16 @@ mod tests {
 
     #[test]
     fn has_main_baseline_recovered_for_checks_requires_all_failing_checks_terminal_and_passing() {
-        let failing_names = ["Rust CI", "Webapp validation"];
+        let rust = check("Rust CI", "completed", Some("failure"), 1);
+        let webapp = check("Webapp validation", "completed", Some("failure"), 2);
+        let failing_checks = [&rust, &webapp];
 
-        // Empty main checks or empty failing_names never count as recovered.
-        assert!(!has_main_baseline_recovered_for_checks(&failing_names, &[]));
-        assert!(!has_main_baseline_recovered_for_checks::<&str>(
+        // Empty main checks or empty failing_checks never count as recovered.
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_checks,
+            &[]
+        ));
+        assert!(!has_main_baseline_recovered_for_checks(
             &[],
             &[check("Rust CI", "completed", Some("success"), 1)],
         ));
@@ -2193,7 +2346,7 @@ mod tests {
         // Partial check list (missing downstream check) does not count as recovered.
         let partial_main = vec![check("Rust CI", "completed", Some("success"), 1)];
         assert!(!has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &partial_main,
         ));
 
@@ -2204,7 +2357,7 @@ mod tests {
             check("Docs lint", "in_progress", None, 3),
         ];
         assert!(!has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &still_running_main,
         ));
 
@@ -2214,7 +2367,7 @@ mod tests {
             check("Webapp validation", "completed", None, 2),
         ];
         assert!(!has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &none_conclusion_main,
         ));
 
@@ -2223,7 +2376,7 @@ mod tests {
             check("Webapp validation", "completed", Some("failure"), 2),
         ];
         assert!(!has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &still_failing_main,
         ));
 
@@ -2236,7 +2389,7 @@ mod tests {
             rerun_pass,
         ];
         assert!(has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &recovered_main,
         ));
 
@@ -2249,7 +2402,7 @@ mod tests {
             rerun_fail,
         ];
         assert!(!has_main_baseline_recovered_for_checks(
-            &failing_names,
+            &failing_checks,
             &regressed_main,
         ));
     }
