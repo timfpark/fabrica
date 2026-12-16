@@ -1,6 +1,6 @@
 use crate::ephemeral::{DEFAULT_MAX_RETAINED_FAILED_LOGS, EphemeralDirError, EphemeralStageDir};
 use crate::settings::{SandboxSettingsSetupError, ensure_copilot_sandbox_settings};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fabrica_core::config::{FabricaConfig, LogLevel};
 use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
@@ -174,6 +174,7 @@ impl CopilotStageHarness {
             return Err(HarnessError::Cancelled);
         }
 
+        let setup_started_at = Utc::now();
         let session_id = Uuid::new_v4().to_string();
         let mut corr = req.correlation.clone();
         corr.stage = Some(req.stage.into());
@@ -253,12 +254,11 @@ impl CopilotStageHarness {
             false,
         );
 
-        self.emit_copilot_invoked(&corr, &spec, timeout);
-
         let run_result = self
             .run_copilot_process(
                 config,
                 &spec,
+                Some(setup_started_at),
                 &ephemeral,
                 effective_copilot_home,
                 &corr,
@@ -510,6 +510,7 @@ impl CopilotStageHarness {
             .run_copilot_process(
                 config,
                 &repair_spec,
+                None,
                 &repair_ephemeral,
                 effective_copilot_home,
                 &repair_corr,
@@ -552,6 +553,7 @@ impl CopilotStageHarness {
         &self,
         config: &FabricaConfig,
         spec: &CopilotInvocationSpec,
+        setup_started_at: Option<DateTime<Utc>>,
         ephemeral: &EphemeralStageDir,
         copilot_home: &std::path::Path,
         corr: &CorrelationContext,
@@ -602,6 +604,21 @@ impl CopilotStageHarness {
         #[cfg(unix)]
         wrap.wrap(ProcessSession);
 
+        // Repair passes share the primary invocation's aggregate copilot.completed interval.
+        if let Some(started_at) = setup_started_at {
+            let invoked_at = Utc::now();
+            if matches!(spec.stage, Stage::Readiness | Stage::Implementation)
+                || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
+            {
+                self.telemetry.emit(LogRecord::stage_completed(
+                    corr,
+                    "harness_setup",
+                    started_at,
+                    invoked_at,
+                ));
+            }
+            self.emit_copilot_invoked(corr, spec, timeout, invoked_at);
+        }
         let started = Instant::now();
         let mut child = wrap
             .spawn()
@@ -744,6 +761,7 @@ impl CopilotStageHarness {
         corr: &CorrelationContext,
         spec: &CopilotInvocationSpec,
         timeout: Duration,
+        invoked_at: DateTime<Utc>,
     ) {
         let mut fields = Map::new();
         fields.insert("model".to_string(), json!(spec.model));
@@ -773,7 +791,7 @@ impl CopilotStageHarness {
             LogLevel::Info,
             events::COPILOT_INVOKED,
             corr,
-            Utc::now(),
+            invoked_at,
             fields,
         ));
     }
@@ -1325,6 +1343,7 @@ mod tests {
     struct MockCredentialProvider {
         token: SecretString,
         revoked: Arc<AtomicBool>,
+        acquired_at: std::sync::Mutex<Option<DateTime<Utc>>>,
     }
 
     impl ReadOnlyCredentialProvider for MockCredentialProvider {
@@ -1334,6 +1353,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<ReadOnlyTokenLease>, CredentialLeaseError>> {
             let tok = self.token.clone();
             Box::pin(async move {
+                *self.acquired_at.lock().unwrap() = Some(Utc::now());
                 Ok(Some(ReadOnlyTokenLease {
                     token: tok,
                     revocable: true,
@@ -1409,7 +1429,7 @@ mod tests {
         let fake_gh = write_exec_script(
             tmp.path(),
             "fake-gh",
-            "#!/bin/sh\ncat >/dev/null\nmkdir -p \"$GH_CONFIG_DIR\"\necho 'authenticated' > \"$GH_CONFIG_DIR/hosts.yml\"\nexit 0\n",
+            "#!/bin/sh\ncat >/dev/null\nsleep 1\nmkdir -p \"$GH_CONFIG_DIR\"\necho 'authenticated' > \"$GH_CONFIG_DIR/hosts.yml\"\nexit 0\n",
         );
 
         let fake_copilot = write_exec_script(
@@ -1451,14 +1471,16 @@ exit 0
             origin_main_is_ancestor: true,
         }));
 
+        let credentials = Arc::new(MockCredentialProvider {
+            token: SecretString::new("ghs_minted_readonly_token_999"),
+            revoked: revoked.clone(),
+            acquired_at: std::sync::Mutex::new(None),
+        });
         let harness = CopilotStageHarness::new(
             redactor.clone(),
             telemetry.clone(),
             metrics.clone(),
-            Arc::new(MockCredentialProvider {
-                token: SecretString::new("ghs_minted_readonly_token_999"),
-                revoked: revoked.clone(),
-            }),
+            credentials.clone(),
             verifier,
         )
         .with_binaries(
@@ -1511,6 +1533,39 @@ exit 0
                 .find(|r| r.event == events::COPILOT_INVOKED)
                 .expect("copilot.invoked event");
             assert_eq!(invoked.fields.get("context_tier"), Some(&Value::Null));
+            let setup = records
+                .iter()
+                .find(|r| r.event == events::STAGE_COMPLETED)
+                .expect("pre-invocation harness setup");
+            let completed = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_COMPLETED)
+                .unwrap();
+            let start: DateTime<Utc> = setup.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let acquired = credentials.acquired_at.lock().unwrap().unwrap();
+            assert_eq!(setup.stage, Some(Stage::Readiness.into()));
+            assert_eq!(setup.copilot_session_id, invoked.copilot_session_id);
+            assert_eq!(setup.fields["phase"], "harness_setup");
+            assert!(start <= acquired);
+            assert!(
+                (setup.ts - acquired).num_milliseconds() >= 1_000,
+                "gh provisioning must be covered even above the timeline sliver threshold"
+            );
+            assert_eq!(setup.ts, invoked.ts);
+            assert_eq!(setup.fields["completed_at"], json!(invoked.ts));
+            assert_eq!(
+                setup.fields["duration_ms"],
+                invoked.ts.timestamp_millis() - start.timestamp_millis()
+            );
+            assert!(
+                setup.ts.timestamp_millis()
+                    <= completed.ts.timestamp_millis()
+                        - completed.fields["duration_ms"].as_i64().unwrap()
+            );
         }
         assert!(!metrics.0.lock().unwrap().is_empty());
 
@@ -1596,13 +1651,19 @@ exit 0
         assert_eq!(res.outcome, StageOutcome::Success);
         assert!(res.repaired);
         assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
+        let records = telemetry.0.lock().unwrap();
         assert!(
-            telemetry
-                .0
-                .lock()
-                .unwrap()
+            records
                 .iter()
                 .any(|r| r.event == events::STAGE_OUTPUT_REPAIRED)
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.event == events::STAGE_COMPLETED)
+                .count(),
+            1,
+            "repair must not add setup inside the aggregate Copilot interval"
         );
     }
 
