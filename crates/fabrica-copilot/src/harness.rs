@@ -254,11 +254,30 @@ impl CopilotStageHarness {
             false,
         );
 
+        // The primary process and its optional repair share one invocation.
+        let invoked_at = Utc::now();
+        if matches!(spec.stage, Stage::Readiness | Stage::Implementation)
+            || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
+        {
+            self.telemetry.emit(LogRecord::stage_completed(
+                &corr,
+                "harness_setup",
+                setup_started_at,
+                invoked_at,
+            ));
+        }
+        self.emit_copilot_invoked(&corr, &spec, timeout, invoked_at);
+        let mut invocation = PendingInvocation {
+            telemetry: self.telemetry.as_ref(),
+            corr: &corr,
+            model: &spec.model,
+            started: Instant::now(),
+            emitted: false,
+        };
         let run_result = self
             .run_copilot_process(
                 config,
                 &spec,
-                Some(setup_started_at),
                 &ephemeral,
                 effective_copilot_home,
                 &corr,
@@ -267,7 +286,16 @@ impl CopilotStageHarness {
                 config.copilot.max_consecutive_identical_tool_failures,
                 shutdown.as_deref_mut(),
             )
-            .await;
+            .await
+            .inspect_err(|_| invocation.interrupt("failed"))
+            .and_then(|raw| {
+                if raw.cancelled {
+                    invocation.finish("cancelled", None, raw.duration_ms, &raw.timing_totals, None);
+                    Err(HarnessError::Cancelled)
+                } else {
+                    Ok(raw)
+                }
+            });
 
         // Unconditionally purge GH_CONFIG_DIR and revoke minted App token on exit (ADR 0003).
         ephemeral.purge_gh_config_dir();
@@ -276,12 +304,11 @@ impl CopilotStageHarness {
         }
 
         let raw = run_result?;
-        if raw.cancelled {
-            return Err(HarnessError::Cancelled);
-        }
 
         let mut total_usage = self.resolve_usage(ephemeral.usage_file(), &raw, &corr);
         let mut total_duration_ms = raw.duration_ms;
+        let mut terminal_exit_code = raw.exit_code;
+        let mut repair_failure = None;
 
         if let Some(ref usage) = total_usage
             && let Some(credits) = usage.ai_credits
@@ -338,11 +365,20 @@ impl CopilotStageHarness {
 
                     match repair_res {
                         Ok(repair_out) => {
-                            if repair_out.cancelled {
-                                return Err(HarnessError::Cancelled);
-                            }
                             total_duration_ms =
                                 total_duration_ms.saturating_add(repair_out.duration_ms);
+                            if repair_out.cancelled {
+                                invocation.finish(
+                                    "cancelled",
+                                    None,
+                                    total_duration_ms,
+                                    &raw.timing_totals,
+                                    total_usage.as_ref(),
+                                );
+                                return Err(HarnessError::Cancelled);
+                            }
+                            terminal_exit_code = repair_out.exit_code;
+                            repair_failure = repair_out.failure;
                             if let Some(ref ru) = repair_out.usage {
                                 if let Some(c) = ru.ai_credits {
                                     issue_budget.record_spend(c);
@@ -365,6 +401,8 @@ impl CopilotStageHarness {
                             }
                         }
                         Err(repair_err) => {
+                            terminal_exit_code = None;
+                            repair_failure = Some("failed");
                             self.emit_output_repaired(&corr, &validation_errors, false);
                             outcome = StageOutcome::SchemaError;
                             detail = Some(self.redact(&format!(
@@ -434,11 +472,10 @@ impl CopilotStageHarness {
             None
         };
 
-        self.emit_copilot_completed(
-            &corr,
-            &spec.model,
-            outcome,
-            raw.exit_code,
+        // A failed repair still returns SchemaError to the stage retry policy.
+        invocation.finish(
+            repair_failure.unwrap_or_else(|| outcome.as_str()),
+            terminal_exit_code,
             total_duration_ms,
             &raw.timing_totals,
             total_usage.as_ref(),
@@ -510,7 +547,6 @@ impl CopilotStageHarness {
             .run_copilot_process(
                 config,
                 &repair_spec,
-                None,
                 &repair_ephemeral,
                 effective_copilot_home,
                 &repair_corr,
@@ -522,18 +558,21 @@ impl CopilotStageHarness {
             .await?;
 
         repair_ephemeral.purge_gh_config_dir();
-        if raw.cancelled {
-            return Ok(RepairPassResult {
-                parsed: None,
-                duration_ms: raw.duration_ms,
-                usage: None,
-                cancelled: true,
-            });
-        }
-        let usage = self.resolve_usage(repair_ephemeral.usage_file(), &raw, &repair_corr);
-
-        let parsed = if !raw.timed_out && raw.thrashing_alert.is_none() && raw.exit_code == Some(0)
-        {
+        let usage = if raw.cancelled {
+            None
+        } else {
+            self.resolve_usage(repair_ephemeral.usage_file(), &raw, &repair_corr)
+        };
+        let failure = if raw.timed_out {
+            Some(StageOutcome::Timeout.as_str())
+        } else if raw.thrashing_alert.is_some() {
+            Some(StageOutcome::ToolThrashing.as_str())
+        } else if raw.exit_code != Some(0) {
+            Some("failed")
+        } else {
+            None
+        };
+        let parsed = if failure.is_none() {
             let msg = raw.final_assistant_message.as_deref().unwrap_or("");
             parse_and_validate_stage_output(req.stage, msg, &req.validation_ctx).ok()
         } else {
@@ -544,7 +583,9 @@ impl CopilotStageHarness {
             parsed,
             duration_ms: raw.duration_ms,
             usage,
-            cancelled: false,
+            cancelled: raw.cancelled,
+            failure,
+            exit_code: raw.exit_code,
         })
     }
 
@@ -553,7 +594,6 @@ impl CopilotStageHarness {
         &self,
         config: &FabricaConfig,
         spec: &CopilotInvocationSpec,
-        setup_started_at: Option<DateTime<Utc>>,
         ephemeral: &EphemeralStageDir,
         copilot_home: &std::path::Path,
         corr: &CorrelationContext,
@@ -604,21 +644,6 @@ impl CopilotStageHarness {
         #[cfg(unix)]
         wrap.wrap(ProcessSession);
 
-        // Repair passes share the primary invocation's aggregate copilot.completed interval.
-        if let Some(started_at) = setup_started_at {
-            let invoked_at = Utc::now();
-            if matches!(spec.stage, Stage::Readiness | Stage::Implementation)
-                || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
-            {
-                self.telemetry.emit(LogRecord::stage_completed(
-                    corr,
-                    "harness_setup",
-                    started_at,
-                    invoked_at,
-                ));
-            }
-            self.emit_copilot_invoked(corr, spec, timeout, invoked_at);
-        }
         let started = Instant::now();
         let mut child = wrap
             .spawn()
@@ -972,26 +997,48 @@ impl CopilotStageHarness {
             fields,
         ));
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_copilot_completed(
-        &self,
-        corr: &CorrelationContext,
-        model: &str,
-        outcome: StageOutcome,
+struct PendingInvocation<'a> {
+    telemetry: &'a dyn TelemetrySink,
+    corr: &'a CorrelationContext,
+    model: &'a str,
+    started: Instant,
+    emitted: bool,
+}
+
+impl Drop for PendingInvocation<'_> {
+    fn drop(&mut self) {
+        // Dropping the stage future also cancels an in-flight invocation.
+        if !self.emitted {
+            self.interrupt("cancelled");
+        }
+    }
+}
+
+impl PendingInvocation<'_> {
+    fn interrupt(&mut self, outcome: &'static str) {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.finish(outcome, None, elapsed, &LocalTimingTotals::default(), None);
+    }
+
+    fn finish(
+        &mut self,
+        outcome: &'static str,
         exit_code: Option<i32>,
         duration_ms: u64,
         totals: &LocalTimingTotals,
         usage: Option<&CopilotUsage>,
     ) {
-        let level = if outcome.is_success() {
+        self.emitted = true;
+        let level = if outcome == StageOutcome::Success.as_str() {
             LogLevel::Info
         } else {
             LogLevel::Warn
         };
         let mut fields = Map::new();
-        fields.insert("model".to_string(), json!(model));
-        fields.insert("outcome".to_string(), json!(outcome.as_str()));
+        fields.insert("model".to_string(), json!(self.model));
+        fields.insert("outcome".to_string(), json!(outcome));
         fields.insert("exit_code".to_string(), json!(exit_code));
         fields.insert(event_fields::DURATION_MS.to_string(), json!(duration_ms));
         fields.insert(
@@ -1032,12 +1079,14 @@ impl CopilotStageHarness {
         self.telemetry.emit(LogRecord::new(
             level,
             events::COPILOT_COMPLETED,
-            corr,
+            self.corr,
             Utc::now(),
             fields,
         ));
     }
+}
 
+impl CopilotStageHarness {
     fn record_command_metric(
         &self,
         corr: &CorrelationContext,
@@ -1155,6 +1204,8 @@ struct RepairPassResult {
     duration_ms: u64,
     usage: Option<CopilotUsage>,
     cancelled: bool,
+    failure: Option<&'static str>,
+    exit_code: Option<i32>,
 }
 
 async fn wait_for_shutdown(rx: Option<&mut tokio::sync::watch::Receiver<bool>>) {
@@ -1749,6 +1800,138 @@ sleep 30
         );
     }
 
+    fn interruption_harness(
+        binary: &Path,
+        telemetry: Arc<CapturingTelemetry>,
+    ) -> CopilotStageHarness {
+        CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry,
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(binary.display().to_string(), "gh")
+        .with_teardown_grace(Duration::from_millis(150))
+    }
+
+    fn assert_interrupted(telemetry: &CapturingTelemetry, outcome: &str) -> u64 {
+        let records = telemetry.0.lock().unwrap();
+        let mut lifecycle = records.iter().filter(|r| {
+            matches!(
+                r.event.as_str(),
+                events::COPILOT_INVOKED | events::COPILOT_COMPLETED
+            )
+        });
+        let invoked = lifecycle.next().unwrap();
+        let completed = lifecycle.next().expect("missing terminal telemetry");
+        assert!(lifecycle.next().is_none());
+        assert_eq!(invoked.event, events::COPILOT_INVOKED);
+        assert_eq!(completed.event, events::COPILOT_COMPLETED);
+        assert_eq!(completed.copilot_session_id, invoked.copilot_session_id);
+        assert_eq!(completed.fields["outcome"], outcome);
+        assert_eq!(completed.fields["exit_code"], Value::Null);
+        completed.fields[event_fields::DURATION_MS]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn harness_completes_invocation_on_spawn_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = interruption_harness(&tmp.path().join("missing"), telemetry.clone());
+        let req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let result = harness
+            .execute_stage(&FabricaConfig::default(), &req, &mut budget)
+            .await;
+        assert!(matches!(result, Err(HarnessError::Spawn(_))));
+        assert_interrupted(&telemetry, "failed");
+    }
+
+    #[cfg(unix)]
+    fn stalling_copilot(dir: &Path, during_repair: bool) -> PathBuf {
+        write_exec_script(
+            dir,
+            "fake-copilot",
+            &format!(
+                r#"#!/bin/sh
+if {during_repair} && [ ! -f "$0.primary" ]; then
+    : > "$0.primary"
+    exit 0
+fi
+: > "$0.ready"
+exec sleep 30
+"#
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_completes_primary_invocation_on_shutdown_during_execution_or_repair() {
+        for during_repair in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = stalling_copilot(tmp.path(), during_repair);
+            let ready = script.with_extension("ready");
+            let telemetry = Arc::new(CapturingTelemetry::default());
+            let harness = interruption_harness(&script, telemetry.clone());
+            let req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let cfg = FabricaConfig::default();
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            let shutdown = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if ready.exists() {
+                        break;
+                    }
+                }
+                tx.send(true).unwrap();
+            };
+            let (result, sent) = tokio::join!(
+                harness.execute_stage_with_shutdown(&cfg, &req, &mut budget, Some(&mut rx)),
+                tokio::time::timeout(Duration::from_secs(5), shutdown)
+            );
+            sent.unwrap();
+            assert!(matches!(result, Err(HarnessError::Cancelled)));
+            assert!(assert_interrupted(&telemetry, "cancelled") > 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_reports_repair_timeout_without_changing_stage_retry_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = stalling_copilot(tmp.path(), true);
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = interruption_harness(&script, telemetry.clone());
+        let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
+        req.timeout_override = Some(Duration::from_secs(2));
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let result = harness
+            .execute_stage(&FabricaConfig::default(), &req, &mut budget)
+            .await
+            .unwrap();
+        assert!(
+            script.with_extension("ready").exists(),
+            "repair never started"
+        );
+        assert_eq!(result.outcome, StageOutcome::SchemaError);
+        assert_eq!(
+            assert_interrupted(&telemetry, "timeout"),
+            result.duration_ms
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn harness_enforces_timeout_with_process_group_sigterm_then_sigkill() {
@@ -1761,23 +1944,8 @@ sleep 30
             "fake-copilot-hang",
             "#!/bin/sh\ntrap '' TERM\nsleep 60\n",
         );
-
-        let harness = CopilotStageHarness::new(
-            Arc::new(RwLock::new(SecretRedactor::new())),
-            Arc::new(CapturingTelemetry::default()),
-            Arc::new(CapturingMetrics::default()),
-            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
-            Arc::new(StaticGitVerifier(GitWorktreeState {
-                clean: true,
-                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
-                commits_ahead_of_base: 0,
-                has_unmerged_paths: false,
-                has_merge_head: false,
-                origin_main_is_ancestor: true,
-            })),
-        )
-        .with_binaries(fake_copilot.display().to_string(), "gh")
-        .with_teardown_grace(Duration::from_millis(150));
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = interruption_harness(&fake_copilot, telemetry.clone());
 
         let cfg = FabricaConfig::default();
         let mut req = base_request(tmp.path().to_path_buf(), copilot_home);
@@ -1789,6 +1957,7 @@ sleep 30
             .await
             .unwrap();
         assert_eq!(res.outcome, StageOutcome::Timeout);
+        assert_eq!(assert_interrupted(&telemetry, "timeout"), res.duration_ms);
         assert!(
             res.duration_ms < 5_000,
             "SIGKILL must reap trapped process promptly"
