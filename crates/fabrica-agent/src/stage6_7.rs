@@ -22,7 +22,7 @@ use fabrica_core::convergence::{
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
 use fabrica_core::prompt::{CommentEntry, PromptContext};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_ISSUE_CYCLE_TIME_MS, METRIC_ISSUE_LEAD_TIME_MS,
     METRIC_PR_MERGED_COUNT, MetricRecord, events,
@@ -122,6 +122,8 @@ impl IssueAgentRunner {
         let mut handoff_corr = self.pr_corr(Some(issue_number), pr_number, None);
         handoff_corr.base_sha = Some(base_sha.to_string());
         handoff_corr.head_sha = Some(head_sha.to_string());
+        handoff_corr.stage = Some(StageId::merge());
+        let handoff = self.stage_phase(&handoff_corr, "human_handoff");
 
         let human = self
             .ports
@@ -188,6 +190,9 @@ impl IssueAgentRunner {
         // Update Backlog under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
         let release_mutation =
             BacklogMutation::handoff_human_merge(issue_number, &self.ctx.agent_login, pr_number);
+        // Lock acquisition and verification can sleep inside the backlog port.
+        drop(handoff);
+        handoff_corr.stage = None;
         let _ = self
             .ports
             .backlog
@@ -253,6 +258,11 @@ impl IssueAgentRunner {
         let pr_number = s6.merge_detail.pr.number;
         let head_sha = s6.merge_detail.pr.head_sha.clone();
         let base_sha = s6.feature_worktree.base_sha().to_string();
+        let mut merge_corr = self.pr_corr(Some(s6.issue.number), pr_number, None);
+        merge_corr.base_sha = Some(base_sha.clone());
+        merge_corr.head_sha = Some(head_sha.clone());
+        merge_corr.stage = Some(StageId::merge());
+        let eligibility = self.stage_phase(&merge_corr, "eligibility");
         let head_branch = s6.merge_detail.pr.head_ref.clone();
         let base_branch = s6.merge_detail.pr.base_ref.clone();
         let pr_author = s6
@@ -273,6 +283,7 @@ impl IssueAgentRunner {
 
         if pr_author.is_empty() {
             let _ = s6.feature_worktree.cleanup();
+            drop(eligibility);
             return Ok(Stage6Outcome::Completed(
                 self.escalate_pr_to_human(
                     live_issue.number,
@@ -338,12 +349,15 @@ impl IssueAgentRunner {
             s6.merge_detail.created_at,
         );
 
-        let mut human_merge_approver: Option<String> = None;
-        if gate_decision.requires_human_merge {
-            human_merge_approver = self
-                .resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
-                .await?;
+        let human_merge_approver = if gate_decision.requires_human_merge {
+            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
+                .await?
+        } else {
+            None
+        };
+        drop(eligibility);
 
+        if gate_decision.requires_human_merge {
             if human_merge_approver.is_none() {
                 return self
                     .handoff_for_human_merge(
@@ -386,7 +400,8 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
-        let merge_result = match self
+        let merge = self.stage_phase(&merge_corr, "merge");
+        let merge_result = self
             .ports
             .github
             .merge_pull_request(
@@ -397,8 +412,9 @@ impl IssueAgentRunner {
                 &head_branch,
                 self.config.merge.delete_branch,
             )
-            .await
-        {
+            .await;
+        let merge_finished_at = merge.finish();
+        let merge_result = match merge_result {
             Ok(res) => res,
             Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
                 return self
@@ -476,13 +492,9 @@ impl IssueAgentRunner {
         };
 
         let merge_commit_sha = merge_result.merge_commit_sha.clone();
-        let merged_at = merge_result
-            .merged_at
-            .unwrap_or_else(|| self.ports.runtime.now_utc());
+        let merged_at = merge_result.merged_at.unwrap_or(merge_finished_at);
 
-        let mut merge_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
-        merge_corr.base_sha = Some(base_sha.clone());
-        merge_corr.head_sha = Some(head_sha.clone());
+        merge_corr.stage = None;
         merge_corr.merge_commit_sha = Some(merge_commit_sha.clone());
 
         let claim_to_merge_ms = non_negative_duration_ms(first_claimed_at, Some(merged_at));
@@ -530,6 +542,10 @@ impl IssueAgentRunner {
             merged_at,
         ));
 
+        let mut s7_corr = merge_corr.clone();
+        s7_corr.stage = Some(Stage::Followup.into());
+        let backlog_phase = self.stage_phase(&s7_corr, "backlog_update");
+
         // Confirm linked issue closed via `Closes #<n>`; explicitly close if still open,
         // and best-effort remove any stale `needs-human` label left from a human-merge handoff.
         if let Ok(post_merge_issue) = self
@@ -563,7 +579,8 @@ impl IssueAgentRunner {
         // Acquire `refs/fabrica/locks/backlog`, remove completed row, unblock dependent prerequisites,
         // verify persistence (with ADR 0004's 10s final retry + diagnostic fallback), release lock.
         let complete_mutation = BacklogMutation::complete(live_issue.number);
-        let backlog_updated = match self
+        drop(backlog_phase);
+        let mutation_result = self
             .ports
             .backlog
             .apply_mutation(
@@ -573,8 +590,9 @@ impl IssueAgentRunner {
                 &complete_mutation,
                 &merge_corr,
             )
-            .await
-        {
+            .await;
+        let cleanup = self.stage_phase(&s7_corr, "cleanup");
+        let backlog_updated = match mutation_result {
             Ok(BacklogMutationStatus::Updated { .. }) => true,
             Ok(
                 BacklogMutationStatus::AcquireExhaustedNotedOnIssue
@@ -612,10 +630,9 @@ impl IssueAgentRunner {
         // Remove the local feature worktree (`git worktree remove --force`) and delete the local
         // feature branch (`git branch -D`) before entering read-only Stage 7.
         let _ = s6.feature_worktree.cleanup();
+        drop(cleanup);
 
         // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
-        let mut s7_corr = merge_corr.clone();
-        s7_corr.stage = Some(Stage::Followup.into());
         self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
 
         let (followup_issue_numbers, stage7_outcome) = self
@@ -636,6 +653,7 @@ impl IssueAgentRunner {
             )
             .await;
 
+        let completion = self.stage_phase(&s7_corr, "completion");
         let triaged_at = self
             .ports
             .github
@@ -643,7 +661,7 @@ impl IssueAgentRunner {
             .await
             .ok()
             .flatten();
-        let completed_at = self.ports.runtime.now_utc();
+        let completed_at = completion.finish();
 
         let timestamps = LifecycleTimestamps {
             issue_created_at: live_issue.created_at,
@@ -784,6 +802,7 @@ impl IssueAgentRunner {
             return (Vec::new(), "completed_followup_skipped");
         }
 
+        let setup = self.stage_phase(s7_corr, "setup");
         let followup_wt = match self
             .ports
             .git
@@ -859,7 +878,10 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
-        let followup_output = match self.run_stage_with_retries(&req, issue_budget).await {
+        drop(setup);
+        let attempt = self.run_stage_with_retries(&req, issue_budget).await;
+        let _post_run = self.stage_phase(s7_corr, "post_run");
+        let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
                 if let Some(StageOutput::Followup(out)) = res.parsed_output.map(|p| p.output) {
                     out
