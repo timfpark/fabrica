@@ -783,6 +783,11 @@ impl IssueAgentRunner {
             return Ok(CycleOutcome::Shutdown);
         }
 
+        // Refresh `.fabrica/config.yml` from `origin/<default>` once at Stage 1 cycle entry so
+        // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
+        // observe a consistent snapshot without redundant fetches.
+        self.refresh_config_from_origin_main().await?;
+
         let is_bot = self.is_bot_actor();
 
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
@@ -849,7 +854,6 @@ impl IssueAgentRunner {
                     )
                     .await
                 {
-                    self.refresh_config_from_origin_main().await?;
                     let live_detail = self
                         .ports
                         .github
@@ -890,7 +894,6 @@ impl IssueAgentRunner {
                 .cloned()
                 .collect();
             for interrupted_pr in interrupted_prs {
-                self.refresh_config_from_origin_main().await?;
                 let live_detail = self
                     .ports
                     .github
@@ -1025,7 +1028,6 @@ impl IssueAgentRunner {
                 continue;
             }
 
-            self.refresh_config_from_origin_main().await?;
             let live_issue = self
                 .ports
                 .github
@@ -1044,9 +1046,6 @@ impl IssueAgentRunner {
             self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
             return Box::pin(self.execute_stage5_convergence(live_issue, live_detail)).await;
         }
-
-        // Refresh `.fabrica/config.yml` from `origin/main` before Tier 2 & Tier 3 evaluations.
-        self.refresh_config_from_origin_main().await?;
 
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
@@ -1850,7 +1849,7 @@ impl IssueAgentRunner {
     /// uncached live PR state before escalating to `needs-human` with
     /// `changes_requested_awaiting_reviewer`.
     async fn try_escalate_offline_blocking_bot_reviewer(
-        &mut self,
+        &self,
         issue_number: u64,
         linked_pr: &AgentPullRequest,
         checks: &[CheckRunInfo],
@@ -1943,11 +1942,6 @@ impl IssueAgentRunner {
         }
 
         // Re-verify uncached live PR, CI, review, claim, and reset-window state before escalating.
-        self.refresh_config_from_origin_main().await?;
-        let live_claim_timeout =
-            Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
-        let live_blocking_timeout =
-            Duration::from_secs(self.config.polling.blocking_reviewer_timeout_seconds);
         let live_detail = self
             .ports
             .github
@@ -2001,7 +1995,7 @@ impl IssueAgentRunner {
                 &live_detail.pr,
                 &live_comments,
                 live_now,
-                live_claim_timeout,
+                claim_timeout,
                 None,
             )
             .await
@@ -2019,7 +2013,7 @@ impl IssueAgentRunner {
                 &live_detail.pr.assignees,
                 &live_timeline,
                 live_now,
-                live_claim_timeout,
+                claim_timeout,
             )
             .is_none()
             {
@@ -2060,9 +2054,7 @@ impl IssueAgentRunner {
         ) else {
             return Ok(None);
         };
-        let live_timeout_chrono =
-            chrono::Duration::from_std(live_blocking_timeout).unwrap_or(chrono::Duration::MAX);
-        if live_now.signed_duration_since(live_wait_since) < live_timeout_chrono {
+        if live_now.signed_duration_since(live_wait_since) < timeout_chrono {
             return Ok(None);
         }
 
@@ -4898,6 +4890,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
         pushed_branches: Mutex<Vec<String>>,
@@ -4918,6 +4911,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
                 pushed_branches: Mutex::new(Vec::new()),
@@ -4946,6 +4940,7 @@ mod tests {
 
     impl GitWorkspacePort for FakeGitWorkspace {
         fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
+            self.refresh_config_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.refreshed_config_yaml.lock().unwrap().clone())
         }
 
@@ -6867,6 +6862,290 @@ mod tests {
         assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         assert_eq!(runner.config().limits.max_active_backlog_items, 3);
         assert!(hb.runtime_configs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tier1b_resume_refreshes_origin_main_config_and_updates_heartbeat_before_stage2() {
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(11, base_issue(11, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  interval_seconds: 45\nlimits:\n  max_active_backlog_items: 2\nmodels:\n  readiness: claude-opus-4.6\nchecks:\n  local_command: null\n"
+                .to_string(),
+        );
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let hb_for_stage2 = hb.clone();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(move |cfg, req, _| {
+                assert_eq!(req.stage, Stage::Readiness);
+                assert_eq!(req.correlation.issue_number, Some(11));
+                assert_eq!(
+                    cfg.models.readiness.as_deref(),
+                    Some("claude-opus-4.6"),
+                    "Tier 1b must enter Stage 2 with refreshed origin/<default> config"
+                );
+                assert!(cfg.checks.local_command.is_none());
+                assert_eq!(
+                    *hb_for_stage2.runtime_configs.lock().unwrap(),
+                    vec![HeartbeatRuntimeConfig {
+                        polling_interval_seconds: 45,
+                        max_active_backlog_items: Some(2),
+                    }],
+                    "HeartbeatRuntimeConfig must be updated before Stage 2 runs"
+                );
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Implementation);
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Done".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: None,
+                        pr_title: Some("feat: resumed #11".to_string()),
+                        pr_summary_bullets: vec![],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+        ]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_heartbeat(hb.clone());
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 11,
+                ..
+            }
+        ));
+        assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.config().polling.interval_seconds, 45);
+        assert_eq!(runner.config().limits.max_active_backlog_items, 2);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![HeartbeatRuntimeConfig {
+                polling_interval_seconds: 45,
+                max_active_backlog_items: Some(2),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn updated_review_claim_timeout_takes_effect_in_same_stage1_cycle() {
+        let sha_head = "a".repeat(40);
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("agent-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state.issues.insert(70, base_issue(70, &[], &[]));
+        gh_state.open_prs.push(AgentPullRequest {
+            number: 170,
+            title: "PR #170".to_string(),
+            body: "Closes #70".to_string(),
+            state: "open".to_string(),
+            head_ref: "issue/70-peer".to_string(),
+            head_sha: sha_head.clone(),
+            base_ref: "main".to_string(),
+            author: Some("agent-alejandro[bot]".to_string()),
+            author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+            is_fork: false,
+            labels: vec![LABEL_NEEDS_REVIEW.to_string()],
+            assignees: vec![],
+        });
+        gh_state.check_runs.insert(
+            sha_head.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(70))],
+        );
+        // Another peer claimed PR #170 400s ago: still active under initial 900s timeout,
+        // but expired once reloaded config lowers `polling.review_claim_timeout_seconds` to 300s.
+        gh_state.pr_conversation_comments.insert(
+            170,
+            vec![PrConversationComment {
+                id: "claim-carlos-1".to_string(),
+                author_login: "agent-carlos[bot]".to_string(),
+                author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t_now - chrono::Duration::seconds(400),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-carlos[bot] sha={sha_head} state=claimed -->"
+                ),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  review_claim_timeout_seconds: 300\nagents:\n  trusted_logins:\n    - agent-alejandro[bot]\n    - agent-beatriz[bot]\n    - agent-carlos[bot]\n"
+                .to_string(),
+        );
+        let runtime = FakeRuntime::new();
+        *runtime.now.lock().unwrap() = t_now;
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Looks good.".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM.".to_string(),
+                    findings: vec![],
+                }),
+                0.25,
+            ))
+        })]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.review_claim_timeout_seconds = 900;
+        cfg.agents.trusted_logins = vec![
+            "agent-alejandro[bot]".to_string(),
+            "agent-beatriz[bot]".to_string(),
+            "agent-carlos[bot]".to_string(),
+        ];
+
+        let mut runner = make_runner(
+            cfg,
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            runtime,
+            RecordingTelemetry::new(),
+        );
+        runner.ctx.agent_login = "agent-beatriz[bot]".to_string();
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    pr_number: 170,
+                    verdict: ReviewVerdict::Approve,
+                    ..
+                }
+            ),
+            "reloaded polling.review_claim_timeout_seconds must take effect in the same Stage 1 cycle, got {outcome:?}"
+        );
+        assert_eq!(runner.config().polling.review_claim_timeout_seconds, 300);
+        assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stage1_refreshes_origin_main_config_once_even_on_tier1a_fallthrough() {
+        let sha_old = "1".repeat(40);
+        let sha_new = "2".repeat(40);
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("agent-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state.open_prs.push(AgentPullRequest {
+            number: 180,
+            title: "PR #180".to_string(),
+            body: "Closes #80".to_string(),
+            state: "open".to_string(),
+            head_ref: "issue/80-fallthrough".to_string(),
+            head_sha: sha_old.clone(),
+            base_ref: "main".to_string(),
+            author: Some("agent-alejandro[bot]".to_string()),
+            author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+            is_fork: false,
+            labels: vec![LABEL_NEEDS_REVIEW.to_string()],
+            assignees: vec![],
+        });
+        // Bot holds a live Tier 1a claim on `sha_old`, but the live uncached PR check observes
+        // a newly pushed `sha_new`, causing Tier 1a to release the claim and fall through.
+        gh_state.pr_conversation_comments.insert(
+            180,
+            vec![PrConversationComment {
+                id: "claim-beatriz-1".to_string(),
+                author_login: "agent-beatriz[bot]".to_string(),
+                author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t_now - chrono::Duration::seconds(30),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-beatriz[bot] sha={sha_old} state=claimed -->"
+                ),
+            }],
+        );
+        gh_state
+            .pr_head_sha_on_get
+            .insert(180, VecDeque::from([sha_new]));
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\npolling:\n  interval_seconds: 50\n".to_string());
+        let runtime = FakeRuntime::new();
+        *runtime.now.lock().unwrap() = t_now;
+
+        let mut cfg = FabricaConfig::default();
+        cfg.agents.trusted_logins = vec![
+            "agent-alejandro[bot]".to_string(),
+            "agent-beatriz[bot]".to_string(),
+        ];
+
+        let mut runner = make_runner(
+            cfg,
+            github,
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime,
+            RecordingTelemetry::new(),
+        );
+        runner.ctx.agent_login = "agent-beatriz[bot]".to_string();
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            git.refresh_config_calls.load(Ordering::SeqCst),
+            1,
+            "Tier 1a fallthrough into Tiers 2/3 must refresh origin/<default> config exactly once"
+        );
     }
 
     fn make_check(
@@ -13629,6 +13908,516 @@ mod tests {
             assert_eq!(
                 ev.fields.get(event_fields::WAIT_MS),
                 Some(&json!(120_000u64))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_watch_pr_ci_scopes_timestamps_to_latest_and_rerun_checks() {
+        let sha = "d".repeat(40);
+
+        // 1. Multi-attempt check runs for the same check names on the same head_sha (full rerun /
+        //    no post_rerun_baselines): attempt 1 timestamps (14:30..14:35) must not pull
+        //    ci_started_at back from attempt 2 (14:50..14:55).
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(95, 12, "agent-alpha", &sha, &[], &[])];
+
+            let mut rust_v1 = make_check(201, "Rust CI", "completed", Some("failure"), Some(960));
+            rust_v1.run_attempt = 1;
+            rust_v1.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap());
+            rust_v1.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 34, 0).unwrap());
+
+            let mut rust_v2 = make_check(202, "Rust CI", "completed", Some("success"), Some(960));
+            rust_v2.run_attempt = 2;
+            rust_v2.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap());
+            rust_v2.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 53, 0).unwrap());
+
+            let mut webapp_v1 =
+                make_check(203, "Webapp CI", "completed", Some("failure"), Some(961));
+            webapp_v1.run_attempt = 1;
+            webapp_v1.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 31, 0).unwrap());
+            webapp_v1.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+
+            // Realistic GitHub `/commits/{sha}/check-runs` responses omit `run_attempt`
+            // (defaulting to 1), relying on newer timestamps / IDs for deduplication.
+            let mut webapp_v2 =
+                make_check(204, "Webapp CI", "completed", Some("success"), Some(961));
+            webapp_v2.run_attempt = 1;
+            webapp_v2.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 51, 0).unwrap());
+            webapp_v2.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap());
+
+            gh_state
+                .check_runs
+                .insert(sha.clone(), vec![rust_v1, webapp_v1, rust_v2, webapp_v2]);
+
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 95,
+                    head_sha: sha.clone(),
+                }
+            );
+
+            let ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("pr"))
+                })
+                .collect();
+            assert_eq!(ci_events.len(), 1);
+            let ev = &ci_events[0];
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T14:50:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T14:55:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(300_000u64))
+            );
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(2)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+
+            let pr_wait_metrics: Vec<f64> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str) == Some("pr")
+                })
+                .map(|m| m.value)
+                .collect();
+            assert_eq!(pr_wait_metrics, vec![300_000.0]);
+        }
+
+        // 2. Partial workflow rerun with post_rerun_baselines (InheritedFromMain across an
+        //    intervening 30s main_baseline wait): an untouched passing check ("Webapp CI")
+        //    retains its earlier attempt-1 started_at (14:35) while only "Rust CI" is rerun
+        //    at 15:00:40..15:00:55. The post-rerun ci.run.completed must scope to "Rust CI".
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                96,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let mut webapp_pass =
+                make_check(300, "Webapp CI", "completed", Some("success"), Some(970));
+            webapp_pass.run_attempt = 1;
+            webapp_pass.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            webapp_pass.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 38, 0).unwrap());
+
+            let mut rust_v1_fail =
+                make_check(301, "Rust CI", "completed", Some("failure"), Some(971));
+            rust_v1_fail.run_attempt = 1;
+            rust_v1_fail.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            rust_v1_fail.completed_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 39, 0).unwrap());
+
+            let mut rust_v2_running = make_check(302, "Rust CI", "in_progress", None, Some(971));
+            rust_v2_running.run_attempt = 2;
+            rust_v2_running.started_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 40).unwrap());
+            rust_v2_running.completed_at = None;
+
+            let mut rust_v2_pass =
+                make_check(302, "Rust CI", "completed", Some("success"), Some(971));
+            rust_v2_pass.run_attempt = 2;
+            rust_v2_pass.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 40).unwrap());
+            rust_v2_pass.completed_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 55).unwrap());
+
+            gh_state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    // Stage 1 Tier 1 resume poll
+                    vec![webapp_pass.clone(), rust_v1_fail.clone()],
+                    // Stage 5b attempt 1 poll -> InheritedFromMain -> wait for main -> rerun 971
+                    vec![webapp_pass.clone(), rust_v1_fail.clone()],
+                    // Post-rerun poll 1 (watch_start = 15:00:30): rerun in progress alongside
+                    // historical attempt-1 checks (no filter=latest on GitHub API)
+                    vec![webapp_pass.clone(), rust_v1_fail.clone(), rust_v2_running],
+                    // Post-rerun poll 2 (now = 15:01:00): rerun completes green
+                    vec![webapp_pass, rust_v1_fail, rust_v2_pass],
+                ]),
+            );
+            gh_state.check_runs_results.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    Ok(vec![make_check(
+                        310,
+                        "Rust CI",
+                        "completed",
+                        Some("failure"),
+                        Some(972),
+                    )]),
+                    Ok(vec![make_check(
+                        311,
+                        "Rust CI",
+                        "completed",
+                        Some("success"),
+                        Some(973),
+                    )]),
+                ]),
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 96,
+                    head_sha: sha.clone(),
+                }
+            );
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![971]);
+
+            let pr_ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("pr"))
+                })
+                .collect();
+            assert_eq!(pr_ci_events.len(), 2);
+
+            // Attempt 1 failed interval: 14:35..14:39 (240s)
+            assert_eq!(
+                pr_ci_events[0].fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T14:35:00.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[0].fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T14:39:00.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[0].fields.get(event_fields::WAIT_MS),
+                Some(&json!(240_000u64))
+            );
+            assert_eq!(
+                pr_ci_events[0].fields.get("outcome"),
+                Some(&json!("failed"))
+            );
+
+            // Attempt 2 rerun interval: 15:00:40..15:00:55 (15s), excluding untouched Webapp CI
+            // and the intervening main_baseline wait.
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T15:00:40.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:00:55.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::WAIT_MS),
+                Some(&json!(15_000u64))
+            );
+            assert_eq!(pr_ci_events[1].fields.get("check_count"), Some(&json!(2)));
+            assert_eq!(pr_ci_events[1].fields.get("failed_count"), Some(&json!(0)));
+            assert_eq!(
+                pr_ci_events[1].fields.get("outcome"),
+                Some(&json!("passed"))
+            );
+
+            let pr_wait_metrics: Vec<f64> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str) == Some("pr")
+                })
+                .map(|m| m.value)
+                .collect();
+            assert_eq!(pr_wait_metrics, vec![240_000.0, 15_000.0]);
+        }
+
+        // 3. Partial workflow rerun where the rerun check retains an unchanged started_at before
+        //    watch_start (14:35 < 15:00): ci_started_at falls back to watch_start (15:00:00Z).
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                97,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let mut webapp_pass =
+                make_check(400, "Webapp CI", "completed", Some("success"), Some(980));
+            webapp_pass.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            webapp_pass.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 38, 0).unwrap());
+
+            let mut rust_flake = make_check(
+                401,
+                "Rust CI",
+                "completed",
+                Some("startup_failure"),
+                Some(981),
+            );
+            rust_flake.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            rust_flake.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 36, 0).unwrap());
+
+            let mut rust_rerun_running = make_check(402, "Rust CI", "in_progress", None, Some(981));
+            rust_rerun_running.run_attempt = 2;
+            rust_rerun_running.started_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            rust_rerun_running.completed_at = None;
+
+            // Unchanged started_at (14:35 < watch_start 15:00:00), updated completed_at (15:00:25).
+            let mut rust_rerun_pass =
+                make_check(402, "Rust CI", "completed", Some("success"), Some(981));
+            rust_rerun_pass.run_attempt = 2;
+            rust_rerun_pass.started_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            rust_rerun_pass.completed_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 25).unwrap());
+
+            gh_state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone(), rust_rerun_running],
+                    vec![webapp_pass, rust_flake, rust_rerun_pass],
+                ]),
+            );
+
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 97,
+                    head_sha: sha.clone(),
+                }
+            );
+
+            let pr_ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("pr"))
+                })
+                .collect();
+            assert_eq!(pr_ci_events.len(), 2);
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T15:00:00.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:00:25.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::WAIT_MS),
+                Some(&json!(25_000u64))
+            );
+        }
+
+        // 4. Partial workflow rerun where the rerun check has no started_at and an unchanged
+        //    completed_at predating watch_start: falls back to [watch_start, now].
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                98,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let mut webapp_pass =
+                make_check(500, "Webapp CI", "completed", Some("success"), Some(990));
+            webapp_pass.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            webapp_pass.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 38, 0).unwrap());
+
+            let mut rust_flake = make_check(
+                501,
+                "Rust CI",
+                "completed",
+                Some("startup_failure"),
+                Some(991),
+            );
+            rust_flake.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            rust_flake.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 36, 0).unwrap());
+
+            let mut rust_rerun_running = make_check(502, "Rust CI", "in_progress", None, Some(991));
+            rust_rerun_running.run_attempt = 2;
+            rust_rerun_running.started_at = None;
+            rust_rerun_running.completed_at = None;
+
+            let mut rust_rerun_pass =
+                make_check(502, "Rust CI", "completed", Some("success"), Some(991));
+            rust_rerun_pass.run_attempt = 2;
+            rust_rerun_pass.started_at = None;
+            rust_rerun_pass.completed_at =
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 36, 0).unwrap());
+
+            gh_state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone(), rust_rerun_running],
+                    vec![webapp_pass, rust_flake, rust_rerun_pass],
+                ]),
+            );
+
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 98,
+                    head_sha: sha.clone(),
+                }
+            );
+
+            let pr_ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("pr"))
+                })
+                .collect();
+            assert_eq!(pr_ci_events.len(), 2);
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T15:00:00.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:00:30.000Z"))
+            );
+            assert_eq!(
+                pr_ci_events[1].fields.get(event_fields::WAIT_MS),
+                Some(&json!(30_000u64))
             );
         }
     }
