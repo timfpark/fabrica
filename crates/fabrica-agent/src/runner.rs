@@ -587,6 +587,7 @@ impl IssueAgentRunner {
         let trace_ctx = TraceVerificationContext {
             repo: &self.ctx.repo,
             backlog_issue: self.ctx.backlog_target.issue_number(),
+            closing_issues: None,
             is_fork: pr.is_fork,
             pr_author: &pr_author_actor,
         };

@@ -53,6 +53,7 @@ futures-core = "0.3"
 globset = "0.4"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 process-wrap = { version = "8", default-features = false, features = ["tokio1", "process-session"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.9"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

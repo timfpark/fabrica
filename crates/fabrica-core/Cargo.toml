@@ -18,6 +18,7 @@ openapi = ["dep:utoipa"]
 base64.workspace = true
 chrono.workspace = true
 globset.workspace = true
+pulldown-cmark.workspace = true
 regex.workspace = true
 semver.workspace = true
 serde.workspace = true

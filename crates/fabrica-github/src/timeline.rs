@@ -962,6 +962,7 @@ fn normalize_timeline_event(
                     let trace_ctx = provenance.map(|p| TraceVerificationContext {
                         repo,
                         backlog_issue,
+                        closing_issues: None,
                         is_fork: p.is_fork,
                         pr_author: &p.author,
                     });
