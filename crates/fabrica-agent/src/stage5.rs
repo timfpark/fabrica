@@ -7,7 +7,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     clean_pr_title, extract_subsystems_from_issue_body, format_escalation_comment,
-    has_any_label_ci, refresh_pr_body_summary,
+    has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
@@ -522,7 +522,7 @@ impl IssueAgentRunner {
                 let actual_commits_created = post_fb_sha != prior_head_sha;
 
                 drop(post_run);
-                if actual_commits_created {
+                let local = if actual_commits_created {
                     match self
                         .run_local_check_gate(
                             &issue,
@@ -539,7 +539,9 @@ impl IssueAgentRunner {
                         )
                         .await?
                     {
-                        LocalGateOutcome::Passed { .. } => {}
+                        LocalGateOutcome::Passed {
+                            last_gate_result, ..
+                        } => last_gate_result,
                         LocalGateOutcome::Cancelled => {
                             let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Shutdown);
@@ -562,7 +564,9 @@ impl IssueAgentRunner {
                                 .await;
                         }
                     }
-                }
+                } else {
+                    None
+                };
 
                 let mut publication = self.stage_phase(
                     &fb_corr,
@@ -609,7 +613,7 @@ impl IssueAgentRunner {
                 };
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
-                if actual_commits_created {
+                let validation = if actual_commits_created {
                     let push_token = self.resolve_git_push_token().await?;
                     if let Err(err) =
                         self.ports
@@ -629,15 +633,28 @@ impl IssueAgentRunner {
                             )
                             .await;
                     }
+                    let validation = self
+                        .publish_push_checks(
+                            &fb_corr,
+                            worktree.path(),
+                            &issue,
+                            Some(&live_detail.pr),
+                            local.as_ref(),
+                        )
+                        .await?;
                     drop(publication);
                     publication = self.stage_phase(&fb_corr, "convergence");
-                }
+                    validation
+                } else {
+                    None
+                };
 
                 let (pr_title_updated, pr_body_updated) = self
                     .apply_pr_metadata(
                         &mut live_detail.pr,
                         fb_output.pr_title.as_deref(),
                         fb_output.pr_summary_bullets.as_deref(),
+                        validation.as_deref(),
                     )
                     .await?;
 
@@ -1230,7 +1247,7 @@ impl IssueAgentRunner {
 
                         // Run pre-push `checks.local_command` gate before pushing.
                         drop(post_run);
-                        match self
+                        let local = match self
                             .run_local_check_gate(
                                 &issue,
                                 Some(pr_number),
@@ -1246,7 +1263,9 @@ impl IssueAgentRunner {
                             )
                             .await?
                         {
-                            LocalGateOutcome::Passed { .. } => {}
+                            LocalGateOutcome::Passed {
+                                last_gate_result, ..
+                            } => last_gate_result,
                             LocalGateOutcome::Cancelled => {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
@@ -1268,7 +1287,7 @@ impl IssueAgentRunner {
                                     )
                                     .await;
                             }
-                        }
+                        };
 
                         let mut push = self.stage_phase(&ci_corr, "push");
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
@@ -1326,6 +1345,23 @@ impl IssueAgentRunner {
                                 )
                                 .await;
                         }
+
+                        let validation = self
+                            .publish_push_checks(
+                                &ci_corr,
+                                worktree.path(),
+                                &issue,
+                                Some(&live_detail.pr),
+                                local.as_ref(),
+                            )
+                            .await?;
+                        self.apply_pr_metadata(
+                            &mut live_detail.pr,
+                            None,
+                            None,
+                            validation.as_deref(),
+                        )
+                        .await?;
 
                         let fix_comment =
                             self.redact(&format_ci_fix_comment(&ci_fix_out, &marker_line));
@@ -1731,7 +1767,6 @@ impl IssueAgentRunner {
                         issue,
                         merge_detail,
                         feature_worktree: worktree,
-                        reviews,
                         threads,
                         pr_comments,
                         issue_comment_entries,
@@ -2029,7 +2064,7 @@ impl IssueAgentRunner {
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
             drop(sync);
-            let clean_sync = match self
+            let (clean_sync, local) = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -2046,8 +2081,13 @@ impl IssueAgentRunner {
                 .await?
             {
                 LocalGateOutcome::Passed {
-                    local_fix_attempts, ..
-                } => conflict_output.is_none() && local_fix_attempts == 0,
+                    local_fix_attempts,
+                    last_gate_result,
+                    ..
+                } => (
+                    conflict_output.is_none() && local_fix_attempts == 0,
+                    last_gate_result,
+                ),
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -2127,14 +2167,24 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            if let Some(output) = &conflict_output {
-                self.apply_pr_metadata(
-                    &mut merge_detail.pr,
-                    output.pr_title.as_deref(),
-                    output.pr_summary_bullets.as_deref(),
+            let validation = self
+                .publish_push_checks(
+                    &sync_corr,
+                    worktree.path(),
+                    &issue,
+                    Some(&merge_detail.pr),
+                    local.as_ref(),
                 )
                 .await?;
-            }
+            self.apply_pr_metadata(
+                &mut merge_detail.pr,
+                conflict_output.as_ref().and_then(|o| o.pr_title.as_deref()),
+                conflict_output
+                    .as_ref()
+                    .and_then(|o| o.pr_summary_bullets.as_deref()),
+                validation.as_deref(),
+            )
+            .await?;
 
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
@@ -2189,16 +2239,23 @@ impl IssueAgentRunner {
         pr: &mut AgentPullRequest,
         title: Option<&str>,
         summary_bullets: Option<&[String]>,
+        validation: Option<&str>,
     ) -> Result<(bool, bool), AgentError> {
         let updated_title = title
             .and_then(|s| clean_pr_title(&self.redact(s)))
             .map(|s| self.redact(&s));
-        let updated_body = summary_bullets
+        let mut updated_body = summary_bullets
             .and_then(|bullets| {
                 let redacted: Vec<String> = bullets.iter().map(|b| self.redact(b)).collect();
                 refresh_pr_body_summary(&pr.body, &redacted)
             })
             .map(|body| self.redact(&body));
+        if let Some(line) = validation {
+            updated_body = Some(refresh_pr_validation(
+                updated_body.as_deref().unwrap_or(&pr.body),
+                line,
+            ));
+        }
 
         let updates = (updated_title.is_some(), updated_body.is_some());
         if updates == (false, false) {

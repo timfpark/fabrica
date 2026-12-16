@@ -2,7 +2,8 @@ use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::backlog::WorkGraphCapabilities;
 use fabrica_core::config::{
-    BacklogBackend, CliOverrides, DependencySource, FabricaConfig, LogFormat, ModelDiversityWarning,
+    BacklogBackend, CliOverrides, DependencySource, FabricaConfig, GitHubCheckRunsMode, LogFormat,
+    ModelDiversityWarning,
 };
 use fabrica_core::diagnostics::{
     CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_bot_login,
@@ -149,6 +150,7 @@ pub struct DoctorOptions {
 
 pub struct DoctorOutcome {
     pub report: DoctorReport,
+    pub checks_write: bool,
     pub config: Option<FabricaConfig>,
     pub work_graph_capabilities: Option<WorkGraphCapabilities>,
     pub redactor: SecretRedactor,
@@ -319,6 +321,7 @@ where
 
     // 5. Agent GitHub identity (FABRICA_AGENT_APP_* per ADR 0006 or GH_TOKEN) and Copilot decoupling
     let mut actor_login: Option<String> = None;
+    let mut verified_app = None;
     let mut gh_client = bootstrap_gh;
 
     match &agent_app_env {
@@ -365,10 +368,13 @@ where
                                         "GitHub App authenticated as @{bot_login} (installation {install_id}, write permissions verified)"
                                     ),
                                 });
+                                let capabilities =
+                                    AgentAppCapabilities::from_permissions(&permissions);
                                 checks.push(evaluate_statuses_read_check(
                                     &app_info.slug,
-                                    AgentAppCapabilities::from_permissions(&permissions),
+                                    capabilities,
                                 ));
+                                verified_app = Some((app_info.slug, capabilities));
                             }
                             Err(e) => {
                                 checks.push(CheckResult {
@@ -516,6 +522,14 @@ where
     }
 
     if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
+        if let Some(check) = evaluate_checks_write_check(
+            cfg.checks.github_check_runs.mode,
+            verified_app
+                .as_ref()
+                .map(|(slug, caps)| (slug.as_str(), *caps)),
+        ) {
+            checks.push(check);
+        }
         checks.push(evaluate_trusted_agent_logins_check(actor, cfg));
     }
 
@@ -674,6 +688,7 @@ where
 
     DoctorOutcome {
         report,
+        checks_write: verified_app.is_some_and(|(_, caps)| caps.checks_write),
         config: loaded_config,
         work_graph_capabilities,
         redactor: final_redactor,
@@ -734,6 +749,30 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
     }
 
     out
+}
+
+fn evaluate_checks_write_check(
+    mode: GitHubCheckRunsMode,
+    app: Option<(&str, AgentAppCapabilities)>,
+) -> Option<CheckResult> {
+    if mode == GitHubCheckRunsMode::Off {
+        return None;
+    }
+    let status = if app.is_some_and(|(_, caps)| caps.checks_write) {
+        CheckStatus::Pass
+    } else if mode == GitHubCheckRunsMode::Enforce {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Warn
+    };
+    Some(CheckResult {
+        name: "checks_write".into(),
+        status,
+        detail: app.map_or_else(
+            || "checks: write unavailable with GH_TOKEN; configure a GitHub App with Checks (Read & write) using 'fabrica pool provision'".into(),
+            |(slug, caps)| caps.checks_write_detail(slug),
+        ),
+    })
 }
 
 fn evaluate_statuses_read_check(app_slug: &str, capabilities: AgentAppCapabilities) -> CheckResult {
@@ -1749,6 +1788,38 @@ mod tests {
                 .iter()
                 .all(|c| c.name != "backlog_dependency_source"),
             "project_v2 should fail only with the backend diagnostic, not probe issue dependency_source"
+        );
+    }
+
+    #[test]
+    fn checks_write_requires_an_upgraded_app_only_in_enforce_mode() {
+        use GitHubCheckRunsMode::{Auto, Enforce, Off};
+        for app in [
+            None,
+            Some(("example-agent", AgentAppCapabilities::default())),
+        ] {
+            assert!(evaluate_checks_write_check(Off, app).is_none());
+            let warning = evaluate_checks_write_check(Auto, app).unwrap();
+            assert_eq!(warning.status, CheckStatus::Warn);
+            assert!(warning.detail.contains(if app.is_some() {
+                "/example-agent/permissions"
+            } else {
+                "GH_TOKEN"
+            }));
+            assert_eq!(
+                evaluate_checks_write_check(Enforce, app).unwrap().status,
+                CheckStatus::Fail
+            );
+        }
+        let granted = AgentAppCapabilities {
+            checks_write: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_write_check(Enforce, Some(("example-agent", granted)))
+                .unwrap()
+                .status,
+            CheckStatus::Pass
         );
     }
 

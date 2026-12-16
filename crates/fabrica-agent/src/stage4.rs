@@ -7,6 +7,7 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
+use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     CiCheckStatus, ReviewSubmissionOutcome, build_review_submission,
@@ -58,13 +59,42 @@ impl IssueAgentRunner {
         pr: AgentPullRequest,
     ) -> Result<CycleOutcome, AgentError> {
         let linked_issue_number = self.resolve_pr_issue_number(&pr, Some(Stage::Review)).await;
+        let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(pr.head_sha.clone());
+        self.emit_stage_transition(&corr, None, Stage::Review);
+        if let Err(err) = self
+            .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
+            .await
+        {
+            self.release_peer_review_claim(pr.number, &pr.head_sha)
+                .await;
+            return Err(err);
+        }
+        // Even a failed freshness read or submission must close the claimed head's run.
+        let mut submitted = false;
+        let outcome = self.review_claimed_pr(&pr, &corr, &mut submitted).await;
+        if !submitted {
+            self.publish_peer_review(
+                &corr,
+                &pr,
+                Some(CheckConclusion::Cancelled),
+                "Review aborted before submission.",
+            )
+            .await?;
+        }
+        outcome
+    }
+
+    async fn review_claimed_pr(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        submitted: &mut bool,
+    ) -> Result<CycleOutcome, AgentError> {
+        let linked_issue_number = corr.issue_number;
         let reviewed_head_sha = pr.head_sha.clone();
         let pr_author = pr.author.clone().unwrap_or_default();
-
-        let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
-        corr.head_sha = Some(reviewed_head_sha.clone());
-        self.emit_stage_transition(&corr, None, Stage::Review);
-        let setup = self.stage_phase(&corr, "setup");
+        let setup = self.stage_phase(corr, "setup");
 
         let mut issue_budget =
             IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0);
@@ -79,7 +109,7 @@ impl IssueAgentRunner {
             Err(err) => {
                 return self
                     .handle_stage4_terminal_failure(
-                        &pr,
+                        pr,
                         linked_issue_number,
                         &reviewed_head_sha,
                         "worktree_setup_failed",
@@ -102,7 +132,7 @@ impl IssueAgentRunner {
                     let _ = review_wt.cleanup();
                     return self
                         .handle_stage4_terminal_failure(
-                            &pr,
+                            pr,
                             linked_issue_number,
                             &reviewed_head_sha,
                             "pr_diff_failed",
@@ -178,7 +208,7 @@ impl IssueAgentRunner {
                 &reviewed_head_sha,
                 &prior_comments,
                 &[],
-                &corr,
+                corr,
             )
             .await;
         let review_thread_entries = build_stage4_review_context_entries(
@@ -213,13 +243,13 @@ impl IssueAgentRunner {
         };
 
         let rendered_prompt =
-            match self.render_prompt_with_telemetry(Stage::Review, &prompt_ctx, &corr) {
+            match self.render_prompt_with_telemetry(Stage::Review, &prompt_ctx, corr) {
                 Ok(p) => p,
                 Err(err) => {
                     let _ = review_wt.cleanup();
                     return self
                         .handle_stage4_terminal_failure(
-                            &pr,
+                            pr,
                             linked_issue_number,
                             &reviewed_head_sha,
                             "prompt_render_failed",
@@ -244,7 +274,7 @@ impl IssueAgentRunner {
 
         drop(setup);
         let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
-        let post_run = self.stage_phase(&corr, "post_run");
+        let post_run = self.stage_phase(corr, "post_run");
         // Always delete the temporary review worktree immediately after Stage 4 exits.
         let _ = review_wt.cleanup();
 
@@ -257,10 +287,10 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                self.emit_budget_exceeded(&corr, "issue", spent, limit);
+                self.emit_budget_exceeded(corr, "issue", spent, limit);
                 return self
                     .handle_stage4_terminal_failure(
-                        &pr,
+                        pr,
                         linked_issue_number,
                         &reviewed_head_sha,
                         "budget_exceeded",
@@ -277,7 +307,7 @@ impl IssueAgentRunner {
             } => {
                 return self
                     .handle_stage4_terminal_failure(
-                        &pr,
+                        pr,
                         linked_issue_number,
                         &reviewed_head_sha,
                         &reason_code,
@@ -291,7 +321,7 @@ impl IssueAgentRunner {
                 _ => {
                     return self
                         .handle_stage4_terminal_failure(
-                            &pr,
+                            pr,
                             linked_issue_number,
                             &reviewed_head_sha,
                             "schema_error",
@@ -336,35 +366,68 @@ impl IssueAgentRunner {
             .submit_pr_review(&self.ctx.repo, pr.number, &initial_submission)
             .await?;
 
-        if let ReviewSubmissionOutcome::UnprocessableEntity { message } = submit_result {
-            let folded_submission =
-                build_review_submission(&review_output, &reviewed_head_sha, Some(&diff_map), true);
-            let retry_result = self
-                .ports
-                .github
-                .submit_pr_review(&self.ctx.repo, pr.number, &folded_submission)
-                .await?;
-            if let ReviewSubmissionOutcome::UnprocessableEntity { message: retry_msg } =
-                retry_result
-            {
-                return self
-                    .handle_stage4_terminal_failure(
-                        &pr,
-                        linked_issue_number,
-                        &reviewed_head_sha,
-                        "review_submit_422",
-                        &format!(
+        let review_id = match submit_result {
+            ReviewSubmissionOutcome::Submitted { review_id } => review_id,
+            ReviewSubmissionOutcome::UnprocessableEntity { message } => {
+                let folded_submission = build_review_submission(
+                    &review_output,
+                    &reviewed_head_sha,
+                    Some(&diff_map),
+                    true,
+                );
+                let retry_result = self
+                    .ports
+                    .github
+                    .submit_pr_review(&self.ctx.repo, pr.number, &folded_submission)
+                    .await?;
+                match retry_result {
+                    ReviewSubmissionOutcome::Submitted { review_id } => review_id,
+                    ReviewSubmissionOutcome::UnprocessableEntity { message: retry_msg } => {
+                        let detail = format!(
                             "GitHub Reviews API rejected both inline ({message}) and folded ({retry_msg}) review payloads."
-                        ),
-                        stage_credits,
-                    )
-                    .await;
+                        );
+                        return self
+                            .handle_stage4_terminal_failure(
+                                pr,
+                                linked_issue_number,
+                                &reviewed_head_sha,
+                                "review_submit_422",
+                                &detail,
+                                stage_credits,
+                            )
+                            .await;
+                    }
+                }
             }
-        }
+        };
+
+        *submitted = true;
+        let blocking_count = review_output
+            .findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Blocking)
+            .count();
+        let non_blocking_count = review_output
+            .findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::NonBlocking)
+            .count();
+        let verdict_str = review_output.verdict.as_str();
+        let model = self.config.resolved_model(Stage::Review).to_string();
+        let conclusion = match review_output.verdict {
+            ReviewVerdict::Approve => CheckConclusion::Success,
+            ReviewVerdict::RequestChanges => CheckConclusion::Failure,
+        };
+        let summary = format!(
+            "[{verdict_str}](https://github.com/{}/pull/{}#pullrequestreview-{review_id}) by `{model}`: {blocking_count} blocking, {non_blocking_count} non-blocking findings.",
+            self.ctx.repo, pr.number
+        );
 
         // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
         self.release_peer_review_claim(pr.number, &reviewed_head_sha)
             .await;
+        self.publish_peer_review(corr, pr, Some(conclusion), &summary)
+            .await?;
 
         // 7. Update `needs-review` per ADR 0002 & ADR 0003.
         let required_approvals = self.config.review.required_approvals;
@@ -400,18 +463,6 @@ impl IssueAgentRunner {
         };
 
         // 8. Emit `review.submitted` event and `fabrica.review.findings.count` metric.
-        let blocking_count = review_output
-            .findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::Blocking)
-            .count();
-        let non_blocking_count = review_output
-            .findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::NonBlocking)
-            .count();
-        let verdict_str = review_output.verdict.as_str();
-        let model = self.config.resolved_model(Stage::Review).to_string();
         let now = post_run.finish();
 
         let mut fields = Map::new();
@@ -424,7 +475,7 @@ impl IssueAgentRunner {
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::REVIEW_SUBMITTED,
-            &corr,
+            corr,
             now,
             fields,
         ));

@@ -489,7 +489,10 @@ fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
     assert_eq!(status_json["ok"], true);
     assert_eq!(status_json["agents"][0]["installation_id"], 901);
     assert_eq!(status_json["agents"][0]["statuses_read"], false);
+    assert_eq!(status_json["agents"][0]["checks_write"], false);
+    assert!(status_json["read_only_app"].get("checks_write").is_none());
     let detail = status_json["agents"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("checks: write missing"));
     assert!(detail.contains("statuses: read"));
     assert!(detail.contains("https://github.com/settings/apps/acme-agent-alejandro/permissions"));
     assert!(detail.contains("accept"));
@@ -1317,11 +1320,34 @@ fn pool_status_and_env_errors_never_leak_telemetry_ingest_token() {
     let text_stderr = String::from_utf8_lossy(&status_text_out.stderr);
     assert!(text_stdout.contains("[WARN]"));
     assert!(text_stdout.contains("statuses: read missing"));
+    assert!(text_stdout.contains("checks: write missing"));
     assert!(!text_stdout.contains(secret_token));
     assert!(!text_stderr.contains(secret_token));
     assert!(
         text_stdout.contains("Telemetry API: http://127.0.0.1:8080 (ingest token: configured)")
     );
+
+    let config = dir.path().join("checks.yml");
+    std::fs::write(
+        &config,
+        "version: 1\nchecks:\n  github_check_runs: {mode: enforce}\n",
+    )
+    .unwrap();
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let enforced = fabrica_bin()
+        .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
+        .arg(dir.path())
+        .arg("--config")
+        .arg(config)
+        .arg("--json")
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(enforced.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&enforced.stdout).unwrap();
+    assert_eq!(report["agents"][0]["ok"], false);
+    assert_eq!(report["read_only_app"]["ok"], true);
 
     // 2. `pool env` redacts the ingest token if an error message would otherwise echo it.
     let bad_env = fabrica_bin()
@@ -1343,4 +1369,127 @@ fn pool_status_and_env_errors_never_leak_telemetry_ingest_token() {
         !bad_stderr.contains(secret_token),
         "pool env stderr must redact ingest token: {bad_stderr}"
     );
+}
+
+#[test]
+fn pool_status_does_not_inherit_unrelated_checkout_config() {
+    let pool_dir = tempdir().unwrap();
+    let alejandro_key = pool_dir.path().join("alejandro.pem");
+    let ro_key = pool_dir.path().join("readonly.pem");
+    generate_test_rsa_pem(&alejandro_key);
+    generate_test_rsa_pem(&ro_key);
+    write_legacy_pool_json(pool_dir.path(), &alejandro_key, &ro_key);
+
+    let checkout_dir = tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(checkout_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/other/repo.git",
+            ])
+            .current_dir(checkout_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir_all(checkout_dir.path().join(".fabrica")).unwrap();
+    std::fs::write(
+        checkout_dir.path().join(".fabrica/config.yml"),
+        "version: 1\nchecks:\n  github_check_runs:\n    mode: enforce\n",
+    )
+    .unwrap();
+
+    let mock_responses = || {
+        vec![
+            (
+                "GET /app ",
+                200,
+                r#"{"id":20001,"slug":"acme-agent-alejandro","name":"acme-agent-alejandro"}"#,
+            ),
+            (
+                "GET /repos/acme/demo/installation ",
+                200,
+                r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+            ),
+            (
+                "GET /app ",
+                200,
+                r#"{"id":10001,"slug":"acme-agent-readonly","name":"acme-agent-readonly"}"#,
+            ),
+            (
+                "GET /repos/acme/demo/installation ",
+                200,
+                r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#,
+            ),
+        ]
+    };
+
+    // 1. Targeting a different --repo without --config must ignore cwd's `mode: enforce`
+    // and fall back to the built-in `auto` default.
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let unrelated = fabrica_bin()
+        .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
+        .arg(pool_dir.path())
+        .arg("--json")
+        .current_dir(checkout_dir.path())
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool status from unrelated checkout");
+    server.join().unwrap();
+    assert!(
+        unrelated.status.success(),
+        "expected unrelated checkout's enforce mode to be ignored; stderr: {}",
+        String::from_utf8_lossy(&unrelated.stderr)
+    );
+    let report: Value = serde_json::from_slice(&unrelated.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["agents"][0]["ok"], true);
+    assert_eq!(report["agents"][0]["checks_write"], false);
+    assert!(
+        report["agents"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("checks: write missing")
+    );
+
+    // 2. When cwd's origin matches --repo (case-insensitively) and --config is omitted,
+    // cwd's `.fabrica/config.yml` (`mode: enforce`) is applied.
+    assert!(
+        Command::new("git")
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/ACME/DEMO.git",
+            ])
+            .current_dir(checkout_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let matching = fabrica_bin()
+        .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
+        .arg(pool_dir.path())
+        .arg("--json")
+        .current_dir(checkout_dir.path())
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool status from matching checkout");
+    server.join().unwrap();
+    assert_eq!(matching.status.code(), Some(1));
+    let matching_report: Value = serde_json::from_slice(&matching.stdout).unwrap();
+    assert_eq!(matching_report["ok"], false);
+    assert_eq!(matching_report["agents"][0]["ok"], false);
+    assert_eq!(matching_report["read_only_app"]["ok"], true);
 }

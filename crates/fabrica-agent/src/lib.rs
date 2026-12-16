@@ -1,3 +1,4 @@
+mod check_runs;
 pub mod local_check;
 pub mod runner;
 pub mod runtime;

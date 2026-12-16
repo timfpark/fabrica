@@ -691,6 +691,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     };
 
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
+        .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
         .with_work_graph_capabilities(outcome.work_graph_capabilities);
     let run_result = if args.once {

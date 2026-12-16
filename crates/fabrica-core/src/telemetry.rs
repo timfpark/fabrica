@@ -957,6 +957,8 @@ pub mod events {
     pub const REVIEW_SUBMITTED: &str = "review.submitted";
     pub const FEEDBACK_COMPLETED: &str = "feedback.completed";
     pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";
+    pub const CHECK_RUN_PUBLISHED: &str = "check_run.published";
+    pub const CHECK_RUN_PUBLISH_FAILED: &str = "check_run.publish_failed";
     pub const CI_FAILURE_CLASSIFIED: &str = "ci.failure.classified";
     pub const CI_RUN_COMPLETED: &str = "ci.run.completed";
     pub const CI_STATUSES_PERMISSION_MISSING: &str = "ci.statuses_permission_missing";
