@@ -339,11 +339,29 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       await ganttSvg.locator('[data-testid^="gantt-handoff-marker-"]').count(),
     ).toBeGreaterThanOrEqual(1);
 
+    const ganttInspector = ganttContainer.getByTestId("phase-gantt-inspector");
+    const reviewRow = ganttContainer
+      .getByTestId(/^gantt-table-row-/)
+      .filter({ hasText: AGENT_BEATRIZ })
+      .first();
+    const rowTop = () =>
+      reviewRow.evaluate(
+        (row) => row.getBoundingClientRect().top + window.scrollY,
+      );
+    const initialTop = await rowTop();
+    await reviewRow.hover();
+    await expect(ganttInspector).toContainText(AGENT_BEATRIZ);
+    expect(await rowTop()).toBe(initialTop);
+    await reviewRow.click();
+    await expect(reviewRow.getByRole("button")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(await rowTop()).toBe(initialTop);
+
     // Click a phase span bar and verify docked HTML inspector updates.
     await ganttSvg.locator('[data-testid="gantt-bar-0"]').click();
-    await expect(page.getByTestId("phase-gantt-inspector")).toContainText(
-      "Span #1",
-    );
+    await expect(ganttInspector).toContainText("Span #1");
 
     await assertZeroInlineStyleAttributes(page, "/issues/101 Gantt chart");
     await assertZeroSvgTextElements(page, "/issues/101 Gantt chart");
