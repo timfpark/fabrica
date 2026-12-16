@@ -1226,11 +1226,12 @@ impl<E: GhExecutor> GhClient<E> {
                 });
             }
 
+            // An exhausted rate-limit 403 is not a permission denial.
+            if parsed.status_code == 403 && is_rate_limited {
+                break;
+            }
+
             if parsed.status_code >= 400 && !allowed_statuses.contains(&parsed.status_code) {
-                // An exhausted rate-limit 403 is not a permission denial.
-                if parsed.status_code == 403 && is_rate_limited {
-                    break;
-                }
                 return Err(GhError::ApiStatus {
                     status_code: parsed.status_code,
                     message: self.redact(parsed.body.trim()),
@@ -3827,6 +3828,62 @@ X-RateLimit-Remaining: 4990\r\n\
         assert!(!actor.is_bot);
         assert!(server_date.is_some());
         assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
+    }
+
+    fn forbidden_response(headers: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 1,
+            stdout: format!("HTTP/2.0 403 Forbidden\r\n{headers}\r\n{{}}"),
+            stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_request_distinguishes_rejection_from_exhausted_rate_limit() {
+        let client = check_client(vec![forbidden_response("")]);
+        assert!(matches!(
+            client
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await,
+            Ok(ReviewRequestOutcome::Rejected { status_code: 403 })
+        ));
+
+        let limited = forbidden_response("X-RateLimit-Remaining: 0\r\n");
+        let client = check_client(vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1]);
+        assert!(matches!(
+            client
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await,
+            Err(GhError::ApiStatus {
+                status_code: 429,
+                ..
+            })
+        ));
+        assert!(client.executor.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_permission_distinguishes_denial_from_exhausted_rate_limit() {
+        let client = check_client(vec![forbidden_response("")]);
+        assert!(matches!(
+            client
+                .user_has_write_permission("example/demo", "owner")
+                .await,
+            Ok(false)
+        ));
+
+        let limited = forbidden_response("Retry-After: 1\r\n");
+        let client = check_client(vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1]);
+        assert!(matches!(
+            client
+                .user_has_write_permission("example/demo", "owner")
+                .await,
+            Err(GhError::ApiStatus {
+                status_code: 429,
+                ..
+            })
+        ));
+        assert!(client.executor.responses.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
