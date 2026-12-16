@@ -45,8 +45,9 @@ The dependency column governs dependencies on other workspace crates.
 * Never depend on a binary crate. Binary crates must not expose library targets.
 * Give each crate one cohesive, easily understood responsibility. Document it in
   a crate README and update the repository's crate index when one exists.
-* Use the repository's crate-kind metadata convention if one is established;
-  do not invent a separate classification mechanism.
+* Declare `kind = "kit"`, `"contract"`, `"implementation"`, or `"binary"` under
+  `[package.metadata.fabrica]` in each member's `Cargo.toml`. `./tools/check`
+  validates kinds, targets, and workspace dependencies even with `--skip-rust`.
 
 ### Kit
 

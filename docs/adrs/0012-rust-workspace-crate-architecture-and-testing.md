@@ -140,7 +140,7 @@ Compiling `rust-embed` directly into `crates/fabrica-telemetry` would remove the
 
 ### Positive
 
-* **Compile-time architectural enforcement:** Cargo itself rejects forbidden sibling-implementation edges across normal, dev, and build dependency tables without needing custom lint plugins or allowlists.
+* **Automated architectural enforcement:** Cargo accepts acyclic dependencies that violate the matrix. Before building, [tools/check](../../tools/check) reads `cargo metadata --no-deps --format-version 1` and validates each member's `[package.metadata.fabrica]` `kind` (`kit`, `contract`, `implementation`, or `binary`), library and binary targets, and all normal, dev, build, and target-specific workspace dependencies. This gate runs even with `--skip-rust`, without crate-specific exceptions.
 * **Fast, isolated iteration and incremental builds:** Changes to a single adapter (`fabrica-git`, `fabrica-github`, `fabrica-telemetry-sqlite`, etc.) recompile and test only that crate plus its composition root, maximizing `sccache` hit rates across agent worktrees.
 * **Verified SQLite/PostgreSQL parity:** Hosting `store_conformance.rs` in `fabrica-telemetry-api/tests/` guarantees both storage backends satisfy identical `TelemetryStore` semantics against real SQLite WAL and PostgreSQL 16 instances.
 * **Clean headless vs. full-stack builds:** Isolating `openapi` on `fabrica-core` and `embed-ui` behind `UiAssetSource` in `fabrica-telemetry-api` keeps headless Rust validation fast and independent of Node.js/Vite artifacts while still validating full embedded-UI packaging in CI.
