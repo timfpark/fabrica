@@ -13455,6 +13455,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5a_no_commit_changes_requested_with_wait_for_ci_false_promotes_draft_back_to_ready()
+     {
+        let sha_cur = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 12, "agent-alpha", &sha_cur, &[], &[])];
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 402,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "Consider refactoring".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Declined optional refactor.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:402".to_string(),
+                        action: DispositionAction::Declined,
+                        rationale: "Out of scope for this bug fix.".to_string(),
+                        commit_sha: None,
+                    }],
+                    commits_created: false,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.2,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.review.draft_pr_lifecycle = true;
+        cfg.review.wait_for_ci = false;
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 75,
+                head_sha: sha_cur,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr75 = guard.open_prs.iter().find(|p| p.number == 75).unwrap();
+        assert!(pr75.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(!pr75.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            !pr75.is_draft,
+            "PR must be promoted back to Ready when wait_for_ci is false"
+        );
+        assert_eq!(guard.draft_transitions, [(75, true), (75, false)]);
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::PR_DRAFT_STATE_CHANGED
+                && e.fields["reason"] == "stage5_push_no_ci_wait"
+        }));
+    }
+
+    #[tokio::test]
     async fn stage5a_title_only_update_with_zero_commits_redacts_secrets_and_does_not_escalate() {
         let sha_cur = "b".repeat(40);
         let secret = "ghp_synthetic_secret_token_9876543210";
@@ -19089,6 +19187,118 @@ mod tests {
             );
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
             assert_eq!(git.live_worktree_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage6_escalates_to_human_when_draft_pr_cannot_be_promoted() {
+        let sha_1 = "2".repeat(40);
+        for (label, draft_pr_lifecycle, draft_unsupported, repo) in [
+            (
+                "lifecycle_disabled",
+                false,
+                false,
+                "example-org/stage6-draft-disabled",
+            ),
+            (
+                "unsupported_plan",
+                true,
+                true,
+                "example-org/stage6-draft-unsupported",
+            ),
+        ] {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                draft_unsupported,
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(104, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.open_prs[0].is_draft = true;
+            gh_state.pr_mergeable.insert(
+                104,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                104,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            let mut cfg = FabricaConfig::default();
+            cfg.review.draft_pr_lifecycle = draft_pr_lifecycle;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            runner.ctx.repo = repo.into();
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 13,
+                    reason_code: "pr_still_draft".to_string(),
+                },
+                "case {label} must escalate instead of looping"
+            );
+            assert_eq!(git.live_worktree_count(), 0);
+            {
+                let g = github.0.lock().unwrap();
+                assert!(
+                    g.merged_prs.is_empty(),
+                    "case {label} must not merge Draft PR"
+                );
+                assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+                let pr104 = g.open_prs.iter().find(|p| p.number == 104).unwrap();
+                assert!(pr104.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+                assert!(
+                    pr104.is_draft,
+                    "case {label} must preserve Draft state on escalation"
+                );
+            }
+
+            // Confirm subsequent poll does not re-enter Stage 5/6 busy-loop.
+            assert_eq!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::Idle,
+                "case {label} must be idle on next poll after escalation"
+            );
         }
     }
 

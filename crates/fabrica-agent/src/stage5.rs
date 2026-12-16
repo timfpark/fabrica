@@ -822,14 +822,12 @@ impl IssueAgentRunner {
                             &[LABEL_NEEDS_REVIEW.to_string()],
                         )
                         .await?;
-                    if actual_commits_created {
-                        self.change_draft_state(
-                            &mut live_detail.pr,
-                            DraftChange::Stage5PushNoCiWait,
-                            &fb_corr,
-                        )
-                        .await?;
-                    }
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5PushNoCiWait,
+                        &fb_corr,
+                    )
+                    .await?;
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,

@@ -360,11 +360,20 @@ impl IssueAgentRunner {
         .await?;
         if s6.merge_detail.pr.is_draft {
             let _ = s6.feature_worktree.cleanup();
-            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
-                issue_number: live_issue.number,
-                pr_number,
-                head_sha,
-            }));
+            drop(eligibility);
+            return self
+                .escalate_pr_to_human(
+                    live_issue.number,
+                    pr_number,
+                    Stage::ConflictResolution,
+                    "pr_still_draft",
+                    &format!(
+                        "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
+                    ),
+                    &s6.issue_budget,
+                )
+                .await
+                .map(Stage6Outcome::Completed);
         }
         drop(eligibility);
 
