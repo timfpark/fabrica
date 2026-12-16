@@ -1,3 +1,4 @@
+use crate::draft::DraftChange;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
@@ -351,6 +352,20 @@ impl IssueAgentRunner {
         } else {
             None
         };
+        self.change_draft_state(
+            &mut s6.merge_detail.pr,
+            DraftChange::Stage6Entry,
+            &merge_corr,
+        )
+        .await?;
+        if s6.merge_detail.pr.is_draft {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
+                issue_number: live_issue.number,
+                pr_number,
+                head_sha,
+            }));
+        }
         drop(eligibility);
 
         if gate_decision.requires_human_merge {
