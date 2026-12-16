@@ -25,16 +25,17 @@ Run deterministic validation checks across the repository.
 Checks:
   1. Git branch check (ensures work is implemented on a non-default branch)
   2. Conventional Commits format for commits ahead of the base branch
-  3. Markdown YAML frontmatter structure and required fields
-  4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  5. ADR integrity (unique NNNN prefixes, frontmatter title parity, README Records index parity, relative ./NNNN-*.md links)
-  6. Tool script self-tests (tools/tests/*.sh)
-  7. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
-  8. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
+  3. ADR 0012 crate kinds, targets, and workspace dependencies (cargo metadata)
+  4. Markdown YAML frontmatter structure and required fields
+  5. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
+  6. ADR integrity (unique NNNN prefixes, frontmatter title parity, README Records index parity, relative ./NNNN-*.md links)
+  7. Tool script self-tests (tools/tests/*.sh)
+  8. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+  9. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
-  --skip-rust             Skip Cargo workspace checks (for split CI jobs)
+  --skip-rust             Skip Rust fmt, build, clippy, and tests, but not ADR 0012
   --skip-webapp           Skip webapp checks (uses --no-default-features for Rust if webapp/dist is absent)
   -h, --help              Show this help message and exit
 
@@ -1054,17 +1055,8 @@ ensure_cargo_in_path() {
   fi
 }
 
-check_rust() {
-  if [[ "$SKIP_RUST" == "true" ]]; then
-    log "Skipping Rust workspace checks (--skip-rust)."
-    return 0
-  fi
-
-  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
-    return 0
-  fi
-
-  if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+check_crate_architecture() {
+  if [[ ${#TARGET_PATHS[@]} -gt 0 || ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
     return 0
   fi
 
@@ -1072,6 +1064,75 @@ check_rust() {
   if ! command -v cargo >/dev/null 2>&1; then
     err "Required command 'cargo' (Rust toolchain) not found in PATH."
     return 1
+  fi
+  ensure_node_in_path
+  if ! command -v node >/dev/null 2>&1; then
+    err "Required command 'node' (Node.js) not found in PATH."
+    return 1
+  fi
+
+  log "Checking Rust crate architecture (ADR 0012)..."
+  local metadata
+  if ! metadata="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1)"; then
+    err "Cannot validate ADR 0012: cargo metadata failed."
+    return 1
+  fi
+
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { packages } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const allowed = {
+      kit: [],
+      contract: ["contract", "kit"],
+      implementation: ["contract", "kit"],
+      binary: ["contract", "kit", "implementation"],
+    };
+    const library = new Set(["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"]);
+    const auxiliary = new Set(["custom-build", "test", "bench", "example"]);
+    const members = new Map();
+
+    function fail(message) {
+      console.error(`error: ADR 0012: ${message}`);
+      process.exit(1);
+    }
+
+    // With --no-deps Cargo lists only workspace members. Match by directory,
+    // not by dependency alias or the name of a same-named registry package.
+    for (const pkg of packages) {
+      const kind = pkg.metadata?.fabrica?.kind;
+      if (typeof kind !== "string" || !Object.hasOwn(allowed, kind)) {
+        fail(`${pkg.name}: invalid package.metadata.fabrica.kind (${JSON.stringify(kind) ?? "missing"}); expected ${Object.keys(allowed).join(", ")}`);
+      }
+      const targets = pkg.targets.flatMap(t => t.kind).filter(t => !auxiliary.has(t));
+      const binary = kind === "binary";
+      if (!targets.length || !targets.every(t => binary ? t === "bin" : library.has(t))) {
+        fail(`${pkg.name} (${kind}): expected ${binary ? "binary" : "library"} only; found ${targets.join(", ") || "no library or binary target"}`);
+      }
+      members.set(fs.realpathSync(path.dirname(pkg.manifest_path)), { pkg, kind });
+    }
+
+    for (const { pkg, kind } of members.values()) {
+      for (const dep of pkg.dependencies) {
+        if (!dep.path) continue;
+        const dest = members.get(fs.realpathSync(dep.path));
+        if (!dest || allowed[kind].includes(dest.kind)) continue;
+        const table = (dep.kind ? `${dep.kind}-` : "") + "dependencies";
+        const target = dep.target ? `target.${dep.target}.` : "";
+        fail(`forbidden dependency ${pkg.name} (${kind}) -> ${dest.pkg.name} (${dest.kind}) in [${target}${table}]`);
+      }
+    }
+  ' <<< "$metadata"
+}
+
+check_rust() {
+  if [[ "$SKIP_RUST" == "true" ]]; then
+    log "Skipping Rust fmt, build, clippy, and tests (--skip-rust)."
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 || ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+    return 0
   fi
 
   local status=0
@@ -1241,6 +1302,8 @@ main() {
   if ! check_commit_messages; then
     status=1
   fi
+
+  check_crate_architecture || exit 1
 
   if ! check_markdown; then
     status=1
