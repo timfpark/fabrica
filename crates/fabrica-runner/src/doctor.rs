@@ -10,15 +10,17 @@ use fabrica_core::diagnostics::{
     is_default_personal_copilot_home, min_version, parse_copilot_sandbox_settings,
     parse_tool_version, probe_copilot_help, validate_read_only_token,
 };
+use fabrica_core::governance::{RulesetAudit, audit_branch_rules};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree::{
     DEFAULT_BRANCH_NAME, GitTokenProvider, resolve_local_default_branch, resolve_repo_root,
 };
 use fabrica_github::app::{
-    AgentAppCapabilities, AgentAppTokenProvider, build_app_jwt, fetch_authenticated_app_info,
-    verify_agent_app_installation, verify_read_only_app_installation,
+    AgentAppCapabilities, AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL, InstallationResponse,
+    build_app_jwt, fetch_authenticated_app_info, inspect_agent_app_installation,
+    verify_read_only_app_installation,
 };
-use fabrica_github::gh::{GhClient, GhExecutor, SystemGhExecutor};
+use fabrica_github::gh::{GhClient, GhError, GhExecutor, RulesetForbidden, SystemGhExecutor};
 use semver::Version;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -146,6 +148,7 @@ pub struct DoctorOptions {
     pub cli_overrides: CliOverrides,
     pub prefer_origin_main: bool,
     pub refresh_remote: bool,
+    pub offline: bool,
 }
 
 pub struct DoctorOutcome {
@@ -197,7 +200,8 @@ where
     let agent_app_env = resolve_agent_app_env_from_lookup(&env_lookup);
 
     let mut bootstrap_app_provider: Option<(String, Arc<AgentAppTokenProvider>)> = None;
-    let mut git_token_provider: Option<GitTokenProvider> = if opts.refresh_remote
+    let refresh_remote = opts.refresh_remote && !opts.offline;
+    let mut git_token_provider: Option<GitTokenProvider> = if refresh_remote
         && opts.prefer_origin_main
         && opts.explicit_config.is_none()
     {
@@ -242,7 +246,7 @@ where
         opts.explicit_config.as_deref(),
         Some(&initial_default_branch),
         opts.prefer_origin_main,
-        opts.refresh_remote,
+        refresh_remote,
         &opts.cli_overrides,
         git_token_provider.as_ref(),
         &env_lookup,
@@ -291,6 +295,26 @@ where
     redactor = shared_redactor
         .read()
         .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
+    if opts.offline {
+        return DoctorOutcome {
+            report: DoctorReport {
+                ok: checks.iter().all(|c| c.status != CheckStatus::Fail),
+                runner_version: runner_version_str,
+                config_source,
+                target_repo: loaded_config.as_ref().and_then(|cfg| cfg.repo.clone()),
+                default_branch: repo_root.map(|_| initial_default_branch),
+                backlog_issue: None,
+                actor_login: None,
+                model_diversity_warning: diversity_warning,
+                work_graph_capabilities: None,
+                checks,
+            },
+            checks_write: false,
+            config: loaded_config,
+            work_graph_capabilities: None,
+            redactor,
+        };
+    }
     let bootstrap_gh =
         GhClient::with_executor(gh_executor.clone(), gh_token_env.clone(), redactor.clone());
     let target_repo = resolve_target_repo(
@@ -321,6 +345,7 @@ where
 
     // 5. Agent GitHub identity (FABRICA_AGENT_APP_* per ADR 0006 or GH_TOKEN) and Copilot decoupling
     let mut actor_login: Option<String> = None;
+    let mut agent_app_id = None;
     let mut verified_app = None;
     let mut gh_client = bootstrap_gh;
 
@@ -335,10 +360,27 @@ where
         AgentAppEnvConfig::Configured { app_id, key_file } => {
             match fetch_authenticated_app_info(app_id, key_file, &redactor).await {
                 Ok(app_info) => {
+                    agent_app_id = Some(app_info.id);
                     let bot_login = app_info.bot_login();
                     if let Some(repo) = resolved_repo.as_deref() {
-                        match verify_agent_app_installation(app_id, key_file, repo, &redactor).await
+                        let installation = inspect_agent_app_installation(
+                            DEFAULT_GITHUB_API_BASE_URL,
+                            app_id,
+                            key_file,
+                            repo,
+                            &redactor,
+                        )
+                        .await;
+                        if let Ok(info) = &installation
+                            && let Some(warning) = info.administration_warning()
                         {
+                            checks.push(CheckResult {
+                                name: "agent_app_administration".into(),
+                                status: CheckStatus::Warn,
+                                detail: format!("@{bot_login}: {warning}"),
+                            });
+                        }
+                        match installation.and_then(InstallationResponse::verify_agent) {
                             Ok((install_id, permissions)) => {
                                 actor_login = Some(bot_login.clone());
                                 let provider = match bootstrap_app_provider.as_ref() {
@@ -463,63 +505,99 @@ where
 
     // Resolve GitHub's authoritative default branch when online; if it differs from the local
     // bootstrap branch (e.g. `origin/HEAD` was unset on a non-`main` repo), reload config from it.
-    let mut resolved_default_branch: Option<String> =
-        repo_root.as_deref().map(resolve_local_default_branch);
-    if let Some(repo) = resolved_repo.as_deref()
-        && actor_login.is_some()
-        && let Ok(gh_branch) = gh_client.get_repo_default_branch(repo).await
-        && !gh_branch.trim().is_empty()
+    let online_branch = match (resolved_repo.as_deref(), actor_login.as_ref()) {
+        (Some(repo), Some(_)) => match gh_client.get_repo_default_branch(repo).await {
+            Ok(branch) if !branch.trim().is_empty() => Ok(branch.trim().to_owned()),
+            Ok(_) => Err("GitHub returned an empty default branch".to_string()),
+            Err(e) => Err(format!("cannot resolve GitHub default branch: {e}")),
+        },
+        _ => Err("cannot verify branch rules without a repository and GitHub identity".into()),
+    };
+    if let Ok(gh_branch) = online_branch.as_deref()
+        && opts.prefer_origin_main
+        && opts.explicit_config.is_none()
+        && gh_branch != initial_default_branch
     {
-        let gh_branch = gh_branch.trim().to_string();
-        if opts.prefer_origin_main
-            && opts.explicit_config.is_none()
-            && gh_branch != initial_default_branch
-            && let Ok(reloaded) = load_config_with_env(
-                repo_root.as_deref(),
-                None,
-                Some(&gh_branch),
-                opts.prefer_origin_main,
-                opts.refresh_remote,
-                &opts.cli_overrides,
-                git_token_provider.as_ref(),
-                &env_lookup,
+        let reloaded = load_config_with_env(
+            repo_root.as_deref(),
+            None,
+            Some(gh_branch),
+            opts.prefer_origin_main,
+            refresh_remote,
+            &opts.cli_overrides,
+            git_token_provider.as_ref(),
+            &env_lookup,
+        );
+        checks.retain(|c| {
+            !matches!(
+                c.name.as_str(),
+                "config" | "runner_min_version" | "model_diversity"
             )
-        {
-            if let Ok(mut guard) = shared_redactor.write() {
-                guard.register_from_env(
-                    &reloaded.config.observability.extra_secret_env_vars,
-                    &env_lookup,
-                );
-            }
-            redactor = shared_redactor
-                .read()
-                .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
-            config_source = Some(reloaded.source.to_string());
-            diversity_warning.clone_from(&reloaded.diversity_warning);
-            let refreshed_checks = build_config_checks(&reloaded, &runner_semver);
-            checks.retain(|c| {
-                !matches!(
-                    c.name.as_str(),
-                    "config" | "runner_min_version" | "model_diversity"
-                )
-            });
-            for (idx, check) in refreshed_checks.into_iter().enumerate() {
-                checks.insert(idx, check);
-            }
-            let reloaded_probe_options = CopilotProbeOptions::from_config(&reloaded.config);
-            if reloaded_probe_options != copilot_probe_options {
-                copilot_probe_options = reloaded_probe_options;
-                let refreshed_flags_check = check_copilot_help_flags(copilot_probe_options).await;
-                if let Some(existing) = checks.iter_mut().find(|c| c.name == "copilot_flags") {
-                    *existing = refreshed_flags_check;
-                } else {
-                    checks.push(refreshed_flags_check);
+        });
+        match reloaded {
+            Ok(reloaded) => {
+                if let Ok(mut guard) = shared_redactor.write() {
+                    guard.register_from_env(
+                        &reloaded.config.observability.extra_secret_env_vars,
+                        &env_lookup,
+                    );
                 }
+                redactor = shared_redactor
+                    .read()
+                    .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
+                config_source = Some(reloaded.source.to_string());
+                diversity_warning.clone_from(&reloaded.diversity_warning);
+                let refreshed_checks = build_config_checks(&reloaded, &runner_semver);
+                for (idx, check) in refreshed_checks.into_iter().enumerate() {
+                    checks.insert(idx, check);
+                }
+                let reloaded_probe_options = CopilotProbeOptions::from_config(&reloaded.config);
+                if reloaded_probe_options != copilot_probe_options {
+                    copilot_probe_options = reloaded_probe_options;
+                    let refreshed_flags_check =
+                        check_copilot_help_flags(copilot_probe_options).await;
+                    if let Some(existing) = checks.iter_mut().find(|c| c.name == "copilot_flags") {
+                        *existing = refreshed_flags_check;
+                    } else {
+                        checks.push(refreshed_flags_check);
+                    }
+                }
+                loaded_config = Some(reloaded.config);
             }
-            loaded_config = Some(reloaded.config);
+            Err(err) => {
+                loaded_config = None;
+                config_source = None;
+                diversity_warning = None;
+                checks.push(CheckResult {
+                    name: "config".into(),
+                    status: CheckStatus::Fail,
+                    detail: redactor
+                        .redact(&format!("cannot load configuration for {gh_branch}: {err}")),
+                });
+            }
         }
-        resolved_default_branch = Some(gh_branch);
     }
+
+    let rulesets = match (
+        loaded_config.as_ref(),
+        resolved_repo.as_deref(),
+        &online_branch,
+    ) {
+        (Some(cfg), Some(repo), Ok(branch)) => {
+            check_rulesets(&gh_client, repo, branch, cfg, agent_app_id).await
+        }
+        (_, _, result) => CheckResult {
+            name: "rulesets_audit".into(),
+            status: CheckStatus::Fail,
+            detail: result
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| "cannot audit rules without valid configuration".into()),
+        },
+    };
+    checks.push(rulesets);
+    let resolved_default_branch = online_branch.ok();
 
     if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
         if let Some(check) = evaluate_checks_write_check(
@@ -696,6 +774,121 @@ where
         config: loaded_config,
         work_graph_capabilities,
         redactor: final_redactor,
+    }
+}
+
+async fn check_rulesets<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    branch: &str,
+    cfg: &FabricaConfig,
+    agent_app_id: Option<u64>,
+) -> CheckResult {
+    let name = "rulesets_audit".to_string();
+    let rules = match gh.get_branch_rules(repo, branch).await {
+        Ok(rules) => rules,
+        Err(err) => {
+            let reason = match err.ruleset_forbidden() {
+                Some(RulesetForbidden::PlanRestriction) => {
+                    "private repositories require GitHub Pro, Team, or Enterprise for Repository Rulesets; upgrade or make the repository public"
+                }
+                Some(RulesetForbidden::Permission) => "verify contents: read access",
+                None => "effective rules unavailable",
+            };
+            return CheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!("{branch}: {reason}: {err}"),
+            };
+        }
+    };
+    let mut audit = audit_branch_rules(cfg, &rules);
+    if audit.errors.is_empty() {
+        audit
+            .details
+            .push(format!("active rules verified on {branch}"));
+    }
+    inspect_rulesets(gh, repo, branch, cfg, agent_app_id, &mut audit).await;
+    let status = if !audit.errors.is_empty() {
+        CheckStatus::Fail
+    } else if !audit.warnings.is_empty() {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    let mut messages = audit.errors;
+    messages.extend(audit.warnings);
+    messages.extend(audit.details);
+    CheckResult {
+        name,
+        status,
+        detail: messages.join("; "),
+    }
+}
+
+async fn inspect_rulesets<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    branch: &str,
+    cfg: &FabricaConfig,
+    agent_app_id: Option<u64>,
+    audit: &mut RulesetAudit,
+) {
+    let summaries = match gh.list_repo_rulesets(repo, true).await {
+        Ok(summaries) => summaries,
+        Err(err) => {
+            note_unavailable(audit, "ruleset list", &err);
+            return;
+        }
+    };
+    let mut ids: Vec<_> = agent_app_id.into_iter().collect();
+    let mut trusted_apps = cfg
+        .agents
+        .trusted_logins
+        .iter()
+        .filter_map(|s| s.strip_suffix("[bot]"));
+    for summary in summaries {
+        if !matches!(summary.target.as_str(), "branch" | "push") {
+            continue;
+        }
+        let ruleset = match gh.get_repo_ruleset(repo, summary.id).await {
+            Ok(ruleset) => ruleset,
+            Err(err) => {
+                note_unavailable(audit, &format!("ruleset {}", summary.id), &err);
+                continue;
+            }
+        };
+        // Least-privilege callers normally see no actors. Resolve peer IDs at most once.
+        if ruleset
+            .bypass_actors
+            .as_ref()
+            .is_some_and(|actors| actors.iter().any(|actor| actor.actor_type == "Integration"))
+        {
+            for slug in trusted_apps.by_ref() {
+                match gh.get_app_id(slug).await {
+                    Ok(id) => ids.push(id),
+                    Err(err) => audit
+                        .warnings
+                        .push(format!("cannot check bypass for {slug}[bot]: {err}")),
+                }
+            }
+        }
+        audit.inspect_ruleset(&ruleset, branch, &cfg.merge.require_human_paths, &ids);
+    }
+}
+
+fn note_unavailable(audit: &mut RulesetAudit, target: &str, err: &GhError) {
+    let message = format!("skipped Tier 2 {target}: {err}");
+    if matches!(
+        err,
+        GhError::ApiStatus {
+            status_code: 403 | 404,
+            ..
+        }
+    ) {
+        audit.details.push(message);
+    } else {
+        audit.warnings.push(message);
     }
 }
 
@@ -1595,6 +1788,7 @@ mod tests {
             },
             prefer_origin_main: true,
             refresh_remote: false,
+            offline: false,
         };
 
         let outcome = run_doctor_with(&opts, StubGhExecutor::supported(), |key| match key {
@@ -1694,6 +1888,7 @@ mod tests {
                 },
                 prefer_origin_main: false,
                 refresh_remote: false,
+                offline: false,
             },
             StubGhExecutor::unsupported_blocked_by(),
             |key| match key {
@@ -1727,6 +1922,7 @@ mod tests {
                 },
                 prefer_origin_main: false,
                 refresh_remote: false,
+                offline: false,
             },
             StubGhExecutor::supported(),
             |key| match key {
@@ -1768,6 +1964,7 @@ mod tests {
                 },
                 prefer_origin_main: false,
                 refresh_remote: false,
+                offline: false,
             },
             StubGhExecutor::unsupported_blocked_by(),
             |key| match key {
@@ -1809,6 +2006,7 @@ mod tests {
                 },
                 prefer_origin_main: false,
                 refresh_remote: false,
+                offline: false,
             },
             StubGhExecutor::unsupported_blocked_by(),
             |key| match key {
@@ -1843,6 +2041,7 @@ mod tests {
                 },
                 prefer_origin_main: false,
                 refresh_remote: false,
+                offline: false,
             },
             StubGhExecutor::supported(),
             |key| match key {

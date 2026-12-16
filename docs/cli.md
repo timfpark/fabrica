@@ -92,11 +92,26 @@ fabrica init --repo <owner>/<repo>
 | `--skip-github`         | Scaffold local starter files only; skip GitHub label and Backlog Issue creation    |
 | `--json`                | Emit machine-readable JSON output                                                  |
 
+Ruleset options are opt-in. Both modes use `merge.strategy` and `review.required_approvals` from the target directory's `.fabrica/config.yml` (built-in defaults if absent). Choose **one** mode:
+
+* `--print-ruleset` writes only the canonical `fabrica-default-branch` JSON to stdout and exits without GitHub requests or file writes.
+* `--provision-ruleset` adds a human-admin step to normal initialization. It creates or replaces only the exact repository-level `fabrica-default-branch` Ruleset, never an inherited policy. Requires `administration: write` and conflicts with `--skip-github`. With `--dry-run --json`, the `ruleset` item reports `would_create` or `would_update`.
+
+| Modifier                                   | Effect                                                                                                      |
+|--------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| `--required-check <context>`               | Repeat for each required status check. `integration_id: null` lets any pool App publish `fabrica/*` checks. |
+| `--include-conventional-commits`           | Add an Enterprise commit message rule. With `merge.strategy: merge`, init fails before making changes.      |
+| `--ruleset-enforcement <active\|evaluate>` | Default `active`; Enterprise `evaluate` records results without enforcing rules.                            |
+
 ### `fabrica doctor`
 
 Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, central Backlog Issue discovery, and native GitHub `blocked_by` work-graph capability probing per [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md).
 
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
+
+Online `doctor` and every `run` preflight enforce [ADR 0021](./adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md) `rulesets_audit`. Tier 1 checks active rules on GitHub's default branch, including inherited rules. Missing, contradictory, or unreadable core protections fail with exit `1`, including classic Branch Protection alone and GitHub Free private repositories. The Enterprise `commit_message_pattern` rule is optional.
+
+Tier 2 inspects individual branch and push Rulesets for hazards such as agent bypasses. Inaccessible policies (`403`/`404`) are skipped. Omitted `bypass_actors` means inspection requires ruleset write access, not that the list is empty. Both `doctor` and `pool status` warn about `administration: write` on agent App installations.
 
 ```bash
 fabrica doctor --log-format pretty
@@ -107,6 +122,7 @@ fabrica doctor --json
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                                                               |
 | `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                                                                        |
+| `--offline`               | Check local tools and configuration only. Skips GitHub requests and `rulesets_audit`; conflicts with `--refresh-remote`.                                        |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 ### `fabrica render-prompt`

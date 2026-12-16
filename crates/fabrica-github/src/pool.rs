@@ -1,8 +1,8 @@
 use crate::app::{
-    AgentAppCapabilities, DEFAULT_GITHUB_API_BASE_URL, GitHubAppError,
-    fetch_authenticated_app_info_with_base_url, mint_agent_installation_token_with_base_url,
-    mint_read_only_installation_token_with_base_url, verify_agent_app_installation_with_base_url,
-    verify_read_only_app_installation_with_base_url,
+    AgentAppCapabilities, DEFAULT_GITHUB_API_BASE_URL, GitHubAppError, InstallationResponse,
+    fetch_authenticated_app_info_with_base_url, inspect_agent_app_installation,
+    mint_agent_installation_token_with_base_url, mint_read_only_installation_token_with_base_url,
+    verify_agent_app_installation_with_base_url, verify_read_only_app_installation_with_base_url,
 };
 use chrono::Utc;
 use fabrica_core::config::GitHubCheckRunsMode;
@@ -136,24 +136,30 @@ async fn check_app_status(
     let bot_login = app_info.bot_login();
     let app_slug = app_info.slug;
 
-    let installation = if is_read_only {
-        verify_read_only_app_installation_with_base_url(
-            api_base_url,
-            &record.app_id,
-            key_path,
-            repo,
-            redactor,
+    let (installation, admin_warning) = if is_read_only {
+        (
+            verify_read_only_app_installation_with_base_url(
+                api_base_url,
+                &record.app_id,
+                key_path,
+                repo,
+                redactor,
+            )
+            .await,
+            None,
         )
-        .await
     } else {
-        verify_agent_app_installation_with_base_url(
-            api_base_url,
-            &record.app_id,
-            key_path,
-            repo,
-            redactor,
+        let inspected =
+            inspect_agent_app_installation(api_base_url, &record.app_id, key_path, repo, redactor)
+                .await;
+        let warning = inspected
+            .as_ref()
+            .ok()
+            .and_then(InstallationResponse::administration_warning);
+        (
+            inspected.and_then(InstallationResponse::verify_agent),
+            warning,
         )
-        .await
     };
     let mut status = PoolAppStatus {
         name: record.display_name.clone(),
@@ -198,6 +204,9 @@ async fn check_app_status(
             "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
         ),
     };
+    if let Some(warning) = admin_warning {
+        let _ = write!(status.detail, " [WARN] {warning}");
+    }
     status
 }
 
@@ -1531,7 +1540,7 @@ mod tests {
                 (
                     "GET /repos/octo/demo/installation ",
                     200,
-                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","statuses":"read","checks":"write"}}"#,
+                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","statuses":"read","checks":"write","administration":"write"}}"#,
                 ),
                 (
                     "GET /app ",
@@ -1564,6 +1573,8 @@ mod tests {
         assert_eq!(report.agents[0].checks_write, Some(true));
         assert!(report.agents[0].detail.contains("checks: write granted"));
         assert!(report.agents[0].detail.contains("statuses: read"));
+        assert!(report.agents[0].detail.contains("[WARN]"));
+        assert!(report.agents[0].detail.contains("administration: write"));
         let ro = report.read_only_app.expect("read_only_app status");
         assert!(!ro.ok);
         assert!(ro.detail.contains("invalid non-read-only permissions"));
