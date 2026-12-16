@@ -1994,7 +1994,9 @@ impl IssueAgentRunner {
         ci_summary: &CiChecksSummary,
         claim_timeout: Duration,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        if self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed {
+        if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
+            || (self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed)
+        {
             return Ok(None);
         }
 
@@ -4142,6 +4144,7 @@ mod tests {
     mod backlog_reconciliation;
     mod ci_run_intervals;
     mod human_owner;
+    mod stage4_check_runs;
     mod stage5_check_runs;
 
     // ---------- Contract test doubles ----------
@@ -4333,6 +4336,7 @@ mod tests {
         posted_comments: Vec<(u64, String)>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
+        add_label_error: HashMap<u64, String>,
         human_owner: Option<String>,
         owner_unlabel_events: Option<Vec<TimelineUnlabelEvent>>,
         owner_agent_logins: Vec<String>,
@@ -4353,6 +4357,8 @@ mod tests {
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
         pr_reviews_on_get: HashMap<u64, VecDeque<Vec<PrReview>>>,
         pr_reviews_calls: u32,
+        pr_conversation_calls: u32,
+        needs_human_unlabel_calls: u32,
     }
 
     struct FakeGitHub(Mutex<FakeGitHubState>);
@@ -4541,6 +4547,9 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.added_labels.push((issue_number, labels.to_vec()));
+                if let Some(err) = guard.add_label_error.get(&issue_number) {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 if let Some(issue) = guard.issues.get_mut(&issue_number) {
                     for l in labels {
                         if !issue.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
@@ -4908,10 +4917,9 @@ mod tests {
             pr_number: u64,
         ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut guard = self.0.lock().unwrap();
+                guard.pr_conversation_calls += 1;
+                Ok(guard
                     .pr_conversation_comments
                     .get(&pr_number)
                     .cloned()
@@ -4925,10 +4933,9 @@ mod tests {
             pr_number: u64,
         ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut guard = self.0.lock().unwrap();
+                guard.needs_human_unlabel_calls += 1;
+                Ok(guard
                     .needs_human_unlabels
                     .get(&pr_number)
                     .cloned()
@@ -12095,6 +12102,23 @@ mod tests {
         runner
     }
 
+    fn stage4_final_check_state() -> FakeGitHubState {
+        FakeGitHubState {
+            issues: HashMap::from([(12, base_issue(12, &["agent-beta"], &[]))]),
+            open_prs: vec![make_pr(
+                60,
+                12,
+                "agent-beta",
+                &"a".repeat(40),
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )],
+            final_publish_error: Some(503),
+            human_owner: Some("maintainer-alice".into()),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn stage4_final_check_failure_preserves_review_bookkeeping_and_resumes_polling() {
         use fabrica_core::telemetry::METRIC_REVIEW_FINDINGS_COUNT;
@@ -12105,19 +12129,7 @@ mod tests {
             (ReviewVerdict::Approve, 1, 1, false, "non_blocking"),
             (ReviewVerdict::RequestChanges, 2, 0, false, "blocking"),
         ] {
-            let mut state = FakeGitHubState {
-                open_prs: vec![make_pr(
-                    60,
-                    12,
-                    "agent-beta",
-                    &sha,
-                    &[LABEL_NEEDS_REVIEW],
-                    &[],
-                )],
-                final_publish_error: Some(503),
-                human_owner: Some("maintainer-alice".into()),
-                ..Default::default()
-            };
+            let mut state = stage4_final_check_state();
             let folded = verdict == ReviewVerdict::RequestChanges;
             if folded {
                 state.review_submit_outcomes.push_back(
@@ -12159,6 +12171,7 @@ mod tests {
             );
             let labels = &state.open_prs[0].labels;
             assert!(labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
             assert_eq!(labels.iter().any(|l| l == LABEL_NEEDS_REVIEW), keep_label);
             assert_eq!(state.removed_labels.len(), usize::from(!keep_label));
             assert_eq!(state.review_requests, [(60, "maintainer-alice".into())]);

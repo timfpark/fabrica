@@ -569,6 +569,7 @@ impl IssueAgentRunner {
                     .github
                     .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
                     .await?;
+                self.label_peer_review_issue(corr).await;
                 let comment = format_escalation_comment(
                     reason,
                     Stage::Review,
@@ -702,17 +703,7 @@ impl IssueAgentRunner {
                         .github
                         .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
                         .await;
-                    if let Some(issue_num) = linked_issue_number {
-                        let _ = self
-                            .ports
-                            .github
-                            .add_issue_labels(
-                                &self.ctx.repo,
-                                issue_num,
-                                &[LABEL_NEEDS_HUMAN.to_string()],
-                            )
-                            .await;
-                    }
+                    self.label_peer_review_issue(&corr).await;
                 }
                 self.release_peer_review_claim(pr.number, head_sha).await;
                 label_res?;
@@ -777,13 +768,7 @@ impl IssueAgentRunner {
                 .github
                 .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
                 .await?;
-            if let Some(issue_num) = linked_issue_number {
-                let _ = self
-                    .ports
-                    .github
-                    .add_issue_labels(&self.ctx.repo, issue_num, &[LABEL_NEEDS_HUMAN.to_string()])
-                    .await;
-            }
+            self.label_peer_review_issue(&corr).await;
 
             self.notify_peer_review_escalation(
                 pr,
@@ -799,6 +784,34 @@ impl IssueAgentRunner {
             escalated: exceeded,
             reason_code: reason_code.to_string(),
         })
+    }
+
+    // Pause the linked issue without changing the author's assignment or Backlog row.
+    async fn label_peer_review_issue(&self, corr: &CorrelationContext) {
+        let Some(issue_number) = corr.issue_number else {
+            return;
+        };
+        if let Err(err) = self
+            .ports
+            .github
+            .add_issue_labels(
+                &self.ctx.repo,
+                issue_number,
+                &[LABEL_NEEDS_HUMAN.to_string()],
+            )
+            .await
+        {
+            let mut fields = Map::new();
+            fields.insert("label".into(), json!(LABEL_NEEDS_HUMAN));
+            fields.insert("error".into(), json!(self.redact(&err.to_string())));
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                "review.issue_label_failed",
+                corr,
+                self.ports.runtime.now_utc(),
+                fields,
+            ));
+        }
     }
 
     async fn notify_peer_review_escalation(
