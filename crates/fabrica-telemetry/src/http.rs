@@ -357,10 +357,10 @@ pub struct ListIssuesQuery {
     /// Optional agent participation role filter (`any`, `author`, or `reviewer`; defaults to `any` when `agent` is set).
     #[param(nullable = false)]
     pub role: Option<AgentRoleFilter>,
-    /// Optional inclusive RFC 3339 lower bound on `updated_at`.
+    /// Optional inclusive RFC 3339 lower bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).
     #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
     pub from: Option<DateTime<Utc>>,
-    /// Optional inclusive RFC 3339 upper bound on `updated_at`.
+    /// Optional inclusive RFC 3339 upper bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).
     #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
     pub to: Option<DateTime<Utc>>,
     /// Maximum number of issue summaries to return per page (default 50).

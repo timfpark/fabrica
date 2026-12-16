@@ -1613,12 +1613,12 @@ export interface operations {
                 /** @description Optional agent participation role filter (`any`, `author`, or `reviewer`; defaults to `any` when `agent` is set). */
                 role?: components["schemas"]["AgentRoleFilter"];
                 /**
-                 * @description Optional inclusive RFC 3339 lower bound on `updated_at`.
+                 * @description Optional inclusive RFC 3339 lower bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).
                  * @example 2026-12-01T00:00:00Z
                  */
                 from?: string;
                 /**
-                 * @description Optional inclusive RFC 3339 upper bound on `updated_at`.
+                 * @description Optional inclusive RFC 3339 upper bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).
                  * @example 2026-12-31T23:59:59Z
                  */
                 to?: string;
