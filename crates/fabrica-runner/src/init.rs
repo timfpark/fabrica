@@ -1,19 +1,68 @@
-use crate::cli::InitArgs;
+use crate::cli::{InitArgs, RulesetEnforcementArg};
+use crate::config_loader::load_config;
+use fabrica_core::config::CliOverrides;
+use fabrica_core::governance::{
+    DEFAULT_BRANCH_RULESET_NAME, RulesetEnforcement, RulesetOptions, RulesetPayload,
+    build_default_branch_ruleset,
+};
 use fabrica_core::init::{InitActionStatus, InitItemReport, InitReport, starter_repository_files};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree;
-use fabrica_github::gh::GhClient;
+use fabrica_github::gh::{GhClient, GhError};
 use fabrica_github::init::provision_github_repository;
 use std::path::PathBuf;
 
-pub struct InitOutcome {
-    pub report: InitReport,
-    pub redactor: SecretRedactor,
+pub enum InitOutcome {
+    Ruleset(RulesetPayload),
+    Report(InitReport, SecretRedactor),
+}
+
+async fn provision_ruleset(
+    gh: &GhClient,
+    repo: &str,
+    payload: &RulesetPayload,
+    dry_run: bool,
+) -> InitItemReport {
+    let result = match gh.whoami().await {
+        Ok((actor, _)) if !actor.is_bot => gh.upsert_repo_ruleset(repo, payload, dry_run).await,
+        Ok(_) => Err(GhError::RulesetProvisioning(
+            "use a human administrator, not a bot",
+        )),
+        Err(err) => Err(err),
+    };
+    let (status, message) = match result {
+        Ok(status) => (status, format!("default-branch protection for {repo}")),
+        Err(err) => {
+            let hint = match err {
+                GhError::ApiStatus {
+                    status_code: 403, ..
+                } => {
+                    "use a human administrator with administration: write; private repositories require GitHub Pro, Team, or Enterprise"
+                }
+                GhError::ApiStatus {
+                    status_code: 422, ..
+                } => {
+                    "check the payload and remove --include-conventional-commits or --ruleset-enforcement evaluate outside Enterprise"
+                }
+                _ => "verify operator credentials and repository settings",
+            };
+            (
+                InitActionStatus::Failed,
+                format!("{err}; {hint}, or use --print-ruleset for manual setup"),
+            )
+        }
+    };
+    InitItemReport {
+        category: "ruleset".into(),
+        target: DEFAULT_BRANCH_RULESET_NAME.into(),
+        status,
+        message,
+    }
 }
 
 /// Executes `fabrica init`: idempotently provisions ADR 0002 GitHub labels, central Backlog
 /// Issue, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml` (ADR 0005).
-pub async fn run_init(args: &InitArgs) -> InitOutcome {
+pub async fn run_init(args: &InitArgs) -> Result<InitOutcome, String> {
     let mut redactor = SecretRedactor::new();
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
 
@@ -22,6 +71,36 @@ pub async fn run_init(args: &InitArgs) -> InitOutcome {
         .dir
         .clone()
         .unwrap_or_else(|| worktree::resolve_repo_root(&cwd).unwrap_or(cwd));
+
+    // Validate the entire recipe before even the ordinary init steps can mutate anything.
+    let ruleset = if args.print_ruleset || args.provision_ruleset {
+        let loaded = load_config(
+            Some(&target_dir),
+            None,
+            None,
+            false,
+            false,
+            &CliOverrides::default(),
+            None,
+        )
+        .map_err(|err| redactor.redact(&err.to_string()))?;
+        let options = RulesetOptions {
+            required_checks: args.required_check.clone(),
+            include_conventional_commits: args.include_conventional_commits,
+            enforcement: match args.ruleset_enforcement {
+                RulesetEnforcementArg::Active => RulesetEnforcement::Active,
+                RulesetEnforcementArg::Evaluate => RulesetEnforcement::Evaluate,
+            },
+        };
+        let payload = build_default_branch_ruleset(&loaded.config, &options)
+            .map_err(|err| err.to_string())?;
+        if args.print_ruleset {
+            return Ok(InitOutcome::Ruleset(payload));
+        }
+        Some(payload)
+    } else {
+        None
+    };
 
     let gh_token = std::env::var("GH_TOKEN")
         .ok()
@@ -122,8 +201,14 @@ pub async fn run_init(args: &InitArgs) -> InitOutcome {
         }
     }
 
-    InitOutcome {
-        report: InitReport {
+    if let (Some(payload), Some(repo)) = (ruleset, &target_repo) {
+        let item = provision_ruleset(&gh_client, repo, &payload, args.dry_run).await;
+        ok &= item.status != InitActionStatus::Failed;
+        items.push(item);
+    }
+
+    Ok(InitOutcome::Report(
+        InitReport {
             ok,
             dry_run: args.dry_run,
             target_repo,
@@ -131,5 +216,5 @@ pub async fn run_init(args: &InitArgs) -> InitOutcome {
             items,
         },
         redactor,
-    }
+    ))
 }

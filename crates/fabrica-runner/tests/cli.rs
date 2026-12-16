@@ -138,6 +138,12 @@ EOF\n",
     let batch_states_resp = format!(
         r#"{{"data":{{"repository":{{"i10":{{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{empty_bb}}},"i11":{{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{empty_bb}}}}}}}}}"#
     );
+    let payload = fabrica_core::governance::build_default_branch_ruleset(
+        &fabrica_core::config::FabricaConfig::default(),
+        &fabrica_core::governance::RulesetOptions::default(),
+    )
+    .unwrap();
+    let rules = &payload.as_json()["rules"];
 
     let gh_script = format!(
         r#"#!/usr/bin/env bash
@@ -170,7 +176,9 @@ if [[ "$ARGS" == *"/user"* ]]; then
 JSON
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
-  if [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
+  if [[ "$BODY_DATA" == *"isPinned"* ]]; then
+    printf '{{"data":{{"repository":{{"issue":{{"isPinned":true}}}}}}}}'
+  elif [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
     cat <<'JSON'
 {batch_states_resp}
 JSON
@@ -197,10 +205,46 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
   cat <<'JSON'
 [{{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}}]
 JSON
+elif [[ "$ARGS" == *"/rules/branches/trunk?"* ]]; then
+  case "${{TEST_RULES:-}}" in
+    plan) hdr "403 Forbidden"; echo '{{"message":"Upgrade to GitHub Pro"}}'; exit 1 ;;
+    empty) hdr "200 OK"; echo '[]' ;;
+    weak) hdr "200 OK"; echo '[{{"type":"deletion"}}]' ;;
+    *) hdr "200 OK"; echo '{rules}' ;;
+  esac
+elif [[ "$ARGS" == *"/rulesets?includes_parents=true"* ]]; then
+  if [[ "${{TEST_RULES:-}}" == "denied" ]]; then
+    hdr "403 Forbidden"; echo '{{}}'; exit 1
+  fi
+  hdr "200 OK"
+  echo '[{{"id":1,"name":"org","source_type":"Organization","target":"branch","enforcement":"active"}},{{"id":2,"name":"local","source_type":"Repository","target":"branch","enforcement":"active"}}]'
+elif [[ "$ARGS" == *"/rulesets/1?"* ]]; then
+  hdr "404 Not Found"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"/rulesets/2?"* ]]; then
+  hdr "200 OK"
+  actors=""
+  if [[ "${{TEST_RULES:-}}" == "bypass" ]]; then
+    actors=',"bypass_actors":[{{"actor_type":"Integration","actor_id":101}}]'
+  fi
+  echo '{{"id":2,"name":"local","source_type":"Repository","target":"branch","enforcement":"active","conditions":{{"ref_name":{{"include":["~DEFAULT_BRANCH"]}}}},"rules":[]'"$actors"'}}'
+elif [[ "$ARGS" == *"/apps/peer"* ]]; then
+  hdr "200 OK"; echo '{{"id":101}}'
+elif [[ "$ARGS" == *"/rulesets?includes_parents=false"* ]]; then
+  hdr "200 OK"
+  if [[ -n "${{TEST_EXISTING:-}}" ]]; then
+    echo '[{{"id":42,"name":"fabrica-default-branch","source_type":"Repository","target":"branch","enforcement":"active"}}]'
+  else
+    echo '[]'
+  fi
+elif [[ "$ARGS" == *"/rulesets"* ]]; then
+  hdr "${{TEST_WRITE_STATUS:-200}} response"; echo '{{}}'
+  if [[ -n "${{TEST_WRITE_STATUS:-}}" ]]; then exit 1; fi
+elif [[ "$ARGS" == *"/labels"* ]]; then
+  hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"/repos/acme/demo"* ]]; then
   hdr "200 OK"
   cat <<'JSON'
-{{"default_branch":"main","owner":{{"type":"Organization"}}}}
+{{"default_branch":"trunk","owner":{{"type":"Organization"}}}}
 JSON
 else
   hdr "200 OK"
@@ -216,6 +260,196 @@ fi
     let fake_gh = bin_dir.join("gh");
     std::fs::write(&fake_gh, gh_script).unwrap();
     std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rulesets_audit_enforces_active_rules_but_allows_limited_visibility_and_offline() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("calls");
+    install_fake_cli_tools(dir.path(), true, &log);
+    let cfg = dir.path().join("config.yml");
+    std::fs::write(
+        &cfg,
+        "version: 1\nrepo: acme/demo\nbacklog:\n  dependency_source: table\nagents:\n  trusted_logins: ['peer[bot]']\n",
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let preflight = |command: &str| {
+        let mut cmd = fabrica_bin();
+        cmd.args([command, "--config"])
+            .arg(&cfg)
+            .env_clear()
+            .env("PATH", &path)
+            .env("TMPDIR", dir.path())
+            .env("GH_TOKEN", "synthetic-agent")
+            .env("COPILOT_GITHUB_TOKEN", "synthetic-copilot");
+        cmd
+    };
+    let mut cmd = preflight("doctor");
+    cmd.arg("--json");
+    for (mode, status, detail) in [
+        ("active", "pass", "ruleset write access"),
+        ("denied", "pass", "403"),
+        ("bypass", "warn", "agent App 101"),
+        ("empty", "fail", "classic Branch Protection"),
+        ("weak", "fail", "non_fast_forward"),
+        ("plan", "fail", "GitHub Pro"),
+    ] {
+        let out = cmd.env("TEST_RULES", mode).output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(status == "fail")),
+            "{report}"
+        );
+        let audit = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "rulesets_audit")
+            .unwrap();
+        assert_eq!(audit["status"], status);
+        assert!(
+            audit["detail"].as_str().unwrap().contains(detail),
+            "{audit}"
+        );
+    }
+    let run = preflight("run")
+        .arg("--once")
+        .env("TEST_RULES", "empty")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("[FAIL] rulesets_audit"));
+
+    std::fs::remove_file(&log).unwrap();
+    let out = cmd.arg("--offline").output().unwrap();
+    assert!(out.status.success());
+    assert!(!log.exists());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("rulesets_audit"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_ruleset_provisioning_reports_plans_and_preserves_prior_steps_on_failure() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("calls");
+    install_fake_cli_tools(dir.path(), true, &log);
+    let target = dir.path().join("target");
+    for (existing, status, hint) in [
+        ("", "", "would_create"),
+        ("yes", "", "would_update"),
+        ("", "403", "administration: write"),
+        ("yes", "422", "--include-conventional-commits"),
+    ] {
+        let dry = status.is_empty();
+        let out = fabrica_bin()
+            .args([
+                "init",
+                "--repo",
+                "acme/demo",
+                "--provision-ruleset",
+                "--json",
+                "--dir",
+            ])
+            .arg(&target)
+            .env_clear()
+            .env("TMPDIR", dir.path())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("TEST_EXISTING", existing)
+            .env("TEST_WRITE_STATUS", status)
+            .args(dry.then_some("--dry-run"))
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), dry, "{report}");
+        let item = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["category"] == "ruleset")
+            .unwrap();
+        if dry {
+            assert_eq!(item["status"], hint);
+            assert!(!target.exists());
+        } else {
+            assert_eq!(item["status"], "failed");
+            assert!(item["message"].as_str().unwrap().contains(hint), "{item}");
+            assert!(target.join(".fabrica/config.yml").exists());
+        }
+    }
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert_eq!(calls.matches("includes_parents=false").count(), 4);
+    assert_eq!(calls.matches("/rulesets/42").count(), 1);
+}
+
+#[test]
+fn init_ruleset_prints_only_the_configured_payload_and_rejects_merge_before_writes() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join(".fabrica/config.yml");
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "version: 1\nmerge:\n  strategy: rebase\nreview:\n  required_approvals: 2\n",
+    )
+    .unwrap();
+    let mut cmd = fabrica_bin();
+    cmd.args(["init", "--dir"])
+        .arg(dir.path())
+        .args([
+            "--include-conventional-commits",
+            "--required-check",
+            "ci",
+            "--required-check",
+            "fabrica/local-check",
+            "--ruleset-enforcement",
+            "evaluate",
+        ])
+        .env_clear();
+    let out = cmd.arg("--print-ruleset").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["name"], "fabrica-default-branch");
+    assert_eq!(body["enforcement"], "evaluate");
+    let rules = body["rules"].as_array().unwrap();
+    let params = |kind: &str| &rules.iter().find(|r| r["type"] == kind).unwrap()["parameters"];
+    assert_eq!(params("pull_request")["required_approving_review_count"], 2);
+    assert_eq!(params("pull_request")["allowed_merge_methods"][0], "rebase");
+    assert_eq!(
+        params("required_status_checks")["required_status_checks"],
+        serde_json::json!([
+            {"context":"ci","integration_id":null},{"context":"fabrica/local-check","integration_id":null}
+        ])
+    );
+    assert_eq!(params("commit_message_pattern")["operator"], "regex");
+    assert!(!dir.path().join(".github").exists());
+    std::fs::write(config, "version: 1\nmerge:\n  strategy: merge\n").unwrap();
+    let out = fabrica_bin()
+        .env_clear()
+        .args(["init", "--dir"])
+        .arg(dir.path())
+        .args(["--provision-ruleset", "--include-conventional-commits"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("merge.strategy"));
+    assert!(!dir.path().join(".github").exists());
 }
 
 #[cfg(unix)]

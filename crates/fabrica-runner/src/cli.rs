@@ -20,7 +20,7 @@ pub enum Command {
     /// Start the deterministic seven-stage Issue Agent loop against the resolved target repository.
     Run(RunArgs),
 
-    /// Idempotently provision ADR 0002 labels, central Backlog Issue, templates, and starter config.
+    /// Provision labels, Backlog Issue, templates, starter config, and optional branch rules.
     Init(InitArgs),
 
     /// Run startup health checks (tool versions, Copilot flags, auth decoupling, config, Backlog discovery).
@@ -140,9 +140,35 @@ pub struct InitArgs {
     #[arg(long)]
     pub skip_github: bool,
 
+    /// Print only the default-branch Ruleset JSON without contacting GitHub or writing files.
+    #[arg(long, group = "ruleset")]
+    pub print_ruleset: bool,
+
+    /// Create or replace the repository's fabrica-default-branch Ruleset as a human admin.
+    #[arg(long, group = "ruleset", conflicts_with = "skip_github")]
+    pub provision_ruleset: bool,
+
+    /// Require Conventional Commits (Enterprise, squash or rebase only).
+    #[arg(long, requires = "ruleset")]
+    pub include_conventional_commits: bool,
+
+    /// Require this status check in the Ruleset (repeatable).
+    #[arg(long, requires = "ruleset", value_name = "CONTEXT")]
+    pub required_check: Vec<String>,
+
+    /// Enforce the Ruleset or evaluate it without enforcing (Enterprise).
+    #[arg(long, requires = "ruleset", value_enum, default_value = "active")]
+    pub ruleset_enforcement: RulesetEnforcementArg,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RulesetEnforcementArg {
+    Active,
+    Evaluate,
 }
 
 #[derive(Debug, Args)]
@@ -157,6 +183,10 @@ pub struct DoctorArgs {
     /// Fetch `origin/main` before loading `.fabrica/config.yml`.
     #[arg(long)]
     pub refresh_remote: bool,
+
+    /// Check local configuration and tools only, without GitHub requests.
+    #[arg(long, conflicts_with = "refresh_remote")]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -464,6 +494,18 @@ mod tests {
         assert!(args.json);
         assert_eq!(args.repo.as_deref(), Some("acme/demo"));
         assert_eq!(args.backlog_issue, Some(7));
+    }
+
+    #[test]
+    fn ruleset_modes_are_exclusive_and_modifiers_require_a_mode() {
+        for flags in [
+            ["--print-ruleset", "--provision-ruleset"],
+            ["--provision-ruleset", "--skip-github"],
+            ["--required-check", "ci"],
+            ["--ruleset-enforcement", "evaluate"],
+        ] {
+            assert!(Cli::try_parse_from(["fabrica", "init"].into_iter().chain(flags)).is_err());
+        }
     }
 
     #[test]

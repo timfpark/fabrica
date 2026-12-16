@@ -33,6 +33,24 @@ fabrica init --repo <owner>/<repo>
 
 Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on `main` alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
 
+### Activate default-branch protection before upgrading runners
+
+**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. From the target checkout, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
+
+```bash
+fabrica init --print-ruleset
+fabrica init --repo <owner>/<repo> --provision-ruleset --dry-run
+fabrica init --repo <owner>/<repo> --provision-ruleset
+fabrica doctor --log-format pretty
+```
+
+Alternatively, deploy the printed JSON through your existing GitOps process. Provisioning replaces the entire repository-level `fabrica-default-branch` Ruleset, including the bypass list. Include each desired `--required-check <context>` on **every** invocation. Keep `fabrica/*` checks on “Any source” so different agent Apps can satisfy them. Review and retire obsolete policies separately; init does not delete differently named Rulesets.
+
+Confirm `rulesets_audit` verifies active protections before rollout. Classic Branch Protection or `--ruleset-enforcement evaluate` alone does not suffice. `doctor` and runner startup exit `1` if the active rules do not protect against deletion and force pushes, enforce PR and Code Owner review, or match the configured approvals, merge method and linear history requirements. `doctor --offline` cannot confirm server enforcement.
+
+* **HTTP `403`:** Use a human account with `administration: write` to provision. Private repositories need GitHub Pro, Team, or Enterprise. Never give agents this permission or add them to `bypass_actors`. Investigate `WARN` in `fabrica pool status` or `fabrica doctor` and remove excess grants. Agent access can verify active rules even when GitHub hides bypasses; use an operator with ruleset write access to inspect those.
+* **HTTP `422`:** Check the JSON and plan. Omit `--include-conventional-commits` and use `active` instead of `evaluate` outside Enterprise. A failed Ruleset step appears in the init report without undoing labels, the Backlog Issue or starter files. Correct the cause and rerun.
+
 ## 2. Pool sizing and CONWIP tuning
 
 Because GitHub forbids pull request self-approval, autonomous peer code review (Stage 4) requires distinct `GH_TOKEN` actor identities:
@@ -336,7 +354,7 @@ This verifies:
 
 To verify two live Issue Agents against a real GitHub repository:
 
-1. Provision the repository with `fabrica init --repo <owner>/<repo>` and commit `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and `AGENTS.md` on `main`.
+1. Complete [repository onboarding](#1-repository-onboarding-fabrica-init), including active default-branch protection.
 2. Verify both identities independently using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
 
    ```bash

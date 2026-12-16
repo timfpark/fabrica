@@ -1,5 +1,6 @@
 use crate::app::{
-    DEFAULT_GITHUB_API_BASE_URL, GitHubAppError, fetch_authenticated_app_info_with_base_url,
+    DEFAULT_GITHUB_API_BASE_URL, GitHubAppError, InstallationResponse,
+    fetch_authenticated_app_info_with_base_url, inspect_agent_app_installation,
     mint_agent_installation_token_with_base_url, mint_read_only_installation_token_with_base_url,
     verify_agent_app_installation_with_base_url, verify_read_only_app_installation_with_base_url,
 };
@@ -172,15 +173,14 @@ async fn check_app_status(
             },
         }
     } else {
-        match verify_agent_app_installation_with_base_url(
-            api_base_url,
-            &record.app_id,
-            key_path,
-            repo,
-            redactor,
-        )
-        .await
-        {
+        let installation =
+            inspect_agent_app_installation(api_base_url, &record.app_id, key_path, repo, redactor)
+                .await;
+        let warning = installation
+            .as_ref()
+            .ok()
+            .and_then(InstallationResponse::administration_warning);
+        let mut status = match installation.and_then(InstallationResponse::verify_agent) {
             Ok((installation_id, _)) => PoolAppStatus {
                 name: record.display_name.clone(),
                 slug: record.slug_key.clone(),
@@ -212,7 +212,11 @@ async fn check_app_status(
                     "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
                 ),
             },
+        };
+        if let Some(warning) = warning {
+            let _ = write!(status.detail, " [WARN] {warning}");
         }
+        status
     }
 }
 
@@ -1528,7 +1532,7 @@ mod tests {
                 (
                     "GET /repos/octo/demo/installation ",
                     200,
-                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","administration":"write"}}"#,
                 ),
                 (
                     "GET /app ",
@@ -1557,6 +1561,8 @@ mod tests {
         assert_eq!(report.agents.len(), 1);
         assert!(report.agents[0].ok);
         assert_eq!(report.agents[0].installation_id, Some(501));
+        assert!(report.agents[0].detail.contains("[WARN]"));
+        assert!(report.agents[0].detail.contains("administration: write"));
         let ro = report.read_only_app.expect("read_only_app status");
         assert!(!ro.ok);
         assert!(ro.detail.contains("invalid non-read-only permissions"));

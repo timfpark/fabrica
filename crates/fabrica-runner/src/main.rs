@@ -117,6 +117,7 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
         cli_overrides: args.overrides.to_cli_overrides(),
         prefer_origin_main: true,
         refresh_remote: args.refresh_remote,
+        offline: args.offline,
     })
     .await;
 
@@ -325,18 +326,19 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         cli_overrides: args.overrides.to_cli_overrides(),
         prefer_origin_main: true,
         refresh_remote: true,
+        offline: false,
     })
     .await;
 
     if let Some(warn) = &outcome.report.model_diversity_warning {
         eprintln!("{}", outcome.redactor.redact(&format!("warning: {warn}")));
     }
-    if let Some(check) = outcome
-        .report
-        .checks
-        .iter()
-        .find(|c| c.name == "trusted_agent_logins" && c.status == doctor::CheckStatus::Warn)
-    {
+    for check in outcome.report.checks.iter().filter(|c| {
+        matches!(
+            c.name.as_str(),
+            "trusted_agent_logins" | "agent_app_administration" | "rulesets_audit"
+        ) && c.status == doctor::CheckStatus::Warn
+    }) {
         eprintln!(
             "{}",
             outcome
@@ -361,6 +363,10 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     }
     let Some(target_repo) = outcome.report.target_repo.clone() else {
         eprintln!("fatal_config_error: target repository could not be resolved");
+        return ExitCode::FAILURE;
+    };
+    let Some(default_branch) = outcome.report.default_branch.clone() else {
+        eprintln!("fatal_config_error: default branch could not be audited");
         return ExitCode::FAILURE;
     };
     let Some(backlog_issue_number) = outcome.report.backlog_issue else {
@@ -444,14 +450,6 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             let git_provider = token.clone().map(build_static_git_token_provider);
             (token, client, git_provider)
         }
-    };
-    let default_branch = match gh_client.get_repo_default_branch(&target_repo).await {
-        Ok(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
-        _ => outcome
-            .report
-            .default_branch
-            .clone()
-            .unwrap_or_else(|| worktree::resolve_local_default_branch(&repo_root)),
     };
 
     // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
@@ -823,15 +821,25 @@ fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) {
 }
 
 async fn handle_init(args: &InitArgs) -> ExitCode {
-    let outcome = init::run_init(args).await;
+    let (report, redactor) = match init::run_init(args).await {
+        Ok(init::InitOutcome::Ruleset(payload)) => {
+            println!("{:#}", payload.as_json());
+            return ExitCode::SUCCESS;
+        }
+        Ok(init::InitOutcome::Report(report, redactor)) => (report, redactor),
+        Err(err) => {
+            eprintln!("fabrica init: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let rendered = if args.json {
-        outcome.report.render_json(&outcome.redactor)
+        report.render_json(&redactor)
     } else {
-        outcome.report.render_pretty(&outcome.redactor)
+        report.render_pretty(&redactor)
     };
     println!("{rendered}");
 
-    if outcome.report.ok {
+    if report.ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

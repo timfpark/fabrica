@@ -26,10 +26,27 @@ struct AppJwtClaims {
 }
 
 #[derive(Debug, Deserialize)]
-struct InstallationResponse {
+pub struct InstallationResponse {
     id: u64,
     #[serde(default)]
     permissions: BTreeMap<String, String>,
+}
+
+impl InstallationResponse {
+    pub fn administration_warning(&self) -> Option<&'static str> {
+        let can_administer = self.permissions.iter().any(|(scope, level)| {
+            scope.eq_ignore_ascii_case("administration")
+                && (level.eq_ignore_ascii_case("write") || level.eq_ignore_ascii_case("admin"))
+        });
+        can_administer.then_some(
+            "remove administration: write from the agent App; agents must not be able to change repository rules",
+        )
+    }
+
+    pub fn verify_agent(self) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
+        validate_agent_app_permissions(&self.permissions)?;
+        Ok((self.id, self.permissions))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -436,6 +453,19 @@ pub async fn verify_agent_app_installation_with_base_url(
     repo: &str,
     redactor: &SecretRedactor,
 ) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
+    inspect_agent_app_installation(api_base_url, app_id, key_file, repo, redactor)
+        .await?
+        .verify_agent()
+}
+
+/// Inspect excess privileges even when a required grant is also missing.
+pub async fn inspect_agent_app_installation(
+    api_base_url: &str,
+    app_id: &str,
+    key_file: &Path,
+    repo: &str,
+    redactor: &SecretRedactor,
+) -> Result<InstallationResponse, GitHubAppError> {
     let jwt = build_app_jwt(app_id, key_file)?;
     let client = build_http_client(redactor)?;
     let url = format!(
@@ -463,11 +493,7 @@ pub async fn verify_agent_app_installation_with_base_url(
         )));
     }
 
-    let installation: InstallationResponse = serde_json::from_str(&text)
-        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
-
-    validate_agent_app_permissions(&installation.permissions)?;
-    Ok((installation.id, installation.permissions))
+    serde_json::from_str(&text).map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))
 }
 
 /// Mints a repository-scoped installation access token for a per-agent GitHub App (ADR 0006).

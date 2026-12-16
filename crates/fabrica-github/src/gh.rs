@@ -2038,6 +2038,19 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(parsed.default_branch)
     }
 
+    /// Resolve an App slug to the integration ID used by Ruleset bypass actors.
+    pub async fn get_app_id(&self, slug: &str) -> Result<u64, GhError> {
+        #[derive(Deserialize)]
+        struct AppId {
+            id: u64,
+        }
+        let endpoint = format!("/apps/{}", url_encode_query_component(slug));
+        let response = self.api_request("GET", &endpoint, None, false).await?;
+        serde_json::from_str::<AppId>(&response.body)
+            .map(|app| app.id)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
     /// All active rules applying to a branch, including inherited rules (ADR 0021 Tier 1).
     pub async fn get_branch_rules(
         &self,
