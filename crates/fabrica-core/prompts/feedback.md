@@ -15,6 +15,7 @@ Assess and address every unresolved peer review thread below.
 
 * Every unresolved review thread ID provided in `review_threads` MUST receive an explicit disposition entry (`implemented`, `declined`, or `deferred`) with a clear `rationale`.
 * Prioritize all `blocking` findings (real bugs, missing tests, specification or ADR gaps, security issues) and direct human requests: implement valid fixes, verify locally, and create clean Conventional Commit(s) so `git status --porcelain` is empty.
+* When a `blocking` finding recurs across rounds or the reviewer offers a cleaner structural alternative, prefer a structural fix over adding another special-case heuristic. When few review rounds remain, limit edits to the reported defect and verify existing edge cases in adjacent code paths.
 * Distinguish `blocking` vs `non_blocking` feedback: for optional `non_blocking` suggestions or style nits, prefer `deferred` (for Stage 7 follow-up discovery) or `declined` (with a concise technical rationale) over churning new commits—especially when the PR is already approved or no blocking fixes are needed, because pushing new commits invalidates approvals and triggers a full CI and peer re-review cycle.
 * Decline `blocking` feedback only with concrete technical or ADR evidence.
 * Mark out-of-scope or optional non-blocking improvements as `deferred` so Stage 7 follow-up discovery can evaluate them after merge; never create issues directly.

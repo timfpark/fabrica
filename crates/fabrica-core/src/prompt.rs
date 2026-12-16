@@ -1781,6 +1781,28 @@ mod tests {
     }
 
     #[test]
+    fn feedback_prompt_pairs_review_budget_with_fix_guidance() {
+        let mut ctx = sample_context();
+        ctx.review_round = Some(5);
+        ctx.max_review_rounds = Some(6);
+        let rendered = render_stage_prompt(
+            Stage::Feedback,
+            &ctx,
+            &PromptOverrides::default(),
+            &PromptBudgetsConfig::default(),
+        )
+        .unwrap();
+        let (instructions, _) = rendered
+            .content
+            .split_once("## Repository context")
+            .unwrap();
+        assert!(instructions.contains("review round 5 of 6"));
+        assert!(instructions.contains("prefer a structural fix"));
+        assert!(instructions.contains("limit edits to the reported defect"));
+        assert!(instructions.contains("verify existing edge cases"));
+    }
+
+    #[test]
     fn feedback_prompt_documents_optional_pr_metadata_fields() {
         let ctx = sample_context();
         let rendered = render_stage_prompt(
