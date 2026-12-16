@@ -225,3 +225,35 @@ async fn tier2_status_can_extend_but_not_start_a_mixed_run() {
     let telemetry = claim_review(mixed_checks()).await;
     assert_mixed_interval(&telemetry);
 }
+
+#[tokio::test]
+async fn tier2_same_sha_rerun_uses_latest_external_check_per_kind_and_name() {
+    let first = CheckRunInfo {
+        started_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap()),
+        completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap()),
+        ..make_check(1, "Build", "completed", Some("failure"), Some(101))
+    };
+    let rerun = CheckRunInfo {
+        run_attempt: 2,
+        ..make_check(2, "Build", "completed", Some("success"), Some(101))
+    };
+    let build_status = status(
+        3,
+        "Build",
+        Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 30).unwrap(),
+    );
+    let internal = CheckRunInfo {
+        completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 45).unwrap()),
+        ..make_check(4, "fabrica/local-check", "completed", Some("success"), None)
+    };
+
+    let telemetry = claim_review(vec![rerun, first, build_status, internal]).await;
+    assert_mixed_interval(&telemetry);
+    let metrics = telemetry.metrics.lock().unwrap();
+    let queue_wait = metrics
+        .iter()
+        .find(|m| m.name == METRIC_REVIEW_QUEUE_WAIT_MS)
+        .unwrap();
+    assert_eq!(queue_wait.value, 30_010.0);
+    assert!(!metrics.iter().any(|m| m.name == METRIC_CI_WAIT_MS));
+}
