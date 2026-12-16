@@ -1,13 +1,14 @@
 use crate::config_loader::DEFAULT_CONFIG_REL_PATH;
-use crate::pool::resolve_pool_dir;
-use fabrica_core::config::{MergeConfig, MergeStrategy};
+use crate::pool::{resolve_github_api_base_url, resolve_pool_dir};
+use fabrica_core::config::{FabricaConfig, MergeConfig, MergeStrategy};
 use fabrica_core::governance::{audit_branch_rules, validate_codeowners_owner};
 use fabrica_core::init::onboard::{
     CONFIG, SetupDecisions, SetupFiles, managed_owners, parse_config, prepare_owners,
 };
 use fabrica_core::init::{InitActionStatus, InitItemReport, STARTER_BACKLOG_ISSUE_BODY};
 use fabrica_core::pool::{
-    DEFAULT_POOL_ROSTER_COUNT, POOL_FILE_VERSION, pool_json_path, pool_trusted_agent_logins,
+    DEFAULT_POOL_ROSTER_COUNT, POOL_FILE_VERSION, SPANISH_ROSTER, pool_json_path,
+    pool_trusted_agent_logins,
 };
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
@@ -16,7 +17,8 @@ use fabrica_github::init::onboard::{
     BODY, BRANCH, Governance, RepositorySetup, TITLE, rules_read_error,
 };
 use fabrica_github::init::{OnboardingTarget, onboarding_target, preview_setup};
-use fabrica_github::pool::load_pool_file;
+use fabrica_github::pool::onboard::IdentityPlan;
+use fabrica_github::pool::{ProvisionOptions, load_pool_file};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -84,7 +86,11 @@ fn check_checkout(root: &Path, repo: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn pool_summary(repo: &str, per_repo: bool) -> Result<String, &'static str> {
+fn pool_summary(
+    repo: &str,
+    per_repo: bool,
+    redactor: &mut SecretRedactor,
+) -> Result<String, &'static str> {
     let dir = resolve_pool_dir(repo, per_repo, None)
         .map_err(|_| "set HOME or XDG_CONFIG_HOME for pool discovery")?;
     let scope = if per_repo { "repository" } else { "shared" };
@@ -99,13 +105,27 @@ fn pool_summary(repo: &str, per_repo: bool) -> Result<String, &'static str> {
         return Err("check pool.json version and repository binding");
     }
     let agents = pool_trusted_agent_logins(&pool).len();
+    if let Some(token) = pool
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.ingest_token.as_deref())
+    {
+        redactor.register_str(token);
+    }
+    let names = pool
+        .agents
+        .iter()
+        .map(|(key, app)| format!("{} ({key})", app.display_name))
+        .collect::<Vec<_>>()
+        .join(", ");
     let context = if pool.read_only_app.is_some() {
         "recorded"
     } else {
         "missing"
     };
     Ok(format!(
-        "{scope} pool: {agents} distinct write login(s), read-only App {context}"
+        "{scope} pool: {agents} distinct write login(s), read-only App {context}; names: {}",
+        redactor.redact(&names).escape_debug()
     ))
 }
 
@@ -289,8 +309,71 @@ async fn governance(
         }
     }
     println!(
-        "Governance verified: merged CODEOWNERS and active default-branch rules at {}. Verify identities and run `fabrica doctor` separately.",
+        "Governance verified: merged CODEOWNERS and active default-branch rules at {}.",
         setup.base
+    );
+    Ok(())
+}
+
+async fn identities(
+    gh: &GhClient,
+    root: &Path,
+    repo: &str,
+    target: &OnboardingTarget,
+    setup: &RepositorySetup,
+    cfg: &FabricaConfig,
+    redactor: &SecretRedactor,
+) -> Result<(), &'static str> {
+    println!("GitHub App identities for {repo}. Copilot sign-in is separate.");
+    let per_repo = match ask("Choose a pool (shared, repository, or later) [shared]:")?.as_str() {
+        "" | "shared" => false,
+        "repository" => true,
+        "later" => {
+            println!("Identities pending; rerun `fabrica onboard` to resume.");
+            return Ok(());
+        }
+        _ => return Err("choose shared, repository or later"),
+    };
+    let dir =
+        resolve_pool_dir(repo, per_repo, None).map_err(|_| "cannot resolve pool directory")?;
+    if !dir.is_absolute() || dir.starts_with(root) {
+        return Err("use an absolute pool directory outside the checkout");
+    }
+    let mut opts = ProvisionOptions::new(repo, dir);
+    opts.per_repo = per_repo;
+    opts.org = target.organization().map(str::to_owned);
+    opts.api_base_url = resolve_github_api_base_url().map_err(|_| "invalid GitHub API URL")?;
+    let roster = SPANISH_ROSTER
+        .iter()
+        .map(|r| r.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("Reuse recorded names or provision missing roster Apps: {roster}");
+    let names = ask("Write identities (comma-separated, e.g. Alejandro,Beatriz,Carlos):")?;
+    let plan = IdentityPlan::preview(opts, &names, cfg, redactor).await?;
+    println!("Identity preview for {repo} (existing keys and other repositories stay unchanged):");
+    plan.describe(redactor, |line| println!("{line}"));
+    if plan.needs_changes()? {
+        println!(
+            "Use a GitHub administrator's browser. Add only {repo}; retain all existing repository selections."
+        );
+        if !matches!(
+            ask("Proceed with only these App registrations and installation steps? [y/N]")?
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        ) {
+            return Err("identity setup cancelled; no pool changes made");
+        }
+        if resolve_onboarding_origin(root)? != repo {
+            return Err("origin changed since preview");
+        }
+        check_checkout(root, repo)?;
+        setup.check_target(gh, repo, target).await?;
+        plan.apply(cfg, redactor, |line| println!("{line}")).await?;
+    }
+    println!(
+        "Selected write identities and read-only context verified for {repo}. Configure trusted peers and isolated Copilot sign-in, then run `fabrica doctor` separately. Launch readiness is not verified."
     );
     Ok(())
 }
@@ -329,8 +412,8 @@ async fn onboard() -> Result<(), &'static str> {
     {
         return Err(rules_read_error(err));
     }
-    let shared = pool_summary(&repo, false)?;
-    let local = pool_summary(&repo, true)?;
+    let shared = pool_summary(&repo, false, &mut redactor)?;
+    let local = pool_summary(&repo, true, &mut redactor)?;
     let source = repo_setup.pending.as_ref().unwrap_or(&repo_setup.existing);
     let mut choices = SetupDecisions::discover(
         &repo,
@@ -397,7 +480,7 @@ async fn onboard() -> Result<(), &'static str> {
         approvals + 1
     );
     println!(
-        "  Check installations with fabrica pool status. Configure isolated Copilot authentication and run fabrica doctor before launch."
+        "  Select identities after governance verification. Configure isolated Copilot authentication and run fabrica doctor before launch."
     );
     if files == repo_setup.existing
         && setup.iter().all(|item| {
@@ -408,27 +491,28 @@ async fn onboard() -> Result<(), &'static str> {
         })
     {
         println!("Repository setup already configured. Checking governance.");
-        return governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await;
+    } else {
+        if !matches!(
+            ask("Apply only the proposed repository setup above? [y/N]")?
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        ) {
+            return Err("setup cancelled; no changes made");
+        }
+        if resolve_onboarding_origin(&root)? != repo {
+            return Err("origin changed since preview");
+        }
+        check_checkout(&root, &repo)?;
+        if let Some(number) = repo_setup
+            .apply(&gh, &repo, &target, &files, &cfg.backlog, &setup)
+            .await?
+        {
+            review(&repo, number);
+            return Ok(());
+        }
+        println!("GitHub setup applied; no repository file changes needed.");
     }
-    if !matches!(
-        ask("Apply only the proposed repository setup above? [y/N]")?
-            .to_ascii_lowercase()
-            .as_str(),
-        "y" | "yes"
-    ) {
-        return Err("setup cancelled; no changes made");
-    }
-    if resolve_onboarding_origin(&root)? != repo {
-        return Err("origin changed since preview");
-    }
-    check_checkout(&root, &repo)?;
-    if let Some(number) = repo_setup
-        .apply(&gh, &repo, &target, &files, &cfg.backlog, &setup)
-        .await?
-    {
-        review(&repo, number);
-        return Ok(());
-    }
-    println!("GitHub setup applied; no repository file changes needed.");
-    governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await
+    governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await?;
+    identities(&gh, &root, &repo, &target, &repo_setup, &cfg, &redactor).await
 }

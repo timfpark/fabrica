@@ -470,14 +470,14 @@ mod onboard {
             "{text}"
         );
         assert!(!dir.join("active").exists());
-        let text = run(&mut cmd, "y\nyes\n", true);
+        let text = run(&mut cmd, "y\nyes\nlater\n", true);
         assert!(text.contains("Governance verified"), "{text}");
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         let (_, after) = calls.split_once("POST /repos/acme/demo/rulesets ").unwrap();
         assert!(after.contains(&plan.to_string()), "{after}");
         assert!(after.contains("/git/blobs/") && after.contains("/rules/branches/trunk?"));
         assert!(after.contains(&format!("/codeowners/errors?ref={}", "a".repeat(40))));
-        let text = run(&mut cmd, "y\n", true);
+        let text = run(&mut cmd, "y\nlater\n", true);
         assert!(
             text.contains("Governance verified") && !text.contains("Create and activate"),
             "{text}"
@@ -485,6 +485,41 @@ mod onboard {
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         assert_eq!(calls.matches("POST /repos/").count(), 1);
         assert!(!calls.contains("PUT ") && !calls.contains("PATCH "));
+    }
+
+    #[test]
+    fn identity_preview_requires_distinct_peers_and_separate_consent() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        for (names, reason) in [
+            ("Alejandro,Carlos", "not enough distinct"),
+            ("Alejandro,alejandro,Carlos", "duplicate"),
+            ("Alejandro,Bea,Carlos", "unknown"),
+        ] {
+            let text = run(&mut cmd, &format!("y\nshared\n{names}\n"), false);
+            assert!(text.contains(reason), "{text}");
+        }
+        let text = run(
+            &mut cmd,
+            "y\nrepository\nAlejandro, Carlos, Fernanda\nno\n",
+            false,
+        );
+        for expected in [
+            "Governance verified",
+            "acme-demo-alejandro",
+            "acme-demo-carlos",
+            "acme-demo-fernanda",
+            "acme-demo-readonly",
+            "Copilot",
+            "cancelled",
+            "rerun `fabrica onboard`",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("acme-demo-beatriz") && !text.contains("127.0.0.1"));
+        assert!(!dir.join("fabrica").exists());
     }
 
     #[test]
@@ -715,7 +750,7 @@ mod onboard {
         )
         .unwrap();
         fs::write(dir.join("active"), policy.as_json()["rules"].to_string()).unwrap();
-        let text = run(&mut cmd, "yes\n", true);
+        let text = run(&mut cmd, "yes\nlater\n", true);
         assert!(
             text.contains("already configured") && text.contains("Governance verified"),
             "{text}"

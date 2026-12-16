@@ -13,6 +13,7 @@ pub struct OnboardingTarget {
     #[serde(skip)]
     pub operator: String,
     full_name: String,
+    owner: Option<RepositoryOwner>,
     pub default_branch: String,
     has_issues: bool,
     allow_merge_commit: Option<bool>,
@@ -22,11 +23,24 @@ pub struct OnboardingTarget {
 }
 
 #[derive(serde::Deserialize, PartialEq, Eq)]
+struct RepositoryOwner {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(serde::Deserialize, PartialEq, Eq)]
 struct RepositoryPermissions {
     admin: Option<bool>,
 }
 
 impl OnboardingTarget {
+    pub fn organization(&self) -> Option<&str> {
+        if self.owner.as_ref()?.kind == "Organization" {
+            return self.full_name.split_once('/').map(|(owner, _)| owner);
+        }
+        None
+    }
+
     fn allows(&self, strategy: MergeStrategy) -> bool {
         let enabled = match strategy {
             MergeStrategy::Merge => self.allow_merge_commit,

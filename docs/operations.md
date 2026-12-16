@@ -37,7 +37,7 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 
 ### Activate default-branch protection before upgrading runners
 
-**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then check identities and run `fabrica doctor` separately.
+**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then select the [repository identities](#per-agent-repository-identity).
 
 For the noninteractive `init` path instead, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
 
@@ -100,6 +100,8 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
   In token mode without `COPILOT_HOME`, Fabrica automatically provisions an ephemeral per-stage `COPILOT_HOME` with sandbox auth forwarding disabled.
 
 ### Per-agent repository identity
+
+After governance verification, `fabrica onboard` lists both default pools. Choose one and enter exact names, such as `Alejandro,Carlos,Fernanda` for an author and two reviewers. Review target access for the selected write Apps and shared read-only App before confirming any browser steps. Add only the target without removing other repositories. If interrupted, rerun with the same names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first. Set up Copilot separately and run `fabrica doctor` for each selected agent before launch.
 
 * **Automated centralized GitHub App pool (recommended):** `fabrica pool provision` creates one reusable shared pool in `~/.config/fabrica/pools/shared/` (App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent Apps plus one shared strictly read-only context App, stores mode-`0400` private keys outside Git, and auto-refreshes 1-hour repo-scoped installation tokens (`<slug>[bot]`). Open each printed URL in a browser signed into the GitHub account with **admin access to your target repository**:
 

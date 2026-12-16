@@ -58,7 +58,9 @@ Commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your 
 
 ### 3. Provision agent identities and configure Copilot auth
 
-Provision a pool of per-agent GitHub Apps plus the shared read-only context App, then load one agent's credentials alongside a decoupled Copilot CLI identity (`COPILOT_HOME` or `COPILOT_GITHUB_TOKEN`):
+After governance verification, `fabrica onboard` lets you choose a pool and name individual agents, for example `Alejandro,Carlos,Fernanda`. Review their access and the shared read-only App, confirm missing setup separately and rerun after any pending browser steps. Configure Copilot CLI sign-in separately (`COPILOT_HOME` or `COPILOT_GITHUB_TOKEN`).
+
+Alternatively, provision a pool directly and load one agent's credentials:
 
 ```bash
 fabrica pool provision --count 4 --dry-run
