@@ -949,7 +949,7 @@
           {
             "name": "from",
             "in": "query",
-            "description": "Optional inclusive RFC 3339 lower bound on `updated_at`.",
+            "description": "Optional inclusive RFC 3339 lower bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).",
             "required": false,
             "schema": {
               "type": "string",
@@ -960,7 +960,7 @@
           {
             "name": "to",
             "in": "query",
-            "description": "Optional inclusive RFC 3339 upper bound on `updated_at`.",
+            "description": "Optional inclusive RFC 3339 upper bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).",
             "required": false,
             "schema": {
               "type": "string",

@@ -3,8 +3,8 @@ use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
     AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
-    FleetAgentView, IssueLifecycleStatus, PaginationQuery, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
+    FleetAgentView, IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -453,9 +453,10 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     .get(&(issue_repo.clone(), issue_number))
                     .copied()
             });
-            let updated_at = lifecycle
-                .as_ref()
-                .map_or(acc.last_seen_at, |lc| lc.updated_at);
+            let updated_at = lifecycle.as_ref().map_or(
+                acc.last_seen_at,
+                IssueLifecycleSummary::effective_recency_at,
+            );
 
             recent_issues.push(AgentIssueWorkItem {
                 repo: issue_repo,
@@ -1108,7 +1109,7 @@ mod tests {
         assert_eq!(page1.totals.total_input_tokens, 2000);
         assert_eq!(page1.totals.total_output_tokens, 800);
 
-        // recent_issues sorted by updated_at DESC: repo-b #2 (5m ago) then repo-a #1 (15m ago)
+        // Newest first: repo-b #2 merged 5m ago, repo-a #1 was updated 15m ago.
         assert_eq!(page1.recent_issues.len(), 2);
         assert_eq!(page1.recent_issues[0].repo, "octo/repo-b");
         assert_eq!(page1.recent_issues[0].issue_number, 2);
@@ -1438,5 +1439,65 @@ mod tests {
             .expect("issue #2 present");
         assert_eq!(issue_2.status, IssueLifecycleStatus::InProgress);
         assert_eq!(issue_2.pr_number, Some(102));
+    }
+
+    #[tokio::test]
+    async fn recent_issues_orders_merges_by_merge_time_despite_later_updates() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let service = AgentAnalyticsService::new(store.clone());
+        let repo = "octo/demo";
+        let agent = "agent[bot]";
+        let now = dt("2026-12-12T12:00:00Z");
+        let older = now - ChronoDuration::minutes(30);
+        let newer = now - ChronoDuration::minutes(10);
+
+        for (issue, merged_at, updated_at) in [(1, newer, newer), (2, older, now)] {
+            let claim = make_event(TestEvent {
+                event_id: &format!("claim-{issue}"),
+                repo,
+                agent,
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(issue),
+                pr_number: None,
+                ts: now - ChronoDuration::hours(1),
+                fields: Map::new(),
+            });
+            ingestion
+                .ingest_events(IngestEventsRequest {
+                    events: vec![claim],
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_issue_lifecycle(&sample_lifecycle(
+                    repo,
+                    issue,
+                    IssueLifecycleStatus::Merged,
+                    Some(agent),
+                    None,
+                    Some(merged_at),
+                    updated_at,
+                ))
+                .await
+                .unwrap();
+        }
+
+        let activity = service
+            .get_agent_activity(
+                agent,
+                &TimeRangeQuery::default(),
+                &PaginationQuery::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        let recent: Vec<_> = activity
+            .recent_issues
+            .iter()
+            .map(|item| (item.issue_number, item.updated_at))
+            .collect();
+        assert_eq!(recent, [(1, newer), (2, older)]);
     }
 }
