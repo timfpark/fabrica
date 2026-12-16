@@ -928,9 +928,11 @@ fn is_github_plan_upgrade_message(lowercase: &str) -> bool {
         || (lowercase.contains("upgrade") && lowercase.contains("make this repository public"))
 }
 
-fn is_secondary_rate_limit(body: &str) -> bool {
+fn is_rate_limit_message(body: &str) -> bool {
     api_error_message(body).is_some_and(|message| {
-        message.contains("secondary rate limit") || message.contains("abuse detection")
+        message.contains("api rate limit exceeded")
+            || message.contains("secondary rate limit")
+            || message.contains("abuse detection")
     })
 }
 
@@ -1201,7 +1203,7 @@ impl<E: GhExecutor> GhClient<E> {
                 || (parsed.status_code == 403
                     && (parsed.rate_limit.remaining == Some(0)
                         || parsed.rate_limit.retry_after_seconds.is_some()
-                        || is_secondary_rate_limit(&parsed.body)));
+                        || is_rate_limit_message(&parsed.body)));
             // Append-only writes must reconcile even when a 5xx looks transient.
             let is_transient_5xx = (500..600).contains(&parsed.status_code)
                 && matches!(policy, RequestPolicy::Standard { .. });
@@ -3886,6 +3888,135 @@ X-RateLimit-Remaining: 4990\r\n\
             status_code: 1,
             stdout: format!("HTTP/2.0 403 Forbidden\r\n{headers}\r\n{body}"),
             stderr: String::new(),
+        }
+    }
+
+    fn message_only_limits() -> [GhCommandOutput; 3] {
+        [
+            r#"{"message":"API rate limit exceeded"}"#,
+            r#"{"message":"API Rate Limit Exceeded for installation ID 12345."}"#,
+            r#"{"message":"You have exceeded a secondary rate limit. Please wait."}"#,
+        ]
+        .map(|body| forbidden_response("X-RateLimit-Remaining: 4990\r\n", body))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_only_limits_wait_at_least_the_minimum_429_backoff() {
+        let now = DateTime::UNIX_EPOCH;
+        for limited in message_only_limits() {
+            let parsed = parse_gh_api_include_output(&limited.stdout, Some(now)).unwrap();
+            let minimum = compute_rate_limit_backoff(429, &parsed.rate_limit, now, 0, 0.0).unwrap();
+            assert!(!minimum.is_zero());
+
+            let mock = MockGhExecutor::new(vec![
+                limited,
+                http_200_with_headers("", r#"{"login":"agent-alpha","type":"User"}"#),
+            ]);
+            let client = GhClient::with_executor(mock, None, SecretRedactor::new());
+            let start = tokio::time::Instant::now();
+            assert_eq!(client.whoami().await.unwrap().0.login, "agent-alpha");
+            assert!(start.elapsed() >= minimum);
+            assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn message_only_limits_retry_with_positive_remaining_quota() {
+        for limited in message_only_limits() {
+            let client = check_client(vec![limited.clone(), http_200_with_headers("", "{}")]);
+            assert!(matches!(
+                client
+                    .request_pr_reviewers("example/demo", 42, "owner")
+                    .await,
+                Ok(ReviewRequestOutcome::Requested)
+            ));
+
+            let client = check_client(vec![
+                limited.clone(),
+                http_200_with_headers("", r#"{"permission":"write"}"#),
+            ]);
+            assert!(
+                client
+                    .user_has_write_permission("example/demo", "owner")
+                    .await
+                    .unwrap()
+            );
+
+            let client = check_client(vec![
+                http_200_with_headers("", r#"{"check_runs":[]}"#),
+                limited,
+                http_200_with_headers(
+                    "",
+                    r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+                ),
+            ]);
+            let checks = client
+                .get_check_runs_info("example/demo", "main", true)
+                .await
+                .unwrap();
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].kind, CiCheckKind::CommitStatus);
+            assert_eq!(checks[0].conclusion.as_deref(), Some("failure"));
+        }
+    }
+
+    #[tokio::test]
+    async fn message_only_limits_exhaust_as_429_before_permission_handling() {
+        for limited in message_only_limits() {
+            let attempts = vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1];
+            let reviewers = check_client(attempts.clone());
+            let permission = check_client(attempts.clone());
+            let user = check_client(attempts.clone());
+            let mut responses = vec![http_200_with_headers("", r#"{"check_runs":[]}"#)];
+            responses.extend(attempts);
+            let statuses = check_client(responses);
+
+            for err in [
+                reviewers
+                    .request_pr_reviewers("example/demo", 42, "owner")
+                    .await
+                    .unwrap_err(),
+                permission
+                    .user_has_write_permission("example/demo", "owner")
+                    .await
+                    .unwrap_err(),
+                statuses
+                    .get_check_runs_info("example/demo", "main", true)
+                    .await
+                    .unwrap_err(),
+                user.whoami().await.unwrap_err(),
+            ] {
+                assert!(matches!(
+                    err,
+                    GhError::ApiStatus {
+                        status_code: 429,
+                        ..
+                    }
+                ));
+            }
+            for client in [reviewers, permission, statuses, user] {
+                assert!(client.executor.responses.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_or_malformed_messages_preserve_forbidden_status() {
+        for body in [
+            r#"{"message":"API rate limit exceeded""#,
+            r#"{"message":"Forbidden","detail":"API rate limit exceeded"}"#,
+            r#"{"message":{"message":"API rate limit exceeded"}}"#,
+            r#"{"message":"API rate limit information is unavailable"}"#,
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ] {
+            let client = check_client(vec![forbidden_response(
+                "X-RateLimit-Remaining: 4990\r\n",
+                body,
+            )]);
+            assert!(matches!(
+                client.whoami().await,
+                Err(GhError::ApiStatus { status_code: 403, message }) if message == body
+            ));
         }
     }
 

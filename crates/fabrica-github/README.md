@@ -2,7 +2,7 @@
 title: fabrica-github
 description: Implementation crate providing the deterministic gh CLI wrapper, GitHub App read-only verification, and GitHub-backed routing
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-16
 ms.topic: reference
 keywords:
   - rust
@@ -21,7 +21,7 @@ estimated_reading_time: 1
 
 * `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching for single-page reads, bounded same-host REST `Link` and GraphQL cursor pagination, batched `get_issue_states_batch` GraphQL `blockedBy` hydration with overflow pagination, `probe_work_graph_capabilities` host capability probing, `add_blocked_by`/`remove_blocked_by` helpers, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure. Uncached PR reads combine REST mergeability with GraphQL `reviewDecision` only when both APIs report the same head SHA.
   * `get_check_runs_info` polls Check Runs and, by default, combined Commit Statuses for the same SHA or branch. Both use bounded pagination and independent ETags. Set `checks.include_commit_statuses: false` to skip the status request. Only an explicit Commit Status access denial for the integration or personal access token falls back to Check Runs with one `ci.statuses_permission_missing` warning per runner process. Other `403` responses fail the poll.
-  * The shared request path retries `403` responses that signal secondary rate limiting or abuse detection even without retry headers. Exhaustion returns `429` even when the caller accepts `403`.
+  * The shared request path retries `403` responses whose top-level JSON `message` contains `API rate limit exceeded`, `secondary rate limit`, or `abuse detection` (case-insensitive), even with positive `X-RateLimit-Remaining` and no `Retry-After`. Exhaustion returns `429` even when the caller accepts `403`.
   * `upsert_check_run` matches the authenticated App ID, gate name, and commit SHA. It reconciles persisted annotations before updating existing runs and retrying ambiguous writes, appending at most 50 diagnostics per request. Status-only updates omit annotations.
   * `create_pull_request` retries a Draft request once as Ready when GitHub rejects Draft support with HTTP `422` or explicitly requests a plan upgrade with HTTP `403`. Permission denials remain errors. REST responses supply the PR node ID and Draft state. `mark_pr_ready_for_review` and `convert_pr_to_draft` use GraphQL and distinguish changes, already-satisfied transitions, and unsupported plans or missing node IDs from API failures.
   * `request_pr_reviewers` posts the resolved human login to the PR's `requested_reviewers` endpoint. HTTP `403`, `404`, and `422` return a rejection with the status code. If a `403` signals rate limiting, both `request_pr_reviewers` and `user_has_write_permission` return a `429` error after retries are exhausted.
