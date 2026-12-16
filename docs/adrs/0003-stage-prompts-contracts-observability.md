@@ -2,7 +2,7 @@
 title: "ADR 0003: Stage Prompt Templates, Runner-Copilot Output Contracts, and Observability"
 description: Defines stage prompt template architecture and overrides, non-interactive Copilot CLI invocation contracts, structured per-stage JSON output schemas, GitHub PR attempt marker comments, and structured logging with credential redaction
 author: Tim Park
-ms.date: 2026-12-15
+ms.date: 2026-12-16
 ms.topic: concept
 subsystems:
   - agent
@@ -244,7 +244,7 @@ Each stage enforces a wall-clock timeout configured under `timeouts` in `.fabric
 |-----------------------|---------------------------|
 | `readiness`           | `300`                     |
 | `implementation`      | `1800`                    |
-| `review`              | `600`                     |
+| `review`              | `1800`                    |
 | `feedback`            | `1800`                    |
 | `ci_fix`              | `900`                     |
 | `conflict_resolution` | `600`                     |
@@ -794,7 +794,7 @@ prompts:
 timeouts:
   readiness_seconds: 300
   implementation_seconds: 1800
-  review_seconds: 600
+  review_seconds: 1800
   feedback_seconds: 1800
   ci_fix_seconds: 900
   conflict_resolution_seconds: 600

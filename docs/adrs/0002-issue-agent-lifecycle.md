@@ -2,7 +2,7 @@
 title: "ADR 0002: Issue Agent Core Lifecycle"
 description: Defines the seven-stage state machine, outer runner architecture, peer-pool code review, three-tier work selection, concurrency-safe backlog edits, and repository configuration for the Fabrica Issue Agent
 author: Tim Park
-ms.date: 2026-12-15
+ms.date: 2026-12-16
 ms.topic: concept
 subsystems:
   - agent
@@ -81,7 +81,7 @@ polling:
   interval_seconds: 60
   ci_poll_interval_seconds: 30
   ci_timeout_seconds: 1800
-  review_claim_timeout_seconds: 900
+  review_claim_timeout_seconds: 2100 # Five minutes beyond the default Stage 4 review timeout
 
 checks:
   local_command: ./tools/check # Deterministic local verification gate run before pushing (null to disable)

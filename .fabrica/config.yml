@@ -46,7 +46,7 @@ polling:
   interval_seconds: 60
   ci_poll_interval_seconds: 30
   ci_timeout_seconds: 1800
-  review_claim_timeout_seconds: 900
+  review_claim_timeout_seconds: 2100
   blocking_reviewer_timeout_seconds: 3600
 
 checks:
@@ -112,7 +112,7 @@ prompts:
 timeouts:
   readiness_seconds: 300
   implementation_seconds: 1800
-  review_seconds: 600
+  review_seconds: 1800
   feedback_seconds: 1800
   ci_fix_seconds: 900
   conflict_resolution_seconds: 600
