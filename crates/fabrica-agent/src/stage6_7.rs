@@ -1,3 +1,4 @@
+use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
 use chrono::SecondsFormat;
@@ -367,6 +368,30 @@ impl IssueAgentRunner {
         } else {
             None
         };
+        self.change_draft_state(
+            &mut s6.merge_detail.pr,
+            DraftChange::Stage6Entry,
+            &merge_corr,
+        )
+        .await?;
+        let live_pr = &s6.merge_detail.pr;
+        if live_pr.is_draft {
+            let _ = s6.feature_worktree.cleanup();
+            drop(eligibility);
+            return self
+                .escalate_pr_to_human(
+                    live_issue.number,
+                    live_pr,
+                    Stage::ConflictResolution,
+                    "pr_still_draft",
+                    &format!(
+                        "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
+                    ),
+                    &s6.issue_budget,
+                )
+                .await
+                .map(Stage6Outcome::Completed);
+        }
         let author_owned = pr_author.eq_ignore_ascii_case(&self.ctx.agent_login);
         let workflows = touches_github_workflows(&diff_snapshot.changed_files);
         if author_owned {

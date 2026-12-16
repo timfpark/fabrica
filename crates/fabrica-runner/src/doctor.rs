@@ -537,6 +537,10 @@ where
     let mut backlog_issue: Option<u64> = None;
     let mut work_graph_capabilities: Option<WorkGraphCapabilities> = None;
     if let Some(cfg) = loaded_config.as_ref() {
+        checks.extend(draft_workflow_advisory(
+            repo_root.as_deref().unwrap_or(&opts.repo_dir),
+            cfg,
+        ));
         if cfg.backlog.backend == BacklogBackend::ProjectV2 {
             checks.push(CheckResult {
                 name: "backlog_issue".to_string(),
@@ -693,6 +697,49 @@ where
         work_graph_capabilities,
         redactor: final_redactor,
     }
+}
+
+fn draft_workflow_advisory(root: &Path, config: &FabricaConfig) -> Option<CheckResult> {
+    if !config.review.draft_pr_lifecycle {
+        return None;
+    }
+    let detail = match draft_sensitive_workflow(root) {
+        Ok(Some(file)) => format!(
+            "{file} references ready_for_review or pull_request.draft. Promoting Draft PRs after CI can duplicate runs or skip required jobs. Use standard on: pull_request triggers or set review.draft_pr_lifecycle: false."
+        ),
+        Ok(None) => return None,
+        Err(err) => {
+            format!("Could not inspect .github/workflows for Draft PR compatibility: {err}")
+        }
+    };
+    Some(CheckResult {
+        name: "draft_pr_workflows".into(),
+        status: CheckStatus::Warn,
+        detail,
+    })
+}
+
+fn draft_sensitive_workflow(root: &Path) -> std::io::Result<Option<String>> {
+    let workflows = match std::fs::read_dir(root.join(".github/workflows")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    for entry in workflows {
+        let entry = entry?;
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("yml" | "yaml")
+        ) || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let contents = std::fs::read_to_string(path)?;
+        if contents.contains("ready_for_review") || contents.contains("pull_request.draft") {
+            return Ok(Some(entry.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
@@ -1249,6 +1296,36 @@ pub fn effective_log_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_warns_only_for_draft_sensitive_workflows_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let mut config = FabricaConfig::default();
+        std::fs::write(workflows.join("notes.txt"), "ready_for_review").unwrap();
+        for (enabled, file, contents, expected) in [
+            (true, "ci.yml", "on: pull_request", false),
+            (true, "ci.yml", "types: [ready_for_review]", true),
+            (
+                true,
+                "ci.yaml",
+                "if: !github.event.pull_request.draft",
+                true,
+            ),
+            (false, "ci.yml", "types: [ready_for_review]", false),
+        ] {
+            config.review.draft_pr_lifecycle = enabled;
+            std::fs::write(workflows.join(file), contents).unwrap();
+            let warning = draft_workflow_advisory(tmp.path(), &config);
+            assert_eq!(warning.is_some(), expected, "{file}: {contents}");
+            if let Some(check) = warning {
+                assert_eq!(check.status, CheckStatus::Warn);
+                assert!(check.detail.contains("review.draft_pr_lifecycle: false"));
+            }
+            std::fs::remove_file(workflows.join(file)).unwrap();
+        }
+    }
 
     #[test]
     fn fails_when_neither_copilot_home_nor_token_is_set_even_if_personal_dir_exists() {

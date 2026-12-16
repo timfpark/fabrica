@@ -1,3 +1,4 @@
+use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
@@ -381,6 +382,14 @@ impl IssueAgentRunner {
                         .await;
                 }
 
+                if changes_requested {
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5Rework,
+                        &fb_corr,
+                    )
+                    .await?;
+                }
                 let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
@@ -616,6 +625,12 @@ impl IssueAgentRunner {
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
                 let validation = if actual_commits_created {
                     let push_token = self.resolve_git_push_token().await?;
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5Rework,
+                        &fb_corr,
+                    )
+                    .await?;
                     if let Err(err) =
                         self.ports
                             .git
@@ -825,6 +840,12 @@ impl IssueAgentRunner {
                             &[LABEL_NEEDS_REVIEW.to_string()],
                         )
                         .await?;
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5PushNoCiWait,
+                        &fb_corr,
+                    )
+                    .await?;
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,
@@ -1292,6 +1313,18 @@ impl IssueAgentRunner {
 
                         let mut push = self.stage_phase(&ci_corr, "push");
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        if new_head_sha.eq_ignore_ascii_case(&from_sha) {
+                            let _ = worktree.cleanup();
+                            drop(push);
+                            return self.escalate_pr_to_human(
+                                issue.number,
+                                &live_detail.pr,
+                                Stage::CiFix,
+                                "ci_fix_no_commit",
+                                "ci_fix reported fixed but HEAD did not advance after local checks.",
+                                &issue_budget,
+                            ).await;
+                        }
                         // Validate and format the attempt marker before pushing so a marker
                         // formatting failure escalates cleanly without pushing unrecorded commits.
                         let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
@@ -1328,6 +1361,12 @@ impl IssueAgentRunner {
 
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
                         let push_token = self.resolve_git_push_token().await?;
+                        self.change_draft_state(
+                            &mut live_detail.pr,
+                            DraftChange::Stage5Rework,
+                            &ci_corr,
+                        )
+                        .await?;
                         if let Err(err) = self.ports.git.push_branch(
                             worktree.path(),
                             &pr_branch,
@@ -1370,6 +1409,12 @@ impl IssueAgentRunner {
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
+                        self.change_draft_state(
+                            &mut live_detail.pr,
+                            DraftChange::Stage5PushNoCiWait,
+                            &ci_corr,
+                        )
+                        .await?;
 
                         drop(push);
                         let mut convergence = self.stage_phase(&ci_corr, "convergence");
@@ -2149,6 +2194,8 @@ impl IssueAgentRunner {
 
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
             let push_token = self.resolve_git_push_token().await?;
+            self.change_draft_state(&mut merge_detail.pr, DraftChange::Stage5Rework, &sync_corr)
+                .await?;
             if let Err(err) =
                 self.ports
                     .git
@@ -2196,6 +2243,12 @@ impl IssueAgentRunner {
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
+            self.change_draft_state(
+                &mut merge_detail.pr,
+                DraftChange::Stage5PushNoCiWait,
+                &sync_corr,
+            )
+            .await?;
 
             drop(push);
             let mut convergence = self.stage_phase(&sync_corr, "convergence");
