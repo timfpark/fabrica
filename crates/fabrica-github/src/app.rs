@@ -108,6 +108,28 @@ struct AgentAccessTokenRequest {
     repositories: Vec<String>,
 }
 
+/// Optional ADR 0020 permissions granted to the agent App installation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentAppCapabilities {
+    pub checks_write: bool,
+    pub statuses_read: bool,
+}
+
+impl AgentAppCapabilities {
+    pub fn from_permissions(permissions: &BTreeMap<String, String>) -> Self {
+        let mut capabilities = Self::default();
+        for (scope, level) in permissions {
+            let write = level.eq_ignore_ascii_case("write") || level.eq_ignore_ascii_case("admin");
+            if scope.eq_ignore_ascii_case("checks") {
+                capabilities.checks_write = write;
+            } else if scope.eq_ignore_ascii_case("statuses") {
+                capabilities.statuses_read = write || level.eq_ignore_ascii_case("read");
+            }
+        }
+        capabilities
+    }
+}
+
 /// A short-lived repository-scoped GitHub App installation token minted for an agent actor.
 #[derive(Debug, Clone)]
 pub struct MintedAgentToken {
@@ -115,6 +137,7 @@ pub struct MintedAgentToken {
     pub installation_id: u64,
     pub expires_at: Option<DateTime<Utc>>,
     pub permissions: BTreeMap<String, String>,
+    pub capabilities: AgentAppCapabilities,
 }
 
 /// Validates a GitHub App PEM private key and generates a short-lived RS256 App JWT.
@@ -476,7 +499,7 @@ pub async fn mint_agent_installation_token_with_base_url(
         .filter(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'))
         .ok_or_else(|| GitHubAppError::InvalidRepo(repo.to_string()))?;
 
-    let (installation_id, _) =
+    let (installation_id, installation_permissions) =
         verify_agent_app_installation_with_base_url(api_base_url, app_id, key_file, repo, redactor)
             .await?;
 
@@ -522,6 +545,7 @@ pub async fn mint_agent_installation_token_with_base_url(
         installation_id,
         expires_at: minted.expires_at,
         permissions: minted.permissions,
+        capabilities: AgentAppCapabilities::from_permissions(&installation_permissions),
     })
 }
 
@@ -529,6 +553,7 @@ pub async fn mint_agent_installation_token_with_base_url(
 struct CachedAgentToken {
     token: SecretString,
     expires_at: DateTime<Utc>,
+    capabilities: AgentAppCapabilities,
 }
 
 /// Auto-refreshing per-agent GitHub App installation token provider (ADR 0006).
@@ -595,6 +620,15 @@ impl AgentAppTokenProvider {
         Ok(actor)
     }
 
+    /// Returns the last verified installation capabilities without minting or refreshing a token.
+    pub async fn capabilities(&self) -> Option<AgentAppCapabilities> {
+        self.cached_token
+            .lock()
+            .await
+            .as_ref()
+            .map(|cached| cached.capabilities)
+    }
+
     /// Returns a valid installation token, minting or refreshing proactively before expiry.
     pub async fn current_token(&self) -> Result<SecretString, GitHubAppError> {
         let mut guard = self.cached_token.lock().await;
@@ -627,6 +661,7 @@ impl AgentAppTokenProvider {
         *guard = Some(CachedAgentToken {
             token: minted.token,
             expires_at,
+            capabilities: minted.capabilities,
         });
         Ok(token)
     }
@@ -858,7 +893,11 @@ mod tests {
                     r#"{"id":12345,"slug":"fabrica-alejandro","name":"Fabrica Alejandro"}"#
                         .to_string()
                 } else if first_line.starts_with("GET /repos/octo/demo/installation ") {
-                    r#"{"id":777,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#
+                    if mint_count == 0 {
+                        r#"{"id":777,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#
+                    } else {
+                        r#"{"id":777,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","checks":"write","statuses":"read"}}"#
+                    }
                         .to_string()
                 } else if first_line.starts_with("POST /app/installations/777/access_tokens ") {
                     mint_count += 1;
@@ -894,12 +933,24 @@ mod tests {
         assert_eq!(actor.login, "fabrica-alejandro[bot]");
         assert!(actor.is_bot);
 
+        assert_eq!(provider.capabilities().await, None);
         let tok1 = provider.current_token().await.unwrap();
         assert_eq!(tok1.expose(), "ghs_agent_mint_1");
+        assert_eq!(
+            provider.capabilities().await,
+            Some(AgentAppCapabilities::default())
+        );
 
         // Near-expiry token triggers proactive refresh
         let tok2 = provider.current_token().await.unwrap();
         assert_eq!(tok2.expose(), "ghs_agent_mint_2");
+        assert_eq!(
+            provider.capabilities().await,
+            Some(AgentAppCapabilities {
+                checks_write: true,
+                statuses_read: true,
+            })
+        );
 
         // Fresh 1-hour token is served from cache (no extra HTTP requests)
         let tok3 = provider.current_token().await.unwrap();
@@ -912,5 +963,31 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn agent_app_capabilities_respect_permission_levels() {
+        let permissions = BTreeMap::from([
+            ("checks".into(), "read".into()),
+            ("statuses".into(), "write".into()),
+        ]);
+        assert_eq!(
+            AgentAppCapabilities::from_permissions(&permissions),
+            AgentAppCapabilities {
+                checks_write: false,
+                statuses_read: true,
+            }
+        );
+        let permissions = BTreeMap::from([
+            ("checks".into(), "admin".into()),
+            ("statuses".into(), "unknown".into()),
+        ]);
+        assert_eq!(
+            AgentAppCapabilities::from_permissions(&permissions),
+            AgentAppCapabilities {
+                checks_write: true,
+                statuses_read: false,
+            }
+        );
     }
 }

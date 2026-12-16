@@ -1041,11 +1041,7 @@ impl IssueAgentRunner {
                 continue;
             };
 
-            let checks = self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, &linked_pr.head_sha)
-                .await?;
+            let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
             let ci_summary = summarize_check_runs(&checks);
 
             // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2,
@@ -1161,11 +1157,7 @@ impl IssueAgentRunner {
 
             // Enforce `review.wait_for_ci` (default true; zero checks treated as passing).
             let pr_checks = if self.config.review.wait_for_ci {
-                let checks = self
-                    .ports
-                    .github
-                    .get_check_runs(&self.ctx.repo, &candidate_pr.head_sha)
-                    .await?;
+                let checks = self.get_ci_checks(&candidate_pr.head_sha).await?;
                 let summary = summarize_check_runs(&checks);
                 if summary.status != CiCheckStatus::Passed {
                     continue;
@@ -1996,11 +1988,7 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let live_checks = self
-            .ports
-            .github
-            .get_check_runs(&self.ctx.repo, &live_detail.pr.head_sha)
-            .await?;
+        let live_checks = self.get_ci_checks(&live_detail.pr.head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         if live_ci_summary.has_any_failure
             || (self.config.review.wait_for_ci && live_ci_summary.status != CiCheckStatus::Passed)
@@ -2178,6 +2166,20 @@ impl IssueAgentRunner {
                 )
                 .await;
         }
+    }
+
+    pub(crate) async fn get_ci_checks(
+        &self,
+        git_ref: &str,
+    ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
+        self.ports
+            .github
+            .get_check_runs(
+                &self.ctx.repo,
+                git_ref,
+                self.config.checks.include_commit_statuses,
+            )
+            .await
     }
 
     async fn refresh_config_from_origin_main(&mut self) -> Result<(), AgentError> {
@@ -3925,8 +3927,8 @@ mod tests {
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::MergeStrategy;
     use fabrica_core::convergence::{
-        AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
-        PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        AgentPullRequestDetail, CheckRunInfo, CiCheckKind, MergeOriginMainResult, PrDiffSnapshot,
+        PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -4671,6 +4673,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             git_ref: &'a str,
+            _include_commit_statuses: bool,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
@@ -6614,8 +6617,9 @@ mod tests {
             &'a self,
             r: &'a str,
             g: &'a str,
+            include_commit_statuses: bool,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
-            self.inner.get_check_runs(r, g)
+            self.inner.get_check_runs(r, g, include_commit_statuses)
         }
         fn get_failed_run_logs<'a>(
             &'a self,
@@ -7691,6 +7695,7 @@ mod tests {
         CheckRunInfo {
             id,
             name: name.to_string(),
+            kind: CiCheckKind::CheckRun,
             workflow_name: Some("CI".to_string()),
             status: status.to_string(),
             conclusion: conclusion.map(ToString::to_string),
@@ -7703,6 +7708,9 @@ mod tests {
             run_id,
             run_attempt: 1,
             runner_label: Some("ubuntu-latest".to_string()),
+            details_url: None,
+            description: None,
+            app_slug: None,
         }
     }
 
@@ -10165,6 +10173,7 @@ mod tests {
         let make_old_ci_check = || CheckRunInfo {
             id: 501,
             name: "CI".to_string(),
+            kind: CiCheckKind::CheckRun,
             workflow_name: Some("CI".to_string()),
             status: "completed".to_string(),
             conclusion: Some("success".to_string()),
@@ -10173,6 +10182,9 @@ mod tests {
             run_id: Some(45),
             run_attempt: 1,
             runner_label: None,
+            details_url: None,
+            description: None,
+            app_slug: None,
         };
 
         let make_base_state = |include_feedback: bool| {
@@ -12958,6 +12970,7 @@ mod tests {
             vec![CheckRunInfo {
                 id: 1,
                 name: "CI".to_string(),
+                kind: CiCheckKind::CheckRun,
                 workflow_name: Some("CI".to_string()),
                 status: "completed".to_string(),
                 conclusion: Some("success".to_string()),
@@ -12966,6 +12979,9 @@ mod tests {
                 runner_label: None,
                 started_at: None,
                 completed_at: None,
+                details_url: None,
+                description: None,
+                app_slug: None,
             }],
         );
 

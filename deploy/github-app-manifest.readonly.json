@@ -13,7 +13,8 @@
     "issues": "read",
     "pull_requests": "read",
     "actions": "read",
-    "checks": "read"
+    "checks": "read",
+    "statuses": "read"
   },
   "default_events": []
 }

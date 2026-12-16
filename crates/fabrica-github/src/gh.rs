@@ -7,10 +7,10 @@ use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
 use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilities};
-use fabrica_core::config::MergeStrategy;
+use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
-    CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
-    ReviewSubmissionRequest,
+    CheckRunInfo, CiCheckKind, PrReview, PrReviewThread, PrReviewThreadComment,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest, is_check_passing_conclusion,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::governance::{
@@ -25,12 +25,14 @@ use fabrica_core::marker::ActorUserType;
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
-use fabrica_core::telemetry::RepoOwnerType;
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, RepoOwnerType, TelemetrySink, events,
+};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -407,6 +409,7 @@ impl GhCheckRun {
         CheckRunInfo {
             id: self.id,
             name: self.name,
+            kind: CiCheckKind::CheckRun,
             workflow_name: self.workflow_name,
             status: self.status,
             conclusion: self.conclusion,
@@ -415,6 +418,9 @@ impl GhCheckRun {
             run_id: extracted_run_id,
             run_attempt: self.run_attempt.unwrap_or(1),
             runner_label: self.runner_label,
+            details_url: self.details_url,
+            description: None,
+            app_slug: None,
         }
     }
 }
@@ -422,6 +428,53 @@ impl GhCheckRun {
 #[derive(Debug, Deserialize)]
 struct CheckRunsEnvelope {
     check_runs: Vec<GhCheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CombinedCommitStatus {
+    statuses: Vec<GhCommitStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCommitStatus {
+    id: u64,
+    context: String,
+    state: String,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+    target_url: Option<String>,
+    description: Option<String>,
+}
+
+impl GhCommitStatus {
+    fn into_check_run_info(self) -> CheckRunInfo {
+        let state = self.state.to_ascii_lowercase();
+        let pending = state == "pending";
+        let conclusion = if pending {
+            None
+        } else if state != "success" && is_check_passing_conclusion(Some(&state)) {
+            // Check Run-only conclusions like "neutral" must not pass as Commit Statuses.
+            Some(format!("unknown:{state}"))
+        } else {
+            Some(state)
+        };
+        CheckRunInfo {
+            id: self.id,
+            name: self.context,
+            kind: CiCheckKind::CommitStatus,
+            workflow_name: None,
+            status: if pending { "in_progress" } else { "completed" }.into(),
+            conclusion,
+            started_at: self.created_at,
+            completed_at: if pending { None } else { self.updated_at },
+            run_id: None,
+            run_attempt: 1,
+            runner_label: None,
+            details_url: self.target_url,
+            description: self.description,
+            app_slug: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -840,6 +893,7 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     api_base_url: String,
     max_pagination_pages: usize,
     sleep_enabled: bool,
+    telemetry: Option<(Arc<dyn TelemetrySink>, CorrelationContext)>,
 }
 
 impl GhClient<SystemGhExecutor> {
@@ -869,6 +923,7 @@ impl<E: GhExecutor> GhClient<E> {
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
+            telemetry: None,
         }
     }
 
@@ -885,7 +940,18 @@ impl<E: GhExecutor> GhClient<E> {
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
+            telemetry: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry(
+        mut self,
+        sink: Arc<dyn TelemetrySink>,
+        corr: CorrelationContext,
+    ) -> Self {
+        self.telemetry = Some((sink, corr));
+        self
     }
 
     /// Overrides the expected GitHub REST API base URL used to validate same-host `Link`
@@ -1093,6 +1159,10 @@ impl<E: GhExecutor> GhClient<E> {
             }
 
             if parsed.status_code >= 400 && !allowed_statuses.contains(&parsed.status_code) {
+                // An exhausted rate-limit 403 is not a permission denial.
+                if parsed.status_code == 403 && is_rate_limited {
+                    break;
+                }
                 return Err(GhError::ApiStatus {
                     status_code: parsed.status_code,
                     message: self.redact(parsed.body.trim()),
@@ -2854,21 +2924,60 @@ mutation($threadId: ID!) {
         ))
     }
 
-    /// Fetches all check runs for a commit SHA or branch ref as [`CheckRunInfo`] records.
+    /// Fetches Check Runs and optionally legacy Commit Statuses for a SHA or branch ref.
     pub async fn get_check_runs_info(
         &self,
         repo: &str,
         git_ref: &str,
+        include_commit_statuses: bool,
     ) -> Result<Vec<CheckRunInfo>, GhError> {
         let encoded = url_encode_query_component(git_ref);
-        let endpoint = format!("/repos/{repo}/commits/{encoded}/check-runs?per_page=100");
-        let (check_runs, _) = self
-            .get_paginated::<CheckRunsEnvelope, GhCheckRun>(&endpoint, true, |env| env.check_runs)
-            .await?;
-        Ok(check_runs
+        let mut checks: Vec<_> = self
+            .get_pr_checks(repo, &encoded)
+            .await?
             .into_iter()
             .map(GhCheckRun::into_check_run_info)
-            .collect())
+            .collect();
+        if !include_commit_statuses {
+            return Ok(checks);
+        }
+
+        let endpoint = format!("/repos/{repo}/commits/{encoded}/status?per_page=100");
+        match self
+            .get_paginated::<CombinedCommitStatus, _>(&endpoint, true, |env| env.statuses)
+            .await
+        {
+            Ok((statuses, _)) => checks.extend(
+                statuses
+                    .into_iter()
+                    .map(GhCommitStatus::into_check_run_info),
+            ),
+            Err(GhError::ApiStatus {
+                status_code: 403, ..
+            }) => self.warn_statuses_permission_missing(repo),
+            Err(err) => return Err(err),
+        }
+        Ok(checks)
+    }
+
+    fn warn_statuses_permission_missing(&self, repo: &str) {
+        static WARNED: Once = Once::new();
+        if let Some((sink, corr)) = &self.telemetry {
+            WARNED.call_once(|| {
+                let mut corr = corr.clone();
+                corr.repo = repo.to_string();
+                let mut fields = serde_json::Map::new();
+                fields.insert("actor".into(), corr.agent.clone().into());
+                fields.insert("fallback".into(), "check_runs_only".into());
+                sink.emit(LogRecord::new(
+                    LogLevel::Warn,
+                    events::CI_STATUSES_PERMISSION_MISSING,
+                    &corr,
+                    Utc::now(),
+                    fields,
+                ));
+            });
+        }
     }
 
     /// Fetches failed workflow run logs via `gh run view <run_id> --repo <repo> --log-failed`.
@@ -3503,7 +3612,7 @@ X-RateLimit-Remaining: 4990\r\n\
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
         let checks = client
-            .get_check_runs_info("example-org/example-repo", &"a".repeat(40))
+            .get_check_runs_info("example-org/example-repo", &"a".repeat(40), false)
             .await
             .unwrap();
         assert_eq!(checks.len(), 1);
@@ -3575,7 +3684,7 @@ X-RateLimit-Remaining: 4990\r\n\
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
         let checks = client
-            .get_check_runs_info("example-org/example-repo", &"a".repeat(40))
+            .get_check_runs_info("example-org/example-repo", &"a".repeat(40), false)
             .await
             .unwrap();
         assert_eq!(checks[0].run_id, Some(555_123));
@@ -4494,6 +4603,247 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn commit_status_pages_map_states_and_keep_same_named_check_runs() {
+        use fabrica_core::convergence::summarize_check_runs;
+
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers(
+                "",
+                r#"{"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"success"}]}"#,
+            ),
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/octo/demo/commits/release%2Fv1/status?per_page=100&page=2>; rel=\"next\"\r\n",
+                r#"{"statuses":[
+                    {"id":1,"context":"build","state":"pending","created_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T00:01:00Z"},
+                    {"id":2,"context":"lint","state":"success"},
+                    {"id":3,"context":"test","state":"failure","target_url":"https://example.org/actions/runs/42","description":"failed","updated_at":"2026-12-12T00:02:00Z"}
+                ]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"statuses":[
+                    {"id":4,"context":"deploy","state":"error"},
+                    {"id":5,"context":"other","state":"NEW_STATE"},
+                    {"id":6,"context":"preview","state":"skipped"}
+                ]}"#,
+            ),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let checks = client
+            .get_check_runs_info("octo/demo", "release/v1", true)
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 7);
+        assert_eq!(checks[0].kind, CiCheckKind::CheckRun);
+        let pending = &checks[1];
+        assert_eq!(pending.name, "build");
+        assert_eq!(pending.status, "in_progress");
+        assert_eq!(pending.conclusion, None);
+        assert_eq!(
+            pending.started_at,
+            Some("2026-12-12T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(pending.completed_at, None);
+        for check in &checks[1..] {
+            assert_eq!(check.kind, CiCheckKind::CommitStatus);
+            assert_eq!(check.run_id, None);
+            assert_eq!(check.run_attempt, 1);
+        }
+        for (check, conclusion) in
+            checks[2..]
+                .iter()
+                .zip(["success", "failure", "error", "new_state"])
+        {
+            assert_eq!(check.status, "completed");
+            assert_eq!(check.conclusion.as_deref(), Some(conclusion));
+        }
+        assert_eq!(checks[3].id, 3);
+        assert_eq!(checks[3].description.as_deref(), Some("failed"));
+        assert_eq!(
+            checks[3].details_url.as_deref(),
+            Some("https://example.org/actions/runs/42")
+        );
+        assert_eq!(
+            checks[3].completed_at,
+            Some("2026-12-12T00:02:00Z".parse().unwrap())
+        );
+        let summary = summarize_check_runs(&checks);
+        assert!(!summary.all_terminal);
+        assert_eq!(summary.failed_checks.len(), 4);
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(
+            calls[1]
+                .args
+                .iter()
+                .any(|arg| arg == "/repos/octo/demo/commits/release%2Fv1/status?per_page=100")
+        );
+        assert!(calls[2].args.iter().any(|arg| arg.ends_with("&page=2")));
+    }
+
+    #[tokio::test]
+    async fn commit_status_poll_reuses_independent_etags_on_304() {
+        let not_modified = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 304 Not Modified\r\n\r\n".into(),
+            stderr: String::new(),
+        };
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers("ETag: \"runs\"\r\n", r#"{"check_runs":[]}"#),
+            http_200_with_headers(
+                "ETag: \"statuses\"\r\n",
+                r#"{"statuses":[{"id":1,"context":"ci","state":"failure"}]}"#,
+            ),
+            not_modified.clone(),
+            not_modified.clone(),
+            not_modified,
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let sha = "a".repeat(40);
+        let first = client
+            .get_check_runs_info("octo/demo", &sha, true)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            client
+                .get_check_runs_info("octo/demo", &sha, true)
+                .await
+                .unwrap(),
+            first
+        );
+        let runs_only = client
+            .get_check_runs_info("octo/demo", &sha, false)
+            .await
+            .unwrap();
+        assert_eq!(runs_only, []);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(
+            calls[2]
+                .args
+                .iter()
+                .any(|arg| arg == "If-None-Match: \"runs\"")
+        );
+        assert!(
+            calls[3]
+                .args
+                .iter()
+                .any(|arg| arg == "If-None-Match: \"statuses\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_status_forbidden_warns_once_across_clients_and_only_for_statuses() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<LogRecord>>);
+        impl TelemetrySink for Recorder {
+            fn emit(&self, record: LogRecord) {
+                self.0.lock().unwrap().push(record);
+            }
+        }
+        let telemetry = Arc::new(Recorder::default());
+        let corr = CorrelationContext {
+            repo: "octo/demo".into(),
+            agent: "example[bot]".into(),
+            ..Default::default()
+        };
+        let forbidden = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 403 Forbidden\r\n\r\n{}".into(),
+            stderr: String::new(),
+        };
+        let runs = http_200_with_headers(
+            "",
+            r#"{"check_runs":[{"id":1,"name":"ci","status":"queued"}]}"#,
+        );
+        for _ in 0..2 {
+            let mock = MockGhExecutor::new(vec![
+                forbidden.clone(),
+                runs.clone(),
+                forbidden.clone(),
+                runs.clone(),
+                http_200_with_headers(
+                    "",
+                    r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+                ),
+            ]);
+            let client = GhClient::with_executor(mock, None, SecretRedactor::new())
+                .with_telemetry(telemetry.clone(), corr.clone())
+                .without_sleep();
+            assert!(matches!(
+                client.get_check_runs_info(&corr.repo, "main", true).await,
+                Err(GhError::ApiStatus {
+                    status_code: 403,
+                    ..
+                })
+            ));
+            let checks = client
+                .get_check_runs_info(&corr.repo, "main", true)
+                .await
+                .unwrap();
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "ci");
+            assert_eq!(
+                client
+                    .get_check_runs_info(&corr.repo, "main", true)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        let records = telemetry.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, events::CI_STATUSES_PERMISSION_MISSING);
+        assert_eq!(records[0].level, LogLevel::Warn);
+        assert_eq!(records[0].repo, corr.repo);
+        assert_eq!(records[0].fields["actor"], corr.agent);
+        assert_eq!(records[0].fields["fallback"], "check_runs_only");
+    }
+
+    #[tokio::test]
+    async fn commit_status_errors_other_than_permission_denial_fail_closed() {
+        let runs = http_200_with_headers("", r#"{"check_runs":[]}"#);
+        let rate_limited = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n{}".into(),
+            stderr: String::new(),
+        };
+        let mut responses = vec![
+            runs.clone(),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 404 Not Found\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+            runs.clone(),
+            http_200_with_headers("", "{}"),
+            runs,
+        ];
+        responses.extend((0..=MAX_RATE_LIMIT_RETRIES).map(|_| rate_limited.clone()));
+        let client =
+            GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
+                .without_sleep();
+        assert!(matches!(
+            client.get_check_runs_info("octo/demo", "main", true).await,
+            Err(GhError::ApiStatus {
+                status_code: 404,
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.get_check_runs_info("octo/demo", "main", true).await,
+            Err(GhError::Json(_))
+        ));
+        assert!(
+            client
+                .get_check_runs_info("octo/demo", "main", true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn check_runs_envelope_pagination_aggregates_all_pages() {
         let sha = "a".repeat(40);
         let p1 = http_200_with_headers(
@@ -4521,7 +4871,7 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(checks[1].name, "CI Page 2");
 
         let infos = client
-            .get_check_runs_info("example-org/example-repo", &sha)
+            .get_check_runs_info("example-org/example-repo", &sha, false)
             .await
             .unwrap();
         assert_eq!(infos.len(), 2);

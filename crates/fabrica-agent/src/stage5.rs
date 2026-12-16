@@ -867,11 +867,15 @@ impl IssueAgentRunner {
                 };
 
                 let mut classifications = Vec::with_capacity(ci_summary.failed_checks.len());
+                let mut inherited_checks = Vec::new();
                 for check in &ci_summary.failed_checks {
                     let log_opt = check
                         .run_id
                         .and_then(|id| logs_by_run_id.get(&id).map(String::as_str));
                     let cls = classify_ci_failure(check, &main_checks, log_opt);
+                    if cls.classification == CiFailureClass::InheritedFromMain {
+                        inherited_checks.push(check);
+                    }
                     let mut cls_fields = Map::new();
                     cls_fields.insert("check_name".to_string(), json!(cls.check_name));
                     cls_fields.insert(
@@ -1292,11 +1296,8 @@ impl IssueAgentRunner {
                         continue;
                     }
                     CiFailureClass::InheritedFromMain => {
-                        let failing_names: Vec<String> = classifications
-                            .iter()
-                            .filter(|c| c.classification == CiFailureClass::InheritedFromMain)
-                            .map(|c| c.check_name.clone())
-                            .collect();
+                        let failing_names: Vec<String> =
+                            inherited_checks.iter().map(|c| c.name.clone()).collect();
                         let diag = self.redact(&format_ci_inherited_from_main_comment(
                             &failing_names,
                             &self.ctx.default_branch,
@@ -1332,17 +1333,12 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             slept = true;
-                            match self
-                                .ports
-                                .github
-                                .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
-                                .await
-                            {
+                            match self.get_ci_checks(&self.ctx.default_branch).await {
                                 Ok(refreshed_main) => {
                                     last_poll_error = None;
                                     recovery_checks = refreshed_main;
                                     if has_main_baseline_recovered_for_checks(
-                                        &failing_names,
+                                        &inherited_checks,
                                         &recovery_checks,
                                     ) {
                                         main_recovered = true;
@@ -1358,9 +1354,9 @@ impl IssueAgentRunner {
                         if slept {
                             // Unrelated failures do not prevent recovery of the inherited checks.
                             recovery_checks.retain(|check| {
-                                failing_names
+                                inherited_checks
                                     .iter()
-                                    .any(|name| check.name.trim().eq_ignore_ascii_case(name.trim()))
+                                    .any(|failed| check.same_check_as(failed))
                             });
                             self.emit_main_baseline_ci_run_completed(
                                 &ci_corr,
@@ -2320,12 +2316,7 @@ impl IssueAgentRunner {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let (last_poll_error, waiting_for_rerun) = match self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, head_sha)
-                .await
-            {
+            let (last_poll_error, waiting_for_rerun) = match self.get_ci_checks(head_sha).await {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
@@ -2425,12 +2416,7 @@ impl IssueAgentRunner {
                 return MainBaselineWatchOutcome::Cancelled;
             }
 
-            match self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
-                .await
-            {
+            match self.get_ci_checks(&self.ctx.default_branch).await {
                 Ok(main_checks) => {
                     let now = self.ports.runtime.now_utc();
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
@@ -2819,11 +2805,7 @@ fn summarize_main_baseline_checks(
         .collect();
     let relevant: Vec<CheckRunInfo> = latest_check_runs_by_name(main_checks)
         .into_iter()
-        .filter(|mc| {
-            non_infra_failed
-                .iter()
-                .any(|fc| mc.name.eq_ignore_ascii_case(&fc.name))
-        })
+        .filter(|mc| non_infra_failed.iter().any(|fc| mc.same_check_as(fc)))
         .cloned()
         .collect();
     if relevant.is_empty() {

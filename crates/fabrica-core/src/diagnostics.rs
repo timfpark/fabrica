@@ -27,7 +27,7 @@ pub const COPILOT_SANDBOX_FLAG: &str = "--sandbox";
 pub const COPILOT_REASONING_EFFORT_FLAG: &str = "--reasoning-effort";
 pub const COPILOT_CONTEXT_FLAG: &str = "--context";
 
-/// Allowed read-only GitHub App repository permissions per ADR 0003 & ADR 0005.
+/// Allowed read-only GitHub App repository permissions per ADRs 0003, 0005 and 0020.
 pub const ALLOWED_READ_ONLY_APP_PERMISSIONS: &[&str] = &[
     "metadata",
     "contents",
@@ -35,6 +35,7 @@ pub const ALLOWED_READ_ONLY_APP_PERMISSIONS: &[&str] = &[
     "pull_requests",
     "actions",
     "checks",
+    "statuses",
 ];
 
 /// Required write permissions for a per-agent GitHub App installation per ADR 0006.

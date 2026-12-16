@@ -817,6 +817,7 @@ pub fn build_agent_app_manifest(
     default_permissions.insert("issues".to_string(), "write".to_string());
     default_permissions.insert("pull_requests".to_string(), "write".to_string());
     default_permissions.insert("actions".to_string(), "write".to_string());
+    default_permissions.insert("statuses".to_string(), "read".to_string());
 
     GitHubAppManifest {
         name: app_name.to_string(),
@@ -845,6 +846,7 @@ pub fn build_read_only_app_manifest(
     default_permissions.insert("pull_requests".to_string(), "read".to_string());
     default_permissions.insert("actions".to_string(), "read".to_string());
     default_permissions.insert("checks".to_string(), "read".to_string());
+    default_permissions.insert("statuses".to_string(), "read".to_string());
 
     GitHubAppManifest {
         name: app_name.to_string(),
@@ -1720,6 +1722,7 @@ mod tests {
             write.default_permissions.get("actions").map(String::as_str),
             Some("write")
         );
+        assert_eq!(write.default_permissions["statuses"], "read");
         assert_eq!(
             write
                 .default_permissions
@@ -1734,7 +1737,17 @@ mod tests {
             "http://127.0.0.1:4321/callback",
         );
         assert!(!ro.public);
-        assert_eq!(ro.default_permissions.len(), 6);
+        assert_eq!(ro.default_permissions.len(), 7);
+        assert_eq!(ro.default_permissions["statuses"], "read");
+        crate::diagnostics::validate_read_only_app_permissions(&ro.default_permissions).unwrap();
+        let reference: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deploy/github-app-manifest.readonly.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            reference["default_permissions"],
+            serde_json::json!(ro.default_permissions)
+        );
         assert!(ro.default_permissions.values().all(|v| v == "read"));
         assert_eq!(
             ro.default_permissions.get("checks").map(String::as_str),
