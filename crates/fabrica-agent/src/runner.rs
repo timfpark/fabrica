@@ -1041,11 +1041,7 @@ impl IssueAgentRunner {
                 continue;
             };
 
-            let checks = self
-                .ports
-                .github
-                .get_check_runs(&self.ctx.repo, &linked_pr.head_sha)
-                .await?;
+            let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
             let ci_summary = summarize_check_runs(&checks);
 
             // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2,
@@ -1161,11 +1157,7 @@ impl IssueAgentRunner {
 
             // Enforce `review.wait_for_ci` (default true; zero checks treated as passing).
             let pr_checks = if self.config.review.wait_for_ci {
-                let checks = self
-                    .ports
-                    .github
-                    .get_check_runs(&self.ctx.repo, &candidate_pr.head_sha)
-                    .await?;
+                let checks = self.get_ci_checks(&candidate_pr.head_sha).await?;
                 let summary = summarize_check_runs(&checks);
                 if summary.status != CiCheckStatus::Passed {
                     continue;
@@ -1996,11 +1988,7 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let live_checks = self
-            .ports
-            .github
-            .get_check_runs(&self.ctx.repo, &live_detail.pr.head_sha)
-            .await?;
+        let live_checks = self.get_ci_checks(&live_detail.pr.head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         if live_ci_summary.has_any_failure
             || (self.config.review.wait_for_ci && live_ci_summary.status != CiCheckStatus::Passed)
@@ -2178,6 +2166,20 @@ impl IssueAgentRunner {
                 )
                 .await;
         }
+    }
+
+    pub(crate) async fn get_ci_checks(
+        &self,
+        git_ref: &str,
+    ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
+        self.ports
+            .github
+            .get_check_runs(
+                &self.ctx.repo,
+                git_ref,
+                self.config.checks.include_commit_statuses,
+            )
+            .await
     }
 
     async fn refresh_config_from_origin_main(&mut self) -> Result<(), AgentError> {
@@ -4671,6 +4673,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             git_ref: &'a str,
+            _include_commit_statuses: bool,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
@@ -6614,8 +6617,9 @@ mod tests {
             &'a self,
             r: &'a str,
             g: &'a str,
+            include_commit_statuses: bool,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
-            self.inner.get_check_runs(r, g)
+            self.inner.get_check_runs(r, g, include_commit_statuses)
         }
         fn get_failed_run_logs<'a>(
             &'a self,

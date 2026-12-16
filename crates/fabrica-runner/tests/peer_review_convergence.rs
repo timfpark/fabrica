@@ -755,6 +755,9 @@ impl GhExecutor for MultiAgentMockGh {
                 .unwrap_or_default();
             return Ok(http_ok(json!({ "check_runs": runs })));
         }
+        if method == "GET" && endpoint.ends_with("/status?per_page=100") {
+            return Ok(http_ok(json!({ "statuses": [] })));
+        }
 
         // Assigned open issues list
         if method == "GET" && endpoint.contains("/issues?state=open&assignee=") {
