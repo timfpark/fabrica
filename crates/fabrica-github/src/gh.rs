@@ -9,8 +9,8 @@ use fabrica_core::attempt::{
 use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilities};
 use fabrica_core::config::MergeStrategy;
 use fabrica_core::convergence::{
-    CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
-    ReviewSubmissionRequest,
+    CheckRunInfo, CiCheckKind, PrReview, PrReviewThread, PrReviewThreadComment,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::http::{
@@ -367,6 +367,7 @@ impl GhCheckRun {
         CheckRunInfo {
             id: self.id,
             name: self.name,
+            kind: CiCheckKind::CheckRun,
             workflow_name: self.workflow_name,
             status: self.status,
             conclusion: self.conclusion,
@@ -375,6 +376,9 @@ impl GhCheckRun {
             run_id: extracted_run_id,
             run_attempt: self.run_attempt.unwrap_or(1),
             runner_label: self.runner_label,
+            details_url: self.details_url,
+            description: None,
+            app_slug: None,
         }
     }
 }

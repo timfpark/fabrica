@@ -602,6 +602,8 @@ impl Default for PollingConfig {
 pub struct ChecksConfig {
     pub local_command: Option<String>,
     pub local_timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    pub include_commit_statuses: bool,
 }
 
 impl Default for ChecksConfig {
@@ -609,6 +611,7 @@ impl Default for ChecksConfig {
         Self {
             local_command: Some("./tools/check".to_string()),
             local_timeout_seconds: 300,
+            include_commit_statuses: true,
         }
     }
 }
@@ -1048,6 +1051,7 @@ struct RawChecksConfig {
     #[serde(default, deserialize_with = "deserialize_nullable")]
     local_command: Nullable<String>,
     local_timeout_seconds: Option<u64>,
+    include_commit_statuses: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1521,6 +1525,9 @@ impl FabricaConfig {
                 .apply_with(&mut self.checks.local_command, |s| non_empty(Some(s)));
             if let Some(v) = checks.local_timeout_seconds {
                 self.checks.local_timeout_seconds = v;
+            }
+            if let Some(v) = checks.include_commit_statuses {
+                self.checks.include_commit_statuses = v;
             }
         }
 
@@ -2373,6 +2380,7 @@ mod tests {
         assert!(cfg.check_model_diversity().is_none());
         assert_eq!(cfg.checks.local_command.as_deref(), Some("./tools/check"));
         assert_eq!(cfg.checks.local_timeout_seconds, 600);
+        assert!(cfg.checks.include_commit_statuses);
         assert!(cfg.review.wait_for_ci);
         assert_eq!(cfg.review.required_approvals, 1);
         assert_eq!(cfg.limits.max_active_issues_per_agent, 2);
@@ -2693,6 +2701,7 @@ models:
   review: null
 checks:
   local_command: null
+  include_commit_statuses: false
 ";
         let cfg = FabricaConfig::load_from_yaml_str(
             Some(yaml),
@@ -2702,6 +2711,7 @@ checks:
         .unwrap();
         assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
         assert_eq!(cfg.checks.local_command, None);
+        assert!(!cfg.checks.include_commit_statuses);
         let warning = cfg
             .check_model_diversity()
             .expect("identical families must warn");
