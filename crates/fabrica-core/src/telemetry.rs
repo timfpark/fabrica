@@ -952,6 +952,8 @@ pub mod events {
     pub const STAGE_OUTPUT_FALLBACK_USED: &str = "stage.output_fallback_used";
     pub const STAGE_OUTPUT_REPAIRED: &str = "stage.output_repaired";
     pub const PR_OPENED: &str = "pr.opened";
+    pub const PR_DRAFT_STATE_CHANGED: &str = "pr.draft_state_changed";
+    pub const PR_DRAFT_UNSUPPORTED: &str = "pr.draft_unsupported";
     pub const REVIEW_SUBMITTED: &str = "review.submitted";
     pub const FEEDBACK_COMPLETED: &str = "feedback.completed";
     pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";

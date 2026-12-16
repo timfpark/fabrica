@@ -1189,18 +1189,9 @@ pub fn build_stage7_followup_review_entries(
 
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
 
-/// Tier 1 priority 1: Interrupted peer review (`needs-review`, not `needs-human`,
-/// `author != @me`, and `@me` is assigned on the PR).
+/// Tier 1 priority 1: Resume only a still-eligible peer PR assigned to this agent.
 pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> bool {
-    if !pr.state.eq_ignore_ascii_case("open") {
-        return false;
-    }
-    let Some(author) = pr.author.as_deref() else {
-        return false;
-    };
-    !author.eq_ignore_ascii_case(agent_login)
-        && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-        && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+    is_peer_pr_candidate_for_tier2(pr, agent_login)
         && pr
             .assignees
             .iter()
@@ -1217,17 +1208,37 @@ pub fn is_authored_pr_actionable(pr: &AgentPullRequest, ci_summary: &CiChecksSum
     !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure
 }
 
-/// Tier 2 basic filter: open PR with `needs-review`, without `needs-human`, where `author != @me`.
-pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) -> bool {
-    if !pr.state.eq_ignore_ascii_case("open") {
-        return false;
-    }
-    let Some(author) = pr.author.as_deref() else {
-        return false;
-    };
-    !author.eq_ignore_ascii_case(agent_login)
+fn is_in_review_queue(pr: &AgentPullRequest) -> bool {
+    pr.state.eq_ignore_ascii_case("open")
         && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
         && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+}
+
+/// Tier 1c: Only the author may promote a queued Draft after CI passes on `pr.head_sha`.
+pub fn should_promote_draft_pr_in_tier1c(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    ci_summary: &CiChecksSummary,
+    draft_pr_lifecycle: bool,
+) -> bool {
+    draft_pr_lifecycle
+        && pr.is_draft
+        && is_in_review_queue(pr)
+        && pr
+            .author
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(agent_login))
+        && ci_summary.status == CiCheckStatus::Passed
+}
+
+/// Tier 2: Ready peer PR with `needs-review` and without `needs-human`.
+pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) -> bool {
+    !pr.is_draft
+        && is_in_review_queue(pr)
+        && pr
+            .author
+            .as_deref()
+            .is_some_and(|a| !a.eq_ignore_ascii_case(agent_login))
 }
 
 // ---------- Bot-safe PR review claim markers (ADR 0006) ----------
@@ -4040,6 +4051,8 @@ index 1111111..2222222 100644
         AgentPullRequestDetail {
             pr: AgentPullRequest {
                 number: 411,
+                node_id: None,
+                is_draft: false,
                 title: "chore(config): update config".to_string(),
                 body: "Closes #408".to_string(),
                 state: "open".to_string(),
@@ -4057,6 +4070,53 @@ index 1111111..2222222 100644
             review_decision: Some("APPROVED".to_string()),
             created_at: None,
         }
+    }
+
+    #[test]
+    fn draft_pr_selection_keeps_needs_review_authoritative_for_peers_and_authors() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.assignees.push("agent-beta".into());
+        let passed = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
+        let promote = |pr: &AgentPullRequest| {
+            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", &passed, true)
+        };
+        for (labels, queued) in [
+            (vec![], false),
+            (vec!["Needs-Review".into()], true),
+            (vec!["needs-review".into(), "Needs-Human".into()], false),
+        ] {
+            pr.labels = labels;
+            pr.is_draft = false;
+            assert_eq!(is_peer_pr_candidate_for_tier2(&pr, "agent-beta"), queued);
+            assert_eq!(is_interrupted_peer_review(&pr, "agent-beta"), queued);
+            assert!(!promote(&pr));
+            pr.is_draft = true;
+            assert!(!is_peer_pr_candidate_for_tier2(&pr, "agent-beta"));
+            assert!(!is_interrupted_peer_review(&pr, "agent-beta"));
+            assert_eq!(promote(&pr), queued);
+        }
+    }
+
+    #[test]
+    fn draft_promotion_requires_author_open_pr_enabled_lifecycle_and_passing_ci() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.is_draft = true;
+        pr.labels.push("needs-review".into());
+        let promote = |pr: &AgentPullRequest, login, checks: &[CheckRunInfo], enabled| {
+            should_promote_draft_pr_in_tier1c(pr, login, &summarize_check_runs(checks), enabled)
+        };
+        let author = "agent-alpha";
+        assert!(promote(&pr, author, &[], true));
+        assert!(!promote(&pr, "agent-beta", &[], true));
+        assert!(!promote(&pr, author, &[], false));
+        for ci in [
+            check("ci", "in_progress", None, 1),
+            check("ci", "completed", Some("failure"), 2),
+        ] {
+            assert!(!promote(&pr, author, &[ci], true));
+        }
+        pr.state = "closed".into();
+        assert!(!promote(&pr, author, &[], true));
     }
 
     #[test]

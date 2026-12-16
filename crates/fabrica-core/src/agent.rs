@@ -147,6 +147,9 @@ pub struct IssueAssignmentEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPullRequest {
     pub number: u64,
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
     pub title: String,
     pub body: String,
     pub state: String,
@@ -177,8 +180,18 @@ impl AgentPullRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedPullRequest {
     pub number: u64,
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
     pub url: String,
     pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftTransitionOutcome {
+    Changed,
+    NoOp,
+    UnsupportedPlan { details: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1295,7 +1308,18 @@ pub trait GitHubAgentPort: Send + Sync {
         body: &'a str,
         head: &'a str,
         base: &'a str,
+        draft: bool,
     ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>>;
+
+    fn mark_pr_ready_for_review<'a>(
+        &'a self,
+        node_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>>;
+
+    fn convert_pr_to_draft<'a>(
+        &'a self,
+        node_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>>;
 
     fn update_pull_request<'a>(
         &'a self,
@@ -1646,6 +1670,8 @@ mod tests {
     fn make_pr(number: u64, head_ref: &str, body: &str) -> AgentPullRequest {
         AgentPullRequest {
             number,
+            node_id: None,
+            is_draft: false,
             title: format!("PR #{number}"),
             body: body.to_string(),
             state: "open".to_string(),
