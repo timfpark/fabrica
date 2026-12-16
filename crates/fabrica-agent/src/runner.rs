@@ -16333,7 +16333,15 @@ mod tests {
             gh_state
                 .issues
                 .insert(12, base_issue(12, &["agent-alpha"], &[]));
-            gh_state.open_prs = vec![make_pr(90, 12, "agent-alpha", &sha_1, &[], &[])];
+            let trace_id = compute_issue_trace_id("example-org/example-repo", 12);
+            let footer = format!(
+                "## Validation\n\n- Local checks passed\n\nCloses #12\n\n\
+                 <!-- fabrica:trace v=1 issue=12 trace_id={trace_id} claimed_at=2026-12-10T10:00:00Z -->\n"
+            );
+            let mut pr = make_pr(90, 12, "agent-alpha", &sha_1, &[], &[]);
+            pr.title = "feat(adr): add ADR 0012".to_string();
+            pr.body = format!("## Summary\n\n- Document ADR 0012\n\n{footer}");
+            gh_state.open_prs = vec![pr];
             gh_state.pr_mergeable.insert(
                 90,
                 (
@@ -16378,6 +16386,8 @@ mod tests {
             let stages = FakeStageRunner::new(vec![
                 Box::new(move |_, req, _| {
                     assert_eq!(req.stage, Stage::ConflictResolution);
+                    assert!(req.rendered_prompt.contains("feat(adr): add ADR 0012"));
+                    assert!(req.rendered_prompt.contains("- Document ADR 0012"));
                     // Simulate remote PR updating to sha_2 and becoming clean after conflict resolution
                     let mut g = gh_for_cb.0.lock().unwrap();
                     if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
@@ -16402,6 +16412,12 @@ mod tests {
                                 resolution_summary: "Preserved both ADR entries.".to_string(),
                             }],
                             tests_run: vec![],
+                            pr_title: Some(
+                                "feat(adr): add ADR 0013\n  synthetic-private-value".to_string(),
+                            ),
+                            pr_summary_bullets: Some(vec![
+                                "Document ADR 0013 synthetic-private-value".to_string(),
+                            ]),
                             blocking_reason: None,
                         }),
                         0.7,
@@ -16440,6 +16456,12 @@ mod tests {
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
             );
+            runner
+                .ports
+                .redactor
+                .write()
+                .unwrap()
+                .register(&SecretString::new("synthetic-private-value"));
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -16453,17 +16475,22 @@ mod tests {
                 }
             );
             assert_eq!(git.live_worktree_count(), 0);
-            assert!(
-                github
-                    .0
-                    .lock()
-                    .unwrap()
-                    .posted_comments
-                    .iter()
-                    .any(|(n, c)| {
-                        *n == 90 && c.contains(&format!("type=sync count=1 head={sha_2}"))
-                    })
+            let g = github.0.lock().unwrap();
+            assert_eq!(
+                g.updated_prs,
+                vec![(
+                    90,
+                    Some("feat(adr): add ADR 0013 [REDACTED]".to_string()),
+                    Some(format!(
+                        "## Summary\n\n- Document ADR 0013 [REDACTED]\n\n{footer}"
+                    )),
+                )]
             );
+            assert!(g.posted_comments.iter().any(|(n, c)| {
+                *n == 90
+                    && c.contains("- **PR metadata updated:** title, summary")
+                    && c.contains(&format!("type=sync count=1 head={sha_2}"))
+            }));
         }
 
         // Case B: conflict_resolution status=unresolvable -> aborts merge and escalates to human
@@ -16526,6 +16553,8 @@ mod tests {
                         status: ConflictResolutionStatus::Unresolvable,
                         resolved_files: vec![],
                         tests_run: vec![],
+                        pr_title: None,
+                        pr_summary_bullets: None,
                         blocking_reason: Some("Major breaking refactor on main".to_string()),
                     }),
                     0.4,
@@ -17029,6 +17058,8 @@ mod tests {
                                 .to_string(),
                         }],
                         tests_run: vec![],
+                        pr_title: None,
+                        pr_summary_bullets: None,
                         blocking_reason: None,
                     }),
                     0.5,
@@ -17079,6 +17110,7 @@ mod tests {
         );
 
         let g = github.0.lock().unwrap();
+        assert_eq!(g.updated_prs, []);
         assert_eq!(g.merge_pr_attempts, 2);
         assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
         assert_eq!(g.merged_prs.len(), 1);
@@ -21858,6 +21890,8 @@ mod tests {
                         resolution_summary: "Preserved both ADR entries.".to_string(),
                     }],
                     tests_run: vec![],
+                    pr_title: Some("feat(adr): add ADR 0013".to_string()),
+                    pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
                 0.7,
@@ -21899,6 +21933,7 @@ mod tests {
         );
 
         let g = github.0.lock().unwrap();
+        assert_eq!(g.updated_prs, []);
         assert!(
             !g.posted_comments
                 .iter()

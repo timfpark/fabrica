@@ -1864,6 +1864,25 @@ pub fn format_feedback_thread_reply(disposition: &FeedbackDisposition) -> String
     }
 }
 
+fn append_pr_metadata_note(
+    out: &mut String,
+    title: Option<&str>,
+    summary_bullets: Option<&[String]>,
+) {
+    let mut updated = Vec::new();
+    if title.and_then(crate::agent::clean_pr_title).is_some() {
+        updated.push("title");
+    }
+    if summary_bullets
+        .is_some_and(|bullets| !crate::agent::clean_pr_summary_bullets(bullets).is_empty())
+    {
+        updated.push("summary");
+    }
+    if !updated.is_empty() {
+        let _ = writeln!(out, "- **PR metadata updated:** {}\n", updated.join(", "));
+    }
+}
+
 pub fn format_feedback_summary_comment(
     output: &FeedbackOutput,
     review_round: u32,
@@ -1873,25 +1892,11 @@ pub fn format_feedback_summary_comment(
     let mut out = String::new();
     let _ = writeln!(out, "## Review Feedback Addressed (Round {review_round})\n");
     let _ = writeln!(out, "{}\n", output.summary.trim());
-    let has_pr_title = output
-        .pr_title
-        .as_deref()
-        .and_then(crate::agent::clean_pr_title)
-        .is_some();
-    let has_pr_summary = output
-        .pr_summary_bullets
-        .as_deref()
-        .is_some_and(|bullets| !crate::agent::clean_pr_summary_bullets(bullets).is_empty());
-    if has_pr_title || has_pr_summary {
-        let mut updated = Vec::new();
-        if has_pr_title {
-            updated.push("title");
-        }
-        if has_pr_summary {
-            updated.push("summary");
-        }
-        let _ = writeln!(out, "- **PR metadata updated:** {}\n", updated.join(", "));
-    }
+    append_pr_metadata_note(
+        &mut out,
+        output.pr_title.as_deref(),
+        output.pr_summary_bullets.as_deref(),
+    );
     if !non_thread_dispositions.is_empty() {
         let _ = writeln!(out, "### Dispositions\n");
         for disp in non_thread_dispositions {
@@ -1961,6 +1966,11 @@ pub fn format_sync_comment(
     let _ = writeln!(out, "## Synced Branch with `origin/{branch}`\n");
     if let Some(cr) = conflict_resolution {
         let _ = writeln!(out, "{}\n", cr.summary.trim());
+        append_pr_metadata_note(
+            &mut out,
+            cr.pr_title.as_deref(),
+            cr.pr_summary_bullets.as_deref(),
+        );
         if !cr.resolved_files.is_empty() {
             let _ = writeln!(out, "### Resolved Conflicts\n");
             for f in &cr.resolved_files {
@@ -3349,11 +3359,15 @@ index 1111111..2222222 100644
                 resolution_summary: "Kept both entries".to_string(),
             }],
             tests_run: vec![],
+            pr_title: Some("   ".to_string()),
+            pr_summary_bullets: Some(vec!["Keep both dependencies".to_string()]),
             blocking_reason: None,
         };
         let conflict_comment = format_sync_comment(Some(&resolved), "trunk", marker);
         assert!(conflict_comment.contains("`origin/trunk`"));
         assert!(conflict_comment.contains("### Resolved Conflicts"));
+        assert!(conflict_comment.contains("- **PR metadata updated:** summary\n"));
+        assert!(conflict_comment.trim_end().ends_with(marker));
     }
 
     #[test]

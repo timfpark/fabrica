@@ -77,7 +77,7 @@ All templates share a base variable set, and stage templates receive additional 
 | `review`              | `pr_number`, `pr_title`, `pr_body`, `pr_diff`, `head_branch`, `head_sha`, `scoped_guides`, `review_threads`                                       |
 | `feedback`            | `pr_number`, `pr_title`, `pr_body`, `review_threads`, `head_branch`, `head_sha`, `review_round`, `max_review_rounds`                              |
 | `ci_fix`              | `pr_number` (nullable during pre-push local gate), `head_branch`, `head_sha`, `failed_checks`, `failed_ci_logs`, `attempt_number`, `max_attempts` |
-| `conflict_resolution` | `pr_number`, `head_branch`, `head_sha`, `conflict_files`, `attempt_number`, `max_attempts`                                                        |
+| `conflict_resolution` | `pr_number`, `pr_title`, `pr_body`, `head_branch`, `head_sha`, `conflict_files`, `attempt_number`, `max_attempts`                                 |
 | `followup`            | `pr_number`, `pr_title`, `pr_diff`, `review_threads`, `merge_commit_sha`                                                                          |
 
 `base_branch` carries the resolved repository default branch (falling back to `"main"` when absent or blank) so built-in stage templates interpolate `origin/{{base_branch}}` and `{{base_branch}}` uniformly across non-`main` repositories (such as `master` or `trunk`). Stages 2, 3, 5a, 5b, 5c, and 7 do **not** pass `--no-custom-instructions`, so Copilot CLI loads repository `AGENTS.md`, subdirectory `AGENTS.md` files, and `.github/instructions/*.instructions.md` natively. Because Stage 4 (`review`) passes `--no-custom-instructions` to block PR-branch instruction tampering, the runner deterministically assembles `scoped_guides` exclusively from `origin/<default>` by collecting `.github/copilot-instructions.md` (if present), every subdirectory `AGENTS.md` along the directory prefixes of files changed in the PR diff, and any `.github/instructions/*.instructions.md` files whose `applyTo` globs intersect changed paths.
@@ -440,6 +440,8 @@ Every stage payload MUST include three common envelope fields:
          "resolution_summary": "Retained ADR 0002 and added ADR 0003 row in numerical order."
        }
      ],
+     "pr_title": "docs(adr): add ADR 0003",
+     "pr_summary_bullets": ["Document stage prompts and output contracts in ADR 0003."],
      "tests_run": [
        {
          "command": "./tools/check",
@@ -451,6 +453,8 @@ Every stage payload MUST include three common envelope fields:
    ```
 
    Semantic and Git invariants: `status == "unresolvable"` requires a non-empty `blocking_reason` and triggers Human Escalation immediately without wasting remaining `sync_attempts`. When `status == "resolved"`, the runner verifies zero unmerged paths (`git diff --name-only --diff-filter=U` empty), no leftover merge state (`.git/MERGE_HEAD` absent), a clean working tree, and a new head commit containing `origin/<default>` as an ancestor, then runs `checks.local_command` (when configured) before pushing and posting the `sync` attempt marker.
+
+   If conflict resolution changes a PR-visible identifier (for example, an ADR number), Stage 5c can return a replacement `pr_title` (string), `pr_summary_bullets` (array of strings), or both. Each field is optional in schema version 1; omitted, `null`, or empty values leave that part unchanged. After a successful push, the runner redacts credentials, updates the requested metadata, and notes the changed fields in the `sync` comment. Summary bullets replace only `## Summary`, preserving `## Validation`, `Closes #<n>`, and trace markers.
 
 7. Stage 7 (`followup`):
 
