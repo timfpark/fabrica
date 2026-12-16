@@ -78,12 +78,51 @@ fn suggestion_fence_len(code: &str) -> Option<usize> {
     (longest < 16).then_some(3.max(longest + 1))
 }
 
+/// Check the normalized payload before signing or accepting it and return its safe fence length.
+fn validate_replacement_payload(code: &str) -> Result<usize, &'static str> {
+    if code.is_empty() {
+        return Err("empty_replacement");
+    }
+    if code.len() > 4096 || code.split('\n').count() > 40 {
+        return Err("payload_too_large");
+    }
+    if code
+        .bytes()
+        .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'))
+    {
+        return Err("control_char_or_excessive_backticks");
+    }
+    // A single fence line is a replacement, not its own closing delimiter.
+    let mut lines = code.lines();
+    let wrapped = lines
+        .next()
+        .and_then(detect_opening_fence)
+        .is_some_and(|fence| {
+            lines
+                .next_back()
+                .is_some_and(|last| fence.is_closed_by(last))
+        });
+    if wrapped || code.lines().any(|line| super::DIFF_HUNK_RE.is_match(line)) {
+        return Err("malformed_diff_or_fence_wrapper");
+    }
+    suggestion_fence_len(code).ok_or("control_char_or_excessive_backticks")
+}
+
 /// Wrap an LF-normalized replacement without allowing any payload line to close the fence.
 pub fn format_github_suggestion_block(normalized: &str) -> Option<String> {
-    let ticks = "`".repeat(suggestion_fence_len(normalized)?);
-    let fence = detect_opening_fence(&ticks)?;
-    debug_assert!(!normalized.lines().any(|line| fence.is_closed_by(line)));
-    Some(format!("{ticks}suggestion\n{normalized}\n{ticks}"))
+    Some(render_suggestion_block(
+        normalized,
+        suggestion_fence_len(normalized)?,
+    ))
+}
+
+fn render_suggestion_block(code: &str, fence_len: usize) -> String {
+    let ticks = "`".repeat(fence_len);
+    debug_assert!(
+        detect_opening_fence(&ticks)
+            .is_some_and(|fence| !code.lines().any(|line| fence.is_closed_by(line)))
+    );
+    format!("{ticks}suggestion\n{code}\n{ticks}")
 }
 
 /// A replacement checked against the original LF-joined lines at the reviewed head.
@@ -103,39 +142,15 @@ impl ValidatedReviewSuggestion {
     ) -> Result<Self, &'static str> {
         let lf = replacement.replace("\r\n", "\n");
         let code = lf.strip_suffix('\n').unwrap_or(&lf);
-        if code.is_empty() {
-            return Err("empty_replacement");
-        }
+        let fence_len = validate_replacement_payload(code)?;
         if code == original {
             return Err("noop_replacement");
-        }
-        if code.len() > 4096 || code.split('\n').count() > 40 {
-            return Err("payload_too_large");
-        }
-        if code
-            .bytes()
-            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'))
-        {
-            return Err("control_char_or_excessive_backticks");
-        }
-        let mut lines = code.lines();
-        let wrapped = lines
-            .next()
-            .and_then(detect_opening_fence)
-            .is_some_and(|fence| {
-                lines
-                    .next_back()
-                    .is_some_and(|last| fence.is_closed_by(last))
-            });
-        if wrapped || code.lines().any(|line| line.starts_with("@@ ")) {
-            return Err("malformed_diff_or_fence_wrapper");
         }
         // Never sign a payload that would change during final comment redaction.
         if redactor.redact(code) != code {
             return Err("redacted_replacement");
         }
-        let block =
-            format_github_suggestion_block(code).ok_or("control_char_or_excessive_backticks")?;
+        let block = render_suggestion_block(code, fence_len);
         let marker = format_suggestion_marker(head, start, end, code)
             .map_err(|_| "invalid_suggestion_marker")?;
         Ok(Self { marker, block })
@@ -154,24 +169,7 @@ pub struct GitHubSuggestionBlock {
 impl GitHubSuggestionBlock {
     /// Recheck ADR 0022 payload bounds even when the peer's marker hash matches.
     pub(crate) fn is_bounded_replacement(&self) -> bool {
-        let code = &self.code;
-        !code.is_empty()
-            && code.len() <= 4096
-            && code.split('\n').count() <= 40
-            && !code
-                .bytes()
-                .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'))
-            && suggestion_fence_len(code).is_some()
-            && !code.lines().any(|line| super::DIFF_HUNK_RE.is_match(line))
-            && !code
-                .lines()
-                .next()
-                .and_then(detect_opening_fence)
-                .is_some_and(|fence| {
-                    code.lines()
-                        .next_back()
-                        .is_some_and(|last| fence.is_closed_by(last))
-                })
+        validate_replacement_payload(&self.code).is_ok()
     }
 }
 

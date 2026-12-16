@@ -3328,6 +3328,79 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_bare_fences_round_trip_through_marker_verification() {
+        for code in ["```", "~~~"] {
+            assert_suggestion_round_trip(code);
+        }
+    }
+
+    #[test]
+    fn suggestion_non_hunk_at_signs_round_trip_through_marker_verification() {
+        assert_suggestion_round_trip("@@ template variable @@");
+    }
+
+    fn assert_suggestion_round_trip(code: &str) {
+        let redactor = crate::secret::SecretRedactor::new();
+        let validated =
+            ValidatedReviewSuggestion::validate(SHA_1, 1, 1, "old", code, &redactor).unwrap();
+        let result = verify_inline_suggestion(&validated.marker, &validated.block);
+        assert_eq!(result.rejections, [], "{code}");
+        assert_eq!(result.markers.len(), 1, "{code}");
+    }
+
+    #[test]
+    fn suggestion_wrappers_and_hunk_headers_are_rejected_even_with_matching_hashes() {
+        let redactor = crate::secret::SecretRedactor::new();
+        for code in ["```rust\nx\n```", "~~~\n~~~", "x\n@@ -1,2 +3,4 @@ fn f()"] {
+            assert_eq!(
+                ValidatedReviewSuggestion::validate(SHA_1, 1, 1, "old", code, &redactor).err(),
+                Some("malformed_diff_or_fence_wrapper"),
+                "{code}"
+            );
+            let marker = crate::marker::format_suggestion_marker(SHA_1, 1, 1, code).unwrap();
+            let block = format_github_suggestion_block(code).unwrap();
+            let result = verify_inline_suggestion(&marker, &block);
+            assert_eq!(result.markers, [], "{code}");
+            assert_eq!(
+                result.rejections[0].reason_code,
+                MarkerRejectionReason::ScopeMismatch,
+                "{code}"
+            );
+        }
+    }
+
+    fn verify_inline_suggestion(
+        marker: &str,
+        block: &str,
+    ) -> crate::marker::MarkerExtractionResult {
+        let peer = crate::marker::MarkerActor::new("peer");
+        let thread = PrReviewThread {
+            id: "t".into(),
+            is_resolved: false,
+            is_outdated: false,
+            path: Some("README.md".into()),
+            line: Some(1),
+            start_line: None,
+            diff_side: Some(DiffSide::Right),
+            start_diff_side: None,
+            comments: vec![],
+        };
+        let ctx = MarkerVerificationContext::for_pr_review_comment(
+            &peer,
+            "author",
+            SHA_1,
+            &thread,
+            Some(SHA_1),
+        );
+        crate::marker::extract_verified_markers(
+            &format!("{marker}\n{block}"),
+            MarkerSurface::PrReviewComment,
+            &ctx,
+            &TrustedActorPolicy::new("author", ["peer"]),
+        )
+    }
+
+    #[test]
     fn suggestion_fences_round_trip_without_exposing_inner_examples() {
         let payload =
             "  x````y\n```\n<!-- fabrica:suggestion v=1 -->\n```suggestion\nnested\n```\n";
