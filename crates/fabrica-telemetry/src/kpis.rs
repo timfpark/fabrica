@@ -3556,6 +3556,23 @@ mod tests {
         assert_eq!(all.total_merged_prs, 5);
         assert_eq!(all.total_autonomous_merged_prs, 3);
         assert_eq!(all.total_human_merged_prs, 2);
+        let summary = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.total_merged_prs, summary.merged_prs);
+        assert_eq!(all.total_human_merged_prs, summary.human_merged_prs);
+        assert_eq!(
+            all.total_autonomous_merged_prs,
+            summary.merged_prs - summary.human_merged_prs
+        );
         assert!((all.rate_per_bucket - (5.0 / 24.0)).abs() < 1e-9);
         assert!((all.autonomous_rate_per_bucket - (3.0 / 24.0)).abs() < 1e-9);
         assert!((all.human_rate_per_bucket - (2.0 / 24.0)).abs() < 1e-9);
