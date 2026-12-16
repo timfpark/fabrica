@@ -1,6 +1,6 @@
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalGateOutcome, StageAttemptOutcome,
+    LocalGateOutcome, StageAttemptOutcome, StagePhase,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -64,6 +64,10 @@ impl IssueAgentRunner {
         initial_pr_detail: AgentPullRequestDetail,
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
+        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+        let mut init_corr = base_corr.clone();
+        init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
+        let active = self.stage_phase(&init_corr, "setup");
         let pr_branch = initial_pr_detail.pr.head_ref.clone();
         let initial_pr_author = initial_pr_detail.pr.author.as_deref().map_or("", str::trim);
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
@@ -79,9 +83,6 @@ impl IssueAgentRunner {
             .github
             .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
             .await?;
-        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
-        let mut init_corr = base_corr.clone();
-        init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
         let init_counts = self
             .evaluate_pr_attempt_counts_verified(
                 pr_number,
@@ -108,6 +109,7 @@ impl IssueAgentRunner {
                         "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
                     ),
                     &issue_budget,
+                    Some(active),
                 )
                 .await;
         }
@@ -127,6 +129,7 @@ impl IssueAgentRunner {
                         issue_budget.spent()
                     ),
                     &issue_budget,
+                    Some(active),
                 )
                 .await;
         }
@@ -151,6 +154,7 @@ impl IssueAgentRunner {
                         "worktree_reconstruct_failed",
                         &err.to_string(),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
@@ -177,8 +181,10 @@ impl IssueAgentRunner {
         let mut base_sync_required_heads: HashSet<String> = HashSet::new();
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut prev_stage: Option<Stage> = None;
+        drop(active);
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
+            let mut active = self.stage_phase(&base_corr, "setup");
             if self.ports.runtime.is_shutdown() {
                 let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Shutdown);
@@ -190,6 +196,7 @@ impl IssueAgentRunner {
                 .get_pr_uncached(&self.ctx.repo, pr_number)
                 .await?;
             let current_head_sha = live_detail.pr.head_sha.clone();
+            active.corr.head_sha = Some(self.redact(&current_head_sha));
             let pr_author = live_detail
                 .pr
                 .author
@@ -216,8 +223,6 @@ impl IssueAgentRunner {
                 .github
                 .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
                 .await?;
-            let mut iter_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
-            iter_corr.head_sha = Some(self.redact(&current_head_sha));
             let (counts, comment_policy) = self
                 .evaluate_pr_attempt_counts_with_policy(
                     pr_number,
@@ -225,7 +230,7 @@ impl IssueAgentRunner {
                     &current_head_sha,
                     &pr_comments,
                     &unlabel_events,
-                    &iter_corr,
+                    &active.corr,
                 )
                 .await;
             if pr_author.is_empty() {
@@ -240,6 +245,7 @@ impl IssueAgentRunner {
                             "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
                         ),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
@@ -294,6 +300,7 @@ impl IssueAgentRunner {
                                 self.config.review.required_approvals
                             ),
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -326,6 +333,7 @@ impl IssueAgentRunner {
                                 "Active CHANGES_REQUESTED review(s) ({reviewers}) have no actionable summary body and zero unresolved inline review threads remain on `{current_head_sha}`. Skipped Stage 5a Copilot feedback because another reviewer's approval cannot dismiss an active CHANGES_REQUESTED review. The active CHANGES_REQUESTED reviewer(s) must provide actionable feedback, re-review, approve, or dismiss their review before the PR can proceed."
                             ),
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -355,6 +363,7 @@ impl IssueAgentRunner {
                                 "PR #{pr_number} exceeded limits.max_review_rounds ({review_rounds} > {max_rounds})."
                             ),
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -411,10 +420,12 @@ impl IssueAgentRunner {
                     timeout_override: None,
                 };
 
-                let fb_output = match self
+                drop(active);
+                let attempt = self
                     .run_stage_with_retries(&fb_req, &mut issue_budget)
-                    .await
-                {
+                    .await;
+                active = self.stage_phase(&fb_corr, "post_run");
+                let fb_output = match attempt {
                     StageAttemptOutcome::Cancelled => {
                         let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Shutdown);
@@ -432,6 +443,7 @@ impl IssueAgentRunner {
                                     "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
                                 ),
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -448,6 +460,7 @@ impl IssueAgentRunner {
                                 &reason_code,
                                 &detail,
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -466,6 +479,7 @@ impl IssueAgentRunner {
                                     "schema_error",
                                     "Feedback stage did not return a valid FeedbackOutput payload.",
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
@@ -486,6 +500,7 @@ impl IssueAgentRunner {
                             "feedback_blocked",
                             detail,
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -495,7 +510,8 @@ impl IssueAgentRunner {
                 let actual_commits_created = post_fb_sha != prior_head_sha;
 
                 if actual_commits_created {
-                    match self
+                    drop(active);
+                    let gate = self
                         .run_local_check_gate(
                             &issue,
                             Some(pr_number),
@@ -509,8 +525,9 @@ impl IssueAgentRunner {
                             &relevant_adrs,
                             &mut issue_budget,
                         )
-                        .await?
-                    {
+                        .await?;
+                    active = self.post_gate_phase(&fb_corr, &gate);
+                    match gate {
                         LocalGateOutcome::Passed { .. } => {}
                         LocalGateOutcome::Cancelled => {
                             let _ = worktree.cleanup();
@@ -530,6 +547,7 @@ impl IssueAgentRunner {
                                     &reason_code,
                                     &detail,
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
@@ -541,6 +559,7 @@ impl IssueAgentRunner {
                 // escalates cleanly without partial remote side effects.
                 let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
                 fb_corr.head_sha = Some(new_head_sha.clone());
+                active.corr.head_sha.clone_from(&fb_corr.head_sha);
                 let now = self.ports.runtime.now_utc();
                 let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
                 let marker = AttemptMarker {
@@ -565,6 +584,7 @@ impl IssueAgentRunner {
                                 ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                 &detail,
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -587,11 +607,14 @@ impl IssueAgentRunner {
                                 "git_push_failed",
                                 &err.to_string(),
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
                 }
 
+                drop(active);
+                active = self.stage_phase(&fb_corr, "publish");
                 // Apply optional PR metadata updates (`pr_title` and/or `pr_summary_bullets`)
                 // via the outer runner with credential redaction, even when no new commits
                 // were created.
@@ -772,6 +795,7 @@ impl IssueAgentRunner {
                                 self.config.review.required_approvals
                             ),
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -802,6 +826,10 @@ impl IssueAgentRunner {
                         head_sha: new_head_sha,
                     });
                 }
+            } else {
+                // Only the live reviews tell us whether this was feedback setup or CI pre-watch.
+                active.corr.stage = Some(Stage::CiFix.into());
+                active.phase = "pre_watch";
             }
 
             // ---------- Sub-phase 5b: Watch, Attribute, and Fix CI ----------
@@ -813,15 +841,18 @@ impl IssueAgentRunner {
                 .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha))
                 .map_or_default(|exp| exp.baselines);
 
-            let ci_summary = match self
+            // Preserve setup before the first poll. The watcher owns the remote CI window.
+            drop(active);
+            let watch = self
                 .watch_pr_ci_until_terminal(
                     &current_head_sha,
                     &ci_corr,
                     &mut seen_completed_checks,
                     &post_rerun_baselines,
                 )
-                .await
-            {
+                .await;
+            active = self.stage_phase(&ci_corr, "post_watch");
+            let ci_summary = match watch {
                 CiWatchOutcome::Completed(summary) => summary,
                 CiWatchOutcome::Cancelled => {
                     let _ = worktree.cleanup();
@@ -855,6 +886,7 @@ impl IssueAgentRunner {
                             "ci_timeout",
                             &detail,
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -878,14 +910,16 @@ impl IssueAgentRunner {
 
                 // Wait for any in-flight default-branch baseline check runs before attributing so a
                 // concurrent merge to `main` does not trigger a spurious `ci_failure_unknown`.
-                let (main_checks, main_baseline_error) = match self
+                drop(active);
+                let baseline = self
                     .fetch_main_ci_baseline_waiting_if_pending(
                         &ci_summary.failed_checks,
                         &logs_by_run_id,
                         &ci_corr,
                     )
-                    .await
-                {
+                    .await;
+                active = self.stage_phase(&ci_corr, "setup");
+                let (main_checks, main_baseline_error) = match baseline {
                     MainBaselineWatchOutcome::Ready {
                         checks,
                         baseline_error,
@@ -945,6 +979,7 @@ impl IssueAgentRunner {
                                         counts.ci_fix_attempts, max_ci_fixes
                                     ),
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
@@ -979,6 +1014,7 @@ impl IssueAgentRunner {
                                                 "worktree_reconstruct_failed",
                                                 &err.to_string(),
                                                 &issue_budget,
+                                                Some(active),
                                             )
                                             .await;
                                     }
@@ -996,6 +1032,7 @@ impl IssueAgentRunner {
                                             "Local worktree HEAD `{from_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."
                                         ),
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1066,10 +1103,12 @@ impl IssueAgentRunner {
                             timeout_override: None,
                         };
 
-                        let ci_fix_out = match self
+                        drop(active);
+                        let attempt = self
                             .run_stage_with_retries(&ci_req, &mut issue_budget)
-                            .await
-                        {
+                            .await;
+                        active = self.stage_phase(&ci_corr, "post_run");
+                        let ci_fix_out = match attempt {
                             StageAttemptOutcome::Cancelled => {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
@@ -1087,6 +1126,7 @@ impl IssueAgentRunner {
                                             "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
                                         ),
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1103,6 +1143,7 @@ impl IssueAgentRunner {
                                         &reason_code,
                                         &detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1121,6 +1162,7 @@ impl IssueAgentRunner {
                                             "schema_error",
                                             "ci_fix stage did not return a valid CiFixOutput payload.",
                                             &issue_budget,
+                                            Some(active),
                                         )
                                         .await;
                                 }
@@ -1142,6 +1184,7 @@ impl IssueAgentRunner {
                                         "ci_fix_unfixable",
                                         detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1162,12 +1205,15 @@ impl IssueAgentRunner {
                                                 "ci_fix reported transient_flake, but local worktree HEAD `{post_ci_fix_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}`."
                                             ),
                                             &issue_budget,
+                                            Some(active),
                                         )
                                         .await;
                                 }
                                 // No new commit on HEAD: do NOT push or post a `type=ci_fix`
                                 // attempt marker; instead rerun failed workflow jobs under the
                                 // bounded `limits.max_ci_infra_reruns` ceiling.
+                                drop(active);
+                                active = self.stage_phase(&ci_corr, "rerun");
                                 match self
                                     .attempt_ci_flake_rerun(
                                         pr_number,
@@ -1197,6 +1243,7 @@ impl IssueAgentRunner {
                                                 reason_code,
                                                 &detail,
                                                 &issue_budget,
+                                                Some(active),
                                             )
                                             .await;
                                     }
@@ -1206,7 +1253,8 @@ impl IssueAgentRunner {
                         }
 
                         // Run pre-push `checks.local_command` gate before pushing.
-                        match self
+                        drop(active);
+                        let gate = self
                             .run_local_check_gate(
                                 &issue,
                                 Some(pr_number),
@@ -1220,8 +1268,9 @@ impl IssueAgentRunner {
                                 &relevant_adrs,
                                 &mut issue_budget,
                             )
-                            .await?
-                        {
+                            .await?;
+                        active = self.post_gate_phase(&ci_corr, &gate);
+                        match gate {
                             LocalGateOutcome::Passed { .. } => {}
                             LocalGateOutcome::Cancelled => {
                                 let _ = worktree.cleanup();
@@ -1241,6 +1290,7 @@ impl IssueAgentRunner {
                                         &reason_code,
                                         &detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1261,6 +1311,7 @@ impl IssueAgentRunner {
                             credits: (delta_credits > 0.0).then_some(delta_credits),
                         };
                         ci_corr.head_sha = Some(new_head_sha.clone());
+                        active.corr.head_sha.clone_from(&ci_corr.head_sha);
                         let marker_line = match self.format_attempt_marker_or_log(&marker, &ci_corr)
                         {
                             Ok(line) => line,
@@ -1274,6 +1325,7 @@ impl IssueAgentRunner {
                                         ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                         &detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1295,10 +1347,13 @@ impl IssueAgentRunner {
                                     "git_push_failed",
                                     &err.to_string(),
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
 
+                        drop(active);
+                        active = self.stage_phase(&ci_corr, "publish");
                         let fix_comment =
                             self.redact(&format_ci_fix_comment(&ci_fix_out, &marker_line));
                         self.ports
@@ -1313,6 +1368,7 @@ impl IssueAgentRunner {
                                 &pr_author,
                                 &new_head_sha,
                                 false,
+                                &mut active,
                             )
                             .await?
                         {
@@ -1337,6 +1393,7 @@ impl IssueAgentRunner {
                             .await?;
 
                         // Wait cleanly while `main` is red (without invoking ci_fix or consuming ci_fix_attempts).
+                        drop(active);
                         let wait_start = self.ports.runtime.now_utc();
                         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
                         let poll_interval =
@@ -1401,6 +1458,7 @@ impl IssueAgentRunner {
                             );
                         }
 
+                        active = self.stage_phase(&ci_corr, "recovery");
                         if main_recovered {
                             let unique_runs: BTreeSet<u64> = ci_summary
                                 .failed_checks
@@ -1429,6 +1487,7 @@ impl IssueAgentRunner {
                                         "ci_inherited_rerun_unavailable",
                                         &detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1454,6 +1513,7 @@ impl IssueAgentRunner {
                                             "ci_inherited_rerun_failed",
                                             &detail,
                                             &issue_budget,
+                                            Some(active),
                                         )
                                         .await;
                                 }
@@ -1488,10 +1548,13 @@ impl IssueAgentRunner {
                                 "ci_inherited_from_main",
                                 &detail,
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
                     CiFailureClass::InfraFlake => {
+                        drop(active);
+                        active = self.stage_phase(&ci_corr, "rerun");
                         match self
                             .attempt_ci_flake_rerun(
                                 pr_number,
@@ -1521,6 +1584,7 @@ impl IssueAgentRunner {
                                         reason_code,
                                         &detail,
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1553,6 +1617,7 @@ impl IssueAgentRunner {
                                 "ci_failure_unknown",
                                 &detail,
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -1560,6 +1625,14 @@ impl IssueAgentRunner {
             }
 
             // ---------- Sub-phase 5c: Sync with `main` and Check Mergeability ----------
+            drop(active);
+            let mut sync_corr = self.pr_corr(
+                Some(issue.number),
+                pr_number,
+                Some(Stage::ConflictResolution),
+            );
+            sync_corr.head_sha = Some(current_head_sha.clone());
+            active = self.stage_phase(&sync_corr, "sync");
             // Ensure required approvals are satisfied before advancing to Stage 6.
             let approvals_met = are_required_approvals_met(
                 &pr_author,
@@ -1593,12 +1666,7 @@ impl IssueAgentRunner {
                 if !is_pr_mergeability_unknown(&merge_detail) {
                     break;
                 }
-                if self
-                    .ports
-                    .runtime
-                    .sleep_or_shutdown(Duration::from_secs(2))
-                    .await
-                {
+                if active.sleep_or_shutdown(Duration::from_secs(2)).await {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
@@ -1648,6 +1716,7 @@ impl IssueAgentRunner {
                                 "worktree_reconstruct_failed",
                                 &err.to_string(),
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -1673,6 +1742,7 @@ impl IssueAgentRunner {
                             "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
                         ),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
@@ -1690,6 +1760,7 @@ impl IssueAgentRunner {
                     .get(&current_head_sha)
                     .copied()
                     .unwrap_or(0);
+                drop(active);
                 match self
                     .execute_stage6_and_stage7(Stage6Context {
                         issue,
@@ -1711,6 +1782,7 @@ impl IssueAgentRunner {
                 {
                     Stage6Outcome::Completed(outcome) => return Ok(outcome),
                     Stage6Outcome::RetryConvergence(retry) => {
+                        active = self.stage_phase(&sync_corr, "merge_retry");
                         merge_race_retries_by_head.insert(
                             current_head_sha.clone(),
                             merge_race_retries.saturating_add(1),
@@ -1723,12 +1795,7 @@ impl IssueAgentRunner {
                         issue_budget = retry.issue_budget;
                         prev_stage = retry.prev_stage;
 
-                        if self
-                            .ports
-                            .runtime
-                            .sleep_or_shutdown(Duration::from_secs(2))
-                            .await
-                        {
+                        if active.sleep_or_shutdown(Duration::from_secs(2)).await {
                             if let Some(wt) = retry.feature_worktree {
                                 let _ = wt.cleanup();
                             }
@@ -1761,6 +1828,7 @@ impl IssueAgentRunner {
                                             "worktree_reconstruct_failed",
                                             &err.to_string(),
                                             &issue_budget,
+                                            Some(active),
                                         )
                                         .await;
                                 }
@@ -1770,13 +1838,6 @@ impl IssueAgentRunner {
                     }
                 }
             }
-
-            let mut sync_corr = self.pr_corr(
-                Some(issue.number),
-                pr_number,
-                Some(Stage::ConflictResolution),
-            );
-            sync_corr.head_sha = Some(current_head_sha.clone());
 
             let max_syncs = self.config.limits.max_sync_attempts;
             let exceeded = counts.sync_attempts >= max_syncs;
@@ -1800,6 +1861,7 @@ impl IssueAgentRunner {
                             counts.sync_attempts, max_syncs
                         ),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
@@ -1833,6 +1895,7 @@ impl IssueAgentRunner {
                                 self.ctx.default_branch
                             ),
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -1876,10 +1939,12 @@ impl IssueAgentRunner {
                         timeout_override: None,
                     };
 
-                    let cr_out = match self
+                    drop(active);
+                    let attempt = self
                         .run_stage_with_retries(&cr_req, &mut issue_budget)
-                        .await
-                    {
+                        .await;
+                    active = self.stage_phase(&sync_corr, "post_run");
+                    let cr_out = match attempt {
                         StageAttemptOutcome::Cancelled => {
                             let _ = self.ports.git.abort_merge(worktree.path());
                             let _ = worktree.cleanup();
@@ -1899,6 +1964,7 @@ impl IssueAgentRunner {
                                         "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
                                     ),
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
@@ -1916,6 +1982,7 @@ impl IssueAgentRunner {
                                     &reason_code,
                                     &detail,
                                     &issue_budget,
+                                    Some(active),
                                 )
                                 .await;
                         }
@@ -1935,6 +2002,7 @@ impl IssueAgentRunner {
                                         "schema_error",
                                         "conflict_resolution did not return a valid ConflictResolutionOutput payload.",
                                         &issue_budget,
+                                        Some(active),
                                     )
                                     .await;
                             }
@@ -1956,6 +2024,7 @@ impl IssueAgentRunner {
                                 "conflict_unresolvable",
                                 detail,
                                 &issue_budget,
+                                Some(active),
                             )
                             .await;
                     }
@@ -1977,12 +2046,14 @@ impl IssueAgentRunner {
                             self.ctx.default_branch
                         ),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
-            let clean_sync = match self
+            drop(active);
+            let gate = self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -1996,8 +2067,9 @@ impl IssueAgentRunner {
                     &relevant_adrs,
                     &mut issue_budget,
                 )
-                .await?
-            {
+                .await?;
+            active = self.post_gate_phase(&sync_corr, &gate);
+            let clean_sync = match gate {
                 LocalGateOutcome::Passed {
                     local_fix_attempts, ..
                 } => conflict_output.is_none() && local_fix_attempts == 0,
@@ -2019,6 +2091,7 @@ impl IssueAgentRunner {
                             &reason_code,
                             &detail,
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -2039,6 +2112,7 @@ impl IssueAgentRunner {
                 credits: (delta_credits > 0.0).then_some(delta_credits),
             };
             sync_corr.head_sha = Some(new_head_sha.clone());
+            active.corr.head_sha.clone_from(&sync_corr.head_sha);
             let marker_line = match self.format_attempt_marker_or_log(&marker, &sync_corr) {
                 Ok(line) => line,
                 Err(detail) => {
@@ -2051,6 +2125,7 @@ impl IssueAgentRunner {
                             ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                             &detail,
                             &issue_budget,
+                            Some(active),
                         )
                         .await;
                 }
@@ -2072,10 +2147,13 @@ impl IssueAgentRunner {
                         "git_push_failed",
                         &err.to_string(),
                         &issue_budget,
+                        Some(active),
                     )
                     .await;
             }
 
+            drop(active);
+            active = self.stage_phase(&sync_corr, "publish");
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
@@ -2093,6 +2171,7 @@ impl IssueAgentRunner {
                     &pr_author,
                     &new_head_sha,
                     clean_sync,
+                    &mut active,
                 )
                 .await?
             {
@@ -2102,6 +2181,12 @@ impl IssueAgentRunner {
             // Otherwise loop back to Stage 5b to verify CI passes on the newly synced head!
         }
 
+        let corr = self.pr_corr(
+            Some(issue.number),
+            pr_number,
+            Some(Stage::ConflictResolution),
+        );
+        let active = self.stage_phase(&corr, "convergence_limit");
         let _ = worktree.cleanup();
         self.escalate_pr_to_human(
             issue.number,
@@ -2110,8 +2195,21 @@ impl IssueAgentRunner {
             "convergence_loop_limit",
             "Stage 5 convergence loop exceeded maximum bounded iterations without converging.",
             &issue_budget,
+            Some(active),
         )
         .await
+    }
+
+    fn post_gate_phase(
+        &self,
+        corr: &CorrelationContext,
+        gate: &LocalGateOutcome,
+    ) -> StagePhase<'_> {
+        let phase = match gate {
+            LocalGateOutcome::Passed { .. } => "push",
+            LocalGateOutcome::Cancelled | LocalGateOutcome::Escalated { .. } => "cleanup",
+        };
+        self.stage_phase(corr, phase)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2222,6 +2320,7 @@ impl IssueAgentRunner {
         pr_author: &str,
         new_head_sha: &str,
         clean_sync: bool,
+        active: &mut StagePhase<'_>,
     ) -> Result<Option<CycleOutcome>, AgentError> {
         let required = self.config.review.required_approvals;
         let mut can_settle = clean_sync;
@@ -2252,12 +2351,7 @@ impl IssueAgentRunner {
                     && count_distinct_peer_approvals(pr_author, new_head_sha, &reviews).len()
                         < usize::from(required)
                 {
-                    if self
-                        .ports
-                        .runtime
-                        .sleep_or_shutdown(Duration::from_secs(1))
-                        .await
-                    {
+                    if active.sleep_or_shutdown(Duration::from_secs(1)).await {
                         return Ok(Some(CycleOutcome::Shutdown));
                     }
                     can_settle = false;
@@ -2645,6 +2739,7 @@ impl IssueAgentRunner {
     /// posts diagnostic summary on both PR and issue, removes `needs-review`, applies `needs-human`
     /// on both PR and issue, unassigns `@me`, assigns resolved human owner on the issue, clears
     /// Backlog `Owner` (`Needs human`), and emits `escalation.triggered`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn escalate_pr_to_human(
         &self,
         issue_number: u64,
@@ -2653,8 +2748,13 @@ impl IssueAgentRunner {
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
+        active_phase: Option<StagePhase<'_>>,
     ) -> Result<CycleOutcome, AgentError> {
         let corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        let escalation = active_phase.map(|active| {
+            drop(active);
+            self.stage_phase(&corr, "escalation")
+        });
         let comment = self.redact(&format_escalation_comment(
             reason_code,
             stage,
@@ -2744,6 +2844,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
+        drop(escalation);
         self.emit_escalation_triggered(
             &corr,
             LABEL_NEEDS_HUMAN,

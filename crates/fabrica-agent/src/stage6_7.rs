@@ -283,6 +283,7 @@ impl IssueAgentRunner {
                         "PR #{pr_number} has no GitHub author login; refusing to merge without verified PR authorship."
                     ),
                     &s6.issue_budget,
+                    None,
                 )
                 .await?,
             ));
@@ -469,6 +470,7 @@ impl IssueAgentRunner {
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,
+                        None,
                     )
                     .await
                     .map(Stage6Outcome::Completed);

@@ -28,3 +28,5 @@ estimated_reading_time: 1
 * `runtime`: Production `AgentRuntimePort` implementation providing UTC clock, randomized claim verification jitter, and shutdown-interruptible sleeps.
 
 For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and post-run work (including local `ci_fix`), push, PR creation, backlog update, and cleanup. These intervals exclude Copilot execution, retry backoff, and local check commands.
+
+Stage 5 emits the same intervals for feedback, CI repair, and branch sync (`conflict_resolution`), including pre-watch setup, push, publication, and escalation. Remote CI watches, mergeability and approval sleeps, Copilot sessions, and local check commands are excluded from runner time.

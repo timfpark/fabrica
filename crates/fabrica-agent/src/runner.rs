@@ -125,15 +125,23 @@ pub struct RunnerPorts {
 }
 
 /// Close the active phase even on early returns (including readiness bounces and errors).
-struct StagePhase<'a> {
+pub(crate) struct StagePhase<'a> {
     ports: &'a RunnerPorts,
-    corr: CorrelationContext,
-    phase: &'static str,
+    pub(crate) corr: CorrelationContext,
+    pub(crate) phase: &'static str,
     started_at: DateTime<Utc>,
     emitted: bool,
 }
 
 impl StagePhase<'_> {
+    pub(crate) async fn sleep_or_shutdown(&mut self, duration: Duration) -> bool {
+        self.emit_now();
+        let shutdown = self.ports.runtime.sleep_or_shutdown(duration).await;
+        self.started_at = self.ports.runtime.now_utc();
+        self.emitted = false;
+        shutdown
+    }
+
     fn finish(mut self) -> DateTime<Utc> {
         self.emit_now()
     }
@@ -2129,6 +2137,7 @@ impl IssueAgentRunner {
                 "changes_requested_awaiting_reviewer",
                 &detail,
                 &issue_budget,
+                None,
             )
             .await?;
         Ok(Some(outcome))
@@ -2966,8 +2975,7 @@ impl IssueAgentRunner {
             local_fix_attempts = local_fix_attempts.saturating_add(1);
             let mut fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
             fix_corr.pr_number = pr_number;
-            let stage3_gate = initial_stage == Stage::Implementation;
-            let setup = stage3_gate.then(|| self.stage_phase(&fix_corr, "setup"));
+            let setup = self.stage_phase(&fix_corr, "setup");
             self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
             prev_stage = Stage::CiFix;
 
@@ -3016,8 +3024,7 @@ impl IssueAgentRunner {
 
             drop(setup);
             let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
-            let _post_run =
-                stage3_gate.then(|| self.stage_phase(&ci_fix_req.correlation, "post_run"));
+            let _post_run = self.stage_phase(&ci_fix_req.correlation, "post_run");
             match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
@@ -3461,7 +3468,11 @@ impl IssueAgentRunner {
             .redact(text)
     }
 
-    fn stage_phase(&self, corr: &CorrelationContext, phase: &'static str) -> StagePhase<'_> {
+    pub(crate) fn stage_phase(
+        &self,
+        corr: &CorrelationContext,
+        phase: &'static str,
+    ) -> StagePhase<'_> {
         StagePhase {
             ports: &self.ports,
             corr: corr.clone(),
@@ -4007,6 +4018,7 @@ mod tests {
         tick: chrono::Duration,
         shutdown: AtomicBool,
         sleeps: Mutex<Vec<Duration>>,
+        sleep_windows: Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>,
         shutdown_after_sleeps: Option<usize>,
     }
 
@@ -4021,6 +4033,7 @@ mod tests {
                 tick,
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
+                sleep_windows: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: None,
             })
         }
@@ -4036,6 +4049,7 @@ mod tests {
                 tick: chrono::Duration::zero(),
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
+                sleep_windows: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: Some(sleeps),
             })
         }
@@ -4062,6 +4076,10 @@ mod tests {
                 {
                     let mut now = self.now.lock().unwrap();
                     if let Ok(delta) = chrono::Duration::from_std(duration) {
+                        self.sleep_windows
+                            .lock()
+                            .unwrap()
+                            .push((*now, *now + delta));
                         *now += delta;
                     }
                 }
@@ -10833,6 +10851,66 @@ mod tests {
         );
     }
 
+    fn stage5_intervals(events: &[LogRecord]) -> Vec<&LogRecord> {
+        let mut previous_end = None;
+        let phases: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED)
+            .collect();
+        for phase in &phases {
+            let start: DateTime<Utc> = phase.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(previous_end.is_none_or(|end| end <= start));
+            assert!(start < phase.ts);
+            assert_eq!(phase.fields["completed_at"], json!(phase.ts));
+            assert_eq!(
+                phase.fields["duration_ms"],
+                (phase.ts - start).num_milliseconds()
+            );
+            previous_end = Some(phase.ts);
+        }
+        phases
+    }
+
+    fn assert_stage5_push(events: &[LogRecord], stage: Stage, pr: u64, head: &str) {
+        let phases = stage5_intervals(events);
+        let phase = |name: &str| {
+            phases
+                .iter()
+                .find(|e| e.stage == Some(stage.into()) && e.fields["phase"] == name)
+                .unwrap_or_else(|| panic!("missing {stage} {name}"))
+        };
+        let setup = phase(if stage == Stage::ConflictResolution {
+            "sync"
+        } else {
+            "setup"
+        });
+        let post = phase("post_run");
+        let push = phase("push");
+        let publish = phase("publish");
+        let gate = events
+            .iter()
+            .find(|e| e.event == events::COMMAND_COMPLETED && e.stage == Some(stage.into()))
+            .unwrap();
+        assert!(setup.ts < post.ts && post.ts <= gate.ts - chrono::Duration::milliseconds(250));
+        assert!(
+            gate.ts
+                <= push.fields["started_at"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap()
+        );
+        assert_eq!(push.issue_number, Some(12));
+        assert_eq!(push.pr_number, Some(pr));
+        assert_eq!(push.head_sha.as_deref(), Some(head));
+        assert!(push.ts < publish.ts);
+        assert_eq!(publish.head_sha.as_deref(), Some(head));
+    }
+
     #[tokio::test]
     async fn stage5a_addresses_feedback_runs_local_gate_replies_deferred_and_reapplies_needs_review()
      {
@@ -10951,11 +11029,12 @@ mod tests {
             git.clone(),
             stages,
             local_checks,
-            FakeRuntime::new(),
+            FakeRuntime::ticking(),
             telemetry.clone(),
         );
 
         let outcome = runner.run_once().await.unwrap();
+        assert_stage5_push(&telemetry.events(), Stage::Feedback, 70, &sha_after);
         assert_eq!(
             outcome,
             CycleOutcome::PrAwaitingReview {
@@ -13081,10 +13160,11 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
-                FakeRuntime::new(),
+                FakeRuntime::ticking(),
                 telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
+            assert_stage5_push(&telemetry.events(), Stage::CiFix, 80, &sha_fixed);
             assert_eq!(
                 outcome,
                 CycleOutcome::PrAwaitingReview {
@@ -13393,6 +13473,122 @@ mod tests {
             .map(|m| (m.labels["outcome"].as_str(), m.value))
             .collect();
         assert_eq!(waits, [(outcome, 60_000.0)]);
+    }
+
+    #[tokio::test]
+    async fn stage5b_preserves_setup_and_excludes_pr_baseline_and_recovery_waits() {
+        use fabrica_core::telemetry_api::{TimelineDecompositionInput, decompose_issue_timeline};
+
+        let sha = "c".repeat(40);
+        let pr = make_pr(91, 12, "agent-alpha", &sha, &[], &[]);
+        let pending = make_check(1, "CI", "in_progress", None, Some(930));
+        let mut failed = make_check(1, "CI", "completed", Some("failure"), Some(930));
+        // Without remote timestamps, the PR wait is exactly the watch window.
+        failed.started_at = None;
+        failed.completed_at = None;
+        let mut state = FakeGitHubState::default();
+        state.open_prs.push(pr.clone());
+        state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        for git_ref in [sha, "main".into()] {
+            state.check_runs_sequence.insert(
+                git_ref,
+                VecDeque::from([vec![pending.clone()], vec![failed.clone()]]),
+            );
+        }
+        state.check_runs.insert("main".into(), vec![failed]);
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.ci_timeout_seconds = 60;
+        cfg.polling.ci_poll_interval_seconds = 30;
+        let telemetry = RecordingTelemetry::new();
+        let runtime = FakeRuntime::ticking();
+        let runner = make_runner(
+            cfg,
+            FakeGitHub::new(state),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime.clone(),
+            telemetry.clone(),
+        );
+        let start = runtime.now_utc();
+        let outcome = Box::pin(runner.execute_stage5_convergence(
+            base_issue(12, &["agent-alpha"], &[]),
+            AgentPullRequestDetail {
+                pr,
+                mergeable: Some(true),
+                mergeable_state: None,
+                review_decision: None,
+                created_at: None,
+            },
+        ))
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "ci_inherited_from_main")
+        );
+        let mut records = telemetry.events();
+        let phases = stage5_intervals(&records);
+        let waits: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::CI_RUN_COMPLETED)
+            .collect();
+        assert_eq!(waits.len(), 3);
+        let first_poll: DateTime<Utc> = waits[0].fields["ci_started_at"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(phases.iter().any(|e| e.stage == Some(Stage::CiFix.into())
+            && e.fields["phase"] == "pre_watch"
+            && e.ts <= first_poll));
+        assert!(
+            phases
+                .iter()
+                .any(|e| e.fields["phase"] == "setup" && e.ts <= first_poll)
+        );
+        let escalation = records
+            .iter()
+            .find(|e| e.event == events::ESCALATION_TRIGGERED)
+            .unwrap()
+            .ts;
+        let last = phases.last().unwrap();
+        assert!(last.ts > waits[2].ts && last.ts <= escalation);
+        let active: u64 = phases
+            .iter()
+            .map(|e| e.fields["duration_ms"].as_u64().unwrap())
+            .sum();
+        let remote: u64 = waits
+            .iter()
+            .map(|e| e.fields["wait_ms"].as_u64().unwrap())
+            .sum();
+        records.push(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            &runner.issue_corr(12, None),
+            start,
+            Map::new(),
+        ));
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: start,
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: Some(escalation),
+            as_of: None,
+            runner_events: records,
+            github_events: vec![],
+        });
+        assert_eq!(timeline.remote_ci_wait_ms, remote);
+        assert_eq!(timeline.active_agent_execution_ms, active);
+        assert_eq!(timeline.copilot_llm_ms, 0);
+        assert_eq!(timeline.local_checks_ms, 0);
+        assert_eq!(timeline.rework_ms, 0);
+        assert_eq!(
+            timeline.lead_time_ms,
+            Some(active + remote + timeline.unattributed_gap_ms)
+        );
     }
 
     #[tokio::test]
@@ -16193,7 +16389,8 @@ mod tests {
                 }]);
             *git.head_shas.lock().unwrap() =
                 VecDeque::from([old.clone(), synced.clone(), synced.clone(), synced.clone()]);
-            let runtime = FakeRuntime::new();
+            let runtime = FakeRuntime::ticking();
+            let telemetry = RecordingTelemetry::new();
             let runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -16202,21 +16399,20 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
                 runtime.clone(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
-            let outcome = runner
-                .execute_stage5_convergence(
-                    base_issue(12, &["agent-alpha"], &[]),
-                    AgentPullRequestDetail {
-                        pr,
-                        mergeable: Some(true),
-                        mergeable_state: Some("behind".to_string()),
-                        review_decision: Some("APPROVED".to_string()),
-                        created_at: None,
-                    },
-                )
-                .await
-                .unwrap();
+            let outcome = Box::pin(runner.execute_stage5_convergence(
+                base_issue(12, &["agent-alpha"], &[]),
+                AgentPullRequestDetail {
+                    pr,
+                    mergeable: Some(true),
+                    mergeable_state: Some("behind".to_string()),
+                    review_decision: Some("APPROVED".to_string()),
+                    created_at: None,
+                },
+            ))
+            .await
+            .unwrap();
             assert_eq!(
                 outcome,
                 CycleOutcome::PrAwaitingReview {
@@ -16232,6 +16428,31 @@ mod tests {
             );
             assert_eq!(g.pr_reviews_calls, 2 + u32::from(recheck));
             assert_eq!(runtime.sleeps.lock().unwrap().len(), usize::from(recheck));
+            if recheck {
+                assert_split_sync_polls(&telemetry.events(), &runtime);
+            }
+        }
+    }
+
+    fn assert_split_sync_polls(events: &[LogRecord], runtime: &FakeRuntime) {
+        let phases = stage5_intervals(events);
+        let sleeps = runtime.sleep_windows.lock().unwrap();
+        assert!(!sleeps.is_empty());
+        for &(start, end) in sleeps.iter() {
+            let (before, after) = phases.split_at(phases.partition_point(|e| e.ts <= start));
+            assert_eq!(
+                before.last().unwrap().stage,
+                Some(Stage::ConflictResolution.into())
+            );
+            assert_eq!(after[0].stage, Some(Stage::ConflictResolution.into()));
+            assert!(
+                after[0].fields["started_at"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap()
+                    >= end
+            );
         }
     }
 
@@ -16335,6 +16556,7 @@ mod tests {
                 }),
             ]);
 
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -16351,11 +16573,12 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
-                FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                FakeRuntime::ticking(),
+                telemetry.clone(),
             );
 
             let outcome = runner.run_once().await.unwrap();
+            assert_stage5_push(&telemetry.events(), Stage::ConflictResolution, 90, &sha_2);
             assert_eq!(
                 outcome,
                 CycleOutcome::PrMergedAndCompleted {
@@ -18100,11 +18323,12 @@ mod tests {
         gh_state.open_prs = vec![make_pr(114, 13, "agent-alpha", &sha_approved, &[], &[])];
         // Call 1 (Tier 1c): sha_approved, mergeable unknown
         // Call 2 (Stage 5 iter 0 start): sha_approved, mergeable unknown
-        // Call 3 (Stage 5c mergeability poll): branch moved back to sha_unapproved, mergeable clean
-        // Call 4+ (Stage 5 iter 1 after restart): sha_unapproved, mergeable clean
+        // Calls 3-4: still unknown, then moved back to sha_unapproved, mergeable clean.
+        // Call 5+ (Stage 5 iter 1 after restart): sha_unapproved, mergeable clean
         gh_state.pr_head_sha_on_get.insert(
             114,
             VecDeque::from([
+                sha_approved.clone(),
                 sha_approved.clone(),
                 sha_approved.clone(),
                 sha_unapproved.clone(),
@@ -18113,6 +18337,7 @@ mod tests {
         gh_state.pr_mergeable_on_get.insert(
             114,
             VecDeque::from([
+                (None, Some("unknown".to_string()), None),
                 (None, Some("unknown".to_string()), None),
                 (None, Some("unknown".to_string()), None),
                 (Some(true), Some("clean".to_string()), None),
@@ -18168,6 +18393,8 @@ mod tests {
             changed_files: vec![".fabrica/config.yml".to_string()],
         };
 
+        let runtime = FakeRuntime::ticking();
+        let telemetry = RecordingTelemetry::new();
         let mut runner = make_runner(
             FabricaConfig::default(),
             github.clone(),
@@ -18184,11 +18411,19 @@ mod tests {
             git.clone(),
             FakeStageRunner::new(vec![]),
             FakeLocalChecks::new(vec![]),
-            FakeRuntime::new(),
-            RecordingTelemetry::new(),
+            runtime.clone(),
+            telemetry.clone(),
         );
 
         let outcome = runner.run_once().await.unwrap();
+        assert_eq!(runtime.sleeps.lock().unwrap().len(), 2);
+        let records = telemetry.events();
+        assert_split_sync_polls(&records, &runtime);
+        let handoff = records
+            .iter()
+            .find(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE)
+            .unwrap();
+        assert!(stage5_intervals(&records).last().unwrap().ts <= handoff.ts);
         assert_eq!(
             outcome,
             CycleOutcome::HandedOffForHumanMerge {
