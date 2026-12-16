@@ -5,7 +5,7 @@ use crate::app::{
     verify_agent_app_installation_with_base_url, verify_read_only_app_installation_with_base_url,
 };
 use chrono::Utc;
-use fabrica_core::config::GitHubCheckRunsMode;
+use fabrica_core::config::{ChecksConfig, GitHubCheckRunsMode};
 use fabrica_core::pool::{
     DEFAULT_GITHUB_WEB_BASE_URL, GitHubAppManifest, PoolAppRecord, PoolAppStatus, PoolError,
     PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionPlan, ProvisionPlanRequest,
@@ -91,7 +91,7 @@ async fn check_app_status(
     record: &PoolAppRecord,
     repo: &str,
     is_read_only: bool,
-    mode: GitHubCheckRunsMode,
+    checks: &ChecksConfig,
     redactor: &SecretRedactor,
 ) -> PoolAppStatus {
     let key_path = Path::new(&record.key_file);
@@ -176,16 +176,21 @@ async fn check_app_status(
         Ok((installation_id, permissions)) => {
             let capabilities = AgentAppCapabilities::from_permissions(&permissions);
             status.installation_id = Some(installation_id);
-            status.statuses_read = Some(capabilities.statuses_read);
+            let statuses_detail = if checks.include_commit_statuses {
+                status.statuses_read = Some(capabilities.statuses_read);
+                capabilities.statuses_read_detail(&app_slug)
+            } else {
+                "Commit Status polling disabled (checks.include_commit_statuses: false)".into()
+            };
             let access = if is_read_only {
                 "strictly read-only"
             } else {
                 "write"
             };
             let mut detail = format!(
-                "installed on {repo} (installation {installation_id}, {access} permissions verified); {}",
-                capabilities.statuses_read_detail(&app_slug)
+                "installed on {repo} (installation {installation_id}, {access} permissions verified); {statuses_detail}"
             );
+            let mode = checks.github_check_runs.mode;
             if !is_read_only && mode != GitHubCheckRunsMode::Off {
                 status.checks_write = Some(capabilities.checks_write);
                 status.ok = capabilities.checks_write || mode != GitHubCheckRunsMode::Enforce;
@@ -244,6 +249,19 @@ pub async fn check_pool_status_with_mode(
     mode: GitHubCheckRunsMode,
     redactor: &SecretRedactor,
 ) -> Result<PoolStatusReport, PoolServiceError> {
+    let mut checks = ChecksConfig::default();
+    checks.github_check_runs.mode = mode;
+    check_pool_status_with_checks(api_base_url, pool_dir, repo, &checks, redactor).await
+}
+
+/// Applies the repository's Check Run and Commit Status policies to pool diagnostics.
+pub async fn check_pool_status_with_checks(
+    api_base_url: &str,
+    pool_dir: &Path,
+    repo: &str,
+    checks: &ChecksConfig,
+    redactor: &SecretRedactor,
+) -> Result<PoolStatusReport, PoolServiceError> {
     validate_github_api_base_url(api_base_url)?;
     validate_repo_slug(repo)?;
     let pool = load_pool_file(pool_dir, repo)?;
@@ -268,7 +286,7 @@ pub async fn check_pool_status_with_mode(
     let mut all_ok = true;
 
     for record in pool.agents.values() {
-        let status = check_app_status(api_base_url, record, repo, false, mode, redactor).await;
+        let status = check_app_status(api_base_url, record, repo, false, checks, redactor).await;
         if !status.ok {
             all_ok = false;
         }
@@ -276,7 +294,7 @@ pub async fn check_pool_status_with_mode(
     }
 
     let read_only_app = if let Some(ro_record) = &pool.read_only_app {
-        let status = check_app_status(api_base_url, ro_record, repo, true, mode, redactor).await;
+        let status = check_app_status(api_base_url, ro_record, repo, true, checks, redactor).await;
         if !status.ok {
             all_ok = false;
         }
@@ -1578,6 +1596,76 @@ mod tests {
         let ro = report.read_only_app.expect("read_only_app status");
         assert!(!ro.ok);
         assert!(ro.detail.contains("invalid non-read-only permissions"));
+    }
+
+    #[tokio::test]
+    async fn status_skips_disabled_commit_statuses_but_enforces_checks_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_key = tmp.path().join("alejandro.pem");
+        let ro_key = tmp.path().join("readonly.pem");
+        generate_test_rsa_pem(&agent_key);
+        generate_test_rsa_pem(&ro_key);
+        write_test_pool(tmp.path(), &agent_key, &ro_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_requests(
+            listener,
+            vec![
+                (
+                    "GET /app ",
+                    200,
+                    r#"{"id":20001,"slug":"octo-agent-alejandro","name":"octo-agent-alejandro"}"#,
+                ),
+                (
+                    "GET /repos/octo/demo/installation ",
+                    200,
+                    r#"{"id":501,"permissions":{"contents":"write","issues":"write","pull_requests":"write","actions":"write","administration":"write"}}"#,
+                ),
+                (
+                    "GET /app ",
+                    200,
+                    r#"{"id":10001,"slug":"octo-agent-readonly","name":"octo-agent-readonly"}"#,
+                ),
+                (
+                    "GET /repos/octo/demo/installation ",
+                    200,
+                    r#"{"id":502,"permissions":{"contents":"read","statuses":"read"}}"#,
+                ),
+            ],
+        ));
+
+        let mut checks = ChecksConfig {
+            include_commit_statuses: false,
+            ..ChecksConfig::default()
+        };
+        checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        let report = check_pool_status_with_checks(
+            &format!("http://{addr}"),
+            tmp.path(),
+            "octo/demo",
+            &checks,
+            &SecretRedactor::new(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(!report.ok);
+        let agent = &report.agents[0];
+        assert!(!agent.ok);
+        assert_eq!(agent.checks_write, Some(false));
+        assert!(agent.detail.contains("checks: write missing"));
+        assert!(agent.detail.contains("[WARN]"));
+        assert!(agent.detail.contains("administration: write"));
+        let ro = report.read_only_app.as_ref().unwrap();
+        assert!(ro.ok);
+        assert_eq!(ro.checks_write, None);
+        for app in [agent, ro] {
+            assert_eq!(app.statuses_read, None);
+            assert!(app.detail.contains("Commit Status polling disabled"));
+            assert!(!app.detail.contains("statuses: read"));
+        }
     }
 
     #[tokio::test]
