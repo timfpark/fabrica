@@ -7,6 +7,7 @@ pub mod config;
 pub mod convergence;
 pub mod copilot;
 pub mod diagnostics;
+pub mod governance;
 pub mod http;
 pub mod init;
 pub mod markdown;
