@@ -16304,12 +16304,181 @@ mod tests {
             g.merge_pr_attempts, 3,
             "expected initial attempt plus 2 bounded merge-race retries before escalating"
         );
-        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert!(telemetry.events().iter().any(|e| {
             e.event == events::RETRY_CHECKED
                 && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
                 && e.fields.get("exceeded") == Some(&json!(true))
         }));
+        assert!(!telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("sync_attempts"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage6_transient_base_race_retries_and_merges_when_up_to_date_at_max_sync_attempts() {
+        let sha_prev_1 = "1".repeat(40);
+        let sha_prev_2 = "2".repeat(40);
+        let sha_1 = "4".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        // Simulate 3 prior legitimate syncs reaching default `limits.max_sync_attempts == 3`.
+        gh_state.pr_conversation_comments.insert(
+            75,
+            vec![
+                PrConversationComment {
+                    id: "c-sync-1".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 0, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=1 head={sha_prev_1} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-2".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 10, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=2 head={sha_prev_2} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-3".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 20, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=3 head={sha_1} -->"
+                    ),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        // First Stage 6b merge hits a transient HTTP 405 race; retry succeeds without syncing.
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let cfg = FabricaConfig::default();
+        assert_eq!(cfg.limits.max_sync_attempts, 3);
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.merge_origin_main_calls.load(Ordering::SeqCst),
+            0,
+            "up-to-date head must retry Stage 6b directly without entering Stage 5c"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].2, sha_1);
+        assert!(!g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                && e.fields.get("exceeded") == Some(&json!(false))
+        }));
+        assert!(
+            !telemetry.events().iter().any(|e| {
+                e.event == events::RETRY_CHECKED
+                    && e.fields.get("counter") == Some(&json!("sync_attempts"))
+            }),
+            "up-to-date head must not check or consume sync_attempts on a transient Stage 6b race"
+        );
+        assert!(
+            telemetry.events().iter().any(|e| {
+                e.event == events::ISSUE_COMPLETED
+                    && e.fields.get("sync_attempts") == Some(&json!(3))
+            }),
+            "expected all 3 prior sync attempts to be counted while still merging without escalation"
+        );
     }
 
     #[tokio::test]

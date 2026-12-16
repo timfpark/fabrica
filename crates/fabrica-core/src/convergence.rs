@@ -1551,16 +1551,23 @@ pub fn is_ancestry_only_stage5c_sync(
         && !needs_stage5c_sync(detail, origin_main_is_ancestor, stage6_base_sync_required)
 }
 
-/// Trust GitHub's mergeability unless Stage 6b rejected this head for a base conflict or
-/// out-of-date branch. Fall back to ancestry only when mergeability polling was inconclusive.
+/// Trust GitHub's mergeability when clean, short-circuiting if `origin/<default>` is already an
+/// ancestor so transient Stage 6b merge races retry Stage 6b without consuming `sync_attempts`.
+/// Sync whenever GitHub reports behind/conflicted, or when `!origin_main_is_ancestor` and either
+/// Stage 6b rejected this head for a base conflict/out-of-date branch or mergeability polling
+/// remained inconclusive.
 pub fn needs_stage5c_sync(
     detail: &AgentPullRequestDetail,
     origin_main_is_ancestor: bool,
     stage6_base_sync_required: bool,
 ) -> bool {
-    stage6_base_sync_required
-        || is_pr_github_behind_or_conflicted(detail)
-        || (!origin_main_is_ancestor && is_pr_mergeability_unknown(detail))
+    if is_pr_github_behind_or_conflicted(detail) {
+        return true;
+    }
+    if origin_main_is_ancestor {
+        return false;
+    }
+    stage6_base_sync_required || is_pr_mergeability_unknown(detail)
 }
 
 // ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
@@ -3880,10 +3887,11 @@ index 1111111..2222222 100644
             assert!(!is_pr_github_behind_or_conflicted(&clean));
             assert!(is_ancestry_only_stage5c_sync(&clean, false, false));
             assert!(!is_ancestry_only_stage5c_sync(&clean, false, true));
-            for ancestor in [false, true] {
-                assert!(!needs_stage5c_sync(&clean, ancestor, false));
-                assert!(needs_stage5c_sync(&clean, ancestor, true));
-            }
+            assert!(!needs_stage5c_sync(&clean, false, false));
+            assert!(needs_stage5c_sync(&clean, false, true));
+            // When origin/<default> is already an ancestor and GitHub is clean, do not enter Stage 5c.
+            assert!(!needs_stage5c_sync(&clean, true, false));
+            assert!(!needs_stage5c_sync(&clean, true, true));
         }
     }
 
@@ -3899,6 +3907,7 @@ index 1111111..2222222 100644
             assert!(!is_ancestry_only_stage5c_sync(&detail, false, false));
             assert!(needs_stage5c_sync(&detail, false, false));
             assert!(!needs_stage5c_sync(&detail, true, false));
+            assert!(!needs_stage5c_sync(&detail, true, true));
         }
     }
 
