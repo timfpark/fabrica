@@ -29,8 +29,9 @@ use std::time::Duration;
 mod suggestions;
 use suggestions::render_review_prose;
 pub use suggestions::{
-    GitHubSuggestionBlock, LineSuggestion, LineSuggestionError, apply_line_suggestions,
-    extract_github_suggestion_blocks, format_github_suggestion_block, sanitize_review_prose,
+    GitHubSuggestionBlock, LineSuggestion, LineSuggestionError, ValidatedReviewSuggestion,
+    apply_line_suggestions, extract_github_suggestion_blocks, format_github_suggestion_block,
+    sanitize_review_prose,
 };
 
 static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1667,6 +1668,30 @@ struct DiffFileLines {
 }
 
 impl DiffLineMap {
+    /// Return the same repository-relative path used for the inline comment.
+    pub fn suggestion_path(&self, finding: &ReviewFinding) -> Result<String, &'static str> {
+        let start = finding.line;
+        let end = finding.end_line.unwrap_or(start);
+        if finding.side != DiffSide::Right {
+            return Err("side_not_right");
+        }
+        if start == 0 || end < start {
+            return Err("file_line_out_of_bounds");
+        }
+        if end - start >= 25 {
+            return Err("span_too_large");
+        }
+        if self.contains_right_range(&finding.path, start, end) {
+            return Ok(normalize_diff_path(&finding.path));
+        }
+        if self.contains_line(&finding.path, finding.side, start)
+            && self.contains_line(&finding.path, finding.side, end)
+        {
+            return Err("multi_hunk_span");
+        }
+        Err("out_of_diff_hunk")
+    }
+
     pub fn contains_line(&self, path: &str, side: DiffSide, line: u32) -> bool {
         let normalized = normalize_diff_path(path);
         let Some(file) = self.files.get(&normalized) else {
@@ -1851,11 +1876,23 @@ pub fn build_review_submission(
     diff_map: Option<&DiffLineMap>,
     fold_all: bool,
 ) -> ReviewSubmissionRequest {
+    build_review_submission_with_suggestions(output, head_sha, diff_map, fold_all, &BTreeMap::new())
+}
+
+/// Only render replacements verified against the detached worktree, keyed by finding index.
+pub fn build_review_submission_with_suggestions(
+    output: &ReviewOutput,
+    head_sha: &str,
+    diff_map: Option<&DiffLineMap>,
+    fold_all: bool,
+    suggestions: &BTreeMap<usize, ValidatedReviewSuggestion>,
+) -> ReviewSubmissionRequest {
     let mut inline_comments = Vec::new();
     let mut folded_findings = Vec::new();
     let fold_for_approve = output.verdict == ReviewVerdict::Approve;
 
-    for finding in &output.findings {
+    for (index, finding) in output.findings.iter().enumerate() {
+        let replacement = suggestions.get(&index);
         let can_inline = !fold_all
             && !fold_for_approve
             && diff_map.is_some_and(|dm| dm.supports_finding(finding));
@@ -1865,23 +1902,28 @@ pub fn build_review_submission(
                 Some(end) if end > finding.line => (end, Some(finding.line), Some(finding.side)),
                 _ => (finding.line, None, None),
             };
+            let mut body = format_finding_inline_body(finding);
+            if let Some(code) = replacement {
+                let _ = write!(body, "\n\n{}\n{}", code.marker, code.block);
+            }
             inline_comments.push(ReviewInlineComment {
                 path: normalized_path,
                 line,
                 side: finding.side,
                 start_line,
                 start_side,
-                body: format_finding_inline_body(finding),
+                body,
             });
         } else {
-            folded_findings.push(finding);
+            folded_findings.push((finding, replacement));
         }
     }
 
-    let mut body = output.review_body.trim().to_string();
-    if body.is_empty() {
-        body = output.summary.trim().to_string();
-    }
+    let mut body = sanitize_review_prose(if output.review_body.trim().is_empty() {
+        output.summary.trim()
+    } else {
+        output.review_body.trim()
+    });
 
     if !folded_findings.is_empty() {
         let heading = if fold_for_approve {
@@ -1890,7 +1932,7 @@ pub fn build_review_submission(
             "## Findings"
         };
         let _ = writeln!(body, "\n\n{heading}\n");
-        for finding in folded_findings {
+        for (finding, replacement) in folded_findings {
             let severity = match finding.severity {
                 FindingSeverity::Blocking => "blocking",
                 FindingSeverity::NonBlocking => "non-blocking",
@@ -1914,6 +1956,12 @@ pub fn build_review_submission(
                     "  - **Suggestion:**{}",
                     render_review_prose(suggestion)
                 );
+            }
+            if let Some(code) = replacement {
+                let _ = writeln!(body, "  - **Suggested code:**");
+                for line in code.block.replacen("suggestion", "", 1).lines() {
+                    let _ = writeln!(body, "    {line}");
+                }
             }
         }
     }
@@ -3256,6 +3304,27 @@ mod tests {
         assert_eq!(parsed.rejections, []);
         assert_eq!(parsed.markers.len(), 1);
         assert_eq!(parsed.markers[0].field("head"), Some("runner"));
+    }
+
+    #[test]
+    fn suggestion_validation_binds_the_normalized_payload_at_inclusive_limits() {
+        let redactor = crate::secret::SecretRedactor::new();
+        let code = format!("{}{}", "\t\n".repeat(39), "x".repeat(4096 - 78));
+        let crlf = format!("{code}\n").replace('\n', "\r\n");
+        let validated =
+            ValidatedReviewSuggestion::validate(SHA_1, 1, 25, "old", &crlf, &redactor).unwrap();
+        assert_eq!(
+            extract_github_suggestion_blocks(&validated.block)[0].code,
+            code
+        );
+        assert_eq!(
+            validated.marker,
+            crate::marker::format_suggestion_marker(SHA_1, 1, 25, &code).unwrap()
+        );
+        assert_eq!(
+            ValidatedReviewSuggestion::validate("not-a-head", 1, 25, "old", &crlf, &redactor).err(),
+            Some("invalid_suggestion_marker")
+        );
     }
 
     #[test]

@@ -23,6 +23,10 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 * Use `verdict: "request_changes"` when there is **at least one** `blocking` finding.
 * **Re-reviews:** When prior review threads are present below, scope your review to verifying prior fixes/dispositions and checking for newly introduced regressions. Do not repeat already-addressed points, contradict earlier rounds, or introduce unrelated optional nits.
 * Pin each finding to exact `path`, `line`, optional `end_line`, and `side` (`RIGHT` or `LEFT`, defaulting to `RIGHT`).
+* Keep `comment` and optional `suggestion` as prose. Do not write GitHub suggestion fences or Fabrica markers; the runner adds them after validation.
+* Use optional `suggested_code` only for a small, unambiguous mechanical fix (such as a typo, lint, missing import, or simple guard) within one `RIGHT` diff hunk. Otherwise omit it or use `null`.
+  * Supply the exact replacement for `line` through `end_line` inclusive (just `line` if omitted), preserving indentation without Markdown wrappers or diff prefixes.
+  * Target at most 25 lines. The replacement must be non-empty, change the selected lines, and fit within 40 lines and 4096 bytes. For a deletion, include a surviving context line or use prose.
 * You may inspect full files in the local read-only worktree and query CI check statuses via read-only `gh` if configured.
 
 ## Repository guides from origin/{{base_branch}}

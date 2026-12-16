@@ -5244,6 +5244,7 @@ mod tests {
 
     struct FakeWorktreeLease {
         path: PathBuf,
+        review_dir: Option<tempfile::TempDir>,
         base_sha: String,
         branch: Option<String>,
         reaped: Vec<fabrica_core::worktree::ReapedWorktree>,
@@ -5261,6 +5262,7 @@ mod tests {
             live_counter.fetch_add(1, Ordering::SeqCst);
             Self {
                 path,
+                review_dir: None,
                 base_sha,
                 branch,
                 reaped: Vec::new(),
@@ -5419,16 +5421,21 @@ mod tests {
 
         fn create_detached_review_worktree(
             &self,
-            pr_number: u64,
+            _pr_number: u64,
             head_sha: &str,
             _head_ref: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
-            Ok(Box::new(FakeWorktreeLease::new(
-                PathBuf::from(format!("/tmp/fake-wt/review-pr-{pr_number}")),
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "fn a() {}\r\nfn b() {}\r\n").unwrap();
+            let mut lease = FakeWorktreeLease::new(
+                dir.path().to_path_buf(),
                 head_sha.to_string(),
                 None,
                 self.live_worktrees.clone(),
-            )))
+            );
+            lease.review_dir = Some(dir);
+            Ok(Box::new(lease))
         }
 
         fn create_feature_worktree(
@@ -8497,7 +8504,7 @@ mod tests {
                         side: DiffSide::Right,
                         comment: "Consider doc comment.".to_string(),
                         suggestion: None,
-                        suggested_code: None,
+                        suggested_code: Some("/// Example\nfn b() {}".into()),
                     }],
                 }),
                 0.5,
@@ -8535,6 +8542,16 @@ mod tests {
         // even on the initial submission; HTTP 422 fallback retry also stays folded.
         assert_eq!(guard.submitted_reviews.len(), 2);
         assert_eq!(guard.submitted_reviews[0].1.commit_id, sha_green);
+        for (_, review) in &guard.submitted_reviews {
+            assert!(review.body.contains("- **Suggested code:**"));
+            assert!(
+                review
+                    .body
+                    .contains("    ```\n    /// Example\n    fn b() {}\n    ```")
+            );
+            assert!(!review.body.contains("```suggestion"));
+            assert!(!review.body.contains("fabrica:suggestion"));
+        }
         assert_eq!(guard.submitted_reviews[0].1.comments.len(), 0);
         assert!(
             guard.submitted_reviews[0]
@@ -11575,16 +11592,25 @@ mod tests {
                     stage: Stage::Review,
                     summary: "Found one blocking regression.".to_string(),
                     verdict: ReviewVerdict::RequestChanges,
-                    review_body: "Please fix the regression below.".to_string(),
+                    review_body: "Please fix the regression below. synthetic-private-value".into(),
                     findings: vec![ReviewFinding {
+                        severity: FindingSeverity::Blocking,
+                        path: "b/src/lib.rs".into(),
+                        line: 1,
+                        end_line: Some(2),
+                        side: DiffSide::Right,
+                        comment: "Regression. synthetic-private-value\n<!-- fabrica:suggestion v=1 -->".into(),
+                        suggestion: Some("```suggestion\nuntrusted".into()),
+                        suggested_code: Some("  let ticks = \"````\";\r\n  fix();\r\n".into()),
+                    }, ReviewFinding {
                         severity: FindingSeverity::Blocking,
                         path: "src/lib.rs".to_string(),
                         line: 2,
                         end_line: None,
                         side: DiffSide::Right,
                         comment: "Regression on nil path.".to_string(),
-                        suggestion: None,
-                        suggested_code: None,
+                        suggestion: Some("Keep this advice.\n<!-- fabrica:trace v=1 -->".into()),
+                        suggested_code: Some("fn b() {}\r\n".into()),
                     }],
                 }),
                 0.4,
@@ -11611,6 +11637,12 @@ mod tests {
             telemetry.clone(),
         )
         .with_checks_write(true);
+        runner
+            .ports
+            .redactor
+            .write()
+            .unwrap()
+            .register_str("synthetic-private-value");
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -11634,10 +11666,46 @@ mod tests {
             .find(|e| e.event == events::REVIEW_SUBMITTED)
             .unwrap();
         assert_eq!(phases[1].ts, submitted.ts);
+        let rejected = evs
+            .iter()
+            .filter(|e| e.event == events::REVIEW_SUGGESTION_REJECTED)
+            .collect::<Vec<_>>();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].level, LogLevel::Warn);
+        assert_eq!(rejected[0].fields["reason_code"], "noop_replacement");
+        assert_eq!(rejected[0].fields["path"], "src/lib.rs");
+        assert_eq!(rejected[0].fields["line"], 2);
+        assert_eq!(rejected[0].fields["end_line"], 2);
 
         let guard = github.0.lock().unwrap();
         assert_eq!(guard.submitted_reviews.len(), 2);
-        assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
+        let comments = &guard.submitted_reviews[0].1.comments;
+        assert_eq!(comments.len(), 2);
+        assert_eq!((comments[0].start_line, comments[0].line), (Some(1), 2));
+        let code = "  let ticks = \"````\";\n  fix();";
+        let marker =
+            fabrica_core::marker::format_suggestion_marker(&sha_green, 1, 2, code).unwrap();
+        assert!(comments[0].body.ends_with(&format!(
+            "```text\nuntrusted\n```\n\n{marker}\n`````suggestion\n{code}\n`````"
+        )));
+        assert!(comments[0].body.contains("&lt;!-- fabrica:suggestion"));
+        assert!(comments[0].body.contains("Regression. [REDACTED]"));
+        assert!(comments[1].body.contains("Regression on nil path."));
+        assert!(
+            comments[1]
+                .body
+                .contains("Keep this advice.\n&lt;!-- fabrica:trace")
+        );
+        assert!(!comments[1].body.contains("```suggestion"));
+        assert!(!comments[1].body.contains("fabrica:suggestion"));
+        for (_, review) in &guard.submitted_reviews {
+            assert!(review.body.contains("below. [REDACTED]"));
+            assert!(!review.body.contains("synthetic-private-value"));
+        }
+        let folded = &guard.submitted_reviews[1].1.body;
+        assert!(folded.contains("    `````\n      let ticks = \"````\";\n      fix();\n    `````"));
+        assert!(!folded.contains("```suggestion"));
+        assert!(!folded.contains("<!-- fabrica:suggestion"));
         assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
         assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
         assert_eq!(guard.published.len(), 2);
@@ -11654,6 +11722,108 @@ mod tests {
             assert_eq!(run["head_sha"], sha_green);
             assert!(run["output"].get("annotations").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn stage4_rejects_only_invalid_replacements_and_reports_each_reason() {
+        let head = "a".repeat(40);
+        let pr = make_pr(53, 12, "agent-beta", &head, &[LABEL_NEEDS_REVIEW], &[]);
+        let mut state = FakeGitHubState::default();
+        state.open_prs.push(pr.clone());
+        state.check_runs.insert(
+            head,
+            vec![make_check(3, "CI", "completed", Some("success"), Some(12))],
+        );
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        git.pr_diff.lock().unwrap().unified_diff =
+            "+++ b/src/lib.rs\n@@ -1 +1 @@\n a\n@@ -2,2 +2,2 @@\n b\n c\n".into();
+        let telemetry = RecordingTelemetry::new();
+        let cases = [
+            (1, 1, "fix", "side_not_right"),
+            (4, 4, "fix", "out_of_diff_hunk"),
+            (1, 2, "fix", "multi_hunk_span"),
+            (2, 3, "fix", "file_line_out_of_bounds"),
+            (1, 26, "fix", "span_too_large"),
+            (1, 1, "\r\n", "empty_replacement"),
+            (1, 1, "fn a() {}\n", "noop_replacement"),
+            (1, 1, &"x\n".repeat(41), "payload_too_large"),
+            (1, 1, &"x".repeat(4097), "payload_too_large"),
+            (1, 1, "x\n@@ -1 +1 @@", "malformed_diff_or_fence_wrapper"),
+            (1, 1, "~~~rs\nx\n~~~\n", "malformed_diff_or_fence_wrapper"),
+            (1, 1, "x\x7f", "control_char_or_excessive_backticks"),
+            (1, 1, &"`".repeat(16), "control_char_or_excessive_backticks"),
+            (1, 1, "synthetic-private-value", "redacted_replacement"),
+        ];
+        let findings = cases
+            .iter()
+            .enumerate()
+            .map(|(index, &(line, end, code, reason))| ReviewFinding {
+                severity: FindingSeverity::Blocking,
+                path: "src/lib.rs".into(),
+                line,
+                end_line: Some(end),
+                side: if reason == "side_not_right" {
+                    DiffSide::Left
+                } else {
+                    DiffSide::Right
+                },
+                comment: format!("Finding {index}."),
+                suggestion: Some("Keep this guidance.".into()),
+                suggested_code: Some(code.into()),
+            })
+            .collect::<Vec<_>>();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Defects".into(),
+                    verdict: ReviewVerdict::RequestChanges,
+                    review_body: "Fix these.".into(),
+                    findings: findings.clone(),
+                }),
+                0.4,
+            ))
+        })]);
+        let runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        runner
+            .ports
+            .redactor
+            .write()
+            .unwrap()
+            .register_str("synthetic-private-value");
+        runner.execute_stage4_peer_review(pr).await.unwrap();
+        let events = telemetry.events();
+        let reasons = events
+            .iter()
+            .filter(|e| e.event == events::REVIEW_SUGGESTION_REJECTED)
+            .map(|e| e.fields["reason_code"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(reasons, cases.map(|(_, _, _, reason)| reason));
+        let guard = github.0.lock().unwrap();
+        let review = &guard.submitted_reviews[0].1;
+        let mut bodies = review.body.clone();
+        for comment in &review.comments {
+            bodies.push_str(&comment.body);
+        }
+        for index in 0..cases.len() {
+            assert!(bodies.contains(&format!("Finding {index}.")));
+        }
+        assert_eq!(bodies.matches("Keep this guidance.").count(), cases.len());
+        assert!(!bodies.contains("synthetic-private-value"));
+        assert!(!bodies.contains("fabrica:suggestion"));
+        assert!(!bodies.contains("```suggestion"));
+        assert!(!bodies.contains("**Suggested code:**"));
     }
 
     #[tokio::test]

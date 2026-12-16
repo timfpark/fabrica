@@ -1,5 +1,8 @@
 use crate::markdown::{MarkdownFence, detect_opening_fence};
-use crate::marker::{has_unclosed_html_comment, is_candidate_fabrica_comment};
+use crate::marker::{
+    format_suggestion_marker, has_unclosed_html_comment, is_candidate_fabrica_comment,
+};
+use crate::secret::SecretRedactor;
 
 fn is_suggestion(line: &str, fence: MarkdownFence) -> bool {
     fence.marker() == '`'
@@ -81,6 +84,62 @@ pub fn format_github_suggestion_block(normalized: &str) -> Option<String> {
     let fence = detect_opening_fence(&ticks)?;
     debug_assert!(!normalized.lines().any(|line| fence.is_closed_by(line)));
     Some(format!("{ticks}suggestion\n{normalized}\n{ticks}"))
+}
+
+/// A replacement checked against the original LF-joined lines at the reviewed head.
+pub struct ValidatedReviewSuggestion {
+    pub(super) marker: String,
+    pub(super) block: String,
+}
+
+impl ValidatedReviewSuggestion {
+    pub fn validate(
+        head: &str,
+        start: u32,
+        end: u32,
+        original: &str,
+        replacement: &str,
+        redactor: &SecretRedactor,
+    ) -> Result<Self, &'static str> {
+        let lf = replacement.replace("\r\n", "\n");
+        let code = lf.strip_suffix('\n').unwrap_or(&lf);
+        if code.is_empty() {
+            return Err("empty_replacement");
+        }
+        if code == original {
+            return Err("noop_replacement");
+        }
+        if code.len() > 4096 || code.split('\n').count() > 40 {
+            return Err("payload_too_large");
+        }
+        if code
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'))
+        {
+            return Err("control_char_or_excessive_backticks");
+        }
+        let mut lines = code.lines();
+        let wrapped = lines
+            .next()
+            .and_then(detect_opening_fence)
+            .is_some_and(|fence| {
+                lines
+                    .next_back()
+                    .is_some_and(|last| fence.is_closed_by(last))
+            });
+        if wrapped || code.lines().any(|line| line.starts_with("@@ ")) {
+            return Err("malformed_diff_or_fence_wrapper");
+        }
+        // Never sign a payload that would change during final comment redaction.
+        if redactor.redact(code) != code {
+            return Err("redacted_replacement");
+        }
+        let block =
+            format_github_suggestion_block(code).ok_or("control_char_or_excessive_backticks")?;
+        let marker = format_suggestion_marker(head, start, end, code)
+            .map_err(|_| "invalid_suggestion_marker")?;
+        Ok(Self { marker, block })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
