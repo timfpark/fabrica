@@ -287,7 +287,8 @@ pub fn immutable_output_contract(stage: Stage) -> String {
       "end_line": 48,
       "side": "RIGHT",
       "comment": "Concrete explanation of the defect and required fix.",
-      "suggestion": "Optional remediation"
+      "suggestion": "Optional prose remediation",
+      "suggested_code": null
     }
   ]
 }"#

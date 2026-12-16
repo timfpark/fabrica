@@ -11,10 +11,10 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    CiCheckStatus, ReviewSubmissionOutcome, build_review_submission,
-    build_stage4_review_context_entries, evaluate_post_approval_needs_review,
-    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
-    summarize_check_runs,
+    CiCheckStatus, DiffLineMap, ReviewSubmissionOutcome, ValidatedReviewSuggestion,
+    build_review_submission_with_suggestions, build_stage4_review_context_entries,
+    evaluate_post_approval_needs_review, format_review_escalation_comment,
+    format_review_failure_comment, parse_diff_commentable_lines, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -28,6 +28,37 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path};
+
+fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Option<String> {
+    if start == 0 || end < start {
+        return None;
+    }
+    let mut path = root.to_owned();
+    for component in Path::new(relative).components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        path.push(name);
+        if path.symlink_metadata().ok()?.is_symlink() {
+            return None;
+        }
+    }
+    if !path.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut lines = BufReader::new(file).lines();
+    let mut slice = Vec::new();
+    for number in 1..=end {
+        let line = lines.next()?.ok()?;
+        if number >= start {
+            slice.push(line);
+        }
+    }
+    Some(slice.join("\n"))
+}
 
 impl IssueAgentRunner {
     pub(crate) fn pr_corr(
@@ -276,7 +307,19 @@ impl IssueAgentRunner {
         drop(setup);
         let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
         let post_run = self.stage_phase(corr, "post_run");
-        // Always delete the temporary review worktree immediately after Stage 4 exits.
+        let mut suggestions = BTreeMap::new();
+        if let StageAttemptOutcome::Completed(result) = &stage_attempt
+            && let Some(StageOutput::Review(review)) =
+                result.parsed_output.as_ref().map(|p| &p.output)
+        {
+            suggestions = self.validate_review_suggestions(
+                review,
+                &diff_map,
+                review_wt.path(),
+                &reviewed_head_sha,
+                corr,
+            );
+        }
         let _ = review_wt.cleanup();
 
         let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
@@ -359,8 +402,21 @@ impl IssueAgentRunner {
         }
 
         // 5. Submit review pinned to `commit_id` via Reviews API; fold all findings on HTTP 422.
-        let initial_submission =
-            build_review_submission(&review_output, &reviewed_head_sha, Some(&diff_map), false);
+        let submission = |fold_all| {
+            let mut request = build_review_submission_with_suggestions(
+                &review_output,
+                &reviewed_head_sha,
+                Some(&diff_map),
+                fold_all,
+                &suggestions,
+            );
+            request.body = self.redact(&request.body);
+            for comment in &mut request.comments {
+                comment.body = self.redact(&comment.body);
+            }
+            request
+        };
+        let initial_submission = submission(false);
         let submit_result = self
             .ports
             .github
@@ -370,12 +426,7 @@ impl IssueAgentRunner {
         let review_id = match submit_result {
             ReviewSubmissionOutcome::Submitted { review_id } => review_id,
             ReviewSubmissionOutcome::UnprocessableEntity { message } => {
-                let folded_submission = build_review_submission(
-                    &review_output,
-                    &reviewed_head_sha,
-                    Some(&diff_map),
-                    true,
-                );
+                let folded_submission = submission(true);
                 let retry_result = self
                     .ports
                     .github
@@ -506,6 +557,60 @@ impl IssueAgentRunner {
             verdict: review_output.verdict,
             needs_review_removed,
         })
+    }
+
+    fn validate_review_suggestions(
+        &self,
+        review: &ReviewOutput,
+        diff: &DiffLineMap,
+        worktree: &Path,
+        head: &str,
+        corr: &CorrelationContext,
+    ) -> BTreeMap<usize, ValidatedReviewSuggestion> {
+        let mut suggestions = BTreeMap::new();
+        for (index, finding) in review.findings.iter().enumerate() {
+            let Some(code) = &finding.suggested_code else {
+                continue;
+            };
+            let end = finding.end_line.unwrap_or(finding.line);
+            let result = diff.suggestion_path(finding).and_then(|path| {
+                let original = review_file_slice(worktree, &path, finding.line, end)
+                    .ok_or("file_line_out_of_bounds")?;
+                let redactor = self
+                    .ports
+                    .redactor
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ValidatedReviewSuggestion::validate(
+                    head,
+                    finding.line,
+                    end,
+                    &original,
+                    code,
+                    &redactor,
+                )
+            });
+            match result {
+                Ok(suggestion) => {
+                    suggestions.insert(index, suggestion);
+                }
+                Err(reason) => {
+                    let mut fields = Map::new();
+                    fields.insert("path".into(), json!(self.redact(&finding.path)));
+                    fields.insert("line".into(), json!(finding.line));
+                    fields.insert("end_line".into(), json!(end));
+                    fields.insert("reason_code".into(), json!(reason));
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Warn,
+                        events::REVIEW_SUGGESTION_REJECTED,
+                        corr,
+                        self.ports.runtime.now_utc(),
+                        fields,
+                    ));
+                }
+            }
+        }
+        suggestions
     }
 
     async fn handle_stage4_terminal_failure(
@@ -682,5 +787,33 @@ impl IssueAgentRunner {
             escalated: exceeded,
             reason_code: reason_code.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_slice_requires_in_tree_regular_file_and_complete_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("review");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("lib"), "first\r\nsecond\r\nthird").unwrap();
+        std::fs::write(dir.path().join("outside"), "outside").unwrap();
+        assert_eq!(
+            review_file_slice(&root, "lib", 2, 3).unwrap(),
+            "second\nthird"
+        );
+        assert!(review_file_slice(&root, "lib", 3, 4).is_none());
+        assert!(review_file_slice(&root, "../outside", 1, 1).is_none());
+        assert!(review_file_slice(&root, root.join("lib").to_str().unwrap(), 1, 1).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside", root.join("link")).unwrap();
+            std::os::unix::fs::symlink("..", root.join("parent")).unwrap();
+            assert!(review_file_slice(&root, "link", 1, 1).is_none());
+            assert!(review_file_slice(&root, "parent/outside", 1, 1).is_none());
+        }
     }
 }
