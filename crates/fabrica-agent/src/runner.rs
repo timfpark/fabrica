@@ -28,8 +28,9 @@ use fabrica_core::convergence::{
     active_bot_changes_requested_reviews, evaluate_active_review_claims,
     evaluate_peer_review_routing, filter_external_ci_checks, find_timed_out_pr_assignees,
     is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
-    is_peer_pr_candidate_for_tier2, offline_blocking_bot_review_wait_since,
-    should_promote_draft_pr_in_tier1c, summarize_check_runs,
+    is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
+    offline_blocking_bot_review_wait_since, should_promote_draft_pr_in_tier1c,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -3755,7 +3756,7 @@ impl IssueAgentRunner {
 
         let mut ci_started_at: Option<DateTime<Utc>> = None;
         let mut ci_completed_at: Option<DateTime<Utc>> = None;
-        for check in filter_external_ci_checks(pr_checks) {
+        for check in latest_check_runs_by_name(pr_checks) {
             if !is_check_completed(check) {
                 continue;
             }
