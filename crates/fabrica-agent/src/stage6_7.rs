@@ -992,17 +992,7 @@ impl IssueAgentRunner {
 
         let mut filed_numbers = Vec::new();
         if !followup_output.proposals.is_empty() {
-            let assignees: Vec<String> = match self
-                .ports
-                .github
-                .resolve_human_owner(
-                    &self.ctx.repo,
-                    issue.number,
-                    self.ctx.backlog_target.issue_number().unwrap_or(0),
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await
-            {
+            let assignees: Vec<String> = match self.resolve_human_owner(issue.number).await {
                 Ok(res) => res.assignee.into_iter().collect(),
                 Err(_) => Vec::new(),
             };

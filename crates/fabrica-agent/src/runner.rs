@@ -3377,16 +3377,7 @@ impl IssueAgentRunner {
             .add_issue_labels(&self.ctx.repo, issue_number, &[label.to_string()])
             .await?;
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         if !self.is_bot_actor() {
             self.ports
@@ -3456,16 +3447,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         if !self.is_bot_actor() {
             self.ports
@@ -4050,13 +4032,22 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
     ) -> Result<fabrica_core::routing::HumanOwnerResolution, AgentPortError> {
+        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
+        let mut agent_logins = vec![self.ctx.agent_login.clone()];
+        agent_logins.extend(
+            policy
+                .trusted_logins()
+                .iter()
+                .filter(|login| !policy.is_self(login))
+                .cloned(),
+        );
         self.ports
             .github
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
                 self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
+                &agent_logins,
             )
             .await
     }
@@ -4135,7 +4126,9 @@ mod tests {
         ReviewOutput, TestRunRecord,
     };
     use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
-    use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
+    use fabrica_core::routing::{
+        Actor, HumanOwnerResolution, HumanOwnerSource, TimelineUnlabelEvent,
+    };
     use fabrica_core::telemetry::{
         CommandCategory, CopilotUsage, NoopMetricsSinkPort, event_fields,
     };
@@ -4145,6 +4138,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     mod backlog_reconciliation;
+    mod human_owner;
     mod stage5_check_runs;
 
     // ---------- Contract test doubles ----------
@@ -4337,6 +4331,8 @@ mod tests {
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
         human_owner: Option<String>,
+        owner_unlabel_events: Option<Vec<TimelineUnlabelEvent>>,
+        owner_agent_logins: Vec<String>,
         closed_issues: Vec<u64>,
         merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
         merge_clock: Option<Arc<FakeRuntime>>,
@@ -4713,12 +4709,25 @@ mod tests {
         fn resolve_human_owner<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
-            _backlog_issue_number: u64,
-            _agent_logins: &'a [String],
+            issue_number: u64,
+            backlog_issue_number: u64,
+            agent_logins: &'a [String],
         ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
             Box::pin(async move {
-                let assignee = self.0.lock().unwrap().human_owner.clone();
+                let mut state = self.0.lock().unwrap();
+                state.owner_agent_logins = agent_logins.to_vec();
+                if let Some(events) = &state.owner_unlabel_events {
+                    return Ok(fabrica_core::routing::resolve_human_owner(
+                        state.issues[&issue_number].author.as_ref(),
+                        events,
+                        state
+                            .issues
+                            .get(&backlog_issue_number)
+                            .and_then(|i| i.author.as_ref()),
+                        agent_logins,
+                    ));
+                }
+                let assignee = state.human_owner.clone();
                 Ok(HumanOwnerResolution {
                     source: if assignee.is_some() {
                         HumanOwnerSource::IssueAuthor
