@@ -32,6 +32,7 @@ async function fetchReviewsEffectiveness(
   to: string,
 ): Promise<{
   readonly data: ReviewsEffectivenessResponse | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }> {
   const query: { repo?: string; agent?: string; from?: string; to?: string } = {
@@ -50,15 +51,17 @@ async function fetchReviewsEffectiveness(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, error: null };
+      return { data: result.data, notFound: false, error: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       error: `Unable to load review effectiveness (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       error: "Unable to reach /v1/reviews/effectiveness telemetry endpoint",
     };
   }
@@ -155,10 +158,11 @@ export function ReviewEffectivenessPanel() {
             error: null,
           };
         }
-        const isSameKey = prev !== null && prev.key === targetKey;
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
         return {
           key: targetKey,
-          response: isSameKey ? prev.response : null,
+          response: retainPrevious ? prev.response : null,
           error: result.error,
         };
       });

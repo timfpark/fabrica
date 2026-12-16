@@ -1555,6 +1555,54 @@ describe("KpisPage (/kpis)", () => {
     expect(screen.queryByText("stale-demo-check")).not.toBeInTheDocument();
   });
 
+  it("clears CI baselines and review effectiveness on same-scope HTTP 404 but retains both on transient errors", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    let { spy } = stubKpisFetch();
+
+    async function pollWith(error: number | Error) {
+      spy.mockRestore();
+      spy = stubKpisFetch({ ciBaselines: error, reviews: error }).spy;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("rust-test")).toBeInTheDocument();
+    expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
+
+    for (const error of [500, new Error("network down")]) {
+      await pollWith(error);
+      const message = error instanceof Error ? /Unable to reach/ : /HTTP 500/;
+      expect(screen.getAllByText(message)).toHaveLength(2);
+      expect(screen.getByText("rust-test")).toBeInTheDocument();
+      expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
+      expect(
+        screen.getByText("CI baselines refresh failed"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Review effectiveness refresh failed"),
+      ).toBeInTheDocument();
+    }
+
+    await pollWith(404);
+    expect(screen.getAllByText(/HTTP 404/)).toHaveLength(2);
+    expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
+    expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
+    expect(screen.getByText("Unable to load CI baselines")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load review effectiveness"),
+    ).toBeInTheDocument();
+  });
+
   it("retains last-known same-scope metrics under inline refresh-error notices on poll failure across all retained /kpis panels", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));

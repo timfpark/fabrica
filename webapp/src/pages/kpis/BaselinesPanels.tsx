@@ -35,6 +35,7 @@ async function fetchCiBaselines(
   to: string,
 ): Promise<{
   readonly data: CiBaselinesResponse | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }> {
   const query: { repo?: string; agent?: string; from?: string; to?: string } = {
@@ -53,15 +54,17 @@ async function fetchCiBaselines(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, error: null };
+      return { data: result.data, notFound: false, error: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       error: `Unable to load CI baselines (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       error: "Unable to reach /v1/baselines/ci telemetry endpoint",
     };
   }
@@ -159,10 +162,11 @@ export function CiBaselinesPanel() {
               error: null,
             };
           }
-          const isSameKey = prev !== null && prev.key === targetKey;
+          const retainPrevious =
+            !result.notFound && prev !== null && prev.key === targetKey;
           return {
             key: targetKey,
-            response: isSameKey ? prev.response : null,
+            response: retainPrevious ? prev.response : null,
             error: result.error,
           };
         });
