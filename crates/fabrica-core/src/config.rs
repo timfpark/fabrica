@@ -592,7 +592,7 @@ impl Default for PollingConfig {
             interval_seconds: 60,
             ci_poll_interval_seconds: 30,
             ci_timeout_seconds: 1800,
-            review_claim_timeout_seconds: 900,
+            review_claim_timeout_seconds: 2100,
             blocking_reviewer_timeout_seconds: default_blocking_reviewer_timeout_seconds(),
         }
     }
@@ -846,7 +846,7 @@ impl Default for TimeoutsConfig {
         Self {
             readiness_seconds: 300,
             implementation_seconds: 1800,
-            review_seconds: 600,
+            review_seconds: 1800,
             feedback_seconds: 1800,
             ci_fix_seconds: 900,
             conflict_resolution_seconds: 600,
@@ -2568,9 +2568,41 @@ mod tests {
         assert!(cfg.copilot.sandbox);
         assert_eq!(cfg.prompts.budgets.scoped_guides_bytes, 32_768);
         assert_eq!(cfg.timeouts.implementation_seconds, 1800);
+        assert_eq!(cfg.timeouts.for_stage(Stage::Review), 1800);
+        assert_eq!(cfg.polling.review_claim_timeout_seconds, 2100);
         assert_eq!(cfg.timeouts.feedback_seconds, 1800);
         assert_eq!(cfg.timeouts.for_stage(Stage::Feedback), 1800);
         assert_eq!(cfg.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn review_timeouts_default_to_30_and_35_minutes_and_allow_overrides() {
+        for yaml in ["version: 1\n", include_str!("../templates/config.yml")] {
+            let cfg = FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap();
+            assert_eq!(cfg.timeouts.for_stage(Stage::Review), 1800);
+            assert_eq!(cfg.polling.review_claim_timeout_seconds, 2100);
+        }
+
+        let yaml = "
+version: 1
+timeouts:
+  review_seconds: 1200
+polling:
+  review_claim_timeout_seconds: 1800
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.timeouts.for_stage(Stage::Review), 1200);
+        assert_eq!(cfg.polling.review_claim_timeout_seconds, 1800);
     }
 
     #[test]

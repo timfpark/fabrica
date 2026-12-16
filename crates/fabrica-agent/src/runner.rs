@@ -11265,11 +11265,11 @@ mod tests {
         let sha_1 = "a".repeat(40);
         let sha_2 = "b".repeat(40);
         // Default FakeRuntime::now_utc() is 2026-12-10 15:00:00Z;
-        // review_claim_timeout_seconds = 900s (15m), blocking_reviewer_timeout_seconds = 3600s (60m).
+        // review_claim_timeout_seconds = 2100s (35m), blocking_reviewer_timeout_seconds = 3600s (60m).
         let t_old_rev = Utc.with_ymd_and_hms(2026, 12, 10, 13, 30, 0).unwrap();
         let t_old_fb = Utc.with_ymd_and_hms(2026, 12, 10, 13, 45, 0).unwrap();
         let t_old_ci = Utc.with_ymd_and_hms(2026, 12, 10, 13, 47, 0).unwrap();
-        let t_busy_reviewer = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
+        let t_busy_reviewer = Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap();
         let t_recent = Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap();
 
         let make_old_ci_check = || CheckRunInfo {
@@ -11513,7 +11513,7 @@ mod tests {
             );
         }
 
-        // Case D2: Elapsed wait above review_claim_timeout_seconds (900s) but below
+        // Case D2: Elapsed wait above review_claim_timeout_seconds (2100s) but below
         // blocking_reviewer_timeout_seconds (3600s) must NOT escalate (reviewer busy on Tier 1).
         {
             let mut gh_state = make_base_state(true);
