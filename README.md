@@ -47,7 +47,7 @@ fabrica version
 
 ### 2. Initialize a target repository
 
-From the target checkout, run [`fabrica onboard`](./docs/cli.md#fabrica-onboard) to preview setup, branch protection and identity requirements. Confirming the target does **not** apply the plan. To provision the starter files, labels and Backlog Issue separately:
+From the target checkout, run [`fabrica onboard`](./docs/cli.md#fabrica-onboard). Confirm the target, review the proposed files and GitHub changes, then confirm separately to provision labels, pin the Backlog Issue and open a setup PR. Review and merge the PR yourself, then rerun `fabrica onboard`. For noninteractive setup instead:
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run

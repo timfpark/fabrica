@@ -2,6 +2,8 @@ use crate::secret::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+pub mod onboard;
+
 pub const BACKLOG_ISSUE_TITLE: &str = "Backlog";
 pub const BACKLOG_ISSUE_LABEL: &str = "fabrica:backlog";
 

@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 fabrica-core.workspace = true
 jsonwebtoken.workspace = true
