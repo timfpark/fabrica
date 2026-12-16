@@ -464,18 +464,20 @@ pub fn select_aggregate_ci_failure_class(
     CiFailureClass::Unknown
 }
 
-/// Returns `true` when at least one failing PR check is not classified as an
-/// infrastructure flake and therefore requires default-branch baseline attribution.
+/// Returns `true` if any of the latest external PR failures require default-branch
+/// baseline attribution rather than being classified as infrastructure flakes.
 pub fn has_non_infra_ci_failures(
     failed_pr_checks: &[CheckRunInfo],
     failed_logs_by_run_id: &BTreeMap<u64, String>,
 ) -> bool {
-    failed_pr_checks.iter().any(|check| {
-        let log_opt = check
-            .run_id
-            .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
-        classify_ci_failure(check, &[], log_opt).classification != CiFailureClass::InfraFlake
-    })
+    latest_check_runs_by_name(failed_pr_checks)
+        .into_iter()
+        .any(|check| {
+            let log_opt = check
+                .run_id
+                .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
+            classify_ci_failure(check, &[], log_opt).classification != CiFailureClass::InfraFlake
+        })
 }
 
 /// Returns `true` when at least one non-infra failing PR check cannot yet be attributed
@@ -2431,6 +2433,55 @@ mod tests {
             &infra_failed_pr,
             &pending_main,
             &no_logs,
+        ));
+    }
+
+    #[test]
+    fn baseline_predicates_ignore_internal_runs_and_status_only_infra_failures() {
+        let pending = [commit_status("build", None, 1)];
+        let no_logs = BTreeMap::new();
+        for failure in [
+            check("fabrica/local-check", "completed", Some("failure"), 2),
+            CheckRunInfo {
+                description: Some("503 Service Unavailable".to_string()),
+                ..commit_status("build", Some("error"), 3)
+            },
+        ] {
+            let failures = std::slice::from_ref(&failure);
+            assert!(!has_non_infra_ci_failures(failures, &no_logs));
+            assert!(!has_pending_main_baseline_for_failures(
+                failures, &pending, &no_logs
+            ));
+        }
+    }
+
+    #[test]
+    fn baseline_predicates_use_the_latest_failure_per_kind_and_normalized_name() {
+        let mut failures = vec![
+            check("Build", "completed", Some("failure"), 1),
+            CheckRunInfo {
+                run_attempt: 2,
+                run_id: Some(101),
+                ..check(" build ", "completed", Some("failure"), 2)
+            },
+        ];
+        let logs = BTreeMap::from([(101, "502 Bad Gateway".to_string())]);
+        let pending = [commit_status("build", None, 3)];
+        assert!(!has_non_infra_ci_failures(&failures, &logs));
+        assert!(!has_pending_main_baseline_for_failures(
+            &failures, &pending, &logs
+        ));
+
+        let regression = commit_status("build", Some("failure"), 4);
+        let passed = [commit_status("build", Some("success"), 5)];
+        assert_eq!(
+            classify_ci_failure(&regression, &passed, None).classification,
+            CiFailureClass::PrRegression
+        );
+        failures.push(regression);
+        assert!(has_non_infra_ci_failures(&failures, &logs));
+        assert!(has_pending_main_baseline_for_failures(
+            &failures, &pending, &logs
         ));
     }
 
