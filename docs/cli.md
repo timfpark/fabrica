@@ -60,6 +60,8 @@ The `run`, `doctor`, and `render-prompt` subcommands accept the following shared
 
 Runs startup preflight checks, acquires a same-host `(repo, agent)` OS advisory instance lock (exiting with code `78` if another runner holds it), reaps stale dead-PID Fabrica worktrees under `<workdir>/<sanitized-agent-login>/`, wires `SIGTERM`/`SIGINT` shutdown, and executes the deterministic Stages 1–7 Issue Agent loop.
 
+To prioritize a decision in stage prompts, cite it as `ADR 0003` or link its indexed file in the issue. The runner resolves citations against accepted entries on `origin/<default>` even without matching subsystem tags. The index and complete decision summaries share `prompts.budgets.adrs_bytes` (default `32768`); a summary that does not fit is skipped so smaller ones can still appear. See [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md#context-injection-budgets-and-deterministic-truncation) for ordering and omission reporting.
+
 ```bash
 # Execute a single Stage 1-7 poll/execution cycle and exit
 fabrica run --once --log-format pretty
