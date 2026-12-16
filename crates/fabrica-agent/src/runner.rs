@@ -4139,6 +4139,7 @@ mod tests {
 
     mod backlog_reconciliation;
     mod human_owner;
+    mod stage5_check_runs;
 
     // ---------- Contract test doubles ----------
 
@@ -4289,6 +4290,7 @@ mod tests {
     struct FakeGitHubState {
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
+        final_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
@@ -4314,6 +4316,7 @@ mod tests {
         review_requests: Vec<(u64, String)>,
         review_request_result: Option<Result<ReviewRequestOutcome, AgentPortError>>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
+        review_submit_error: Option<String>,
         thread_replies: Vec<(u64, String, String)>,
         resolved_threads: Vec<(u64, String)>,
         resolve_thread_error: Option<String>,
@@ -4828,6 +4831,9 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.submitted_reviews.push((pr_number, request.clone()));
+                if let Some(error) = &guard.review_submit_error {
+                    return Err(AgentPortError::GitHub(error.clone()));
+                }
                 let outcome = guard
                     .review_submit_outcomes
                     .pop_front()
@@ -4958,7 +4964,10 @@ mod tests {
                     .plan(None);
                 let mut state = self.0.lock().unwrap();
                 state.published.extend(plan.payloads);
-                if let Some(status) = state.publish_error {
+                if let Some(status) = state
+                    .publish_error
+                    .or(request.conclusion.and(state.final_publish_error))
+                {
                     return Err(CheckRunError {
                         http_status: Some(status),
                         details: "publication denied: synthetic-private-value".into(),
@@ -12030,6 +12039,194 @@ mod tests {
         assert!(!bodies.contains("fabrica:suggestion"));
         assert!(!bodies.contains("```suggestion"));
         assert!(!bodies.contains("**Suggested code:**"));
+    }
+
+    fn stage4_check_runner(
+        github: &Arc<FakeGitHub>,
+        telemetry: &Arc<RecordingTelemetry>,
+        verdict: ReviewVerdict,
+        required_approvals: u8,
+    ) -> IssueAgentRunner {
+        let mut config = FabricaConfig::default();
+        config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        config.review.wait_for_ci = false;
+        config.review.required_approvals = required_approvals;
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "One finding.".into(),
+                    verdict,
+                    review_body: "See finding.".into(),
+                    findings: vec![ReviewFinding {
+                        severity: match verdict {
+                            ReviewVerdict::Approve => FindingSeverity::NonBlocking,
+                            ReviewVerdict::RequestChanges => FindingSeverity::Blocking,
+                        },
+                        path: "src/lib.rs".into(),
+                        line: 2,
+                        end_line: None,
+                        side: DiffSide::Right,
+                        comment: "Check the empty input case.".into(),
+                        suggestion: None,
+                        suggested_code: None,
+                    }],
+                }),
+                0.3,
+            ))
+        })]);
+        let mut runner = make_runner(
+            config,
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        )
+        .with_checks_write(true);
+        runner.ctx.agent_login = "agent-alpha[bot]".into();
+        github.0.lock().unwrap().comment_author = Some(runner.ctx.agent_login.clone());
+        runner
+    }
+
+    #[tokio::test]
+    async fn stage4_final_check_failure_preserves_review_bookkeeping_and_resumes_polling() {
+        use fabrica_core::telemetry::METRIC_REVIEW_FINDINGS_COUNT;
+
+        let sha = "a".repeat(40);
+        for (verdict, required, approvals, keep_label, severity) in [
+            (ReviewVerdict::Approve, 2, 1, true, "non_blocking"),
+            (ReviewVerdict::Approve, 1, 1, false, "non_blocking"),
+            (ReviewVerdict::RequestChanges, 2, 0, false, "blocking"),
+        ] {
+            let mut state = FakeGitHubState {
+                open_prs: vec![make_pr(
+                    60,
+                    12,
+                    "agent-beta",
+                    &sha,
+                    &[LABEL_NEEDS_REVIEW],
+                    &[],
+                )],
+                final_publish_error: Some(503),
+                human_owner: Some("maintainer-alice".into()),
+                ..Default::default()
+            };
+            let folded = verdict == ReviewVerdict::RequestChanges;
+            if folded {
+                state.review_submit_outcomes.push_back(
+                    ReviewSubmissionOutcome::UnprocessableEntity {
+                        message: "Line not in diff".into(),
+                    },
+                );
+            }
+            let github = FakeGitHub::new(state);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = stage4_check_runner(&github, &telemetry, verdict, required);
+            runner
+                .ports
+                .redactor
+                .write()
+                .unwrap()
+                .register_str("synthetic-private-value");
+
+            assert_eq!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PeerReviewFailed {
+                    pr_number: 60,
+                    escalated: true,
+                    reason_code: "check_run_publish_failed".into(),
+                }
+            );
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.submitted_reviews.len(), if folded { 2 } else { 1 });
+            let review = &state.submitted_reviews.last().unwrap().1;
+            assert_eq!(review.commit_id, sha);
+            assert_eq!(review.comments.len(), 0);
+            assert_eq!(state.published.len(), 2);
+            assert_eq!(state.published[0]["status"], "in_progress");
+            assert_eq!(
+                state.published[1]["conclusion"],
+                if folded { "failure" } else { "success" }
+            );
+            let labels = &state.open_prs[0].labels;
+            assert!(labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert_eq!(labels.iter().any(|l| l == LABEL_NEEDS_REVIEW), keep_label);
+            assert_eq!(state.removed_labels.len(), usize::from(!keep_label));
+            assert_eq!(state.review_requests, [(60, "maintainer-alice".into())]);
+            let comments = &state.posted_comments;
+            assert_eq!(comments.len(), 3);
+            assert!(comments[0].1.contains("state=claimed"));
+            assert!(comments[1].1.contains("state=released"));
+            assert!(comments[1].1.contains(&sha));
+            let (number, comment) = &comments[2];
+            assert_eq!(*number, 60);
+            assert!(comment.contains("check_run_publish_failed"));
+            assert!(comment.contains(&sha));
+            assert!(comment.contains("publication denied: [REDACTED]"));
+            assert!(!comment.contains("synthetic-private-value"));
+            assert!(!comment.contains("fabrica:attempt"));
+
+            let events = telemetry.events();
+            let mut outcomes = events.iter().filter(|e| {
+                matches!(
+                    e.event.as_str(),
+                    events::REVIEW_SUBMITTED | events::ESCALATION_TRIGGERED
+                )
+            });
+            let event = outcomes.next().unwrap();
+            assert_eq!(event.event, events::REVIEW_SUBMITTED);
+            assert_eq!(event.fields["verdict"], verdict.as_str());
+            assert_eq!(event.fields["approvals_count"], approvals);
+            let escalation = outcomes.next().unwrap();
+            assert_eq!(escalation.event, events::ESCALATION_TRIGGERED);
+            assert_eq!(escalation.fields["reason_code"], "check_run_publish_failed");
+            assert_eq!(escalation.head_sha.as_ref(), Some(&sha));
+            assert!(outcomes.next().is_none());
+            let metrics = telemetry.metrics.lock().unwrap();
+            let mut findings = metrics
+                .iter()
+                .filter(|m| m.name == METRIC_REVIEW_FINDINGS_COUNT);
+            let finding = findings.next().unwrap();
+            assert_eq!(finding.labels["severity"], severity);
+            assert!((finding.value - 1.0).abs() < f64::EPSILON);
+            assert!(findings.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage4_review_submission_error_cancels_check_without_publication_escalation() {
+        let github = FakeGitHub::new(FakeGitHubState {
+            open_prs: vec![make_pr(
+                60,
+                12,
+                "agent-beta",
+                &"a".repeat(40),
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )],
+            review_submit_error: Some("review rejected".into()),
+            ..Default::default()
+        });
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "review rejected"
+        ));
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 1);
+        assert_eq!(state.published[1]["conclusion"], "cancelled");
+        assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+        assert!(!telemetry.events().iter().any(|e| matches!(
+            e.event.as_str(),
+            events::REVIEW_SUBMITTED | events::ESCALATION_TRIGGERED
+        )));
     }
 
     #[tokio::test]
