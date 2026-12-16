@@ -13,10 +13,14 @@ use fabrica_core::convergence::{
     ReviewSubmissionOutcome, ReviewSubmissionRequest, is_check_passing_conclusion,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
+use fabrica_core::governance::{
+    DEFAULT_BRANCH_RULESET_NAME, RepoRuleset, RepositoryRule, RulesetPayload, RulesetSummary,
+};
 use fabrica_core::http::{
     HttpParseError, RateLimitInfo, compute_rate_limit_backoff, link_header_has_next_rel,
     parse_gh_api_include_output, parse_next_link_endpoint, requested_per_page,
 };
+use fabrica_core::init::InitActionStatus;
 use fabrica_core::marker::ActorUserType;
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
@@ -219,8 +223,44 @@ pub enum GhError {
     #[error("GitHub API pagination error: {0}")]
     Pagination(String),
 
+    #[error("cannot provision Repository Ruleset: {0}")]
+    RulesetProvisioning(&'static str),
+
     #[error("{0}")]
     BacklogDiscovery(#[from] BacklogDiscoveryError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesetForbidden {
+    PlanRestriction,
+    Permission,
+}
+
+impl GhError {
+    /// Classify Rulesets endpoint failures without losing the original HTTP diagnostic.
+    pub fn ruleset_forbidden(&self) -> Option<RulesetForbidden> {
+        let Self::ApiStatus {
+            status_code: 403,
+            message,
+        } = self
+        else {
+            return None;
+        };
+        let body = serde_json::from_str::<serde_json::Value>(message).ok();
+        let message = body
+            .as_ref()
+            .and_then(|v| v["message"].as_str())
+            .unwrap_or(message)
+            .to_ascii_lowercase();
+        if message.contains("upgrade to github pro")
+            || message.contains("upgrade to github team")
+            || (message.contains("upgrade") && message.contains("make this repository public"))
+        {
+            Some(RulesetForbidden::PlanRestriction)
+        } else {
+            Some(RulesetForbidden::Permission)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1996,6 +2036,80 @@ impl<E: GhExecutor> GhClient<E> {
         let parsed: RepoInfoResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         Ok(parsed.default_branch)
+    }
+
+    /// All active rules applying to a branch, including inherited rules (ADR 0021 Tier 1).
+    pub async fn get_branch_rules(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<RepositoryRule>, GhError> {
+        let branch = url_encode_query_component(branch);
+        let endpoint = format!("/repos/{repo}/rules/branches/{branch}?per_page=100");
+        let (rules, _) = self.get_paginated_list(&endpoint, false).await?;
+        Ok(rules)
+    }
+
+    /// Use `includes_parents` for audit but never for provisioning.
+    pub async fn list_repo_rulesets(
+        &self,
+        repo: &str,
+        includes_parents: bool,
+    ) -> Result<Vec<RulesetSummary>, GhError> {
+        let endpoint =
+            format!("/repos/{repo}/rulesets?includes_parents={includes_parents}&per_page=100");
+        let (summaries, _) = self.get_paginated_list(&endpoint, false).await?;
+        Ok(summaries)
+    }
+
+    /// Retrieve Tier 2 detail, preserving omitted `bypass_actors` for read-only callers.
+    pub async fn get_repo_ruleset(
+        &self,
+        repo: &str,
+        ruleset_id: u64,
+    ) -> Result<RepoRuleset, GhError> {
+        let endpoint = format!("/repos/{repo}/rulesets/{ruleset_id}?includes_parents=true");
+        let response = self.api_request("GET", &endpoint, None, false).await?;
+        serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    /// Operator only: GitHub requires `administration: write` for POST and PUT.
+    pub async fn upsert_repo_ruleset(
+        &self,
+        repo: &str,
+        payload: &RulesetPayload,
+        dry_run: bool,
+    ) -> Result<InitActionStatus, GhError> {
+        if matches!(self.auth, GhAuth::AgentApp(_)) {
+            return Err(GhError::RulesetProvisioning(
+                "use a human administrator, not an agent App",
+            ));
+        }
+        let mut matches = self
+            .list_repo_rulesets(repo, false)
+            .await?
+            .into_iter()
+            .filter(|s| s.source_type == "Repository" && s.name == DEFAULT_BRANCH_RULESET_NAME);
+        let existing = matches.next();
+        if matches.next().is_some() {
+            return Err(GhError::RulesetProvisioning(
+                "multiple repository rulesets named fabrica-default-branch",
+            ));
+        }
+        let endpoint = format!("/repos/{repo}/rulesets");
+        let (method, endpoint, status) = match existing {
+            Some(_) if dry_run => return Ok(InitActionStatus::WouldUpdate),
+            None if dry_run => return Ok(InitActionStatus::WouldCreate),
+            Some(rule) => (
+                "PUT",
+                format!("{endpoint}/{}", rule.id),
+                InitActionStatus::Updated,
+            ),
+            None => ("POST", endpoint, InitActionStatus::Created),
+        };
+        self.api_request(method, &endpoint, Some(payload.as_json()), false)
+            .await?;
+        Ok(status)
     }
 
     /// Resolves a branch or commit ref's tree SHA via `GET /repos/{owner}/{repo}/commits/{git_ref}`.
@@ -4077,6 +4191,165 @@ X-RateLimit-Remaining: 4990\r\n\
                 "HTTP/2.0 200 OK\r\nDate: Sun, 13 Dec 2026 19:00:00 GMT\r\n{headers}\r\n{body}"
             ),
             stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rulesets_paginate_effective_rules_and_summaries_and_fetch_inherited_details() {
+        let branch = "/repos/example/demo/rules/branches/release%2Fstable?per_page=100";
+        let list = "/repos/example/demo/rulesets?includes_parents=true&per_page=100";
+        let next = |endpoint: &str| {
+            format!("Link: <https://api.github.com{endpoint}&page=2>; rel=\"next\"\r\n")
+        };
+        let inherited = serde_json::json!({"id":8,"name":"shared","source_type":"Organization",
+            "target":"branch","enforcement":"active","rules":[{"type":"deletion"}]});
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers(&next(branch), r#"[{"type":"creation","ruleset_id":2}]"#),
+            http_200_with_headers("", r#"[{"type":"deletion","ruleset_id":8}]"#),
+            http_200_with_headers(
+                &next(list),
+                r#"[{"id":2,"name":"local","source_type":"Repository","target":"push","enforcement":"active"}]"#,
+            ),
+            http_200_with_headers("", &serde_json::json!([inherited]).to_string()),
+            http_200_with_headers("", &inherited.to_string()),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let rules = client
+            .get_branch_rules("example/demo", "release/stable")
+            .await
+            .unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(matches!(rules[1], RepositoryRule::Deletion));
+        let summaries = client
+            .list_repo_rulesets("example/demo", true)
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 2);
+        let detail = client
+            .get_repo_ruleset("example/demo", summaries[1].id)
+            .await
+            .unwrap();
+        assert!(detail.bypass_actors.is_none());
+        assert!(matches!(
+            detail.rules.as_slice(),
+            [RepositoryRule::Deletion]
+        ));
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls[0].args[4], branch);
+        assert_eq!(calls[2].args[4], list);
+        assert_eq!(
+            calls[4].args[4],
+            "/repos/example/demo/rulesets/8?includes_parents=true"
+        );
+    }
+
+    fn ruleset_payload() -> RulesetPayload {
+        use fabrica_core::config::FabricaConfig;
+        use fabrica_core::governance::{RulesetOptions, build_default_branch_ruleset};
+        build_default_branch_ruleset(&FabricaConfig::default(), &RulesetOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rulesets_upsert_rejects_agent_apps_before_any_request() {
+        let provider = AgentAppTokenProvider::new(
+            "42",
+            "unused.pem",
+            "example/demo",
+            Arc::new(std::sync::RwLock::new(SecretRedactor::new())),
+        );
+        let client = GhClient::with_executor_and_agent_app(
+            MockGhExecutor::new(vec![]),
+            Arc::new(provider),
+            SecretRedactor::new(),
+        );
+        assert!(matches!(
+            client
+                .upsert_repo_ruleset("example/demo", &ruleset_payload(), false)
+                .await,
+            Err(GhError::RulesetProvisioning(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rulesets_upsert_only_exact_repository_matches_and_respect_dry_run() {
+        let payload = ruleset_payload();
+        let list = "/repos/example/demo/rulesets?includes_parents=false&per_page=100";
+        for (update, dry_run, expected) in [
+            (true, false, InitActionStatus::Updated),
+            (false, false, InitActionStatus::Created),
+            (true, true, InitActionStatus::WouldUpdate),
+            (false, true, InitActionStatus::WouldCreate),
+        ] {
+            let mut responses = vec![
+                http_200_with_headers(
+                    &format!("Link: <https://api.github.com{list}&page=2>; rel=\"next\"\r\n"),
+                    r#"[{"id":2,"name":"fabrica-default-branch","target":"branch","source_type":"Organization","enforcement":"active"},
+                        {"id":3,"name":"fabrica-default-branch-old","target":"branch","source_type":"Repository","enforcement":"active"}]"#,
+                ),
+                http_200_with_headers(
+                    "",
+                    if update {
+                        r#"[{"id":9,"name":"fabrica-default-branch","target":"branch","source_type":"Repository","enforcement":"evaluate"}]"#
+                    } else {
+                        "[]"
+                    },
+                ),
+            ];
+            if !dry_run {
+                responses.push(http_200_with_headers("", r#"{"id":9}"#));
+            }
+            let mock = MockGhExecutor::new(responses);
+            let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+            assert_eq!(
+                client
+                    .upsert_repo_ruleset("example/demo", &payload, dry_run)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls[0].args[4], list);
+            if !dry_run {
+                let write = &calls[2];
+                let expected_request = if update {
+                    ["PUT", "/repos/example/demo/rulesets/9"]
+                } else {
+                    ["POST", "/repos/example/demo/rulesets"]
+                };
+                assert_eq!(write.args[3..5], expected_request);
+                let body: serde_json::Value =
+                    serde_json::from_str(write.input_body.as_deref().unwrap()).unwrap();
+                assert_eq!(&body, payload.as_json());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rulesets_distinguish_plan_upgrade_from_permission_and_not_found() {
+        for (code, message, expected) in [
+            (
+                403,
+                "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                Some(RulesetForbidden::PlanRestriction),
+            ),
+            (
+                403,
+                "Resource not accessible by integration",
+                Some(RulesetForbidden::Permission),
+            ),
+            (404, "Not Found", None),
+        ] {
+            let mock = MockGhExecutor::new(vec![GhCommandOutput {
+                status_code: 1,
+                stdout: format!("HTTP/2.0 {code} Error\r\n\r\n{{\"message\":\"{message}\"}}"),
+                stderr: String::new(),
+            }]);
+            let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+            let err = client
+                .get_branch_rules("example/demo", "trunk")
+                .await
+                .unwrap_err();
+            assert_eq!(err.ruleset_forbidden(), expected);
         }
     }
 

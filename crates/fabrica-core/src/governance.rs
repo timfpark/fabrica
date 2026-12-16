@@ -1,4 +1,4 @@
-//! Pure, I/O-free ADR 0021 `.github/CODEOWNERS` governance parity engine.
+//! Pure, I/O-free ADR 0021 `.github/CODEOWNERS` parity and Repository Rulesets.
 //!
 //! Owns:
 //! - [`CodeownersFile`] parsing (comments, inline comments, escaped spaces, empty-owner
@@ -13,6 +13,10 @@
 //!   unprovable patterns).
 //! - Tracked-file corroboration against [`crate::completion::evaluate_human_merge_gate`]'s
 //!   `globset` matcher under last-match-wins `CODEOWNERS` evaluation.
+//! - Default-branch Ruleset generation and effective-rule and deep Ruleset auditing.
+
+mod rulesets;
+pub use rulesets::*;
 
 use crate::completion::evaluate_human_merge_gate;
 use crate::diagnostics::is_bot_login;
