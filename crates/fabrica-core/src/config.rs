@@ -2368,8 +2368,8 @@ mod tests {
         assert_eq!(cfg.repo, None);
         assert_eq!(cfg.backlog.label, "fabrica:backlog");
         assert_eq!(cfg.backlog.issue, None);
-        assert_eq!(cfg.resolved_model(Stage::Implementation), "gemini-4-neon");
-        assert_eq!(cfg.resolved_model(Stage::Review), "gpt-6.3-astra");
+        assert_eq!(cfg.resolved_model(Stage::Implementation), "gpt-6.3-astra");
+        assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
         assert!(cfg.check_model_diversity().is_none());
         assert_eq!(cfg.checks.local_command.as_deref(), Some("./tools/check"));
         assert_eq!(cfg.checks.local_timeout_seconds, 600);
