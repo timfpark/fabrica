@@ -5,6 +5,7 @@ use crate::agent::{
 use crate::attempt::parse_trace_anchor;
 use crate::convergence::{PrReview, is_decisive_review_state};
 use crate::diagnostics::is_bot_login;
+use crate::marker::VerifiedTraceAnchor;
 use crate::output::{FollowupCategory, FollowupProposal};
 use chrono::{DateTime, Utc};
 use globset::GlobBuilder;
@@ -32,7 +33,8 @@ fn normalize_repo_path(path: &str) -> String {
 /// Evaluates whether a PR must stop before `gh pr merge` at the Stage 6 human merge gate.
 ///
 /// Triggers when ANY changed path matches a glob in `require_human_paths` (default `.fabrica/**`,
-/// `.github/workflows/**`) OR when either the PR or linked issue carries `require-human-merge`.
+/// `.github/CODEOWNERS`, `.github/workflows/**`) OR when either the PR or linked issue carries
+/// `require-human-merge`.
 pub fn evaluate_human_merge_gate(
     changed_files: &[String],
     require_human_paths: &[String],
@@ -159,6 +161,25 @@ pub fn find_authorized_human_merge_approver(
                 .iter()
                 .any(|authorized| authorized.trim().eq_ignore_ascii_case(candidate))
         })
+}
+
+/// Resolves the authoritative `first_claimed_at` timestamp per ADR 0003 Section 5 and ADR 0016:
+/// earliest `assigned` timeline event on the issue, falling back to an ADR 0016 verified PR
+/// `fabrica:trace` anchor's `claimed_at`, and finally `pr_created_at`.
+pub fn resolve_first_claimed_at_with_trace(
+    issue_timeline: &[IssueAssignmentEvent],
+    verified_trace: Option<&VerifiedTraceAnchor>,
+    pr_created_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let earliest_assigned = issue_timeline
+        .iter()
+        .filter(|ev| ev.event_type == AssignmentEventType::Assigned)
+        .filter_map(|ev| ev.created_at)
+        .min();
+
+    earliest_assigned
+        .or_else(|| verified_trace.map(|a| a.claimed_at))
+        .or(pr_created_at)
 }
 
 /// Resolves the authoritative `first_claimed_at` timestamp per ADR 0003 Section 5:

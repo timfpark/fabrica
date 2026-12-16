@@ -5,6 +5,9 @@ import {
   DEFAULT_GANTT_MIN_SPAN_WIDTH,
   DEFAULT_GANTT_VIEWBOX_WIDTH,
   DEFAULT_GAP_BOUNDARY_EVENT_LIMIT,
+  isMinorUnattributedGap,
+  MINOR_UNATTRIBUTED_GAP_THRESHOLD_MS,
+  summarizePhaseSpans,
 } from "./phaseGanttGeometry";
 import type { PhaseSpan, TimelineEntry } from "./phaseGanttGeometry";
 import { PhaseGanttTimeline } from "./PhaseGanttTimeline";
@@ -596,6 +599,120 @@ describe("computePhaseGanttLayout", () => {
       gapCtx!.boundaryEvents.some((ev) => ev.event === "runner.heartbeat"),
     ).toBe(false);
   });
+
+  it("hides minor unattributed_gap spans under 60_000ms while preserving exact totals and contiguous wall-clock layout", () => {
+    expect(MINOR_UNATTRIBUTED_GAP_THRESHOLD_MS).toBe(60_000);
+    expect(isMinorUnattributedGap("unattributed_gap", 36)).toBe(true);
+    expect(isMinorUnattributedGap("unattributed_gap", 59_999)).toBe(true);
+    expect(isMinorUnattributedGap("unattributed_gap", 60_000)).toBe(false);
+    expect(isMinorUnattributedGap("remote_ci_wait", 5_000)).toBe(false);
+
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:20:00.000Z",
+        duration_ms: 1_200_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:20:00.000Z",
+        end_at: "2026-12-10T09:20:00.036Z",
+        duration_ms: 36,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:20:00.036Z",
+        end_at: "2026-12-10T09:25:00.036Z",
+        duration_ms: 300_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:25:00.036Z",
+        end_at: "2026-12-10T09:26:00.035Z",
+        duration_ms: 59_999,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:26:00.035Z",
+        end_at: "2026-12-10T09:46:00.035Z",
+        duration_ms: 1_200_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:46:00.035Z",
+        end_at: "2026-12-10T09:47:00.035Z",
+        duration_ms: 60_000,
+      },
+      {
+        bucket: "human_wait",
+        start_at: "2026-12-10T09:47:00.035Z",
+        end_at: "2026-12-11T09:47:00.035Z",
+        duration_ms: 86_400_000,
+      },
+    ];
+
+    const summary = summarizePhaseSpans(spans);
+    expect(summary).toEqual({
+      totalCount: 7,
+      minorGapCount: 2,
+      minorGapDurationMs: 60_035,
+    });
+
+    const hiddenLayout = computePhaseGanttLayout(spans, [], {
+      viewBoxWidth: 800,
+      minSpanWidth: 12,
+      hideMinorUnattributedGaps: true,
+    });
+    const fullLayout = computePhaseGanttLayout(spans, [], {
+      viewBoxWidth: 800,
+      minSpanWidth: 12,
+      hideMinorUnattributedGaps: false,
+    });
+
+    // Only the 5 non-minor spans (including the exact 60_000ms gap) appear in bars.
+    expect(hiddenLayout.totalSpanCount).toBe(7);
+    expect(hiddenLayout.minorGapCount).toBe(2);
+    expect(hiddenLayout.minorGapDurationMs).toBe(60_035);
+    expect(hiddenLayout.hiddenMinorGapCount).toBe(2);
+    expect(hiddenLayout.hiddenMinorGapDurationMs).toBe(60_035);
+    expect(hiddenLayout.bars).toHaveLength(5);
+    expect(hiddenLayout.bars.map((bar) => bar.index)).toEqual([0, 1, 2, 3, 4]);
+    expect(hiddenLayout.bars.map((bar) => bar.bucket)).toEqual([
+      "active_agent_execution",
+      "remote_ci_wait",
+      "peer_review_queue_wait",
+      "unattributed_gap",
+      "human_wait",
+    ]);
+
+    // 60_000ms gap remains expanded for clickability and has isMinorGap = false.
+    const boundaryGapBar = hiddenLayout.bars[3]!;
+    expect(boundaryGapBar.durationMs).toBe(60_000);
+    expect(boundaryGapBar.isMinorGap).toBe(false);
+    expect(boundaryGapBar.width).toBeGreaterThanOrEqual(12);
+
+    // Exact wall-clock bounds, total span duration, and unattributed_gap bucket totals are identical.
+    expect(hiddenLayout.domainStartMs).toBe(fullLayout.domainStartMs);
+    expect(hiddenLayout.domainEndMs).toBe(fullLayout.domainEndMs);
+    expect(hiddenLayout.totalWallClockMs).toBe(fullLayout.totalWallClockMs);
+    expect(hiddenLayout.totalSpanDurationMs).toBe(
+      fullLayout.totalSpanDurationMs,
+    );
+    expect(hiddenLayout.presentBuckets).toEqual(fullLayout.presentBuckets);
+    const gapBucket = hiddenLayout.presentBuckets.find(
+      (entry) => entry.bucket === "unattributed_gap",
+    );
+    expect(gapBucket?.totalDurationMs).toBe(36 + 59_999 + 60_000);
+    expect(gapBucket?.count).toBe(3);
+
+    // Visible bars keep stable IDs across toggling minor gaps on/off.
+    const ciHidden = hiddenLayout.bars[1]!;
+    const ciFull = fullLayout.bars[2]!;
+    expect(ciHidden.id).toBe(ciFull.id);
+    expect(ciHidden.share).toBeCloseTo(ciFull.share, 10);
+  });
 });
 
 describe("PhaseGanttTimeline component", () => {
@@ -917,13 +1034,13 @@ describe("PhaseGanttTimeline component", () => {
       {
         bucket: "unattributed_gap",
         start_at: "2026-12-10T09:30:00.036Z",
-        end_at: "2026-12-10T09:30:25.036Z",
-        duration_ms: 25_000,
+        end_at: "2026-12-10T09:31:15.036Z",
+        duration_ms: 75_000,
       },
       {
         bucket: "peer_review_queue_wait",
-        start_at: "2026-12-10T09:30:25.036Z",
-        end_at: "2026-12-10T10:30:25.036Z",
+        start_at: "2026-12-10T09:31:15.036Z",
+        end_at: "2026-12-10T10:31:15.036Z",
         duration_ms: 3_600_000,
       },
     ];
@@ -952,35 +1069,35 @@ describe("PhaseGanttTimeline component", () => {
         details: {},
       },
       {
-        ts: "2026-12-10T09:30:05.000Z",
+        ts: "2026-12-10T09:30:15.000Z",
         source: "runner",
         event: "ci.passed",
         agent_or_actor: "octo-agent-alejandro[bot]",
         details: {},
       },
       {
-        ts: "2026-12-10T09:30:10.000Z",
+        ts: "2026-12-10T09:30:30.000Z",
         source: "git_hub",
         event: "labeled",
         agent_or_actor: "octo-agent-alejandro[bot]",
         details: { label_name: "needs-review" },
       },
       {
-        ts: "2026-12-10T09:30:15.000Z",
+        ts: "2026-12-10T09:30:45.000Z",
         source: "runner",
         event: "pr.ready_for_review",
         agent_or_actor: "octo-agent-alejandro[bot]",
         details: {},
       },
       {
-        ts: "2026-12-10T09:30:20.000Z",
+        ts: "2026-12-10T09:31:00.000Z",
         source: "runner",
         event: "work.released",
         agent_or_actor: "octo-agent-alejandro[bot]",
         details: {},
       },
       {
-        ts: "2026-12-10T09:30:25.200Z",
+        ts: "2026-12-10T09:31:15.200Z",
         source: "runner",
         event: "review.claimed",
         stage: "review",
@@ -997,28 +1114,19 @@ describe("PhaseGanttTimeline component", () => {
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
     expect(container.querySelectorAll("svg text")).toHaveLength(0);
 
-    // Sub-second 36ms gap bar is not inflated in SVG, while 25s meaningful gap is expanded.
-    const sliverWidth = Number(
-      screen.getByTestId("gantt-bar-1").getAttribute("width"),
-    );
+    // By default, the 36ms minor gap is hidden while the 75s (>= 60s) gap is visible at index 2.
+    expect(screen.queryByTestId("gantt-bar-4")).not.toBeInTheDocument();
     const meaningfulWidth = Number(
-      screen.getByTestId("gantt-bar-3").getAttribute("width"),
+      screen.getByTestId("gantt-bar-2").getAttribute("width"),
     );
-    expect(sliverWidth).toBeLessThan(1);
     expect(meaningfulWidth).toBeGreaterThanOrEqual(
       DEFAULT_GANTT_MIN_SPAN_WIDTH,
     );
 
-    // Exact 36ms duration remains intact in the companion DataTable.
-    const sliverRowCells = within(
-      screen.getByTestId("gantt-table-row-1"),
-    ).getAllByRole("cell");
-    expect(sliverRowCells[4]).toHaveTextContent("36ms");
-
     const inspector = screen.getByTestId("phase-gantt-inspector");
 
-    // Hovering the meaningful 25s unattributed_gap bar shows adjacent phases and capped boundary events.
-    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-3"));
+    // Hovering the visible 75s unattributed_gap bar shows adjacent phases and capped boundary events.
+    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-2"));
     const gapDiagnostics = screen.getByTestId("phase-gantt-gap-diagnostics");
     expect(gapDiagnostics).toHaveTextContent(
       "Between: Remote CI wait → Peer review queue wait",
@@ -1029,15 +1137,29 @@ describe("PhaseGanttTimeline component", () => {
     expect(gapDiagnostics).toHaveTextContent("+1 more");
     expect(gapDiagnostics).not.toHaveTextContent("runner.heartbeat");
 
-    // Clicking pins the gap span and preserves diagnostics after mouse leave.
-    fireEvent.click(screen.getByTestId("gantt-bar-3"));
-    fireEvent.mouseLeave(screen.getByTestId("gantt-bar-3"));
-    expect(inspector).toHaveTextContent("Span #4 · Unattributed gap");
+    // Clicking pins the 75s gap span and preserves diagnostics after mouse leave.
+    fireEvent.click(screen.getByTestId("gantt-bar-2"));
+    fireEvent.mouseLeave(screen.getByTestId("gantt-bar-2"));
+    expect(inspector).toHaveTextContent("Span #3 · Unattributed gap");
     expect(screen.getByTestId("phase-gantt-gap-diagnostics")).toHaveTextContent(
       "Remote CI wait → Peer review queue wait",
     );
 
-    // Focusing the tiny 36ms gap row in the companion table shows its stage-qualified adjacent phases.
+    // Revealing minor gaps shows the 36ms sliver uninflated in SVG and inspectable in the table.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show minor gaps (< 1m)" }),
+    );
+    const sliverWidth = Number(
+      screen.getByTestId("gantt-bar-1").getAttribute("width"),
+    );
+    expect(sliverWidth).toBeLessThan(1);
+
+    const sliverRowCells = within(
+      screen.getByTestId("gantt-table-row-1"),
+    ).getAllByRole("cell");
+    expect(sliverRowCells[4]).toHaveTextContent("36ms");
+
+    // Focusing the revealed 36ms gap row in the companion table shows its stage-qualified adjacent phases.
     const sliverButton = screen.getByRole("button", {
       name: "Inspect span #2: Unattributed gap",
     });
@@ -1058,5 +1180,224 @@ describe("PhaseGanttTimeline component", () => {
     expect(
       screen.queryByTestId("phase-gantt-gap-diagnostics"),
     ).not.toBeInTheDocument();
+  });
+
+  it("hides minor < 1m unattributed_gap spans by default, toggles them on demand, preserves exact totals, and clears pinned minor gaps on re-hide", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:10:00.000Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:10:00.000Z",
+        end_at: "2026-12-10T09:10:00.036Z",
+        duration_ms: 36,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:10:00.036Z",
+        end_at: "2026-12-10T09:15:00.036Z",
+        duration_ms: 300_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:15:00.036Z",
+        end_at: "2026-12-10T09:15:04.736Z",
+        duration_ms: 4_700,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:15:04.736Z",
+        end_at: "2026-12-10T09:25:04.736Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:25:04.736Z",
+        end_at: "2026-12-10T09:26:04.735Z",
+        duration_ms: 59_999,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:26:04.735Z",
+        end_at: "2026-12-10T09:27:04.735Z",
+        duration_ms: 60_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:27:04.735Z",
+        end_at: "2026-12-10T09:28:15.935Z",
+        duration_ms: 71_200,
+      },
+      {
+        bucket: "human_wait",
+        start_at: "2026-12-10T09:28:15.935Z",
+        end_at: "2026-12-10T10:28:15.935Z",
+        duration_ms: 3_600_000,
+      },
+    ];
+
+    const { container } = render(
+      <PhaseGanttTimeline
+        phaseSpans={spans}
+        traceId="trace-timfpark-fabrica-224"
+      />,
+    );
+
+    // 3 minor gaps (36ms + 4.7s + 59.999s = 64_735ms = 1m 04s) are hidden; 6 spans remain visible.
+    const svg = screen.getByRole("img", {
+      name: /Horizontal wall-clock phase-span timeline with 6 spans \(3 minor unattributed gaps under 1 minute hidden\)/,
+    });
+    expect(svg.querySelectorAll("text")).toHaveLength(0);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    expect(within(table).getAllByRole("row")).toHaveLength(7); // 1 header + 6 visible spans
+
+    // Contiguous 1..6 row indices in the companion table.
+    for (let i = 0; i < 6; i += 1) {
+      const cells = within(
+        screen.getByTestId(`gantt-table-row-${i}`),
+      ).getAllByRole("cell");
+      expect(cells[0]).toHaveTextContent(String(i + 1));
+    }
+
+    // 60_000ms (1m 00s) and 71_200ms (1m 11s) gaps remain visible and inspectable by default.
+    expect(
+      within(screen.getByTestId("gantt-table-row-3")).getAllByRole("cell")[4],
+    ).toHaveTextContent("1m 00s");
+    expect(
+      within(screen.getByTestId("gantt-table-row-4")).getAllByRole("cell")[4],
+    ).toHaveTextContent("1m 11s");
+
+    // Toggle displays hidden count and summed duration (64_735ms -> 1m 04s).
+    const toggle = screen.getByRole("button", {
+      name: "Show minor gaps (< 1m)",
+    });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(
+      screen.getByTestId("phase-gantt-minor-gap-summary"),
+    ).toHaveTextContent("3 hidden · 1m 04s");
+
+    // Exact total unattributed_gap duration (36 + 4_700 + 59_999 + 60_000 + 71_200 = 195_935ms -> 3m 15s) preserved in legend.
+    const legend = screen.getByRole("list", { name: "Phase timeline legend" });
+    expect(legend).toHaveTextContent("Unattributed3m 15s");
+
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    expect(inspector).toHaveTextContent("6 of 9 phase spans shown");
+
+    // Reveal minor gaps via toggle.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getByTestId("phase-gantt-minor-gap-summary"),
+    ).toHaveTextContent("3 shown · 1m 04s");
+    expect(within(table).getAllByRole("row")).toHaveLength(10); // 1 header + 9 spans
+    expect(inspector).toHaveTextContent("9 phase spans");
+    expect(legend).toHaveTextContent("Unattributed3m 15s");
+
+    // Pin the revealed 4.7s minor gap (row index 3 -> Span #4).
+    const minorGapButton = screen.getByRole("button", {
+      name: "Inspect span #4: Unattributed gap",
+    });
+    fireEvent.click(minorGapButton);
+    expect(minorGapButton).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("Span #4 · Unattributed gap");
+    expect(inspector).toHaveTextContent("Duration 4.7s");
+
+    // Toggling minor gaps back off clears the pinned minor-gap selection cleanly.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(within(table).getAllByRole("row")).toHaveLength(7);
+    expect(inspector).toHaveTextContent("6 of 9 phase spans shown");
+    expect(inspector).not.toHaveTextContent("Duration 4.7s");
+
+    // Re-enabling minor gaps does not resurrect the cleared minor-gap pin.
+    fireEvent.click(toggle);
+    expect(inspector).toHaveTextContent("9 phase spans");
+    expect(
+      screen.getByRole("button", { name: "Inspect span #4: Unattributed gap" }),
+    ).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("omits the minor-gaps toggle when no < 1m unattributed_gap spans exist", () => {
+    const spans: PhaseSpan[] = [
+      ...makeFullLifecycleSpans(),
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-12T09:35:05Z",
+        end_at: "2026-12-12T09:36:05Z",
+        duration_ms: 60_000,
+      },
+    ];
+
+    render(<PhaseGanttTimeline phaseSpans={spans} />);
+    expect(
+      screen.queryByTestId("phase-gantt-minor-gap-controls"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Show minor gaps (< 1m)" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders gracefully without an empty-timeline notice when all spans are minor unattributed_gap spans", () => {
+    const onlyMinorGaps: PhaseSpan[] = [
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:00:12.000Z",
+        duration_ms: 12_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:00:12.000Z",
+        end_at: "2026-12-10T09:00:37.000Z",
+        duration_ms: 25_000,
+      },
+    ];
+
+    const { container } = render(
+      <PhaseGanttTimeline phaseSpans={onlyMinorGaps} />,
+    );
+
+    // Must NOT render the misleading "No phase spans computed yet" empty state.
+    expect(
+      screen.queryByText("No phase spans computed yet"),
+    ).not.toBeInTheDocument();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+
+    // Timeline frame, legend totals, and toggle remain present and exact.
+    expect(
+      screen.getByRole("img", {
+        name: /Horizontal wall-clock phase-span timeline with 0 spans \(2 minor unattributed gaps under 1 minute hidden\)/,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("phase-gantt-inspector")).toHaveTextContent(
+      "0 of 2 phase spans shown · 37.0s total coverage",
+    );
+    expect(
+      screen.getByRole("list", { name: "Phase timeline legend" }),
+    ).toHaveTextContent("Unattributed37.0s");
+    expect(
+      screen.getByText("All phase spans are minor unattributed gaps (< 1m)"),
+    ).toBeInTheDocument();
+
+    const toggle = screen.getByRole("button", {
+      name: "Show minor gaps (< 1m)",
+    });
+    expect(
+      screen.getByTestId("phase-gantt-minor-gap-summary"),
+    ).toHaveTextContent("2 hidden · 37.0s");
+
+    // Clicking the toggle reveals the companion table and bars.
+    fireEvent.click(toggle);
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    expect(within(table).getAllByRole("row")).toHaveLength(3); // 1 header + 2 rows
+    expect(screen.getByTestId("gantt-bar-0")).toBeInTheDocument();
+    expect(screen.getByTestId("gantt-bar-1")).toBeInTheDocument();
   });
 });

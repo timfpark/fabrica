@@ -684,4 +684,86 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
+
+  it("hides minor < 1m unattributed gaps by default in PhaseTimelineSlot and syncs the span badge when toggled", async () => {
+    stubTimelineFetch(
+      () =>
+        new Response(
+          JSON.stringify(
+            makeTimeline({
+              summary: makeSummary({ unattributed_gap_ms: 85_236 }),
+              phase_spans: [
+                {
+                  bucket: "active_agent_execution",
+                  stage: "implementation",
+                  start_at: "2026-12-12T08:15:00.000Z",
+                  end_at: "2026-12-12T08:35:00.000Z",
+                  duration_ms: 1_200_000,
+                },
+                {
+                  bucket: "unattributed_gap",
+                  start_at: "2026-12-12T08:35:00.000Z",
+                  end_at: "2026-12-12T08:35:00.036Z",
+                  duration_ms: 36,
+                },
+                {
+                  bucket: "remote_ci_wait",
+                  start_at: "2026-12-12T08:35:00.036Z",
+                  end_at: "2026-12-12T08:40:00.036Z",
+                  duration_ms: 300_000,
+                },
+                {
+                  bucket: "unattributed_gap",
+                  start_at: "2026-12-12T08:40:00.036Z",
+                  end_at: "2026-12-12T08:40:14.036Z",
+                  duration_ms: 14_000,
+                },
+                {
+                  bucket: "unattributed_gap",
+                  start_at: "2026-12-12T08:40:14.036Z",
+                  end_at: "2026-12-12T08:41:25.236Z",
+                  duration_ms: 71_200,
+                },
+              ],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+    );
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const badge = await screen.findByTestId("issue-phase-span-badge");
+    expect(badge).toHaveTextContent("3 of 5 spans");
+
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    expect(within(table).getAllByRole("row")).toHaveLength(4); // 1 header + 3 visible rows
+
+    const legend = screen.getByRole("list", { name: "Phase timeline legend" });
+    expect(legend).toHaveTextContent("Unattributed1m 25s");
+
+    const toggle = screen.getByRole("button", {
+      name: "Show minor gaps (< 1m)",
+    });
+    expect(
+      screen.getByTestId("phase-gantt-minor-gap-summary"),
+    ).toHaveTextContent("2 hidden · 14.0s");
+
+    fireEvent.click(toggle);
+    expect(badge).toHaveTextContent("5 spans");
+    expect(within(table).getAllByRole("row")).toHaveLength(6); // 1 header + 5 rows
+    expect(legend).toHaveTextContent("Unattributed1m 25s");
+
+    fireEvent.click(toggle);
+    expect(badge).toHaveTextContent("3 of 5 spans");
+    expect(within(table).getAllByRole("row")).toHaveLength(4);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
 });

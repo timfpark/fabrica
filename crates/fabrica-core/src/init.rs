@@ -217,7 +217,10 @@ mod tests {
         assert_eq!(cfg.repo.as_deref(), Some("acme/demo"));
         assert_eq!(cfg.backlog.label, BACKLOG_ISSUE_LABEL);
         assert_eq!(cfg.checks.local_command, None);
-        assert_eq!(cfg.merge.require_human_paths.len(), 2);
+        assert_eq!(
+            cfg.merge.require_human_paths,
+            vec![".fabrica/**", ".github/CODEOWNERS", ".github/workflows/**"]
+        );
 
         let default_yaml = starter_config_yml(None);
         let default_cfg = FabricaConfig::load_from_yaml_str(
