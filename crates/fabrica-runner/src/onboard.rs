@@ -193,11 +193,11 @@ fn show_files(
         for (sign, source) in [('-', old), ('+', text)] {
             for line in source[prefix..source.len() - suffix].split_inclusive('\n') {
                 let content = line.strip_suffix('\n').unwrap_or(line);
-                let line = redactor.redact(content);
-                if line.contains(char::is_control) {
-                    println!("{sign}{}", line.escape_debug());
+                let redacted = redactor.redact(content);
+                if redacted.contains(char::is_control) {
+                    println!("{sign}{}", redacted.escape_debug());
                 } else {
-                    println!("{sign}{line}");
+                    println!("{sign}{redacted}");
                 }
                 if !line.ends_with('\n') {
                     println!("\\ No newline at end of file");
