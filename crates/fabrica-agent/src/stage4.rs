@@ -63,6 +63,7 @@ impl IssueAgentRunner {
         let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
         corr.head_sha = Some(reviewed_head_sha.clone());
         self.emit_stage_transition(&corr, None, Stage::Review);
+        let setup = self.stage_phase(&corr, "setup");
 
         let mut issue_budget =
             IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0);
@@ -240,7 +241,9 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
+        drop(setup);
         let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
+        let post_run = self.stage_phase(&corr, "post_run");
         // Always delete the temporary review worktree immediately after Stage 4 exits.
         let _ = review_wt.cleanup();
 
@@ -405,7 +408,7 @@ impl IssueAgentRunner {
             .count();
         let verdict_str = review_output.verdict.as_str();
         let model = self.config.resolved_model(Stage::Review).to_string();
-        let now = self.ports.runtime.now_utc();
+        let now = post_run.finish();
 
         let mut fields = Map::new();
         fields.insert(event_fields::VERDICT.to_string(), json!(verdict_str));
