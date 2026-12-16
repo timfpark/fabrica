@@ -1,6 +1,192 @@
 use super::*;
 
 #[tokio::test]
+async fn stage4_start_failure_releases_claim_and_escalates_once_without_running_review() {
+    let mut state = stage4_final_check_state();
+    state.publish_error = Some(503);
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+    let stages = FakeStageRunner::new(vec![]);
+    runner.ports.stage_runner = stages.clone();
+    runner
+        .ports
+        .redactor
+        .write()
+        .unwrap()
+        .register_str("synthetic-private-value");
+
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewFailed {
+            pr_number: 60,
+            escalated: true,
+            reason_code: "check_run_publish_failed".into(),
+        }
+    );
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert!(stages.invoked_stages.lock().unwrap().is_empty());
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 0);
+    assert_eq!(state.published.len(), 2);
+    assert_eq!(state.published[0]["status"], "in_progress");
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert!(
+        state.open_prs[0]
+            .labels
+            .iter()
+            .any(|l| l == LABEL_NEEDS_HUMAN)
+    );
+    assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
+    assert_eq!(state.review_requests, [(60, "maintainer-alice".into())]);
+    let comments = &state.posted_comments;
+    assert_eq!(comments.len(), 3);
+    assert!(comments[0].1.contains("state=claimed"));
+    assert!(comments[1].1.contains("state=released"));
+    assert!(comments[1].1.contains(&state.open_prs[0].head_sha));
+    let (number, comment) = &comments[2];
+    assert_eq!(*number, 60);
+    assert!(comment.contains("check_run_publish_failed"));
+    assert!(comment.contains("publication denied: [REDACTED]"));
+    assert!(!comment.contains("Submitted review"));
+    assert!(!comment.contains("fabrica:attempt"));
+    let events = telemetry.events();
+    assert!(!events.iter().any(|e| e.event == events::REVIEW_SUBMITTED));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event == events::ESCALATION_TRIGGERED)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stage4_cancel_failure_preserves_shutdown_and_reports_redacted_warning() {
+    let github = FakeGitHub::new(stage4_final_check_state());
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+    runner.ports.stage_runner =
+        FakeStageRunner::new(vec![Box::new(|_, _, _| Err(StageRunError::Cancelled))]);
+    runner
+        .ports
+        .redactor
+        .write()
+        .unwrap()
+        .register_str("synthetic-private-value");
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Shutdown);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert!(
+        state
+            .posted_comments
+            .last()
+            .unwrap()
+            .1
+            .contains("state=released")
+    );
+    assert_eq!(state.added_labels.len(), 0);
+    let events = telemetry.events();
+    let warning = events
+        .iter()
+        .find(|e| e.event == events::CHECK_RUN_PUBLISH_FAILED)
+        .unwrap();
+    assert_eq!(warning.level, LogLevel::Warn);
+    assert_eq!(warning.fields["conclusion"], "cancelled");
+    assert_eq!(warning.fields["details"], "publication denied: [REDACTED]");
+}
+
+#[tokio::test]
+async fn stage4_cancel_failure_preserves_stale_discard_on_original_head() {
+    let mut state = stage4_final_check_state();
+    let pr = state.open_prs[0].clone();
+    state.open_prs[0].head_sha = "b".repeat(40);
+    let github = FakeGitHub::new(state);
+    let runner = stage4_check_runner(
+        &github,
+        &RecordingTelemetry::new(),
+        ReviewVerdict::Approve,
+        1,
+    );
+    assert_eq!(
+        runner.execute_stage4_peer_review(pr).await.unwrap(),
+        CycleOutcome::PeerReviewDiscardedStale {
+            pr_number: 60,
+            reviewed_head_sha: "a".repeat(40),
+            live_head_sha: "b".repeat(40),
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert_eq!(state.published[1]["head_sha"], "a".repeat(40));
+    assert_eq!(state.submitted_reviews.len(), 0);
+    assert_eq!(state.added_labels.len(), 0);
+}
+
+#[tokio::test]
+async fn stage4_cancel_failure_preserves_terminal_review_failure_and_retry_policy() {
+    for limit in [1, 2] {
+        let github = FakeGitHub::new(stage4_final_check_state());
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+        runner.config.limits.max_review_failures = limit;
+        runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Err(StageRunError::Harness("review failed".into()))
+        })]);
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewFailed {
+                pr_number: 60,
+                escalated: limit == 1,
+                reason_code: "harness_error".into(),
+            }
+        );
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.published[1]["conclusion"], "cancelled");
+        assert_eq!(
+            state
+                .posted_comments
+                .iter()
+                .filter(|(_, body)| body.contains("type=review_failure"))
+                .count(),
+            1
+        );
+        let events = telemetry.events();
+        let mut escalations = events
+            .iter()
+            .filter(|e| e.event == events::ESCALATION_TRIGGERED);
+        if limit == 1 {
+            assert_eq!(
+                escalations.next().unwrap().fields["reason_code"],
+                "max_review_failures_exceeded"
+            );
+        }
+        assert!(escalations.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn stage4_cancel_failure_does_not_mask_submission_error() {
+    let mut state = stage4_final_check_state();
+    state.review_submit_error = Some("review rejected".into());
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+    assert!(matches!(
+        runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "review rejected"
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert_eq!(state.added_labels.len(), 0);
+    assert!(!telemetry.events().iter().any(|e| matches!(
+        e.event.as_str(),
+        events::REVIEW_SUBMITTED | events::ESCALATION_TRIGGERED
+    )));
+}
+
+#[tokio::test]
 async fn stage4_final_check_failure_frees_author_capacity_without_mutating_peer_backlog() {
     let mut state = stage4_final_check_state();
     state.issues.insert(13, base_issue(13, &[], &[]));

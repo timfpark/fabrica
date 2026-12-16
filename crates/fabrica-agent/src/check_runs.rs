@@ -44,6 +44,7 @@ impl IssueAgentRunner {
         &self,
         corr: &CorrelationContext,
         gate: CheckGate,
+        conclusion: Option<CheckConclusion>,
         error: &CheckRunError,
     ) -> Result<(), AgentError> {
         let mode = self.config.checks.github_check_runs.mode;
@@ -58,6 +59,7 @@ impl IssueAgentRunner {
             json!(format!("fabrica/{}", gate.slug())),
         );
         fields.insert("http_status".into(), json!(error.http_status));
+        fields.insert("conclusion".into(), json!(conclusion));
         fields.insert("mode".into(), json!(mode));
         fields.insert("degraded_to_fallback".into(), json!(fallback));
         fields.insert("details".into(), json!(details));
@@ -68,7 +70,10 @@ impl IssueAgentRunner {
             self.ports.runtime.now_utc(),
             fields,
         ));
-        if !fallback {
+        // Cancellation is cleanup: never replace the original review outcome or error.
+        let cancelling_review =
+            gate == CheckGate::PeerReview && conclusion == Some(CheckConclusion::Cancelled);
+        if !fallback && !cancelling_review {
             return Err(AgentPortError::GitHub(format!(
                 "Failed to publish fabrica/{}: {details}",
                 gate.slug()
@@ -91,7 +96,7 @@ impl IssueAgentRunner {
         {
             Ok(result) => result,
             Err(error) => {
-                self.check_failed(corr, request.gate, &error)?;
+                self.check_failed(corr, request.gate, request.conclusion, &error)?;
                 return Ok(None);
             }
         };
@@ -190,6 +195,7 @@ impl IssueAgentRunner {
                 Err(err) => self.check_failed(
                     corr,
                     CheckGate::HumanMergeGate,
+                    None,
                     &CheckRunError {
                         http_status: None,
                         details: err.to_string(),
