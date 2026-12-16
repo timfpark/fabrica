@@ -26,6 +26,13 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+mod suggestions;
+use suggestions::render_review_prose;
+pub use suggestions::{
+    GitHubSuggestionBlock, LineSuggestion, LineSuggestionError, apply_line_suggestions,
+    extract_github_suggestion_blocks, format_github_suggestion_block, sanitize_review_prose,
+};
+
 static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid diff hunk regex")
 });
@@ -70,6 +77,7 @@ pub struct PrReview {
 pub struct PrReviewThreadComment {
     pub id: String,
     pub database_id: Option<u64>,
+    pub commit_id: Option<String>,
     pub author: String,
     pub author_association: AuthorAssociation,
     pub body: String,
@@ -83,6 +91,9 @@ pub struct PrReviewThread {
     pub is_outdated: bool,
     pub path: Option<String>,
     pub line: Option<u32>,
+    pub start_line: Option<u32>,
+    pub diff_side: Option<DiffSide>,
+    pub start_diff_side: Option<DiffSide>,
     pub comments: Vec<PrReviewThreadComment>,
 }
 
@@ -1629,25 +1640,53 @@ pub fn needs_stage5c_sync(
 
 // ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
 
-/// Valid commentable `(left_lines, right_lines)` per repository-relative path in a PR diff.
+/// Valid commentable lines per repository-relative path in a PR diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffLineMap {
-    files: BTreeMap<String, (BTreeSet<u32>, BTreeSet<u32>)>,
+    files: BTreeMap<String, DiffFileLines>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DiffFileLines {
+    left: BTreeSet<u32>,
+    right: BTreeSet<u32>,
+    right_hunks: Vec<std::ops::RangeInclusive<u32>>,
 }
 
 impl DiffLineMap {
     pub fn contains_line(&self, path: &str, side: DiffSide, line: u32) -> bool {
         let normalized = normalize_diff_path(path);
-        let Some((left, right)) = self.files.get(&normalized) else {
+        let Some(file) = self.files.get(&normalized) else {
             return false;
         };
         match side {
-            DiffSide::Left => left.contains(&line),
-            DiffSide::Right => right.contains(&line),
+            DiffSide::Left => file.left.contains(&line),
+            DiffSide::Right => file.right.contains(&line),
         }
     }
 
+    /// Both endpoints must belong to the same hunk, even if two hunks are adjacent.
+    pub fn contains_right_range(&self, path: &str, start: u32, end: u32) -> bool {
+        start > 0
+            && start <= end
+            && self
+                .files
+                .get(&normalize_diff_path(path))
+                .is_some_and(|file| {
+                    file.right_hunks
+                        .iter()
+                        .any(|hunk| hunk.contains(&start) && hunk.contains(&end))
+                })
+    }
+
     pub fn supports_finding(&self, finding: &ReviewFinding) -> bool {
+        if finding.side == DiffSide::Right {
+            return self.contains_right_range(
+                &finding.path,
+                finding.line,
+                finding.end_line.unwrap_or(finding.line),
+            );
+        }
         if !self.contains_line(&finding.path, finding.side, finding.line) {
             return false;
         }
@@ -1677,24 +1716,28 @@ fn normalize_diff_path(path: &str) -> String {
 pub fn parse_diff_commentable_lines(unified_diff: &str) -> DiffLineMap {
     let mut map = DiffLineMap::default();
     let mut current_path: Option<String> = None;
-    let mut in_hunk = false;
+    let mut hunk = None;
     let mut old_line: u32 = 0;
     let mut new_line: u32 = 0;
 
     for raw_line in unified_diff.lines() {
         if let Some(rest) = raw_line.strip_prefix("diff --git ") {
-            in_hunk = false;
+            hunk = None;
             current_path = parse_diff_git_header_path(rest);
             continue;
         }
-        if let Some(path) = raw_line.strip_prefix("+++ ") {
+        if hunk.is_none()
+            && let Some(path) = raw_line.strip_prefix("+++ ")
+        {
             let trimmed = path.trim();
             if trimmed != "/dev/null" {
                 current_path = Some(normalize_diff_path(trimmed));
             }
             continue;
         }
-        if let Some(path) = raw_line.strip_prefix("--- ") {
+        if hunk.is_none()
+            && let Some(path) = raw_line.strip_prefix("--- ")
+        {
             let trimmed = path.trim();
             if current_path.is_none() && trimmed != "/dev/null" {
                 current_path = Some(normalize_diff_path(trimmed));
@@ -1704,34 +1747,47 @@ pub fn parse_diff_commentable_lines(unified_diff: &str) -> DiffLineMap {
         if let Some(caps) = DIFF_HUNK_RE.captures(raw_line) {
             old_line = caps[1].parse::<u32>().unwrap_or(0);
             new_line = caps[3].parse::<u32>().unwrap_or(0);
-            in_hunk = true;
+            let count = |index| {
+                caps.get(index)
+                    .map_or(1, |n| n.as_str().parse::<u32>().unwrap_or(0))
+            };
+            hunk = Some((
+                new_line,
+                old_line.saturating_add(count(2)),
+                new_line.saturating_add(count(4)),
+            ));
             continue;
         }
-        if !in_hunk {
+        let Some((start, old_end, new_end)) = hunk else {
             continue;
-        }
+        };
         let Some(ref path) = current_path else {
             continue;
         };
 
-        if raw_line.starts_with('+') {
-            let entry = map.files.entry(path.clone()).or_default();
-            entry.1.insert(new_line);
-            new_line = new_line.saturating_add(1);
-        } else if raw_line.starts_with('-') {
-            let entry = map.files.entry(path.clone()).or_default();
-            entry.0.insert(old_line);
+        if raw_line.starts_with('\\') {
+            continue; // `\ No newline at end of file`
+        }
+        if !raw_line.starts_with(['+', '-', ' ']) {
+            hunk = None;
+            continue;
+        }
+        let file = map.files.entry(path.clone()).or_default();
+        if !raw_line.starts_with('+') && old_line < old_end {
+            file.left.insert(old_line);
             old_line = old_line.saturating_add(1);
-        } else if raw_line.starts_with(' ') {
-            let entry = map.files.entry(path.clone()).or_default();
-            entry.0.insert(old_line);
-            entry.1.insert(new_line);
-            old_line = old_line.saturating_add(1);
+        }
+        if !raw_line.starts_with('-') && new_line < new_end {
+            file.right.insert(new_line);
+            if new_line == start {
+                file.right_hunks.push(start..=start);
+            } else if let Some(interval) = file.right_hunks.last_mut() {
+                *interval = start..=new_line;
+            }
             new_line = new_line.saturating_add(1);
-        } else if raw_line.starts_with('\\') {
-            // `\ No newline at end of file` — do not advance counters.
-        } else {
-            in_hunk = false;
+        }
+        if old_line == old_end && new_line == new_end {
+            hunk = None;
         }
     }
 
@@ -1754,11 +1810,15 @@ fn format_finding_inline_body(finding: &ReviewFinding) -> String {
         FindingSeverity::Blocking => "**[blocking]**",
         FindingSeverity::NonBlocking => "**[non-blocking]**",
     };
-    let mut body = format!("{badge} {}", finding.comment.trim());
+    let mut body = format!("{badge}{}", render_review_prose(&finding.comment));
     if let Some(suggestion) = &finding.suggestion
         && !suggestion.trim().is_empty()
     {
-        let _ = write!(body, "\n\n**Suggestion:** {}", suggestion.trim());
+        let _ = write!(
+            body,
+            "\n\n**Suggestion:**{}",
+            render_review_prose(suggestion)
+        );
     }
     body
 }
@@ -1828,11 +1888,19 @@ pub fn build_review_submission(
                 }
                 _ => format!("`{}:{}`", finding.path, finding.line),
             };
-            let _ = writeln!(body, "- **[{severity}]** {loc}: {}", finding.comment.trim());
+            let _ = writeln!(
+                body,
+                "- **[{severity}]** {loc}:{}",
+                render_review_prose(&finding.comment)
+            );
             if let Some(suggestion) = &finding.suggestion
                 && !suggestion.trim().is_empty()
             {
-                let _ = writeln!(body, "  - **Suggestion:** {}", suggestion.trim());
+                let _ = writeln!(
+                    body,
+                    "  - **Suggestion:**{}",
+                    render_review_prose(suggestion)
+                );
             }
         }
     }
@@ -3009,11 +3077,15 @@ mod tests {
             id: "PRRT_1".to_string(),
             is_resolved: false,
             is_outdated: false,
+            start_line: None,
+            diff_side: None,
+            start_diff_side: None,
             path: Some("src/lib.rs".to_string()),
             line: Some(12),
             comments: vec![PrReviewThreadComment {
                 id: "PRRC_1".to_string(),
                 database_id: Some(1),
+                commit_id: None,
                 author: "agent-peer".to_string(),
                 author_association: AuthorAssociation::Member,
                 body: "Fix inline bug.".to_string(),
@@ -3109,6 +3181,115 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_require_one_right_hunk_even_when_endpoints_are_commentable() {
+        let map = parse_diff_commentable_lines(
+            "--- a/lib\n+++ b/lib\n@@ -2,2 +2,3 @@\n a\n+++ value\n b\n@@ -4 +5 @@\n c\n@@ -9 +10 @@\n d\n",
+        );
+        assert!(map.contains_right_range("lib", 2, 4));
+        assert!(map.contains_right_range("b/lib", 5, 5));
+        assert!(map.contains_line("lib", DiffSide::Right, 10));
+        for (start, end) in [(4, 5), (5, 10), (3, 2), (0, 2), (10, 11)] {
+            assert!(!map.contains_right_range("lib", start, end));
+        }
+        assert!(!map.contains_right_range("other", 2, 4));
+    }
+
+    #[test]
+    fn submission_isolates_prose_even_without_suggested_code() {
+        let review: ReviewOutput = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"stage":"review","summary":"bug","verdict":"request_changes",
+            "review_body":"Fix","findings":[{"severity":"blocking","path":"lib","line":1,
+            "comment":"```rust\nexample\n```\n<!-- fabrica:suggestion v=1 -->\n```SuGGestion\nx\n```",
+            "suggestion":"  ``` suggestion extra\ny\n```\n  <!--fabrica:trace v=1 -->\n~~~rust\nopen"}]
+        })).unwrap();
+        let map = parse_diff_commentable_lines("+++ b/lib\n@@ -1 +1 @@\n a\n");
+        for fold in [false, true] {
+            let req = build_review_submission(&review, SHA_1, Some(&map), fold);
+            let body = if fold {
+                &req.body
+            } else {
+                &req.comments[0].body
+            };
+            assert_eq!(body.matches("```text").count(), 2, "{body}");
+            assert_eq!(body.matches("&lt;!--").count(), 2, "{body}");
+            assert!(body.trim_end().ends_with("open\n~~~"));
+            assert_eq!(extract_github_suggestion_blocks(body), []);
+        }
+    }
+
+    #[test]
+    fn prose_cannot_hide_fences_or_runner_markers_in_open_html_comments() {
+        let prose = "<!-- example\n```rust\n-->\n<!-- fabrica:suggestion v=1 -->\n```";
+        let body = format!(
+            "{}\n<!-- fabrica:suggestion v=1 head=runner -->",
+            sanitize_review_prose(prose)
+        );
+        let parsed = extract_markers(&body, MarkerSurface::PrReviewComment);
+        assert_eq!(parsed.rejections, []);
+        assert_eq!(parsed.markers.len(), 1);
+        assert_eq!(parsed.markers[0].field("head"), Some("runner"));
+    }
+
+    #[test]
+    fn suggestion_fences_round_trip_without_exposing_inner_examples() {
+        let payload =
+            "  x````y\n```\n<!-- fabrica:suggestion v=1 -->\n```suggestion\nnested\n```\n";
+        let block = format_github_suggestion_block(payload).unwrap();
+        assert!(block.starts_with("`````suggestion\n"));
+        assert_eq!(
+            sanitize_review_prose(&block),
+            block.replacen("suggestion", "text", 1)
+        );
+        let extracted = extract_github_suggestion_blocks(&block);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].code, payload);
+        let parsed = extract_markers(&block, MarkerSurface::PrReviewComment);
+        assert_eq!(parsed.markers, []);
+        assert_eq!(parsed.rejections, []);
+        assert!(format_github_suggestion_block(&"`".repeat(15)).is_some());
+        assert!(format_github_suggestion_block(&"`".repeat(16)).is_none());
+    }
+
+    #[test]
+    fn suggestion_parser_ignores_quotes_outer_fences_and_unclosed_blocks() {
+        let body = "> ```suggestion\n> quoted\n> ```\n~~~~\n```suggestion\nnested\n```\n~~~~\n\
+                    ``` suggestion\r\n  a\r\nb\r\n```` \r\n```suggestion\nopen";
+        let blocks = extract_github_suggestion_blocks(body);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start_line, blocks[0].end_line), (9, 12));
+        assert_eq!(blocks[0].code, "  a\nb");
+        assert_eq!(sanitize_review_prose("  ```rust\nx"), "  ```rust\nx\n```");
+    }
+
+    #[test]
+    fn line_suggestions_preserve_original_offsets_endings_and_final_newline() {
+        let edit = |start_line, end_line, replacement| LineSuggestion {
+            start_line,
+            end_line,
+            replacement,
+        };
+        let edits = [edit(1, 1, "one\nextra"), edit(3, 4, "last")];
+        assert_eq!(
+            apply_line_suggestions("a\r\nb\r\nc\r\nd", &edits).unwrap(),
+            "one\r\nextra\r\nb\r\nlast"
+        );
+        assert_eq!(
+            apply_line_suggestions("a\nb\nc\nd\n", &[edits[1], edits[0]]).unwrap(),
+            "one\nextra\nb\nlast\n"
+        );
+        for invalid in [
+            edit(0, 1, "x"),
+            edit(2, 1, "x"),
+            edit(2, 5, "x"),
+            edit(2, 2, ""),
+            edit(2, 2, "b"),
+            edit(1, 2, "x"),
+        ] {
+            assert!(apply_line_suggestions("a\nb\n", &[edits[0], invalid]).is_err());
+        }
+    }
+
+    #[test]
     fn diff_line_map_and_review_submission_inline_valid_lines_and_fold_out_of_diff_findings() {
         let diff = "\
 diff --git a/src/lib.rs b/src/lib.rs
@@ -3144,6 +3325,7 @@ index 1111111..2222222 100644
                     side: DiffSide::Right,
                     comment: "Unused local variables.".to_string(),
                     suggestion: Some("Remove unused vars.".to_string()),
+                    suggested_code: None,
                 },
                 ReviewFinding {
                     severity: FindingSeverity::NonBlocking,
@@ -3153,6 +3335,7 @@ index 1111111..2222222 100644
                     side: DiffSide::Right,
                     comment: "Consider updating caller in other.rs.".to_string(),
                     suggestion: None,
+                    suggested_code: None,
                 },
             ],
         };
@@ -3190,6 +3373,7 @@ index 1111111..2222222 100644
                 side: DiffSide::Right,
                 comment: "Informational note about follow-up cleanup.".to_string(),
                 suggestion: Some("Track separately if needed.".to_string()),
+                suggested_code: None,
             }],
         };
         let approve_req = build_review_submission(&approve_review, SHA_1, Some(&diff_map), false);
@@ -3440,6 +3624,7 @@ index 1111111..2222222 100644
         let make_comment = |id: &str, author: &str| PrReviewThreadComment {
             id: id.to_string(),
             database_id: None,
+            commit_id: None,
             author: author.to_string(),
             author_association: AuthorAssociation::Member,
             body: "comment".to_string(),
@@ -3451,6 +3636,9 @@ index 1111111..2222222 100644
                 id: "PRRT_resolved".to_string(),
                 is_resolved: true,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(1),
                 comments: vec![make_comment("c1", "fabrica-beatriz[bot]")],
@@ -3460,6 +3648,9 @@ index 1111111..2222222 100644
                 id: "PRRT_reviewer_last".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(2),
                 comments: vec![
@@ -3473,6 +3664,9 @@ index 1111111..2222222 100644
                 id: "PRRT_author_bot_last".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(3),
                 comments: vec![
@@ -3485,6 +3679,9 @@ index 1111111..2222222 100644
                 id: "PRRT_human_same_slug_last".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(4),
                 comments: vec![
@@ -3497,6 +3694,9 @@ index 1111111..2222222 100644
                 id: "PRRT_empty".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(5),
                 comments: vec![],
@@ -3812,11 +4012,15 @@ index 1111111..2222222 100644
             id: "PRRT_1".to_string(),
             is_resolved: true,
             is_outdated: false,
+            start_line: None,
+            diff_side: None,
+            start_diff_side: None,
             path: Some("src/lib.rs".to_string()),
             line: Some(12),
             comments: vec![PrReviewThreadComment {
                 id: "PRRC_1".to_string(),
                 database_id: Some(1),
+                commit_id: None,
                 author: "agent-peer".to_string(),
                 author_association: AuthorAssociation::Member,
                 body: "Inline note".to_string(),
@@ -3870,11 +4074,15 @@ index 1111111..2222222 100644
             id: "PRRT_1".to_string(),
             is_resolved: true,
             is_outdated: false,
+            start_line: None,
+            diff_side: None,
+            start_diff_side: None,
             path: Some("src/lib.rs".to_string()),
             line: Some(7),
             comments: vec![PrReviewThreadComment {
                 id: "PRRC_1".to_string(),
                 database_id: Some(1),
+                commit_id: None,
                 author: "agent-peer".to_string(),
                 author_association: AuthorAssociation::Member,
                 body: "Prior inline comment.".to_string(),

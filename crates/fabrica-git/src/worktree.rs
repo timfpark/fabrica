@@ -522,6 +522,14 @@ pub fn current_head_sha(workdir: &Path) -> Result<String, WorktreeError> {
     run_git(workdir, &["rev-parse", "HEAD"])
 }
 
+pub(crate) fn is_working_tree_clean(workdir: &Path) -> Result<bool, WorktreeError> {
+    Ok(run_git_raw(
+        workdir,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )?
+    .is_empty())
+}
+
 /// Pushes `HEAD` to `origin/<branch>` using the agent's `GH_TOKEN` via an ephemeral
 /// `GIT_ASKPASS` script (never embedding credentials in CLI arguments or remote URLs per ADR 0003).
 pub fn push_branch_with_token(
@@ -616,8 +624,7 @@ impl WorktreeGuard {
 
     /// Verifies read-only stage invariants: working tree is clean and `HEAD` matches `expected_sha`.
     pub fn verify_clean_and_at_sha(&self, expected_sha: &str) -> Result<(), WorktreeError> {
-        let status = run_git(&self.path, &["status", "--porcelain"])?;
-        if !status.is_empty() {
+        if !is_working_tree_clean(&self.path)? {
             return Err(WorktreeError::InvariantViolation(format!(
                 "worktree '{}' has uncommitted or untracked changes",
                 self.path.display()

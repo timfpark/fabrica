@@ -587,6 +587,12 @@ struct GraphqlReviewThread {
     path: Option<String>,
     #[serde(default)]
     line: Option<u32>,
+    #[serde(rename = "startLine")]
+    start_line: Option<u32>,
+    #[serde(rename = "diffSide")]
+    diff_side: Option<DiffSide>,
+    #[serde(rename = "startDiffSide")]
+    start_diff_side: Option<DiffSide>,
     #[serde(default)]
     comments: Option<GraphqlThreadCommentNodes>,
 }
@@ -600,6 +606,7 @@ struct GraphqlThreadCommentNodes {
 #[derive(Debug, Deserialize)]
 struct GraphqlThreadComment {
     id: String,
+    commit: Option<GraphqlCommit>,
     #[serde(rename = "databaseId", default)]
     database_id: Option<u64>,
     #[serde(default)]
@@ -610,6 +617,11 @@ struct GraphqlThreadComment {
     body: String,
     #[serde(rename = "createdAt", default)]
     created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlCommit {
+    oid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2794,10 +2806,14 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           isOutdated
           path
           line
+          startLine
+          diffSide
+          startDiffSide
           comments(first: 50) {
             nodes {
               id
               databaseId
+              commit { oid }
               author { __typename login }
               authorAssociation
               body
@@ -2840,6 +2856,9 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                     is_outdated: t.is_outdated,
                     path: t.path,
                     line: t.line,
+                    start_line: t.start_line,
+                    diff_side: t.diff_side,
+                    start_diff_side: t.start_diff_side,
                     comments: t
                         .comments
                         .map_or_else(Vec::new, |c| c.nodes)
@@ -2847,6 +2866,7 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                         .map(|c| PrReviewThreadComment {
                             id: c.id,
                             database_id: c.database_id,
+                            commit_id: c.commit.map(|commit| commit.oid),
                             author: c.author.map_or_else(
                                 || "unknown".to_string(),
                                 |a| {
@@ -4473,6 +4493,43 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(calls.len(), 2);
         assert!(calls[0].args.contains(&"/graphql".to_string()));
         assert!(calls[1].args.contains(&"/graphql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn review_threads_hydrate_suggestion_scope_in_one_query() {
+        let resp = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+            {"id":"t","line":4,"startLine":2,"diffSide":"RIGHT","startDiffSide":"LEFT",
+             "comments":{"nodes":[{"id":"a","commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"id":"b","commit":null}]}},
+            {"id":"single","line":1,"diffSide":"RIGHT","startLine":null,"startDiffSide":null}
+        ]}}}}}"#,
+        );
+        let client =
+            GhClient::with_executor(MockGhExecutor::new(vec![resp]), None, SecretRedactor::new())
+                .without_sleep();
+        let threads = client
+            .get_pr_review_threads("example/repo", 1)
+            .await
+            .unwrap();
+        assert_eq!(threads[0].start_line, Some(2));
+        assert_eq!(threads[0].diff_side, Some(DiffSide::Right));
+        assert_eq!(threads[0].start_diff_side, Some(DiffSide::Left));
+        assert_eq!(
+            threads[0].comments[0].commit_id.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(threads[0].comments[1].commit_id, None);
+        assert_eq!(threads[1].start_line, None);
+        assert_eq!(threads[1].start_diff_side, None);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let request: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_deref().unwrap()).unwrap();
+        let query = request["query"].as_str().unwrap();
+        for field in ["startLine", "diffSide", "startDiffSide", "commit { oid }"] {
+            assert!(query.contains(field));
+        }
     }
 
     #[tokio::test]

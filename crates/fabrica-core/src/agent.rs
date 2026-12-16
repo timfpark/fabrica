@@ -1654,6 +1654,9 @@ pub trait GitWorkspacePort: Send + Sync {
 
     fn current_head_sha(&self, workdir: &Path) -> Result<String, AgentPortError>;
 
+    /// Checks the index, unstaged changes and untracked files before reusing a worktree.
+    fn is_working_tree_clean(&self, workdir: &Path) -> Result<bool, AgentPortError>;
+
     fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError>;
 
     fn merge_origin_main(&self, workdir: &Path) -> Result<MergeOriginMainResult, AgentPortError>;

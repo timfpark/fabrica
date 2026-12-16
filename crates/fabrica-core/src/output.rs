@@ -220,6 +220,8 @@ pub struct ReviewFinding {
     pub comment: String,
     #[serde(default)]
     pub suggestion: Option<String>,
+    #[serde(default)]
+    pub suggested_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +715,15 @@ fn validate_review(out: &ReviewOutput) -> Result<(), StageOutputError> {
         if finding.comment.trim().is_empty() {
             errors.push(format!("findings[{idx}].comment must be non-empty"));
         }
+        if finding
+            .suggested_code
+            .as_ref()
+            .is_some_and(|code| code.contains('\0'))
+        {
+            errors.push(format!(
+                "findings[{idx}].suggested_code must not contain NUL bytes"
+            ));
+        }
     }
 
     finish_validation(errors)
@@ -921,6 +932,24 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn review_suggested_code_rejects_only_nul_at_schema_validation() {
+        let mut review: ReviewOutput = serde_json::from_str(
+            r#"{"schema_version":1,"stage":"review","summary":"bug","verdict":"request_changes","review_body":"Fix","findings":[{"severity":"blocking","path":"a","line":1,"comment":"bug","suggestion":"explain","suggested_code":"  x\r\n"}]}"#,
+        ).unwrap();
+        assert_eq!(review.findings[0].suggestion.as_deref(), Some("explain"));
+        assert_eq!(
+            review.findings[0].suggested_code.as_deref(),
+            Some("  x\r\n")
+        );
+        for code in ["", "\u{7f}", "```suggestion\nbad\n```"] {
+            review.findings[0].suggested_code = Some(code.into());
+            validate_review(&review).unwrap();
+        }
+        review.findings[0].suggested_code = Some("x\0y".into());
+        assert!(validate_review(&review).is_err());
     }
 
     #[test]
