@@ -2,9 +2,9 @@
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
 use crate::telemetry::{
-    HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState, WorkflowId,
-    compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events, sha256_hex,
-    truncate_error_for_heartbeat,
+    CiBranchContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
+    WorkflowId, compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events,
+    sha256_hex, truncate_error_for_heartbeat,
 };
 pub use crate::topology::{
     IssueLoopSummary, IssuesSortMode, SECURITY_REVIEW_WORKFLOW, SpanPassKind,
@@ -2558,7 +2558,9 @@ pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
 /// Per ADR 0010, `command.completed` events with `source == "test_validity"` are excluded
 /// and return `None`. `ci.run.completed` events with `source == "tier2_review_claim"` are
 /// likewise excluded so Stage 1 Tier 2 peer-review observations do not double-count
-/// `execution_baselines` rows for commits measured by Stage 5b.
+/// `execution_baselines` rows for commits measured by Stage 5b. Only `pr` and `main`
+/// are valid explicit run contexts. A timed-out watch or `main_baseline` measures
+/// a partial polling wait, not a full CI run.
 ///
 /// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
 /// aggregate CI wall-clock wait time (`wait_ms`, falling back to `ci_wait_ms` and then
@@ -2708,8 +2710,21 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
 fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
     if baseline_str_field(record, event_fields::SOURCE).as_deref()
         == Some(TIER2_REVIEW_CLAIM_SOURCE)
+        || record
+            .fields
+            .get("timed_out")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
     {
         return None;
+    }
+
+    // Only infer a missing legacy context; never reinterpret an unknown value as a PR run.
+    if let Some(value) = record.fields.get("branch_context") {
+        let context = value.as_str()?;
+        if context != CiBranchContext::Pr.as_str() && context != CiBranchContext::Main.as_str() {
+            return None;
+        }
     }
 
     let duration_ms = record
@@ -6546,6 +6561,46 @@ mod tests {
         assert_eq!(hash.len(), "host:".len() + 16);
         assert_eq!(hash, compute_host_profile_hash(&linux_4_upper));
         assert_ne!(hash, compute_host_profile_hash(&mac_8));
+    }
+
+    #[test]
+    fn ci_run_baselines_only_accept_known_full_run_contexts_when_explicit() {
+        let corr = CorrelationContext {
+            repo: "octo/demo".to_string(),
+            pr_number: Some(42),
+            head_sha: Some("pr-head".to_string()),
+            ..Default::default()
+        };
+        let mut run = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &corr,
+            dt("2026-12-11T13:00:00Z"),
+            Map::new(),
+        );
+        run.fields
+            .insert(event_fields::WAIT_MS.to_string(), json!(30_000));
+
+        for branch in ["pr", "main"] {
+            run.fields
+                .insert("branch_context".to_string(), json!(branch));
+            let row = project_execution_baseline(&run).expect("full CI run");
+            assert_eq!(row.branch_context.as_deref(), Some(branch));
+        }
+        run.fields.insert("branch_context".to_string(), json!("pr"));
+        run.fields.insert("timed_out".to_string(), json!(true));
+        assert!(project_execution_baseline(&run).is_none());
+        run.fields.remove("timed_out");
+        for branch in [
+            json!("main_baseline"),
+            json!("future_context"),
+            json!(""),
+            json!(null),
+        ] {
+            run.fields
+                .insert("branch_context".to_string(), branch.clone());
+            assert!(project_execution_baseline(&run).is_none(), "{branch}");
+        }
     }
 
     #[test]

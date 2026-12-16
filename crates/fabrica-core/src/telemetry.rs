@@ -1,5 +1,6 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
+use crate::convergence::{CiCheckStatus, CiChecksSummary};
 use crate::marker::{MarkerRejectedEvent, MarkerRejectionDedupKey};
 use crate::secret::SecretRedactor;
 use crate::stage::StageId;
@@ -316,6 +317,64 @@ pub enum CacheState {
     Cold,
     Warm,
     Unknown,
+}
+
+/// Terminal `ci.run.completed` outcome. A polling timeout is a separate flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiRunOutcome {
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+impl CiRunOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl From<&CiChecksSummary> for CiRunOutcome {
+    fn from(summary: &CiChecksSummary) -> Self {
+        match summary.status {
+            CiCheckStatus::Passed => Self::Passed,
+            CiCheckStatus::Failed
+                if !summary.failed_checks.is_empty()
+                    && summary.failed_checks.iter().all(|check| {
+                        check
+                            .conclusion
+                            .as_deref()
+                            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("cancelled"))
+                    }) =>
+            {
+                Self::Cancelled
+            }
+            CiCheckStatus::Failed | CiCheckStatus::Pending => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiBranchContext {
+    Pr,
+    Main,
+    /// Time spent polling the default branch for PR failure attribution or recovery.
+    MainBaseline,
+}
+
+impl CiBranchContext {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pr => "pr",
+            Self::Main => "main",
+            Self::MainBaseline => "main_baseline",
+        }
+    }
 }
 
 static BUILTIN_CHECK_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -693,6 +752,35 @@ const ALWAYS_RESERVED_LOG_RECORD_KEYS: &[&str] = &[
 ];
 
 impl LogRecord {
+    /// One contiguous runner-owned interval, measured at the timeline's millisecond precision.
+    pub fn stage_completed(
+        ctx: &CorrelationContext,
+        phase: &str,
+        started_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> Self {
+        let started_at = started_at.min(completed_at);
+        let duration_ms = completed_at.timestamp_millis() - started_at.timestamp_millis();
+        let mut fields = Map::new();
+        fields.insert(event_fields::PHASE.into(), phase.into());
+        fields.insert(
+            event_fields::STARTED_AT.into(),
+            serde_json::json!(started_at),
+        );
+        fields.insert(
+            event_fields::COMPLETED_AT.into(),
+            serde_json::json!(completed_at),
+        );
+        fields.insert(event_fields::DURATION_MS.into(), duration_ms.into());
+        Self::new(
+            LogLevel::Info,
+            events::STAGE_COMPLETED,
+            ctx,
+            completed_at,
+            fields,
+        )
+    }
+
     pub fn new(
         level: LogLevel,
         event: impl Into<String>,

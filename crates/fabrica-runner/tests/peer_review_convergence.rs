@@ -204,7 +204,18 @@ struct MockPrRecord {
     assignees: Vec<String>,
     mergeable: Option<bool>,
     mergeable_state: String,
+    behind_head: Option<String>,
     review_decision: Option<String>,
+}
+
+impl MockPrRecord {
+    fn mergeable_state_for(&self, head_sha: &str) -> &str {
+        if self.behind_head.as_deref() == Some(head_sha) {
+            "behind"
+        } else {
+            &self.mergeable_state
+        }
+    }
 }
 
 type CreatedIssueTuple = (u64, String, String, Vec<String>, Vec<String>);
@@ -335,6 +346,16 @@ impl GhExecutor for MultiAgentMockGh {
                             }
                         }
                     }
+                })));
+            }
+            if query.contains("reviewDecision") {
+                let pr_num = payload["variables"]["number"].as_u64().unwrap();
+                let pr = st.prs.iter().find(|p| p.number == pr_num).unwrap();
+                return Ok(http_ok(json!({
+                    "data": { "repository": { "pullRequest": {
+                        "headRefOid": st.resolve_branch_sha(&pr.head_ref),
+                        "reviewDecision": pr.review_decision
+                    }}}
                 })));
             }
             if query.contains("reviewThreads") {
@@ -471,8 +492,7 @@ impl GhExecutor for MultiAgentMockGh {
                         "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                         "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                         "mergeable": pr.mergeable,
-                        "mergeable_state": pr.mergeable_state,
-                        "review_decision": pr.review_decision,
+                        "mergeable_state": pr.mergeable_state_for(&head_sha),
                         "created_at": "2026-12-10T20:00:00Z"
                     })
                 })
@@ -554,6 +574,7 @@ impl GhExecutor for MultiAgentMockGh {
                 assignees: vec![],
                 mergeable: Some(true),
                 mergeable_state: "clean".to_string(),
+                behind_head: None,
                 review_decision: None,
             });
             return Ok(http_status(
@@ -713,8 +734,7 @@ impl GhExecutor for MultiAgentMockGh {
                 "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                 "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                 "mergeable": pr.mergeable,
-                "mergeable_state": pr.mergeable_state,
-                "review_decision": pr.review_decision,
+                "mergeable_state": pr.mergeable_state_for(&head_sha),
                 "created_at": "2026-12-10T20:00:00Z"
             })));
         }
@@ -1162,6 +1182,15 @@ fn build_agent_runner_with_branch(
 
 #[tokio::test]
 async fn two_decoupled_agents_author_peer_review_address_feedback_sync_main_and_converge() {
+    converge_after_main_advances(true).await;
+}
+
+#[tokio::test]
+async fn stage5c_merges_clean_peer_approved_head_without_sync_when_main_advances() {
+    converge_after_main_advances(false).await;
+}
+
+async fn converge_after_main_advances(require_up_to_date: bool) {
     let (repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -1444,7 +1473,7 @@ fi
         }
     );
 
-    // 6. Advance origin/main with a non-conflicting commit so Stage 5c must sync `main`!
+    // 6. Advance origin/main without conflicts. Only strict protection reports BEHIND.
     let advancer = repo_tmp.path().join("advancer");
     run_git(
         repo_tmp.path(),
@@ -1460,12 +1489,11 @@ fi
     run_git(&advancer, &["add", "CHANGELOG.md"]);
     run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
     run_git(&advancer, &["push", "origin", "main"]);
+    if require_up_to_date {
+        gh_state.lock().unwrap().prs[0].behind_head = Some(sha_v2.clone());
+    }
 
-    // 7. Author resumes PR #100 -> Stage 5c merges origin/main cleanly, passes ./check.sh, pushes merge commit,
-    // posts sync attempt marker, re-checks CI, enters Stage 6 (merges PR #100, deletes remote branch, confirms #12
-    // closed, acquires refs/fabrica/locks/backlog, removes #12, unblocks #13 -> None and #14 -> #99 while preserving
-    // malformed row), enters Stage 7 (fresh read-only followup session filing `conventions` needs-triage issue),
-    // and cleans up all worktrees and local feature branches!
+    // 7. Author resumes PR #100, syncs only if required and completes Stages 6 and 7.
     let converged = author.run_once().await.unwrap();
     let merge_commit_sha = match converged {
         CycleOutcome::PrMergedAndCompleted {
@@ -1477,19 +1505,33 @@ fi
         } => merge_commit_sha,
         other => panic!("expected PrMergedAndCompleted after Stages 5c-7, got {other:?}"),
     };
-    assert_ne!(merge_commit_sha, sha_v2);
 
     // Verify sync attempt marker, PR merge, issue closure, Backlog unblocking + malformed row preservation,
     // and Stage 7 needs-triage follow-up creation without inserting into Backlog!
     {
         let st = gh_state.lock().unwrap();
+        // The peer approval still points at the pre-sync SHA, even after convergence.
+        let approval = st.reviews[&100].last().unwrap();
+        assert_eq!(approval["state"], "APPROVED");
+        assert_eq!(approval["commit_id"], sha_v2);
+        assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
-        assert!(pr_comments.iter().any(|c| {
-            c["body"]
-                .as_str()
-                .unwrap_or("")
-                .contains(&format!("type=sync count=1 head={merge_commit_sha}"))
-        }));
+        if require_up_to_date {
+            assert_ne!(merge_commit_sha, sha_v2);
+            assert!(pr_comments.iter().any(|c| {
+                c["body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(&format!("type=sync count=1 head={merge_commit_sha}"))
+            }));
+        } else {
+            assert_eq!(merge_commit_sha, sha_v2);
+            assert!(
+                !pr_comments
+                    .iter()
+                    .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync"))
+            );
+        }
         assert_eq!(st.merged_prs.len(), 1);
         assert_eq!(st.merged_prs[0].0, 100);
         assert_eq!(st.merged_prs[0].1, "squash");
@@ -1539,6 +1581,11 @@ fi
     assert!(author_log_str.contains("\"event\":\"pr.merged\""));
     assert!(author_log_str.contains("\"event\":\"backlog.updated\""));
     assert!(author_log_str.contains("\"event\":\"issue.completed\""));
+    if !require_up_to_date {
+        assert!(author_log_str.lines().any(|line| {
+            line.contains("\"event\":\"issue.completed\"") && line.contains("\"sync_attempts\":0")
+        }));
+    }
     assert!(!author_log_str.contains("gho_synthetic_author_token_11111"));
     assert!(!peer_log_str.contains("gho_synthetic_peer_token_22222"));
 
@@ -2100,7 +2147,7 @@ fi
     // 2. Peer reviews PR #100 on `master` (loads scoped guides from origin/master) and approves.
     let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
     gh_state.lock().unwrap().check_runs_by_sha.insert(
-        head_sha,
+        head_sha.clone(),
         vec![json!({
             "id": 1,
             "name": "CI",
@@ -2119,7 +2166,7 @@ fi
         }
     );
 
-    // 3. Advance origin/master on the remote -> triggers Stage 5c sync with origin/master, then Stage 6–7 merge!
+    // 3. Strict protection requires the PR to include the new origin/master.
     let advancer = repo_tmp.path().join("advancer");
     run_git(
         repo_tmp.path(),
@@ -2135,6 +2182,7 @@ fi
     run_git(&advancer, &["add", "CHANGELOG.md"]);
     run_git(&advancer, &["commit", "-m", "chore: advance master"]);
     run_git(&advancer, &["push", "origin", "master"]);
+    gh_state.lock().unwrap().prs[0].behind_head = Some(head_sha);
 
     let final_outcome = author.run_once().await.unwrap();
     assert!(

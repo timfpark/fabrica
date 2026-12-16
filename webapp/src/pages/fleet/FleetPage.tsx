@@ -30,6 +30,7 @@ import { LiveEventTail } from "./LiveEventTail";
 
 interface FleetSnapshotResult {
   readonly agents: ReadonlyArray<FleetAgentView> | null;
+  readonly notFound: boolean;
   readonly errorMessage: string | null;
 }
 
@@ -58,15 +59,21 @@ async function fetchFleetSnapshot(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { agents: result.data.agents, errorMessage: null };
+      return {
+        agents: result.data.agents,
+        notFound: false,
+        errorMessage: null,
+      };
     }
     return {
       agents: null,
+      notFound: result.response.status === 404,
       errorMessage: `Unable to load fleet agents (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       agents: null,
+      notFound: false,
       errorMessage: "Unable to reach /v1/fleet/agents telemetry endpoint",
     };
   }
@@ -137,10 +144,11 @@ export function FleetPage() {
             errorMessage: null,
           };
         }
-        const isSameKey = prev !== null && prev.key === targetKey;
+        const retainPrevious =
+          !snapshot.notFound && prev !== null && prev.key === targetKey;
         return {
           key: targetKey,
-          agents: isSameKey ? prev.agents : EMPTY_AGENTS,
+          agents: retainPrevious ? prev.agents : EMPTY_AGENTS,
           errorMessage: snapshot.errorMessage,
         };
       });

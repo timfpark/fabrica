@@ -5,7 +5,7 @@ use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricRecord, MetricsSinkPort, TelemetrySink, events,
     is_milestone_event, redact_log_record, redact_metric_record, truncate_error_for_heartbeat,
 };
-use fabrica_core::telemetry_api::{IngestEventsRequest, IngestMetricsRequest};
+use fabrica_core::telemetry_api::{IngestEventsRequest, IngestMetricsRequest, IngestResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, json};
 use std::collections::VecDeque;
@@ -426,6 +426,12 @@ enum SpoolLoadStatus {
     PreservedIncomplete,
 }
 
+#[derive(Default)]
+struct PartialRejections {
+    last_warn: Option<Instant>,
+    since_warn: usize,
+}
+
 struct ShipperBuffers {
     events: BoundedEventBuffer,
     metrics: BoundedMetricBuffer,
@@ -439,6 +445,8 @@ struct ShipperBuffers {
     last_reject_warn: Option<Instant>,
     rejected_events_since_warn: u64,
     rejected_metrics_since_warn: u64,
+    partial_events: PartialRejections,
+    partial_metrics: PartialRejections,
 }
 
 #[derive(Clone)]
@@ -504,65 +512,94 @@ impl ShipperWarnSink {
         ));
     }
 
-    fn record_permanent_client_error(
+    fn record_rejections(
         &self,
         buffers: &Arc<Mutex<ShipperBuffers>>,
         endpoint: &str,
         batch_len: usize,
-        status: u16,
-        raw_error_body: &str,
+        outcome: PostOutcome,
     ) {
-        let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
-        let maybe_counts = {
-            let mut guard = buffers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if endpoint == "events" {
-                guard.rejected_events_since_warn =
-                    guard.rejected_events_since_warn.saturating_add(count);
-            } else {
-                guard.rejected_metrics_since_warn =
-                    guard.rejected_metrics_since_warn.saturating_add(count);
+        let mut fields = Map::new();
+        let status = match outcome {
+            PostOutcome::PartialBatchRejected { status, rejected } => {
+                let rejected = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let pending = if endpoint == "events" {
+                        &mut guard.partial_events
+                    } else {
+                        &mut guard.partial_metrics
+                    };
+                    pending.since_warn = pending.since_warn.saturating_add(rejected);
+                    if !self.warning_due(&mut pending.last_warn) {
+                        return;
+                    }
+                    std::mem::take(&mut pending.since_warn)
+                };
+                fields.insert("reason".to_string(), json!("partial_batch_rejected"));
+                fields.insert("rejected".to_string(), json!(rejected));
+                status
             }
-            let now = Instant::now();
-            let allowed = guard
-                .last_reject_warn
-                .is_none_or(|prev| now.duration_since(prev) >= self.drop_warning_interval);
-            if allowed {
-                guard.last_reject_warn = Some(now);
-                let ev = std::mem::take(&mut guard.rejected_events_since_warn);
-                let met = std::mem::take(&mut guard.rejected_metrics_since_warn);
-                Some((ev, met))
-            } else {
-                None
+            PostOutcome::PermanentClientError {
+                status,
+                error_summary,
+            } => {
+                let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
+                let (dropped_events, dropped_metrics) = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let pending = if endpoint == "events" {
+                        &mut guard.rejected_events_since_warn
+                    } else {
+                        &mut guard.rejected_metrics_since_warn
+                    };
+                    *pending = pending.saturating_add(count);
+                    if !self.warning_due(&mut guard.last_reject_warn) {
+                        return;
+                    }
+                    (
+                        std::mem::take(&mut guard.rejected_events_since_warn),
+                        std::mem::take(&mut guard.rejected_metrics_since_warn),
+                    )
+                };
+                fields.insert("reason".to_string(), json!("permanent_client_error"));
+                fields.insert("dropped_events".to_string(), json!(dropped_events));
+                fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
+                let error_summary = self.redact_error_summary(&error_summary);
+                if !error_summary.is_empty() {
+                    fields.insert("error".to_string(), json!(error_summary));
+                }
+                status
             }
+            PostOutcome::Delivered | PostOutcome::Retryable => return,
         };
+        fields.insert("endpoint".to_string(), json!(endpoint));
+        fields.insert("http_status".to_string(), json!(status));
+        self.stderr_sink.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::TELEMETRY_SHIP_DROPPED,
+            &self.warn_corr,
+            Utc::now(),
+            fields,
+        ));
+    }
 
-        if let Some((dropped_events, dropped_metrics)) = maybe_counts {
-            let mut fields = Map::new();
-            fields.insert("reason".to_string(), json!("permanent_client_error"));
-            fields.insert("endpoint".to_string(), json!(endpoint));
-            fields.insert("http_status".to_string(), json!(status));
-            fields.insert("dropped_events".to_string(), json!(dropped_events));
-            fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
-            let error_summary = self.redact_error_summary(raw_error_body);
-            if !error_summary.is_empty() {
-                fields.insert("error".to_string(), json!(error_summary));
-            }
-            self.stderr_sink.emit(LogRecord::new(
-                LogLevel::Warn,
-                events::TELEMETRY_SHIP_DROPPED,
-                &self.warn_corr,
-                Utc::now(),
-                fields,
-            ));
+    fn warning_due(&self, last_warn: &mut Option<Instant>) -> bool {
+        let now = Instant::now();
+        if last_warn.is_some_and(|prev| now.duration_since(prev) < self.drop_warning_interval) {
+            return false;
         }
+        *last_warn = Some(now);
+        true
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum PostOutcome {
     Delivered,
+    PartialBatchRejected { status: u16, rejected: usize },
     Retryable,
     PermanentClientError { status: u16, error_summary: String },
 }
@@ -671,6 +708,8 @@ impl TelemetryShipper {
             last_reject_warn: None,
             rejected_events_since_warn: 0,
             rejected_metrics_since_warn: 0,
+            partial_events: PartialRejections::default(),
+            partial_metrics: PartialRejections::default(),
         }));
         let notify = Arc::new(Notify::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1950,14 +1989,6 @@ impl InFlightEventsGuard {
         }
     }
 
-    fn payload(&self) -> Option<&IngestEventsRequest> {
-        self.payload.as_ref()
-    }
-
-    fn disarm(&mut self) {
-        self.payload = None;
-    }
-
     fn requeue_now(&mut self) {
         if let Some(payload) = self.payload.take() {
             let mut guard = self
@@ -1986,14 +2017,6 @@ impl InFlightMetricsGuard {
             buffers,
             payload: Some(payload),
         }
-    }
-
-    fn payload(&self) -> Option<&IngestMetricsRequest> {
-        self.payload.as_ref()
-    }
-
-    fn disarm(&mut self) {
-        self.payload = None;
     }
 
     fn requeue_now(&mut self) {
@@ -2213,8 +2236,6 @@ async fn flush_once(
     warn_sink: &ShipperWarnSink,
     spool_io: &Arc<dyn SpoolIo>,
 ) -> bool {
-    let mut all_ok = true;
-
     loop {
         let batch = {
             let mut guard = buffers
@@ -2229,54 +2250,26 @@ async fn flush_once(
         let batch_len = batch.len();
         let mut in_flight =
             InFlightEventsGuard::new(buffers.clone(), IngestEventsRequest { events: batch });
-        let outcome = if let Some(payload) = in_flight.payload() {
-            post_json(client, events_url, config.ingest_token.as_ref(), payload).await
-        } else {
-            PostOutcome::Delivered
-        };
-        match outcome {
-            PostOutcome::Delivered => {
-                in_flight.disarm();
-                mark_spooled_events_consumed(
-                    buffers,
-                    batch_len,
-                    spool_io,
-                    config.spool_io_timeout,
-                    warn_sink,
-                )
-                .await;
-            }
-            PostOutcome::PermanentClientError {
-                status,
-                error_summary,
-            } => {
-                in_flight.disarm();
-                warn_sink.record_permanent_client_error(
-                    buffers,
-                    "events",
-                    batch_len,
-                    status,
-                    &error_summary,
-                );
-                mark_spooled_events_consumed(
-                    buffers,
-                    batch_len,
-                    spool_io,
-                    config.spool_io_timeout,
-                    warn_sink,
-                )
-                .await;
-            }
-            PostOutcome::Retryable => {
-                in_flight.requeue_now();
-                all_ok = false;
-                break;
-            }
+        let outcome = post_json(
+            client,
+            events_url,
+            config.ingest_token.as_ref(),
+            &mut in_flight.payload,
+        )
+        .await;
+        if outcome == PostOutcome::Retryable {
+            in_flight.requeue_now();
+            return false;
         }
-    }
-
-    if !all_ok {
-        return false;
+        warn_sink.record_rejections(buffers, "events", batch_len, outcome);
+        mark_spooled_events_consumed(
+            buffers,
+            batch_len,
+            spool_io,
+            config.spool_io_timeout,
+            warn_sink,
+        )
+        .await;
     }
 
     loop {
@@ -2293,61 +2286,40 @@ async fn flush_once(
         let batch_len = batch.len();
         let mut in_flight =
             InFlightMetricsGuard::new(buffers.clone(), IngestMetricsRequest { metrics: batch });
-        let outcome = if let Some(payload) = in_flight.payload() {
-            post_json(client, metrics_url, config.ingest_token.as_ref(), payload).await
-        } else {
-            PostOutcome::Delivered
-        };
-        match outcome {
-            PostOutcome::Delivered => {
-                in_flight.disarm();
-                mark_spooled_metrics_consumed(
-                    buffers,
-                    batch_len,
-                    spool_io,
-                    config.spool_io_timeout,
-                    warn_sink,
-                )
-                .await;
-            }
-            PostOutcome::PermanentClientError {
-                status,
-                error_summary,
-            } => {
-                in_flight.disarm();
-                warn_sink.record_permanent_client_error(
-                    buffers,
-                    "metrics",
-                    batch_len,
-                    status,
-                    &error_summary,
-                );
-                mark_spooled_metrics_consumed(
-                    buffers,
-                    batch_len,
-                    spool_io,
-                    config.spool_io_timeout,
-                    warn_sink,
-                )
-                .await;
-            }
-            PostOutcome::Retryable => {
-                in_flight.requeue_now();
-                all_ok = false;
-                break;
-            }
+        let outcome = post_json(
+            client,
+            metrics_url,
+            config.ingest_token.as_ref(),
+            &mut in_flight.payload,
+        )
+        .await;
+        if outcome == PostOutcome::Retryable {
+            in_flight.requeue_now();
+            return false;
         }
+        warn_sink.record_rejections(buffers, "metrics", batch_len, outcome);
+        mark_spooled_metrics_consumed(
+            buffers,
+            batch_len,
+            spool_io,
+            config.spool_io_timeout,
+            warn_sink,
+        )
+        .await;
     }
 
-    all_ok
+    true
 }
 
 async fn post_json<T: serde::Serialize>(
     client: &reqwest::Client,
     url: &str,
     ingest_token: Option<&SecretString>,
-    payload: &T,
+    in_flight: &mut Option<T>,
 ) -> PostOutcome {
+    let Some(payload) = in_flight.as_ref() else {
+        return PostOutcome::Delivered;
+    };
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -2357,21 +2329,33 @@ async fn post_json<T: serde::Serialize>(
     {
         req = req.header("Authorization", format!("Bearer {}", token.expose()));
     }
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            match classify_http_status(status) {
-                PostOutcome::PermanentClientError { status, .. } => {
-                    let body = resp.text().await.unwrap_or_default();
-                    PostOutcome::PermanentClientError {
-                        status,
-                        error_summary: body,
-                    }
-                }
-                other => other,
+    let Ok(resp) = req.send().await else {
+        return PostOutcome::Retryable;
+    };
+    let status = resp.status();
+    match classify_http_status(status) {
+        PostOutcome::Delivered => {
+            // A cancelled or unreadable acknowledgement must not replay an accepted batch.
+            *in_flight = None;
+            if let Ok(response) = resp.json::<IngestResponse>().await
+                && response.rejected > 0
+            {
+                return PostOutcome::PartialBatchRejected {
+                    status: status.as_u16(),
+                    rejected: response.rejected,
+                };
+            }
+            PostOutcome::Delivered
+        }
+        PostOutcome::PermanentClientError { status, .. } => {
+            let body = resp.text().await.unwrap_or_default();
+            *in_flight = None;
+            PostOutcome::PermanentClientError {
+                status,
+                error_summary: body,
             }
         }
-        Err(_) => PostOutcome::Retryable,
+        other => other,
     }
 }
 
@@ -2826,6 +2810,111 @@ mod tests {
                 "expected {permanent} to be a permanent client error"
             );
         }
+    }
+
+    async fn ship_successful_batches(responses: &[(&str, &str)]) -> Vec<LogRecord> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = TelemetryShipperConfig::from_observability(
+            &ObservabilityConfig {
+                telemetry_api_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                telemetry_batch_size: 3,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let stderr = Arc::new(CaptureSink::default());
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            stderr.clone(),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        for &(endpoint, _) in responses {
+            for _ in 0..cfg.batch_size {
+                match endpoint {
+                    "events" => shipper.enqueue_event(&make_record(
+                        LogLevel::Info,
+                        events::WORK_CLAIMED,
+                        "batch",
+                    )),
+                    "metrics" => shipper.enqueue_metric(&MetricRecord::counter(
+                        METRIC_STAGE_DURATION_MS,
+                        1.0,
+                        BTreeMap::new(),
+                        Utc::now(),
+                    )),
+                    _ => panic!("unexpected endpoint: {endpoint}"),
+                }
+            }
+        }
+
+        let serve = async {
+            for &(endpoint, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n])
+                        .starts_with(&format!("POST /v1/ingest/{endpoint} "))
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3), serve),
+            shipper.shutdown_and_flush(Duration::from_secs(2))
+        )
+        .0
+        .expect("successful responses must not stall later batches");
+        let buffers = shipper.buffers.lock().unwrap();
+        assert!(buffers.events.is_empty() && buffers.metrics.is_empty());
+        stderr.0.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn shipper_rate_limits_partial_rejections_per_endpoint_without_retrying() {
+        let events_body = r#"{"accepted":1,"duplicates":0,"rejected":2}"#;
+        let metrics_body = r#"{"accepted":1,"duplicates":1,"rejected":1}"#;
+        let warnings = ship_successful_batches(&[
+            ("events", events_body),
+            ("events", events_body),
+            ("metrics", metrics_body),
+            ("metrics", metrics_body),
+        ])
+        .await;
+
+        assert_eq!(warnings.len(), 2);
+        for (warning, endpoint, rejected) in
+            [(&warnings[0], "events", 2), (&warnings[1], "metrics", 1)]
+        {
+            assert_eq!(warning.level, LogLevel::Warn);
+            assert_eq!(warning.event, events::TELEMETRY_SHIP_DROPPED);
+            assert_eq!(warning.fields["reason"], "partial_batch_rejected");
+            assert_eq!(warning.fields["endpoint"], endpoint);
+            assert_eq!(warning.fields["http_status"], 200);
+            assert_eq!(warning.fields["rejected"], rejected);
+            assert!(!warning.fields.contains_key("dropped_events"));
+            assert!(!warning.fields.contains_key("dropped_metrics"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shipper_accepts_zero_rejections_and_unreadable_success_bodies_silently() {
+        let warnings = ship_successful_batches(&[
+            ("events", r#"{"accepted":2,"duplicates":1,"rejected":0}"#),
+            ("events", ""),
+            ("metrics", "not JSON"),
+            ("metrics", r#"{"rejected":3}"#),
+        ])
+        .await;
+        assert_eq!(warnings, Vec::<LogRecord>::new());
     }
 
     #[tokio::test]

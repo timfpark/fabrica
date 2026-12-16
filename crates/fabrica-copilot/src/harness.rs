@@ -1,6 +1,6 @@
 use crate::ephemeral::{DEFAULT_MAX_RETAINED_FAILED_LOGS, EphemeralDirError, EphemeralStageDir};
 use crate::settings::{SandboxSettingsSetupError, ensure_copilot_sandbox_settings};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fabrica_core::config::{FabricaConfig, LogLevel};
 use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
@@ -174,6 +174,7 @@ impl CopilotStageHarness {
             return Err(HarnessError::Cancelled);
         }
 
+        let setup_started_at = Utc::now();
         let session_id = Uuid::new_v4().to_string();
         let mut corr = req.correlation.clone();
         corr.stage = Some(req.stage.into());
@@ -253,12 +254,11 @@ impl CopilotStageHarness {
             false,
         );
 
-        self.emit_copilot_invoked(&corr, &spec, timeout);
-
         let run_result = self
             .run_copilot_process(
                 config,
                 &spec,
+                Some(setup_started_at),
                 &ephemeral,
                 effective_copilot_home,
                 &corr,
@@ -510,6 +510,7 @@ impl CopilotStageHarness {
             .run_copilot_process(
                 config,
                 &repair_spec,
+                None,
                 &repair_ephemeral,
                 effective_copilot_home,
                 &repair_corr,
@@ -552,6 +553,7 @@ impl CopilotStageHarness {
         &self,
         config: &FabricaConfig,
         spec: &CopilotInvocationSpec,
+        setup_started_at: Option<DateTime<Utc>>,
         ephemeral: &EphemeralStageDir,
         copilot_home: &std::path::Path,
         corr: &CorrelationContext,
@@ -602,6 +604,21 @@ impl CopilotStageHarness {
         #[cfg(unix)]
         wrap.wrap(ProcessSession);
 
+        // Repair passes share the primary invocation's aggregate copilot.completed interval.
+        if let Some(started_at) = setup_started_at {
+            let invoked_at = Utc::now();
+            if matches!(spec.stage, Stage::Readiness | Stage::Implementation)
+                || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
+            {
+                self.telemetry.emit(LogRecord::stage_completed(
+                    corr,
+                    "harness_setup",
+                    started_at,
+                    invoked_at,
+                ));
+            }
+            self.emit_copilot_invoked(corr, spec, timeout, invoked_at);
+        }
         let started = Instant::now();
         let mut child = wrap
             .spawn()
@@ -744,6 +761,7 @@ impl CopilotStageHarness {
         corr: &CorrelationContext,
         spec: &CopilotInvocationSpec,
         timeout: Duration,
+        invoked_at: DateTime<Utc>,
     ) {
         let mut fields = Map::new();
         fields.insert("model".to_string(), json!(spec.model));
@@ -773,7 +791,7 @@ impl CopilotStageHarness {
             LogLevel::Info,
             events::COPILOT_INVOKED,
             corr,
-            Utc::now(),
+            invoked_at,
             fields,
         ));
     }
@@ -1268,30 +1286,29 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
 
 const fn output_commit_expectation(output: &StageOutput) -> GitCommitExpectation {
     match output {
-        StageOutput::Implementation(o) if matches!(o.status, ImplementationStatus::Completed) => {
-            GitCommitExpectation::RequireNewCommits
-        }
-        StageOutput::Feedback(o)
-            if matches!(o.status, FeedbackStatus::Addressed) && o.commits_created =>
-        {
-            GitCommitExpectation::RequireNewCommits
-        }
+        StageOutput::Implementation(o) => match o.status {
+            ImplementationStatus::Completed => GitCommitExpectation::RequireNewCommits,
+            ImplementationStatus::Blocked => GitCommitExpectation::DiscardWorktree,
+        },
+        StageOutput::Feedback(o) => match o.status {
+            FeedbackStatus::Addressed if o.commits_created => {
+                GitCommitExpectation::RequireNewCommits
+            }
+            FeedbackStatus::Addressed => GitCommitExpectation::AllowAny,
+            FeedbackStatus::Blocked => GitCommitExpectation::DiscardWorktree,
+        },
         StageOutput::CiFix(o) => match o.status {
             CiFixStatus::Fixed => GitCommitExpectation::RequireNewCommits,
             CiFixStatus::TransientFlake => GitCommitExpectation::ForbidNewCommits,
-            CiFixStatus::Unfixable => GitCommitExpectation::AllowAny,
+            CiFixStatus::Unfixable => GitCommitExpectation::DiscardWorktree,
         },
-        StageOutput::ConflictResolution(o)
-            if matches!(o.status, ConflictResolutionStatus::Resolved) =>
-        {
-            GitCommitExpectation::RequireNewCommits
+        StageOutput::ConflictResolution(o) => match o.status {
+            ConflictResolutionStatus::Resolved => GitCommitExpectation::RequireNewCommits,
+            ConflictResolutionStatus::Unresolvable => GitCommitExpectation::DiscardWorktree,
+        },
+        StageOutput::Readiness(_) | StageOutput::Review(_) | StageOutput::Followup(_) => {
+            GitCommitExpectation::AllowAny
         }
-        StageOutput::Implementation(_)
-        | StageOutput::Feedback(_)
-        | StageOutput::ConflictResolution(_)
-        | StageOutput::Readiness(_)
-        | StageOutput::Review(_)
-        | StageOutput::Followup(_) => GitCommitExpectation::AllowAny,
     }
 }
 
@@ -1326,6 +1343,7 @@ mod tests {
     struct MockCredentialProvider {
         token: SecretString,
         revoked: Arc<AtomicBool>,
+        acquired_at: std::sync::Mutex<Option<DateTime<Utc>>>,
     }
 
     impl ReadOnlyCredentialProvider for MockCredentialProvider {
@@ -1335,6 +1353,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<ReadOnlyTokenLease>, CredentialLeaseError>> {
             let tok = self.token.clone();
             Box::pin(async move {
+                *self.acquired_at.lock().unwrap() = Some(Utc::now());
                 Ok(Some(ReadOnlyTokenLease {
                     token: tok,
                     revocable: true,
@@ -1410,7 +1429,7 @@ mod tests {
         let fake_gh = write_exec_script(
             tmp.path(),
             "fake-gh",
-            "#!/bin/sh\ncat >/dev/null\nmkdir -p \"$GH_CONFIG_DIR\"\necho 'authenticated' > \"$GH_CONFIG_DIR/hosts.yml\"\nexit 0\n",
+            "#!/bin/sh\ncat >/dev/null\nsleep 1\nmkdir -p \"$GH_CONFIG_DIR\"\necho 'authenticated' > \"$GH_CONFIG_DIR/hosts.yml\"\nexit 0\n",
         );
 
         let fake_copilot = write_exec_script(
@@ -1452,14 +1471,16 @@ exit 0
             origin_main_is_ancestor: true,
         }));
 
+        let credentials = Arc::new(MockCredentialProvider {
+            token: SecretString::new("ghs_minted_readonly_token_999"),
+            revoked: revoked.clone(),
+            acquired_at: std::sync::Mutex::new(None),
+        });
         let harness = CopilotStageHarness::new(
             redactor.clone(),
             telemetry.clone(),
             metrics.clone(),
-            Arc::new(MockCredentialProvider {
-                token: SecretString::new("ghs_minted_readonly_token_999"),
-                revoked: revoked.clone(),
-            }),
+            credentials.clone(),
             verifier,
         )
         .with_binaries(
@@ -1512,6 +1533,39 @@ exit 0
                 .find(|r| r.event == events::COPILOT_INVOKED)
                 .expect("copilot.invoked event");
             assert_eq!(invoked.fields.get("context_tier"), Some(&Value::Null));
+            let setup = records
+                .iter()
+                .find(|r| r.event == events::STAGE_COMPLETED)
+                .expect("pre-invocation harness setup");
+            let completed = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_COMPLETED)
+                .unwrap();
+            let start: DateTime<Utc> = setup.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let acquired = credentials.acquired_at.lock().unwrap().unwrap();
+            assert_eq!(setup.stage, Some(Stage::Readiness.into()));
+            assert_eq!(setup.copilot_session_id, invoked.copilot_session_id);
+            assert_eq!(setup.fields["phase"], "harness_setup");
+            assert!(start <= acquired);
+            assert!(
+                (setup.ts - acquired).num_milliseconds() >= 1_000,
+                "gh provisioning must be covered even above the timeline sliver threshold"
+            );
+            assert_eq!(setup.ts, invoked.ts);
+            assert_eq!(setup.fields["completed_at"], json!(invoked.ts));
+            assert_eq!(
+                setup.fields["duration_ms"],
+                invoked.ts.timestamp_millis() - start.timestamp_millis()
+            );
+            assert!(
+                setup.ts.timestamp_millis()
+                    <= completed.ts.timestamp_millis()
+                        - completed.fields["duration_ms"].as_i64().unwrap()
+            );
         }
         assert!(!metrics.0.lock().unwrap().is_empty());
 
@@ -1597,13 +1651,19 @@ exit 0
         assert_eq!(res.outcome, StageOutcome::Success);
         assert!(res.repaired);
         assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
+        let records = telemetry.0.lock().unwrap();
         assert!(
-            telemetry
-                .0
-                .lock()
-                .unwrap()
+            records
                 .iter()
                 .any(|r| r.event == events::STAGE_OUTPUT_REPAIRED)
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.event == events::STAGE_COMPLETED)
+                .count(),
+            1,
+            "repair must not add setup inside the aggregate Copilot interval"
         );
     }
 
@@ -2270,6 +2330,98 @@ exit 0
             warnings[0].fields.get("used_stdout_fallback"),
             Some(&json!(true))
         );
+    }
+
+    #[cfg(unix)]
+    async fn run_with_dirty_worktree(stage: Stage, mut output: Value) -> StageExecutionResult {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("copilot-home"));
+        req.stage = stage;
+        output["schema_version"] = json!(1);
+        output["stage"] = json!(stage);
+        output["summary"] = json!("Stage result");
+        let message = json!({
+            "type": "assistant.message",
+            "data": {"content": format!("<!-- fabrica:output:start -->\n{output}\n<!-- fabrica:output:end -->")}
+        });
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{message}'\n"),
+        );
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CapturingTelemetry::default()),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: false,
+                head_sha: req.base_sha.clone(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: stage == Stage::ConflictResolution,
+                has_merge_head: stage == Stage::ConflictResolution,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+        harness
+            .execute_stage(
+                &FabricaConfig::default(),
+                &req,
+                &mut IssueCreditBudget::new(None, 0.0),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dirty_worktree_preserves_terminal_escalation_reasons() {
+        for (stage, status) in [
+            (Stage::Implementation, "blocked"),
+            (Stage::Feedback, "blocked"),
+            (Stage::CiFix, "unfixable"),
+            (Stage::ConflictResolution, "unresolvable"),
+        ] {
+            let result = run_with_dirty_worktree(
+                stage,
+                json!({"status": status, "blocking_reason": "Dependency unavailable"}),
+            )
+            .await;
+            assert_eq!(
+                result.outcome,
+                StageOutcome::Success,
+                "{stage:?}: {:?}",
+                result.detail
+            );
+            let output = serde_json::to_value(result.parsed_output.unwrap().output).unwrap();
+            assert_eq!(output["status"], status);
+            assert_eq!(output["blocking_reason"], "Dependency unavailable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dirty_worktree_rejects_read_only_and_continuing_stages() {
+        for (stage, output) in [
+            (Stage::Readiness, json!({"verdict": "ready"})),
+            (Stage::Implementation, json!({"status": "completed"})),
+            (
+                Stage::Feedback,
+                json!({"status": "addressed", "commits_created": false}),
+            ),
+            (
+                Stage::Feedback,
+                json!({"status": "addressed", "commits_created": true}),
+            ),
+            (Stage::CiFix, json!({"status": "fixed"})),
+            (Stage::ConflictResolution, json!({"status": "resolved"})),
+        ] {
+            let result = run_with_dirty_worktree(stage, output).await;
+            assert_eq!(result.outcome, StageOutcome::ContractViolation, "{stage:?}");
+            assert!(result.detail.unwrap().contains("uncommitted or untracked"));
+            assert!(result.parsed_output.is_none());
+        }
     }
 
     #[tokio::test]

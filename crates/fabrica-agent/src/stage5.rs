@@ -2,7 +2,7 @@ use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     LocalGateOutcome, StageAttemptOutcome,
 };
-use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
+use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
@@ -11,9 +11,7 @@ use fabrica_core::agent::{
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
-use fabrica_core::completion::{
-    PrMergeFailureKind, evaluate_human_merge_gate, human_merge_approval_candidates,
-};
+use fabrica_core::completion::PrMergeFailureKind;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiFailureClass,
@@ -24,8 +22,8 @@ use fabrica_core::convergence::{
     count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
-    has_non_infra_ci_failures, has_pending_main_baseline_for_failures,
-    is_ancestry_only_stage5c_sync, is_check_completed, is_post_rerun_snapshot_stale,
+    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
+    is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown,
     latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
     summarize_check_runs,
 };
@@ -37,8 +35,8 @@ use fabrica_core::output::{
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS,
-    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
+    CiBranchContext, CiRunOutcome, CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS,
+    METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1284,6 +1282,7 @@ impl IssueAgentRunner {
                                 pr_number,
                                 &pr_author,
                                 &new_head_sha,
+                                false,
                             )
                             .await?
                         {
@@ -1314,6 +1313,8 @@ impl IssueAgentRunner {
                             Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
                         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
                         let mut main_recovered = false;
+                        let mut slept = false;
+                        let mut recovery_checks = Vec::new();
                         let mut last_poll_error: Option<String> = None;
 
                         loop {
@@ -1330,6 +1331,7 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
                             }
+                            slept = true;
                             match self
                                 .ports
                                 .github
@@ -1338,9 +1340,10 @@ impl IssueAgentRunner {
                             {
                                 Ok(refreshed_main) => {
                                     last_poll_error = None;
+                                    recovery_checks = refreshed_main;
                                     if has_main_baseline_recovered_for_checks(
                                         &failing_names,
-                                        &refreshed_main,
+                                        &recovery_checks,
                                     ) {
                                         main_recovered = true;
                                         break;
@@ -1350,6 +1353,22 @@ impl IssueAgentRunner {
                                     last_poll_error = Some(err.to_string());
                                 }
                             }
+                        }
+
+                        if slept {
+                            // Unrelated failures do not prevent recovery of the inherited checks.
+                            recovery_checks.retain(|check| {
+                                failing_names
+                                    .iter()
+                                    .any(|name| check.name.trim().eq_ignore_ascii_case(name.trim()))
+                            });
+                            self.emit_main_baseline_ci_run_completed(
+                                &ci_corr,
+                                wait_start,
+                                self.ports.runtime.now_utc(),
+                                &summarize_check_runs(&recovery_checks),
+                                !main_recovered,
+                            );
                         }
 
                         if main_recovered {
@@ -1541,12 +1560,7 @@ impl IssueAgentRunner {
             // Re-fetch mergeability if GitHub is still computing it asynchronously.
             let mut merge_detail = live_detail;
             for _ in 0..MAX_MERGEABILITY_RETRIES {
-                let unknown_state = merge_detail.mergeable.is_none()
-                    && merge_detail
-                        .mergeable_state
-                        .as_deref()
-                        .is_none_or(|s| s.eq_ignore_ascii_case("unknown"));
-                if !unknown_state {
+                if !is_pr_mergeability_unknown(&merge_detail) {
                     break;
                 }
                 if self
@@ -1636,54 +1650,10 @@ impl IssueAgentRunner {
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
-            let mut preverified_human_merge_approval: Option<PreverifiedHumanMergeApproval> = None;
-
-            if is_ancestry_only_stage5c_sync(
-                &merge_detail,
-                origin_main_is_ancestor,
-                stage6_base_sync_required,
-            ) && !human_merge_approval_candidates(&pr_author, &current_head_sha, &reviews)
-                .is_empty()
-            {
-                let live_issue = self
-                    .ports
-                    .github
-                    .get_issue_uncached(&self.ctx.repo, issue.number)
-                    .await
-                    .unwrap_or_else(|_| issue.clone());
-                let diff_snapshot = self.ports.git.compute_pr_diff(
-                    worktree.path(),
-                    &merge_detail.pr.base_ref,
-                    &current_head_sha,
-                )?;
-                let gate_decision = evaluate_human_merge_gate(
-                    &diff_snapshot.changed_files,
-                    &self.config.merge.require_human_paths,
-                    &merge_detail.pr.labels,
-                    &live_issue.labels,
-                );
-                if gate_decision.requires_human_merge {
-                    preverified_human_merge_approval = self
-                        .resolve_authorized_human_merge_approver(
-                            &pr_author,
-                            &current_head_sha,
-                            &reviews,
-                        )
-                        .await?
-                        .map(|approver| PreverifiedHumanMergeApproval {
-                            head_sha: current_head_sha.clone(),
-                            approver,
-                        });
-                }
-            }
 
             if !needs_stage5c_sync(
                 &merge_detail,
                 origin_main_is_ancestor,
-                preverified_human_merge_approval
-                    .as_ref()
-                    .and_then(|verified| verified.approver_for_head(&merge_detail.pr.head_sha))
-                    .is_some(),
                 stage6_base_sync_required,
             ) {
                 let merge_race_retries = merge_race_retries_by_head
@@ -1704,7 +1674,6 @@ impl IssueAgentRunner {
                         sync_attempts: counts.sync_attempts,
                         merge_race_retries,
                         max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
-                        preverified_human_merge_approval,
                         issue_budget,
                         prev_stage,
                     })
@@ -1810,6 +1779,14 @@ impl IssueAgentRunner {
             let credits_before = issue_budget.spent();
 
             let conflict_output = match self.ports.git.merge_origin_main(worktree.path())? {
+                MergeOriginMainResult::AlreadyUpToDate
+                    if stage6_base_sync_required
+                        && !is_pr_github_behind_or_conflicted(&merge_detail) =>
+                {
+                    // A transient merge race can leave nothing to push. Keep the per-SHA retry cap.
+                    base_sync_required_heads.remove(&current_head_sha);
+                    continue;
+                }
                 MergeOriginMainResult::AlreadyUpToDate => {
                     // Local branch already contains `origin/main` while GitHub reported dirty/behind.
                     let _ = worktree.cleanup();
@@ -1977,7 +1954,7 @@ impl IssueAgentRunner {
             }
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
-            match self
+            let clean_sync = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -1993,7 +1970,9 @@ impl IssueAgentRunner {
                 )
                 .await?
             {
-                LocalGateOutcome::Passed { .. } => {}
+                LocalGateOutcome::Passed {
+                    local_fix_attempts, ..
+                } => conflict_output.is_none() && local_fix_attempts == 0,
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -2015,7 +1994,7 @@ impl IssueAgentRunner {
                         )
                         .await;
                 }
-            }
+            };
 
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
             // Validate and format the attempt marker before pushing so a marker
@@ -2094,6 +2073,7 @@ impl IssueAgentRunner {
                     pr_number,
                     &pr_author,
                     &new_head_sha,
+                    clean_sync,
                 )
                 .await?
             {
@@ -2260,27 +2240,53 @@ impl IssueAgentRunner {
         pr_number: u64,
         pr_author: &str,
         new_head_sha: &str,
+        clean_sync: bool,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        let post_detail = self
-            .ports
-            .github
-            .get_pr_uncached(&self.ctx.repo, pr_number)
-            .await?;
-        let post_reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr_number)
-            .await?;
-        let has_needs_review = has_any_label_ci(&post_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
-        let approvals_still_valid = are_required_approvals_met(
-            pr_author,
-            new_head_sha,
-            self.config.review.required_approvals,
-            post_detail.review_decision.as_deref(),
-            &post_reviews,
-        );
+        let required = self.config.review.required_approvals;
+        let mut can_settle = clean_sync;
+        loop {
+            let detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, pr_number)
+                .await?;
+            let reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr_number)
+                .await?;
+            let has_needs_review = has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
+            let approvals_met = are_required_approvals_met(
+                pr_author,
+                new_head_sha,
+                required,
+                detail.review_decision.as_deref(),
+                &reviews,
+            );
 
-        if has_needs_review || !approvals_still_valid {
+            // After a clean sync, GitHub can still be updating review commit IDs or
+            // dismissing stale approvals. Confirm the off-head APPROVED fallback once.
+            if !has_needs_review && approvals_met {
+                if can_settle
+                    && count_distinct_peer_approvals(pr_author, new_head_sha, &reviews).len()
+                        < usize::from(required)
+                {
+                    if self
+                        .ports
+                        .runtime
+                        .sleep_or_shutdown(Duration::from_secs(1))
+                        .await
+                    {
+                        return Ok(Some(CycleOutcome::Shutdown));
+                    }
+                    can_settle = false;
+                    continue;
+                }
+                if detail.pr.head_sha.eq_ignore_ascii_case(new_head_sha) {
+                    return Ok(None);
+                }
+            }
+
             if !has_needs_review {
                 self.ports
                     .github
@@ -2293,8 +2299,6 @@ impl IssueAgentRunner {
                 head_sha: new_head_sha.to_string(),
             }));
         }
-
-        Ok(None)
     }
 
     async fn watch_pr_ci_until_terminal(
@@ -2309,6 +2313,7 @@ impl IssueAgentRunner {
         let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
+        let mut summary = summarize_check_runs(&[]);
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -2338,84 +2343,31 @@ impl IssueAgentRunner {
                         }
                         let key = (head_sha.to_string(), check.id, check.run_attempt);
                         if seen_completed.insert(key) {
-                            self.emit_ci_check_completed(corr, check, "pr");
+                            self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
                         }
                     }
 
-                    let summary = summarize_check_runs(&checks);
+                    summary = summarize_check_runs(&checks);
                     let waiting_for_rerun = is_post_rerun_snapshot_stale(
                         post_rerun_baselines,
                         &checks,
                         &observed_non_terminal,
                     );
                     if summary.all_terminal && !waiting_for_rerun {
-                        let (ci_start, ci_end, wait_ms) = compute_pr_ci_run_interval(
+                        let interval = compute_pr_ci_run_interval(
                             &latest_checks,
                             post_rerun_baselines,
                             watch_start,
                             now,
                         );
-
-                        let outcome_str = match summary.status {
-                            CiCheckStatus::Passed => "passed",
-                            CiCheckStatus::Failed => {
-                                let all_cancelled = !summary.failed_checks.is_empty()
-                                    && summary.failed_checks.iter().all(|c| {
-                                        c.conclusion.as_deref().is_some_and(|con| {
-                                            con.eq_ignore_ascii_case("cancelled")
-                                        })
-                                    });
-                                if all_cancelled { "cancelled" } else { "failed" }
-                            }
-                            CiCheckStatus::Pending => "failed",
-                        };
-
-                        let level = if summary.status == CiCheckStatus::Passed {
-                            LogLevel::Info
-                        } else {
-                            LogLevel::Warn
-                        };
-                        let mut record_corr = corr.clone();
-                        record_corr.head_sha = Some(head_sha.to_string());
-
-                        let mut fields = Map::new();
-                        fields.insert("branch_context".to_string(), json!("pr"));
-                        fields.insert(
-                            event_fields::CI_STARTED_AT.to_string(),
-                            json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
-                        );
-                        fields.insert(
-                            event_fields::CI_COMPLETED_AT.to_string(),
-                            json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
-                        );
-                        fields.insert("outcome".to_string(), json!(outcome_str));
-                        fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
-                        fields.insert("check_count".to_string(), json!(summary.total_checks));
-                        fields.insert(
-                            "failed_count".to_string(),
-                            json!(summary.failed_checks.len()),
-                        );
-                        self.ports.telemetry.emit(LogRecord::new(
-                            level,
-                            events::CI_RUN_COMPLETED,
-                            &record_corr,
+                        self.emit_ci_run_completed(
+                            corr,
+                            CiBranchContext::Pr,
+                            interval,
                             now,
-                            fields,
-                        ));
-
-                        let mut labels = BTreeMap::new();
-                        labels.insert("repo".to_string(), corr.repo.clone());
-                        labels.insert("agent".to_string(), corr.agent.clone());
-                        labels.insert("branch_context".to_string(), "pr".to_string());
-                        labels.insert("outcome".to_string(), outcome_str.to_string());
-                        #[allow(clippy::cast_precision_loss)]
-                        self.ports.metrics.record(MetricRecord::histogram(
-                            METRIC_CI_WAIT_MS,
-                            wait_ms as f64,
-                            labels,
-                            now,
-                        ));
-
+                            &summary,
+                            None,
+                        );
                         return CiWatchOutcome::Completed(summary);
                     }
                     (None, waiting_for_rerun)
@@ -2426,6 +2378,16 @@ impl IssueAgentRunner {
             let now = self.ports.runtime.now_utc();
             let elapsed_ms = now.signed_duration_since(watch_start).num_milliseconds();
             if elapsed_ms >= timeout_ms {
+                if elapsed_ms > 0 {
+                    self.emit_ci_run_completed(
+                        corr,
+                        CiBranchContext::Pr,
+                        (watch_start, now),
+                        now,
+                        &summary,
+                        Some(true),
+                    );
+                }
                 let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
                 return CiWatchOutcome::TimedOut {
                     elapsed_secs,
@@ -2563,49 +2525,55 @@ impl IssueAgentRunner {
         summary: &CiChecksSummary,
         timed_out: bool,
     ) {
-        let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
-        if elapsed_ms <= 0 {
-            return;
+        if now.signed_duration_since(wait_start).num_milliseconds() > 0 {
+            self.emit_ci_run_completed(
+                corr,
+                CiBranchContext::MainBaseline,
+                (wait_start, now),
+                now,
+                summary,
+                Some(timed_out),
+            );
         }
-        let wait_ms = u64::try_from(elapsed_ms).unwrap_or(0);
-        // Keep `outcome` within ADR 0003's terminal vocabulary (`passed`, `failed`, `cancelled`);
-        // timeout status is emitted separately via `timed_out`.
-        let outcome_str = if timed_out {
-            "failed"
+    }
+
+    fn emit_ci_run_completed(
+        &self,
+        corr: &CorrelationContext,
+        branch_context: CiBranchContext,
+        (ci_start, ci_end): (DateTime<Utc>, DateTime<Utc>),
+        now: DateTime<Utc>,
+        summary: &CiChecksSummary,
+        timed_out: Option<bool>,
+    ) {
+        let wait_ms =
+            u64::try_from(ci_end.signed_duration_since(ci_start).num_milliseconds()).unwrap_or(0);
+        let outcome = if timed_out == Some(true) {
+            CiRunOutcome::Failed
         } else {
-            match summary.status {
-                CiCheckStatus::Passed => "passed",
-                CiCheckStatus::Failed => {
-                    let all_cancelled = !summary.failed_checks.is_empty()
-                        && summary.failed_checks.iter().all(|c| {
-                            c.conclusion
-                                .as_deref()
-                                .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-                        });
-                    if all_cancelled { "cancelled" } else { "failed" }
-                }
-                CiCheckStatus::Pending => "failed",
-            }
+            CiRunOutcome::from(summary)
         };
 
-        let level = if outcome_str == "passed" {
+        let level = if outcome == CiRunOutcome::Passed {
             LogLevel::Info
         } else {
             LogLevel::Warn
         };
 
         let mut fields = Map::new();
-        fields.insert("branch_context".to_string(), json!("main_baseline"));
+        fields.insert("branch_context".to_string(), json!(branch_context));
         fields.insert(
             event_fields::CI_STARTED_AT.to_string(),
-            json!(wait_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
         fields.insert(
             event_fields::CI_COMPLETED_AT.to_string(),
-            json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
-        fields.insert("outcome".to_string(), json!(outcome_str));
-        fields.insert("timed_out".to_string(), json!(timed_out));
+        fields.insert("outcome".to_string(), json!(outcome));
+        if let Some(timed_out) = timed_out {
+            fields.insert("timed_out".to_string(), json!(timed_out));
+        }
         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
         fields.insert("check_count".to_string(), json!(summary.total_checks));
         fields.insert(
@@ -2623,8 +2591,11 @@ impl IssueAgentRunner {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
         labels.insert("agent".to_string(), corr.agent.clone());
-        labels.insert("branch_context".to_string(), "main_baseline".to_string());
-        labels.insert("outcome".to_string(), outcome_str.to_string());
+        labels.insert(
+            "branch_context".to_string(),
+            branch_context.as_str().to_string(),
+        );
+        labels.insert("outcome".to_string(), outcome.as_str().to_string());
         #[allow(clippy::cast_precision_loss)]
         self.ports.metrics.record(MetricRecord::histogram(
             METRIC_CI_WAIT_MS,
@@ -2638,7 +2609,7 @@ impl IssueAgentRunner {
         &self,
         corr: &CorrelationContext,
         check: &CheckRunInfo,
-        branch_context: &str,
+        branch_context: CiBranchContext,
     ) {
         let now = self.ports.runtime.now_utc();
         let duration_ms = check_run_duration_ms(check);
@@ -2674,7 +2645,10 @@ impl IssueAgentRunner {
             labels.insert("repo".to_string(), corr.repo.clone());
             labels.insert("agent".to_string(), corr.agent.clone());
             labels.insert("check_name".to_string(), check.name.clone());
-            labels.insert("branch_context".to_string(), branch_context.to_string());
+            labels.insert(
+                "branch_context".to_string(),
+                branch_context.as_str().to_string(),
+            );
             labels.insert("conclusion".to_string(), conclusion.to_string());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(
@@ -2859,7 +2833,7 @@ fn summarize_main_baseline_checks(
     }
 }
 
-/// Computes `(ci_started_at, ci_completed_at, wait_ms)` for a terminal PR CI snapshot from
+/// Computes `(ci_started_at, ci_completed_at)` for a terminal PR CI snapshot from
 /// deduplicated latest check runs. When watching a post-rerun attempt (`post_rerun_baselines`
 /// non-empty), timestamps are scoped to the rerun target checks and guarded against unchanged
 /// timestamps predating `watch_start`.
@@ -2868,7 +2842,7 @@ fn compute_pr_ci_run_interval(
     post_rerun_baselines: &[RerunCheckBaseline],
     watch_start: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> (DateTime<Utc>, DateTime<Utc>, u64) {
+) -> (DateTime<Utc>, DateTime<Utc>) {
     let scoped_checks: Vec<&CheckRunInfo> = if post_rerun_baselines.is_empty() {
         latest_checks.to_vec()
     } else {
@@ -2886,7 +2860,7 @@ fn compute_pr_ci_run_interval(
     let earliest_start = scoped_checks.iter().filter_map(|c| c.started_at).min();
     let latest_completed = scoped_checks.iter().filter_map(|c| c.completed_at).max();
 
-    let (ci_start, ci_end) = if post_rerun_baselines.is_empty() {
+    if post_rerun_baselines.is_empty() {
         // Bound ci_end to latest_completed when available and not ahead of now so
         // already-terminal PR checks never inflate wait_ms across prior idle time.
         let ci_end = latest_completed.map_or(now, |lc| lc.min(now));
@@ -2902,9 +2876,5 @@ fn compute_pr_ci_run_interval(
             .unwrap_or(watch_start)
             .min(ci_end);
         (ci_start, ci_end)
-    };
-
-    let wait_ms =
-        u64::try_from(ci_end.signed_duration_since(ci_start).num_milliseconds()).unwrap_or(0);
-    (ci_start, ci_end, wait_ms)
+    }
 }

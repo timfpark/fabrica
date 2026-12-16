@@ -42,11 +42,11 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CommandSource,
-    CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort, HostProfile, LogRecord,
-    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS,
-    MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
-    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
+    BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CiBranchContext,
+    CiRunOutcome, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
+    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
+    METRIC_REVIEW_QUEUE_WAIT_MS, MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort,
+    NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
     build_marker_rejected_record, compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
@@ -122,6 +122,43 @@ pub struct RunnerPorts {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub metrics: Arc<dyn MetricsSinkPort>,
     pub redactor: Arc<RwLock<SecretRedactor>>,
+}
+
+/// Close the active phase even on early returns (including readiness bounces and errors).
+struct StagePhase<'a> {
+    ports: &'a RunnerPorts,
+    corr: CorrelationContext,
+    phase: &'static str,
+    started_at: DateTime<Utc>,
+    emitted: bool,
+}
+
+impl StagePhase<'_> {
+    fn finish(mut self) -> DateTime<Utc> {
+        self.emit_now()
+    }
+
+    fn emit_now(&mut self) -> DateTime<Utc> {
+        let completed_at = self.ports.runtime.now_utc();
+        if !self.emitted {
+            self.emitted = true;
+            self.ports.telemetry.emit(LogRecord::stage_completed(
+                &self.corr,
+                self.phase,
+                self.started_at,
+                completed_at,
+            ));
+        }
+        completed_at
+    }
+}
+
+impl Drop for StagePhase<'_> {
+    fn drop(&mut self) {
+        if !self.emitted {
+            let _ = self.emit_now();
+        }
+    }
 }
 
 /// Outcome of a single [`IssueAgentRunner::run_once`] poll/execution cycle.
@@ -587,6 +624,7 @@ impl IssueAgentRunner {
         let trace_ctx = TraceVerificationContext {
             repo: &self.ctx.repo,
             backlog_issue: self.ctx.backlog_target.issue_number(),
+            closing_issues: None,
             is_fork: pr.is_fork,
             pr_author: &pr_author_actor,
         };
@@ -2197,6 +2235,7 @@ impl IssueAgentRunner {
 
         // ---------- Stage 2: Assess Readiness (clean detached origin/main worktree) ----------
         let stage2_corr = self.issue_corr(issue.number, Some(Stage::Readiness));
+        let setup = self.stage_phase(&stage2_corr, "setup");
         self.emit_stage_transition(&stage2_corr, None, Stage::Readiness);
 
         let readiness_wt = match self
@@ -2214,6 +2253,7 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         0,
                         &issue_budget,
+                        Some(setup),
                     )
                     .await;
             }
@@ -2270,9 +2310,11 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
+        drop(setup);
         let readiness_attempt = self
             .run_stage_with_retries(&readiness_req, &mut issue_budget)
             .await;
+        let post_run = self.stage_phase(&readiness_req.correlation, "post_run");
 
         // Always clean up detached readiness worktree immediately after Stage 2 exits.
         let _ = readiness_wt.cleanup();
@@ -2290,6 +2332,7 @@ impl IssueAgentRunner {
                         ),
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2305,6 +2348,7 @@ impl IssueAgentRunner {
                         &detail,
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2319,6 +2363,7 @@ impl IssueAgentRunner {
                             "Readiness stage did not return a valid ReadinessOutput payload.",
                             0,
                             &issue_budget,
+                            Some(post_run),
                         )
                         .await;
                 }
@@ -2339,6 +2384,7 @@ impl IssueAgentRunner {
                         issue.number,
                         &self.ctx.agent_login,
                     ),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2357,6 +2403,7 @@ impl IssueAgentRunner {
                     "already_resolved",
                     &comment,
                     &BacklogMutation::release_already_resolved(issue.number, &self.ctx.agent_login),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2372,6 +2419,7 @@ impl IssueAgentRunner {
                     "too_complex",
                     &comment,
                     &BacklogMutation::release_too_complex(issue.number, &self.ctx.agent_login),
+                    Some(post_run),
                 )
                 .await?;
                 return Ok(CycleOutcome::ReadinessBounced {
@@ -2381,12 +2429,14 @@ impl IssueAgentRunner {
             }
         }
 
+        drop(post_run);
         // ---------- Stage 3: Implement, Locally Verify, and Open PR ----------
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
 
         let stage3_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
+        let setup = self.stage_phase(&stage3_corr, "setup");
         self.emit_stage_transition(&stage3_corr, Some(Stage::Readiness), Stage::Implementation);
 
         let feature_wt = match self
@@ -2411,6 +2461,7 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         0,
                         &issue_budget,
+                        Some(setup),
                     )
                     .await;
             }
@@ -2457,10 +2508,12 @@ impl IssueAgentRunner {
         };
 
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
-        let impl_output: ImplementationOutput = match self
+        drop(setup);
+        let impl_attempt = self
             .run_stage_with_retries(&impl_req, &mut issue_budget)
-            .await
-        {
+            .await;
+        let post_run = self.stage_phase(&impl_req.correlation, "post_run");
+        let impl_output: ImplementationOutput = match impl_attempt {
             StageAttemptOutcome::Cancelled => {
                 let _ = feature_wt.cleanup();
                 return Ok(CycleOutcome::Shutdown);
@@ -2477,6 +2530,7 @@ impl IssueAgentRunner {
                         ),
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2493,6 +2547,7 @@ impl IssueAgentRunner {
                         &detail,
                         0,
                         &issue_budget,
+                        Some(post_run),
                     )
                     .await;
             }
@@ -2511,6 +2566,7 @@ impl IssueAgentRunner {
                             "Implementation stage did not return a valid ImplementationOutput payload.",
                             0,
                             &issue_budget,
+                            Some(post_run),
                         )
                         .await;
                 }
@@ -2531,11 +2587,13 @@ impl IssueAgentRunner {
                     reason,
                     0,
                     &issue_budget,
+                    Some(post_run),
                 )
                 .await;
         }
 
         // ---------- Deterministic pre-push local verification gate (`checks.local_command`) ----------
+        drop(post_run);
         let (local_fix_attempts, last_gate_result) = match self
             .run_local_check_gate(
                 &issue,
@@ -2578,13 +2636,16 @@ impl IssueAgentRunner {
                         &detail,
                         self.config.limits.max_local_fix_attempts,
                         &issue_budget,
+                        None,
                     )
                     .await;
             }
         };
 
         // ---------- Format PR body, push branch, open PR, apply `needs-review`, update Backlog ----------
+        let mut push = self.stage_phase(&impl_req.correlation, "push");
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
+        push.corr.head_sha = Some(head_sha.clone());
         let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
         let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
         let pr_body = match format_pr_body(
@@ -2626,6 +2687,7 @@ impl IssueAgentRunner {
                         &detail,
                         local_fix_attempts,
                         &issue_budget,
+                        Some(push),
                     )
                     .await;
             }
@@ -2646,10 +2708,14 @@ impl IssueAgentRunner {
                     &err.to_string(),
                     local_fix_attempts,
                     &issue_budget,
+                    Some(push),
                 )
                 .await;
         }
 
+        drop(push);
+        let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
+        pr_open.corr.head_sha = Some(head_sha);
         let pr = match self
             .ports
             .github
@@ -2673,40 +2739,27 @@ impl IssueAgentRunner {
                         &err.to_string(),
                         local_fix_attempts,
                         &issue_budget,
+                        Some(pr_open),
                     )
                     .await;
             }
         };
 
+        pr_open.corr.pr_number = Some(pr.number);
+        let pr_corr = pr_open.corr.clone();
         self.ports
             .github
             .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
             .await?;
+        let pr_opened_at = pr_open.finish();
 
-        let now = self.ports.runtime.now_utc();
-        let claim_to_pr_ms =
-            u64::try_from(now.signed_duration_since(claimed_at).num_milliseconds()).unwrap_or(0);
-
-        let mut pr_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
-        pr_corr.pr_number = Some(pr.number);
-        pr_corr.base_sha = Some(base_sha.clone());
-        pr_corr.head_sha = Some(head_sha.clone());
-
-        let mut pr_fields = Map::new();
-        pr_fields.insert("branch".to_string(), json!(branch));
-        pr_fields.insert("local_fix_attempts".to_string(), json!(local_fix_attempts));
-        pr_fields.insert("claim_to_pr_ms".to_string(), json!(claim_to_pr_ms));
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Info,
-            events::PR_OPENED,
-            &pr_corr,
-            now,
-            pr_fields,
-        ));
-
+        // Run Stage 3 housekeeping before emitting `pr.opened` so topology attribution
+        // keeps these `implementation` phases ahead of the `remote_ci` transition, while
+        // still emitting `pr.opened` if the backlog mutation errors.
+        let backlog_phase = self.stage_phase(&pr_corr, "backlog_update");
         let backlog_update =
             BacklogMutation::pr_opened(issue.number, &self.ctx.agent_login, pr.number);
-        let _ = self
+        let backlog_result = self
             .ports
             .backlog
             .apply_mutation(
@@ -2716,9 +2769,33 @@ impl IssueAgentRunner {
                 &backlog_update,
                 &pr_corr,
             )
-            .await?;
+            .await;
+        drop(backlog_phase);
 
+        let cleanup = self.stage_phase(&pr_corr, "cleanup");
         let _ = feature_wt.cleanup();
+        let cleanup_completed_at = cleanup.finish();
+
+        let claim_to_pr_ms = u64::try_from(
+            pr_opened_at
+                .signed_duration_since(claimed_at)
+                .num_milliseconds(),
+        )
+        .unwrap_or(0);
+
+        let mut pr_fields = Map::new();
+        pr_fields.insert("branch".to_string(), json!(branch));
+        pr_fields.insert("local_fix_attempts".to_string(), json!(local_fix_attempts));
+        pr_fields.insert("claim_to_pr_ms".to_string(), json!(claim_to_pr_ms));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::PR_OPENED,
+            &pr_corr,
+            cleanup_completed_at,
+            pr_fields,
+        ));
+
+        let _ = backlog_result?;
 
         Ok(CycleOutcome::PrOpened {
             issue_number: issue.number,
@@ -2889,6 +2966,8 @@ impl IssueAgentRunner {
             local_fix_attempts = local_fix_attempts.saturating_add(1);
             let mut fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
             fix_corr.pr_number = pr_number;
+            let stage3_gate = initial_stage == Stage::Implementation;
+            let setup = stage3_gate.then(|| self.stage_phase(&fix_corr, "setup"));
             self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
             prev_stage = Stage::CiFix;
 
@@ -2935,7 +3014,11 @@ impl IssueAgentRunner {
                 timeout_override: None,
             };
 
-            match self.run_stage_with_retries(&ci_fix_req, issue_budget).await {
+            drop(setup);
+            let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
+            let _post_run =
+                stage3_gate.then(|| self.stage_phase(&ci_fix_req.correlation, "post_run"));
+            match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                     self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
@@ -3116,6 +3199,7 @@ impl IssueAgentRunner {
         reason_code: &str,
         comment: &str,
         backlog_mutation: &BacklogMutation,
+        active_phase: Option<StagePhase<'_>>,
     ) -> Result<(), AgentError> {
         let corr = self.issue_corr(issue_number, Some(Stage::Readiness));
 
@@ -3168,10 +3252,12 @@ impl IssueAgentRunner {
             )
             .await?;
 
+        drop(active_phase);
         self.emit_escalation_triggered(&corr, label, reason_code, human.assignee.as_deref());
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn escalate_to_human(
         &self,
         issue_number: u64,
@@ -3180,6 +3266,7 @@ impl IssueAgentRunner {
         detail: &str,
         local_fix_attempts: u32,
         issue_budget: &IssueCreditBudget,
+        active_phase: Option<StagePhase<'_>>,
     ) -> Result<CycleOutcome, AgentError> {
         let corr = self.issue_corr(issue_number, Some(stage));
         let comment = self.redact(&format_escalation_comment(
@@ -3246,6 +3333,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
+        drop(active_phase);
         self.emit_escalation_triggered(
             &corr,
             LABEL_NEEDS_HUMAN,
@@ -3373,6 +3461,16 @@ impl IssueAgentRunner {
             .redact(text)
     }
 
+    fn stage_phase(&self, corr: &CorrelationContext, phase: &'static str) -> StagePhase<'_> {
+        StagePhase {
+            ports: &self.ports,
+            corr: corr.clone(),
+            phase,
+            started_at: self.ports.runtime.now_utc(),
+            emitted: false,
+        }
+    }
+
     pub(crate) fn emit_stage_transition(
         &self,
         corr: &CorrelationContext,
@@ -3480,20 +3578,8 @@ impl IssueAgentRunner {
         };
 
         let summary = summarize_check_runs(pr_checks);
-        let outcome_str = match summary.status {
-            CiCheckStatus::Passed => "passed",
-            CiCheckStatus::Failed => {
-                let all_cancelled = !summary.failed_checks.is_empty()
-                    && summary.failed_checks.iter().all(|c| {
-                        c.conclusion
-                            .as_deref()
-                            .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-                    });
-                if all_cancelled { "cancelled" } else { "failed" }
-            }
-            CiCheckStatus::Pending => "failed",
-        };
-        let level = if summary.status == CiCheckStatus::Passed {
+        let outcome = CiRunOutcome::from(&summary);
+        let level = if outcome == CiRunOutcome::Passed {
             LogLevel::Info
         } else {
             LogLevel::Warn
@@ -3503,7 +3589,7 @@ impl IssueAgentRunner {
         record_corr.head_sha = Some(verified_head_sha.to_string());
 
         let mut fields = Map::new();
-        fields.insert("branch_context".to_string(), json!("pr"));
+        fields.insert("branch_context".to_string(), json!(CiBranchContext::Pr));
         fields.insert(
             event_fields::CI_STARTED_AT.to_string(),
             json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -3512,7 +3598,7 @@ impl IssueAgentRunner {
             event_fields::CI_COMPLETED_AT.to_string(),
             json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
-        fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert("outcome".to_string(), json!(outcome));
         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
         fields.insert("check_count".to_string(), json!(summary.total_checks));
         fields.insert(
@@ -3918,6 +4004,7 @@ mod tests {
 
     struct FakeRuntime {
         now: Mutex<DateTime<Utc>>,
+        tick: chrono::Duration,
         shutdown: AtomicBool,
         sleeps: Mutex<Vec<Duration>>,
         shutdown_after_sleeps: Option<usize>,
@@ -3925,17 +4012,28 @@ mod tests {
 
     impl FakeRuntime {
         fn new() -> Arc<Self> {
+            Self::with_tick(chrono::Duration::zero())
+        }
+
+        fn with_tick(tick: chrono::Duration) -> Arc<Self> {
             Arc::new(Self {
                 now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+                tick,
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: None,
             })
         }
 
+        fn ticking() -> Arc<Self> {
+            // Leave gaps above the same-stage sliver threshold even around the 250 ms gate.
+            Self::with_tick(chrono::Duration::seconds(2))
+        }
+
         fn shutting_down_after(sleeps: usize) -> Arc<Self> {
             Arc::new(Self {
                 now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+                tick: chrono::Duration::zero(),
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: Some(sleeps),
@@ -3949,7 +4047,10 @@ mod tests {
 
     impl AgentRuntimePort for FakeRuntime {
         fn now_utc(&self) -> DateTime<Utc> {
-            *self.now.lock().unwrap()
+            let mut now = self.now.lock().unwrap();
+            let current = *now;
+            *now += self.tick;
+            current
         }
 
         fn is_shutdown(&self) -> bool {
@@ -4034,6 +4135,7 @@ mod tests {
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
         /// Optional override: updates PR mergeability metadata on each `get_pr_uncached` call.
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
+        pr_reviews_on_get: HashMap<u64, VecDeque<Vec<PrReview>>>,
         pr_reviews_calls: u32,
     }
 
@@ -4406,6 +4508,13 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.pr_reviews_calls += 1;
+                if let Some(reviews) = guard
+                    .pr_reviews_on_get
+                    .get_mut(&pr_number)
+                    .and_then(VecDeque::pop_front)
+                {
+                    guard.pr_reviews.insert(pr_number, reviews);
+                }
                 Ok(guard
                     .pr_reviews
                     .get(&pr_number)
@@ -4718,6 +4827,7 @@ mod tests {
         scan_results: Mutex<VecDeque<BacklogScanResult>>,
         fallback_scan: Mutex<BacklogScanResult>,
         mutation_statuses: Mutex<VecDeque<BacklogMutationStatus>>,
+        mutation_results: Mutex<VecDeque<Result<BacklogMutationStatus, AgentPortError>>>,
         recorded_mutations: Mutex<Vec<BacklogMutation>>,
         recorded_dependency_sources: Mutex<Vec<DependencySource>>,
         probe_results: Mutex<VecDeque<Result<WorkGraphCapabilities, AgentPortError>>>,
@@ -4730,6 +4840,7 @@ mod tests {
                 scan_results: Mutex::new(VecDeque::new()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
                 mutation_statuses: Mutex::new(statuses.into()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),
@@ -4746,11 +4857,20 @@ mod tests {
                 scan_results: Mutex::new(scans.into_iter().map(BacklogScanResult::Ready).collect()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
                 mutation_statuses: Mutex::new(statuses.into()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),
                 probe_calls: AtomicUsize::new(0),
             })
+        }
+
+        fn with_mutation_results(
+            self: Arc<Self>,
+            results: Vec<Result<BacklogMutationStatus, AgentPortError>>,
+        ) -> Arc<Self> {
+            *self.mutation_results.lock().unwrap() = results.into();
+            self
         }
 
         fn with_probe_results(
@@ -4796,6 +4916,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(mutation.clone());
+                if let Some(next) = self.mutation_results.lock().unwrap().pop_front() {
+                    return next;
+                }
                 let next = self
                     .mutation_statuses
                     .lock()
@@ -5388,7 +5511,7 @@ mod tests {
             }),
         ]);
         let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "all checks passed")]);
-        let runtime = FakeRuntime::new();
+        let runtime = FakeRuntime::ticking();
         let telemetry = RecordingTelemetry::new();
         let hb = Arc::new(RecordingHeartbeat::default());
 
@@ -5460,6 +5583,7 @@ mod tests {
             e.event == events::COMMAND_COMPLETED && e.fields["source"] == json!("runner_gate")
         }));
         assert!(evs.iter().any(|e| e.event == events::PR_OPENED));
+        assert_pr_open_intervals(&evs);
         let ingest_json =
             serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
                 events: evs.clone(),
@@ -5493,6 +5617,274 @@ mod tests {
                 && s.issue_number == Some(11)
         }));
         assert_eq!(hb_snaps.last().unwrap().state, RunnerState::Idle);
+    }
+
+    fn assert_pr_open_intervals(evs: &[LogRecord]) {
+        let phases: Vec<_> = evs
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED)
+            .collect();
+        assert_eq!(
+            phases
+                .iter()
+                .map(|e| (
+                    e.stage.as_ref().unwrap().as_str(),
+                    e.fields["phase"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("readiness", "setup"),
+                ("readiness", "post_run"),
+                ("implementation", "setup"),
+                ("implementation", "post_run"),
+                ("implementation", "push"),
+                ("implementation", "pr_open"),
+                ("implementation", "backlog_update"),
+                ("implementation", "cleanup"),
+            ]
+        );
+        let pr_opened_pos = evs
+            .iter()
+            .position(|e| e.event == events::PR_OPENED)
+            .expect("pr.opened emitted");
+        let last_stage_completed_pos = evs
+            .iter()
+            .rposition(|e| e.event == events::STAGE_COMPLETED)
+            .expect("stage.completed emitted");
+        assert!(
+            last_stage_completed_pos < pr_opened_pos,
+            "all Stage 3 stage.completed phases must precede pr.opened"
+        );
+        let pr_open_ts = phases
+            .iter()
+            .find(|e| e.fields["phase"] == "pr_open")
+            .unwrap()
+            .ts;
+        let post_pr_active_ms: u64 = phases
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.fields["phase"].as_str(),
+                    Some("backlog_update" | "cleanup")
+                )
+            })
+            .map(|e| e.fields["duration_ms"].as_u64().unwrap())
+            .sum();
+        let mut active_ms = 0;
+        let mut previous_end = evs
+            .iter()
+            .find(|e| e.event == events::WORK_CLAIMED)
+            .unwrap()
+            .ts;
+        for phase in phases {
+            assert_eq!(phase.issue_number, Some(11));
+            let start: DateTime<Utc> = phase.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(start >= previous_end && start < phase.ts);
+            assert_eq!(phase.fields["completed_at"], json!(phase.ts));
+            assert_eq!(
+                phase.fields["duration_ms"],
+                (phase.ts - start).num_milliseconds()
+            );
+            active_ms += phase.fields["duration_ms"].as_u64().unwrap();
+            previous_end = phase.ts;
+            if matches!(
+                phase.fields["phase"].as_str(),
+                Some("pr_open" | "backlog_update" | "cleanup")
+            ) {
+                assert_eq!(phase.pr_number, Some(100));
+            }
+        }
+        // Simulate GitHub Actions starting remote CI at PR creation while backlog_update/cleanup run.
+        let ci_start = pr_open_ts;
+        let ci_end = ci_start + chrono::Duration::seconds(30);
+        let mut runner_events = evs.to_vec();
+        runner_events.push(LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &CorrelationContext {
+                issue_number: Some(11),
+                pr_number: Some(100),
+                ..Default::default()
+            },
+            ci_end,
+            Map::from_iter([
+                (event_fields::CI_STARTED_AT.into(), json!(ci_start)),
+                (event_fields::CI_COMPLETED_AT.into(), json!(ci_end)),
+                (event_fields::WAIT_MS.into(), json!(30_000)),
+            ]),
+        ));
+        let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+            &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                issue_created_at: evs[0].ts,
+                triage_completed_at: None,
+                merged_at: Some(ci_end),
+                closed_at: None,
+                as_of: None,
+                runner_events,
+                github_events: vec![],
+            },
+        );
+        assert_eq!(timeline.active_agent_execution_ms, active_ms + 250);
+        assert_eq!(timeline.remote_ci_wait_ms, 30_000 - post_pr_active_ms);
+        assert_eq!(timeline.local_checks_ms, 250);
+        assert_eq!(timeline.copilot_llm_ms, 0);
+        assert_eq!(timeline.rework_ms, 0);
+        assert!(
+            !timeline
+                .transitions
+                .iter()
+                .any(|t| t.edge_kind == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+            "clean first-pass PR open must not emit BackwardLoop transitions: {:?}",
+            timeline.transitions
+        );
+        let to_remote_ci: Vec<_> = timeline
+            .transitions
+            .iter()
+            .filter(|t| t.to_node == "remote_ci")
+            .collect();
+        assert_eq!(
+            to_remote_ci.len(),
+            1,
+            "expected a single transition into remote_ci: {:?}",
+            timeline.transitions
+        );
+        assert_eq!(to_remote_ci[0].from_node, "local_checks");
+        let impl_visits: Vec<_> = timeline
+            .stage_executions
+            .iter()
+            .filter(|s| s.node_id == "implementation")
+            .collect();
+        assert_eq!(
+            impl_visits.len(),
+            1,
+            "expected a single implementation visit: {:?}",
+            timeline.stage_executions
+        );
+        assert_eq!(
+            timeline
+                .stage_executions
+                .iter()
+                .filter(|s| matches!(
+                    s.node_id.as_str(),
+                    "readiness" | "implementation" | "local_checks"
+                ))
+                .map(|s| s.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["readiness", "implementation", "local_checks"]
+        );
+        assert!(
+            timeline
+                .stage_executions
+                .iter()
+                .any(|s| s.node_id == "remote_ci"),
+            "ci.run.completed starting at PR creation must be retained in remote_ci: {:?}",
+            timeline.stage_executions
+        );
+        assert_eq!(
+            timeline.lead_time_ms,
+            Some(
+                timeline.pre_claim_triage_wait_ms
+                    + timeline.pre_claim_backlog_wait_ms
+                    + timeline.active_agent_execution_ms
+                    + timeline.remote_ci_wait_ms
+                    + timeline.peer_review_queue_wait_ms
+                    + timeline.human_wait_ms
+                    + timeline.unattributed_gap_ms
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_opened_is_still_emitted_after_housekeeping_when_backlog_update_errors() {
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(11, base_issue(11, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([11]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        )
+        .with_mutation_results(vec![Err(AgentPortError::Backlog(
+            "simulated backlog lock error".to_string(),
+        ))]);
+        let git = FakeGitWorkspace::new();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: None,
+                        pr_title: Some("feat: add feature".to_string()),
+                        pr_summary_bullets: vec![],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ]);
+        let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]);
+        let telemetry = RecordingTelemetry::new();
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            checks,
+            FakeRuntime::ticking(),
+            telemetry.clone(),
+        );
+
+        let err = runner.run_once().await.unwrap_err();
+        assert!(err.to_string().contains("simulated backlog lock error"));
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let evs = telemetry.events();
+        let pr_opened_pos = evs
+            .iter()
+            .position(|e| e.event == events::PR_OPENED)
+            .expect("pr.opened must still be emitted when backlog update errors");
+        let last_stage_completed_pos = evs
+            .iter()
+            .rposition(|e| e.event == events::STAGE_COMPLETED)
+            .expect("stage.completed emitted");
+        assert!(last_stage_completed_pos < pr_opened_pos);
     }
 
     #[tokio::test]
@@ -5689,7 +6081,7 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![]),
-                FakeRuntime::new(),
+                FakeRuntime::ticking(),
                 telemetry.clone(),
             );
 
@@ -5721,12 +6113,62 @@ mod tests {
                 *backlog.recorded_mutations.lock().unwrap(),
                 vec![expected_mutation]
             );
+            let records = telemetry.events();
+            let post = records
+                .iter()
+                .position(|e| {
+                    e.event == events::STAGE_COMPLETED
+                        && e.stage == Some(Stage::Readiness.into())
+                        && e.fields["phase"] == "post_run"
+                })
+                .unwrap();
+            let esc = records
+                .iter()
+                .position(|e| {
+                    e.event == events::ESCALATION_TRIGGERED
+                        && e.fields["label"] == json!(expected_label)
+                })
+                .unwrap();
             assert!(
-                telemetry
-                    .events()
+                post < esc && records[post].ts <= records[esc].ts,
+                "readiness post_run stage.completed must precede escalation.triggered"
+            );
+            let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+                &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                    issue_created_at: records[0].ts,
+                    triage_completed_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                    as_of: Some(records.last().unwrap().ts),
+                    runner_events: records,
+                    github_events: vec![],
+                },
+            );
+            assert_eq!(
+                timeline
+                    .stage_executions
                     .iter()
-                    .any(|e| e.event == events::ESCALATION_TRIGGERED
-                        && e.fields["label"] == json!(expected_label))
+                    .filter(|s| s.node_id != "claim")
+                    .map(|s| s.node_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["readiness"]
+            );
+            assert!(
+                timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.from_node == "readiness" && t.to_node == "human_gate"),
+                "expected readiness -> human_gate transition: {:?}",
+                timeline.transitions
+            );
+            assert!(
+                !timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.edge_kind
+                        == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+                "readiness bounce must not emit BackwardLoop transitions: {:?}",
+                timeline.transitions
             );
         }
     }
@@ -5820,8 +6262,8 @@ mod tests {
             git.clone(),
             stages,
             checks.clone(),
-            FakeRuntime::new(),
-            telemetry,
+            FakeRuntime::ticking(),
+            telemetry.clone(),
         );
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -5833,6 +6275,28 @@ mod tests {
                 local_fix_attempts: 1,
             }
         );
+        let records = telemetry.events();
+        let gates: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::COMMAND_COMPLETED)
+            .collect();
+        let repair: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED && e.stage == Some(Stage::CiFix.into()))
+            .collect();
+        assert_eq!(repair.len(), 2);
+        assert_eq!(repair[0].fields["phase"], "setup");
+        assert_eq!(repair[1].fields["phase"], "post_run");
+        for event in repair {
+            let start: DateTime<Utc> = event.fields["started_at"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(start >= gates[0].ts && start < event.ts);
+            assert!(event.ts <= gates[1].ts - chrono::Duration::milliseconds(250));
+            assert_eq!(event.pr_number, None);
+        }
         // Verify first run was Cold and retry was Warm
         {
             let check_calls = checks.calls.lock().unwrap();
@@ -6491,6 +6955,7 @@ mod tests {
                 stage_res_cb,
             ]);
 
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -6498,8 +6963,8 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![]),
-                FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                FakeRuntime::ticking(),
+                telemetry.clone(),
             );
 
             let outcome = runner.run_once().await.unwrap();
@@ -6521,6 +6986,60 @@ mod tests {
             assert_eq!(
                 *backlog.recorded_mutations.lock().unwrap(),
                 vec![BacklogMutation::escalate_needs_human(11, "agent-alpha")]
+            );
+            let records = telemetry.events();
+            let post = records
+                .iter()
+                .position(|e| {
+                    e.event == events::STAGE_COMPLETED
+                        && e.stage == Some(Stage::Implementation.into())
+                        && e.fields["phase"] == "post_run"
+                })
+                .unwrap();
+            let esc = records
+                .iter()
+                .position(|e| e.event == events::ESCALATION_TRIGGERED)
+                .unwrap();
+            assert!(
+                post < esc && records[post].ts <= records[esc].ts,
+                "implementation post_run stage.completed must precede escalation.triggered"
+            );
+            let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
+                &fabrica_core::telemetry_api::TimelineDecompositionInput {
+                    issue_created_at: records[0].ts,
+                    triage_completed_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                    as_of: Some(records.last().unwrap().ts),
+                    runner_events: records,
+                    github_events: vec![],
+                },
+            );
+            assert_eq!(
+                timeline
+                    .stage_executions
+                    .iter()
+                    .filter(|s| s.node_id != "claim")
+                    .map(|s| s.node_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["readiness", "implementation"]
+            );
+            assert!(
+                timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.from_node == "implementation" && t.to_node == "human_gate"),
+                "expected implementation -> human_gate transition: {:?}",
+                timeline.transitions
+            );
+            assert!(
+                !timeline
+                    .transitions
+                    .iter()
+                    .any(|t| t.edge_kind
+                        == fabrica_core::telemetry_api::TopologyEdgeKind::BackwardLoop),
+                "implementation escalation must not emit BackwardLoop transitions: {:?}",
+                timeline.transitions
             );
         }
     }
@@ -12791,10 +13310,11 @@ mod tests {
                 .insert(12, base_issue(12, &["agent-alpha"], &[]));
             gh_state.open_prs = vec![make_pr(84, 12, "agent-alpha", &sha_fail, &[], &[])];
             gh_state.check_runs.insert(
-                sha_fail,
+                sha_fail.clone(),
                 vec![make_check(50, "Slow CI", "in_progress", None, Some(904))],
             );
             let github = FakeGitHub::new(gh_state);
+            let telemetry = RecordingTelemetry::new();
             let mut cfg = FabricaConfig::default();
             cfg.polling.ci_timeout_seconds = 60;
             cfg.polling.ci_poll_interval_seconds = 30;
@@ -12815,7 +13335,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -12824,6 +13344,128 @@ mod tests {
                     issue_number: 12,
                     reason_code: "ci_timeout".to_string(),
                 }
+            );
+            assert_ci_poll_wait(&telemetry, &sha_fail, "pr", true, 1, 0);
+        }
+    }
+
+    fn assert_ci_poll_wait(
+        telemetry: &RecordingTelemetry,
+        head_sha: &str,
+        branch: &str,
+        timed_out: bool,
+        checks: usize,
+        failures: usize,
+    ) {
+        let outcome = if timed_out { "failed" } else { "passed" };
+        let runs: Vec<_> = telemetry
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.event == events::CI_RUN_COMPLETED
+                    && e.fields.get("branch_context") == Some(&json!(branch))
+            })
+            .collect();
+        assert_eq!(runs.len(), 1, "expected one {branch} CI wait");
+        assert_eq!(runs[0].head_sha.as_deref(), Some(head_sha));
+        let fields = &runs[0].fields;
+        assert_eq!(
+            fields[event_fields::CI_STARTED_AT],
+            "2026-12-10T15:00:00.000Z"
+        );
+        assert_eq!(
+            fields[event_fields::CI_COMPLETED_AT],
+            "2026-12-10T15:01:00.000Z"
+        );
+        assert_eq!(fields[event_fields::WAIT_MS], 60_000);
+        assert_eq!(fields["outcome"], outcome);
+        assert_eq!(fields["timed_out"], timed_out);
+        assert_eq!(fields["check_count"], checks);
+        assert_eq!(fields["failed_count"], failures);
+
+        let metrics = telemetry.metrics.lock().unwrap();
+        let waits: Vec<_> = metrics
+            .iter()
+            .filter(|m| {
+                m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                    && m.labels.get("branch_context").map(String::as_str) == Some(branch)
+            })
+            .map(|m| (m.labels["outcome"].as_str(), m.value))
+            .collect();
+        assert_eq!(waits, [(outcome, 60_000.0)]);
+    }
+
+    #[tokio::test]
+    async fn stage5b_inherited_ci_wait_reports_recovery_or_timeout_for_affected_checks() {
+        let sha = "c".repeat(40);
+        for timed_out in [false, true] {
+            let mut state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            state.open_prs = vec![make_pr(
+                91,
+                12,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            let failed = make_check(80, "Rust CI", "completed", Some("failure"), Some(930));
+            let passed = make_check(81, "Rust CI", "completed", Some("success"), Some(930));
+            state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![failed.clone()],
+                    vec![failed.clone()],
+                    vec![passed.clone()],
+                ]),
+            );
+            // Only the inherited check matters, even if another check fails at the deadline.
+            let final_check = if timed_out { failed.clone() } else { passed };
+            state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![failed.clone()],
+                    vec![failed],
+                    vec![
+                        final_check,
+                        make_check(82, "Docs", "completed", Some("failure"), Some(931)),
+                    ],
+                ]),
+            );
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        ..Default::default()
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            runner.run_once().await.unwrap();
+            assert_ci_poll_wait(
+                &telemetry,
+                &sha,
+                "main_baseline",
+                timed_out,
+                1,
+                usize::from(timed_out),
             );
         }
     }
@@ -14925,7 +15567,7 @@ mod tests {
         }
 
         // 5. matching main check is cancelled while an unrelated main check remains in_progress ->
-        //    emits outcome="cancelled", timed_out=false derived from the relevant baseline check.
+        //    the cancelled attribution wait is followed by a separate recovery timeout.
         {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
@@ -15009,12 +15651,21 @@ mod tests {
                         && e.fields.get("branch_context") == Some(&json!("main_baseline"))
                 })
                 .collect();
-            assert_eq!(baseline_events.len(), 1);
+            assert_eq!(baseline_events.len(), 2);
             let ev = &baseline_events[0];
             assert_eq!(ev.fields.get("outcome"), Some(&json!("cancelled")));
             assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
             assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
             assert_eq!(ev.fields.get("failed_count"), Some(&json!(1)));
+            assert_eq!(ev.fields[event_fields::WAIT_MS], 30_000);
+            let recovery = &baseline_events[1].fields;
+            assert_eq!(
+                recovery[event_fields::CI_STARTED_AT],
+                ev.fields[event_fields::CI_COMPLETED_AT]
+            );
+            assert_eq!(recovery[event_fields::WAIT_MS], 60_000);
+            assert_eq!(recovery["outcome"], "failed");
+            assert_eq!(recovery["timed_out"], true);
             let baseline_metrics: Vec<_> = telemetry
                 .metrics
                 .lock()
@@ -15027,7 +15678,8 @@ mod tests {
                 })
                 .cloned()
                 .collect();
-            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(baseline_metrics.len(), 2);
+            assert_eq!(baseline_metrics[1].labels["outcome"], "failed");
             assert_eq!(
                 baseline_metrics[0]
                     .labels
@@ -15473,6 +16125,113 @@ mod tests {
                     .iter()
                     .any(|(_, body)| body.contains("type=ci_fix"))
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5c_rechecks_only_preserved_off_head_approvals_before_resuming_ci() {
+        let old = "e".repeat(40);
+        let synced = "f".repeat(40);
+        let review = |state: &str| PrReview {
+            id: 1,
+            author: "agent-beta".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: state.to_string(),
+            commit_id: Some(old.clone()),
+            body: String::new(),
+            submitted_at: None,
+        };
+        for (decision, state, recheck) in [
+            (Some("REVIEW_REQUIRED"), "APPROVED", false),
+            (None, "APPROVED", false),
+            (Some("APPROVED"), "DISMISSED", false),
+            (Some("APPROVED"), "CHANGES_REQUESTED", false),
+            (Some("APPROVED"), "APPROVED", true),
+        ] {
+            let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
+            let mut gh = FakeGitHubState::default();
+            gh.open_prs.push(pr.clone());
+            gh.pr_head_sha_on_get
+                .insert(90, VecDeque::from([old.clone(), synced.clone()]));
+            let state_meta =
+                |state: &str, decision| (Some(true), Some(state.to_string()), decision);
+            gh.pr_mergeable_on_get.insert(
+                90,
+                VecDeque::from([
+                    state_meta("behind", Some("APPROVED".to_string())),
+                    state_meta("clean", decision.map(str::to_string)),
+                    state_meta("clean", Some("REVIEW_REQUIRED".to_string())),
+                ]),
+            );
+            let mut post_push = vec![review(state)];
+            if state == "CHANGES_REQUESTED" {
+                post_push.push(PrReview {
+                    id: 2,
+                    author: "agent-gamma".to_string(),
+                    ..review("APPROVED")
+                });
+            }
+            gh.pr_reviews_on_get.insert(
+                90,
+                VecDeque::from([
+                    vec![review("APPROVED")],
+                    post_push,
+                    // The decision can change before the REST review reflects dismissal.
+                    vec![review("APPROVED")],
+                ]),
+            );
+            gh.check_runs.insert(
+                old.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+            let github = FakeGitHub::new(gh);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+            *git.merge_results.lock().unwrap() =
+                VecDeque::from([MergeOriginMainResult::MergedCleanly {
+                    new_head_sha: synced.clone(),
+                }]);
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([old.clone(), synced.clone(), synced.clone(), synced.clone()]);
+            let runtime = FakeRuntime::new();
+            let runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                git,
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                runtime.clone(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner
+                .execute_stage5_convergence(
+                    base_issue(12, &["agent-alpha"], &[]),
+                    AgentPullRequestDetail {
+                        pr,
+                        mergeable: Some(true),
+                        mergeable_state: Some("behind".to_string()),
+                        review_decision: Some("APPROVED".to_string()),
+                        created_at: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 90,
+                    head_sha: synced.clone(),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(
+                g.added_labels,
+                vec![(90, vec![LABEL_NEEDS_REVIEW.to_string()])]
+            );
+            assert_eq!(g.pr_reviews_calls, 2 + u32::from(recheck));
+            assert_eq!(runtime.sleeps.lock().unwrap().len(), usize::from(recheck));
         }
     }
 
@@ -16056,16 +16815,16 @@ mod tests {
             vec![],
         );
         let git = FakeGitWorkspace::new();
-        // 1st check (before race): true -> enters Stage 6b -> 405 merge conflicts
+        // 1st check: GitHub reports clean despite ancestry -> Stage 6b -> 405 merge conflicts
         // 2nd check (retry iteration): false -> enters Stage 5c conflict_resolution
         // 3rd check (post-merge invariant in 5c): true
-        // 4th check (after push on sha_2): true -> enters Stage 6b -> merges cleanly!
-        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, false, true, true]);
+        // The base advances again on sha_2, but only sha_1 was rejected.
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, false, true, false]);
         *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::Conflicts {
             conflict_files: vec!["crates/fabrica-agent/src/runner.rs".to_string()],
         }]);
         *git.head_shas.lock().unwrap() =
-            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), sha_2.clone()]);
 
         let gh_for_cb = github.clone();
         let sha_2_cb = sha_2.clone();
@@ -16073,6 +16832,7 @@ mod tests {
             Box::new(move |_, req, _| {
                 assert_eq!(req.stage, Stage::ConflictResolution);
                 let mut g = gh_for_cb.0.lock().unwrap();
+                assert_eq!(g.merge_pr_attempts, 1, "sync must follow the 405");
                 if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
                     p.head_sha = sha_2_cb.clone();
                 }
@@ -16150,6 +16910,7 @@ mod tests {
         let g = github.0.lock().unwrap();
         assert_eq!(g.updated_prs, []);
         assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].2, sha_2);
         assert!(
@@ -16333,11 +17094,181 @@ mod tests {
             g.merge_pr_attempts, 3,
             "expected initial attempt plus 2 bounded merge-race retries before escalating"
         );
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert!(telemetry.events().iter().any(|e| {
             e.event == events::RETRY_CHECKED
                 && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
                 && e.fields.get("exceeded") == Some(&json!(true))
         }));
+        assert!(!telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("sync_attempts"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage6_transient_base_race_retries_and_merges_when_up_to_date_at_max_sync_attempts() {
+        let sha_prev_1 = "1".repeat(40);
+        let sha_prev_2 = "2".repeat(40);
+        let sha_1 = "4".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        // Simulate 3 prior legitimate syncs reaching default `limits.max_sync_attempts == 3`.
+        gh_state.pr_conversation_comments.insert(
+            75,
+            vec![
+                PrConversationComment {
+                    id: "c-sync-1".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 0, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=1 head={sha_prev_1} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-2".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 10, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=2 head={sha_prev_2} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-sync-3".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: None,
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 12, 19, 20, 0).unwrap(),
+                    body: format!(
+                        "Synced base\n<!-- fabrica:attempt v=1 type=sync count=3 head={sha_1} -->"
+                    ),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        // First Stage 6b merge hits a transient HTTP 405 race; retry succeeds without syncing.
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let cfg = FabricaConfig::default();
+        assert_eq!(cfg.limits.max_sync_attempts, 3);
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.merge_origin_main_calls.load(Ordering::SeqCst),
+            0,
+            "up-to-date head must retry Stage 6b directly without entering Stage 5c"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].2, sha_1);
+        assert!(!g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                && e.fields.get("exceeded") == Some(&json!(false))
+        }));
+        assert!(
+            !telemetry.events().iter().any(|e| {
+                e.event == events::RETRY_CHECKED
+                    && e.fields.get("counter") == Some(&json!("sync_attempts"))
+            }),
+            "up-to-date head must not check or consume sync_attempts on a transient Stage 6b race"
+        );
+        assert!(
+            telemetry.events().iter().any(|e| {
+                e.event == events::ISSUE_COMPLETED
+                    && e.fields.get("sync_attempts") == Some(&json!(3))
+            }),
+            "expected all 3 prior sync attempts to be counted while still merging without escalation"
+        );
     }
 
     #[tokio::test]
@@ -16936,7 +17867,7 @@ mod tests {
         assert_eq!(
             g.permission_checks,
             vec!["maintainer-alice".to_string()],
-            "Stage 5c preverification should be reused in Stage 6a without duplicate permission API calls"
+            "only Stage 6a should check the human approver's permission"
         );
         assert!(
             !g.posted_comments
@@ -16956,6 +17887,12 @@ mod tests {
         for (mergeable, mergeable_state) in [
             (Some(true), Some("behind".to_string())),
             (Some(false), Some("dirty".to_string())),
+            (Some(true), Some("dirty".to_string())),
+            (Some(true), Some("conflicting".to_string())),
+            (Some(false), Some("clean".to_string())),
+            (None, Some("unknown".to_string())),
+            (None, Some("clean".to_string())),
+            (Some(true), Some("UNKNOWN".to_string())),
         ] {
             let sha_1 = "e".repeat(40);
             let sha_2 = "f".repeat(40);
@@ -17015,6 +17952,7 @@ mod tests {
                 changed_files: vec![".fabrica/config.yml".to_string()],
             };
 
+            let runtime = FakeRuntime::new();
             let mut runner = make_runner(
                 FabricaConfig::default(),
                 github.clone(),
@@ -17031,7 +17969,7 @@ mod tests {
                 git.clone(),
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
-                FakeRuntime::new(),
+                runtime.clone(),
                 RecordingTelemetry::new(),
             );
 
@@ -17046,6 +17984,9 @@ mod tests {
                 "expected Stage 5c sync for mergeable={mergeable:?}, state={mergeable_state:?}"
             );
             assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
+            if mergeable.is_none() || mergeable_state.as_deref() == Some("UNKNOWN") {
+                assert_eq!(runtime.sleeps.lock().unwrap().len(), 3);
+            }
             let g = github.0.lock().unwrap();
             assert_eq!(g.merge_pr_attempts, 0);
             assert_eq!(g.merged_prs.len(), 0);
@@ -17107,7 +18048,7 @@ mod tests {
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
-        // 1st check (before Stage 6b): false -> skipped eager sync because human approved sha_1
+        // 1st check (before Stage 6b): false -> skipped eager sync because GitHub reports clean
         // 2nd check (retry after Stage 6b BaseConflictOrOutOfDate): false -> forced Stage 5c sync
         // 3rd check (post-merge invariant in 5c): true
         *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, false, true]);
@@ -17180,7 +18121,6 @@ mod tests {
      {
         let sha_unapproved = "1".repeat(40);
         let sha_approved = "2".repeat(40);
-        let sha_synced = "3".repeat(40);
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
             write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
@@ -17253,17 +18193,7 @@ mod tests {
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
-        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
-        *git.merge_results.lock().unwrap() =
-            VecDeque::from([MergeOriginMainResult::MergedCleanly {
-                new_head_sha: sha_synced.clone(),
-            }]);
-        *git.head_shas.lock().unwrap() = VecDeque::from([
-            sha_unapproved.clone(),
-            sha_synced.clone(),
-            sha_synced.clone(),
-            sha_synced.clone(),
-        ]);
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false]);
         *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
             unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
             diff_stat: "1 file changed".to_string(),
@@ -17285,7 +18215,7 @@ mod tests {
             ),
             git.clone(),
             FakeStageRunner::new(vec![]),
-            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
         );
@@ -17293,13 +18223,16 @@ mod tests {
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
             outcome,
-            CycleOutcome::PrAwaitingReview {
+            CycleOutcome::HandedOffForHumanMerge {
                 issue_number: 13,
                 pr_number: 114,
-                head_sha: sha_synced.clone(),
+                matched_paths: vec![".fabrica/config.yml".to_string()],
+                has_label: false,
+                assigned_to: Some("maintainer-alice".to_string()),
             },
             "head change during mergeability polling must restart convergence and never merge unapproved head"
         );
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             git.reconstructed_worktree_count.load(Ordering::SeqCst),
             2,
@@ -17322,13 +18255,13 @@ mod tests {
         );
         assert!(
             g.permission_checks.is_empty(),
-            "must not preverify human approval on stale head or unapproved new head"
+            "must not check permissions for a human approval on the stale head"
         );
     }
 
     #[tokio::test]
-    async fn stage6a_rejects_preverified_human_merge_approval_bound_to_different_head_sha() {
-        use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
+    async fn stage6a_rejects_human_merge_approval_bound_to_different_head_sha() {
+        use crate::stage6_7::{Stage6Context, Stage6Outcome};
 
         let sha_unapproved = "1".repeat(40);
         let sha_approved = "2".repeat(40);
@@ -17407,10 +18340,6 @@ mod tests {
                 sync_attempts: 0,
                 merge_race_retries: 0,
                 max_merge_race_retries: 2,
-                preverified_human_merge_approval: Some(PreverifiedHumanMergeApproval {
-                    head_sha: sha_approved,
-                    approver: "maintainer-alice".to_string(),
-                }),
                 issue_budget: IssueCreditBudget::new(None, 0.0),
                 prev_stage: None,
             })
@@ -17426,7 +18355,7 @@ mod tests {
                     ..
                 })
             ),
-            "Stage 6a must reject preverified approval bound to a different SHA and hand off for human merge"
+            "Stage 6a must reject approval bound to a different SHA and hand off for human merge"
         );
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
@@ -19930,6 +20859,7 @@ mod tests {
                 scan_results: Mutex::new(VecDeque::from([scan_result])),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
                 mutation_statuses: Mutex::new(VecDeque::new()),
+                mutation_results: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
                 recorded_dependency_sources: Mutex::new(Vec::new()),
                 probe_results: Mutex::new(VecDeque::new()),

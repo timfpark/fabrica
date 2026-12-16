@@ -1269,6 +1269,52 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
   });
 
+  it("clears fleet cards and counts on same-scope HTTP 404 but retains both on transient errors", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const fleet = { agents: [makeAgent()] };
+    let snapshot: FleetAgentsResponse | Response | Error = fleet;
+    stubFetch((url) => (url.searchParams.has("repo") ? snapshot : fleet));
+
+    render(
+      <MemoryRouter initialEntries={["/?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("article")).toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("1");
+
+    for (const error of [
+      new Response("{}", { status: 500 }),
+      new Error("network down"),
+    ]) {
+      snapshot = error;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        error instanceof Error ? "Unable to reach" : "HTTP 500",
+      );
+      expect(screen.getByText("Fleet refresh failed")).toBeInTheDocument();
+      expect(screen.getByRole("article")).toBeInTheDocument();
+      expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("1");
+    }
+
+    snapshot = new Response("{}", { status: 404 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Unable to load live agent fleet",
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404");
+  });
+
   it("renders scoped error state on failed scope transition, clears error on next transition, and preserves rows only on same-scope background refresh failure", async () => {
     const alejandro = makeAgent({
       repo: "timfpark/fabrica",

@@ -54,6 +54,7 @@ import styles from "./IssuesPage.module.css";
 
 interface IssuesFetchResult {
   readonly data: IssuesListResponse | null;
+  readonly notFound: boolean;
   readonly errorMessage: string | null;
 }
 
@@ -69,6 +70,22 @@ interface IssuesPageState {
 }
 
 const EMPTY_ISSUES: ReadonlyArray<IssueLifecycleSummary> = [];
+
+function issuesErrorState(
+  key: string,
+  errorMessage: string | null,
+): IssuesPageState {
+  return {
+    key,
+    snapshotSeq: 0,
+    issues: EMPTY_ISSUES,
+    nextCursor: null,
+    snapshotBounds: null,
+    isLoadingMore: false,
+    errorMessage,
+    loadMoreError: null,
+  };
+}
 
 const STATUS_BADGE_CLASSES: Readonly<
   Record<IssueLifecycleStatus, string | undefined>
@@ -127,15 +144,17 @@ async function fetchIssuesPage(params: {
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, errorMessage: null };
+      return { data: result.data, notFound: false, errorMessage: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       errorMessage: `Unable to load issues (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       errorMessage: "Unable to reach /v1/issues telemetry endpoint",
     };
   }
@@ -235,17 +254,10 @@ export function IssuesPage() {
             loadMoreError: null,
           };
         }
-        const isSameKey = prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          snapshotSeq: isSameKey ? prev.snapshotSeq : 0,
-          issues: isSameKey ? prev.issues : EMPTY_ISSUES,
-          nextCursor: isSameKey ? prev.nextCursor : null,
-          snapshotBounds: isSameKey ? prev.snapshotBounds : null,
-          isLoadingMore: isSameKey ? prev.isLoadingMore : false,
-          errorMessage,
-          loadMoreError: isSameKey ? prev.loadMoreError : null,
-        };
+        if (!result.notFound && prev?.key === targetKey) {
+          return { ...prev, errorMessage };
+        }
+        return issuesErrorState(targetKey, errorMessage);
       });
     },
     [],
@@ -445,6 +457,9 @@ export function IssuesPage() {
             loadMoreError: null,
             isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
           };
+        }
+        if (result.notFound) {
+          return issuesErrorState(targetKey, errorMessage);
         }
         return {
           ...prev,

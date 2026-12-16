@@ -29,6 +29,8 @@ estimated_reading_time: 1
 
 ## Telemetry spool lifecycle and failure isolation
 
+Successful ingest responses never trigger a retry. When a `2xx` response reports rejected items, the shipper emits a rate-limited `telemetry.ship_dropped` warning to `stderr` with `reason: "partial_batch_rejected"`, `endpoint`, `http_status`, and the total `rejected` for that endpoint since its last warning. Empty or unreadable success bodies do not generate warnings.
+
 When `TelemetryShipperConfig::spool_dir` is set (wired by default in `fabrica-runner` via `FABRICA_TELEMETRY_SPOOL_DIR` > `$XDG_STATE_HOME/fabrica/telemetry-spool` > `$HOME/.local/state/fabrica/telemetry-spool` > temp dir), `TelemetryShipper` preserves unsent redacted telemetry across runner restarts during temporary `fabrica-telemetry-api` outages:
 
 * **Per-`(repo, agent)` isolation:** Spool files are named `<sanitized-repo>--<sanitized-agent>-<hash>.events.ndjson` and `.metrics.ndjson` inside `spool_dir` (`spool_file_stem`), avoiding path traversal and cross-agent contention under `fabrica-runner`'s exclusive same-host `(repo, agent)` instance lock.
