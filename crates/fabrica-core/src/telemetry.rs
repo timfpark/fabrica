@@ -939,6 +939,7 @@ pub mod events {
     pub const WORK_CLAIM_LOST: &str = "work.claim_lost";
     pub const WORK_CLAIM_SKIPPED: &str = "work.claim_skipped";
     pub const PROMPT_RENDERED: &str = "prompt.rendered";
+    pub const PROMPT_ADR_SUBSYSTEMS_UNMATCHED: &str = "prompt.adr_subsystems_unmatched";
     pub const PROMPT_TRUNCATED: &str = "prompt.truncated";
     pub const LOCK_ACQUIRED: &str = "lock.acquired";
     pub const LOCK_CONTENTION: &str = "lock.contention";

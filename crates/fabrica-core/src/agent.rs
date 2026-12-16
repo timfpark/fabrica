@@ -18,8 +18,9 @@ use crate::copilot::{
 };
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::marker::{
-    ActorUserType, MarkerActor, TraceVerificationContext, TrustedActorPolicy, VerifiedTraceAnchor,
-    extract_local_closing_issues, verify_trace_anchor,
+    ActorUserType, ByteSpan, MarkerActor, TraceVerificationContext, TrustedActorPolicy,
+    VerifiedTraceAnchor, extract_local_closing_issues, strip_atx_closing_hashes,
+    strip_non_executable_markdown, strip_up_to_three_spaces, verify_trace_anchor,
 };
 use crate::output::{
     ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
@@ -728,6 +729,17 @@ pub fn verify_sole_ownership(
 /// `docs/adrs/README.md` matching `subsystems`, falling back to all accepted ADRs if `subsystems`
 /// is empty or matches none.
 pub fn select_relevant_adr_paths(adr_index_md: &str, subsystems: &[String]) -> Vec<String> {
+    select_relevant_adrs(adr_index_md, subsystems).paths
+}
+
+pub struct AdrSelection {
+    pub paths: Vec<String>,
+    /// Nonzero only when supplied tags failed to match any active ADR.
+    pub unmatched_subsystem_count: usize,
+}
+
+/// Distinguishes an unmatched selection from the normal unfiltered, empty-input case.
+pub fn select_relevant_adrs(adr_index_md: &str, subsystems: &[String]) -> AdrSelection {
     let want: BTreeSet<String> = subsystems
         .iter()
         .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
@@ -782,10 +794,10 @@ pub fn select_relevant_adr_paths(adr_index_md: &str, subsystems: &[String]) -> V
         }
     }
 
-    if matched.is_empty() {
-        all_accepted
-    } else {
-        matched
+    let fallback = matched.is_empty();
+    AdrSelection {
+        paths: if fallback { all_accepted } else { matched },
+        unmatched_subsystem_count: if fallback { want.len() } else { 0 },
     }
 }
 
@@ -823,39 +835,88 @@ pub fn extract_decision_summary(adr_markdown: &str) -> String {
         .to_string()
 }
 
-/// Best-effort extraction of subsystem tags from a `## Subsystems` section in an issue body
-/// (used when resuming an issue via Tier 1 without a fresh backlog scan row).
+pub(crate) fn normalize_issue_subsystems<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    values
+        .into_iter()
+        .flat_map(|value| value.split([',', ';']))
+        .map(|tag| tag.trim().trim_matches('`').trim())
+        .filter(|tag| {
+            !tag.is_empty()
+                && !tag.eq_ignore_ascii_case("_No response_")
+                && !tag.eq_ignore_ascii_case("none")
+                && !tag.eq_ignore_ascii_case("n/a")
+                && !matches!(*tag, "-" | "—")
+                && !tag.contains(['\r', '\n', '`'])
+                && seen.insert(tag.to_ascii_lowercase())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The last nonempty Subsystems section wins. Legacy metadata is a fallback only.
 pub fn extract_subsystems_from_issue_body(body: &str) -> Vec<String> {
-    let mut in_section = false;
-    let mut out = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("## Subsystems") {
-            in_section = true;
+    parse_issue_subsystems(body).0
+}
+
+static SUBSYSTEM_LIST_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]+|$)").expect("valid list marker regex")
+});
+
+/// Return the field lines as well as the tags so Stage 7 can replace embedded fields
+/// without rewriting surrounding prose or quoted examples.
+pub(crate) fn parse_issue_subsystems(body: &str) -> (Vec<String>, Vec<ByteSpan>) {
+    let mut sections = Vec::new();
+    let mut metadata = Vec::new();
+    let mut fields = Vec::new();
+    let mut in_subsystems = false;
+    let mut in_metadata = false;
+    for line in strip_non_executable_markdown(body) {
+        let Some(text) = strip_up_to_three_spaces(line.text) else {
+            continue;
+        };
+        let title = text.trim_start_matches('#');
+        let level = text.len() - title.len();
+        if (1..=6).contains(&level) && (title.is_empty() || title.starts_with([' ', '\t'])) {
+            let title = strip_atx_closing_hashes(title.trim());
+            in_subsystems = matches!(level, 2 | 3) && title.eq_ignore_ascii_case("Subsystems");
+            in_metadata = level == 2 && title.eq_ignore_ascii_case("Follow-up Metadata");
+            if in_subsystems {
+                sections.push(Vec::new());
+                fields.push(line.span);
+            }
             continue;
         }
-        if in_section {
-            if trimmed.starts_with("## ") {
-                break;
+        if in_subsystems && let Some(section) = sections.last_mut() {
+            let value = SUBSYSTEM_LIST_MARKER
+                .find(text)
+                .map_or(text, |marker| &text[marker.end()..])
+                .trim();
+            if !value.is_empty() && value.split([',', ';']).all(is_subsystem_token) {
+                section.push(value);
+                fields.push(line.span);
             }
-            if trimmed.is_empty() {
-                continue;
-            }
-            for token in trimmed.split([',', ';']) {
-                let cleaned = token
-                    .trim()
-                    .trim_start_matches(['-', '*', ' '])
-                    .trim_matches('`')
-                    .trim();
-                if !cleaned.is_empty()
-                    && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(cleaned))
-                {
-                    out.push(cleaned.to_string());
-                }
-            }
+        } else if in_metadata && let Some(value) = line.text.strip_prefix("- **Subsystems:**") {
+            metadata.push(value);
+            fields.push(line.span);
         }
     }
-    out
+    let tags = sections
+        .into_iter()
+        .rev()
+        .map(normalize_issue_subsystems)
+        .find(|tags| !tags.is_empty())
+        .unwrap_or_else(|| normalize_issue_subsystems(metadata));
+    (tags, fields)
+}
+
+fn is_subsystem_token(token: &str) -> bool {
+    let token = token.trim();
+    token.eq_ignore_ascii_case("_No response_")
+        || (token.starts_with('`') && token.ends_with('`'))
+        || (!token.contains(char::is_whitespace) && !token.starts_with(['<', '>', '*', '"']))
 }
 
 // ---------- Deterministic GitHub comment and PR body formatters ----------
@@ -2271,6 +2332,80 @@ mod tests {
         let c3 = format_readiness_too_complex_comment(&complex);
         assert!(c3.contains("Too broad for a single PR."));
         assert!(c3.contains("- Split API"));
+    }
+
+    #[test]
+    fn issue_subsystems_prefer_nonempty_headings_and_stop_at_the_next_section() {
+        for heading in ["## Subsystems", "### sUBSYSTEMS"] {
+            let body = format!(
+                "## Follow-up Metadata\r\n- **Subsystems:** legacy\r\n\r\n\
+                 {heading}\r\n\r\n- `Tools`, `agent`; tools\r\n* new-platform\r\n+ AGENT\r\n1. `custom/ui`\r\n\
+                 #### Notes\r\n- not-a-tag\r\n\
+                 ## Follow-up Metadata\r\n- **Subsystems:** other\r\n"
+            );
+            assert_eq!(
+                extract_subsystems_from_issue_body(&body),
+                ["Tools", "agent", "new-platform", "custom/ui"]
+            );
+        }
+    }
+
+    #[test]
+    fn issue_subsystems_read_only_the_legacy_metadata_field() {
+        let body = "\
+### Subsystems
+_No response_
+
+## Follow-up Metadata
+
+- **Category:** `bug`
+- **Subsystems:** `tools`, `Tools`, `custom/ui`
+- **Origin:** `agent`
+- **Source references:**
+  - `repo`
+
+### Other
+- **Subsystems:** unrelated
+";
+        assert_eq!(
+            extract_subsystems_from_issue_body(body),
+            ["tools", "custom/ui"]
+        );
+    }
+
+    #[test]
+    fn issue_subsystems_ignore_examples_unrelated_bullets_and_empty_values() {
+        let body = "\
+## Context
+- **Subsystems:** `repo`
+> ## Subsystems
+> `quoted`
+
+```markdown
+## Subsystems
+`fenced`
+```
+
+    ## Subsystems
+    `indented`
+
+## Subsystems
+``, ; -, None, N/A
+> `quoted`
+<!--example-->
+- **Owner:** user, `not-a-tag`
+
+## Follow-up Metadata
+- **Subsystems:**
+> - **Subsystems:** `quoted`
+- **Origin:** `agent`
+- **Source references:**
+  - **Subsystems:** `nested-example`
+";
+        assert_eq!(
+            extract_subsystems_from_issue_body(body),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

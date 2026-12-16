@@ -12,7 +12,7 @@ use fabrica_core::agent::{
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
     format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
     is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
-    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
+    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -2393,7 +2393,8 @@ impl IssueAgentRunner {
             })
             .collect();
 
-        let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
+        let (agents_guide, adr_index, relevant_adrs) =
+            self.load_origin_main_guides(&subsystems, &stage2_corr);
 
         let readiness_prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),
@@ -3514,6 +3515,7 @@ impl IssueAgentRunner {
     pub(crate) fn load_origin_main_guides(
         &self,
         subsystems: &[String],
+        corr: &CorrelationContext,
     ) -> (String, String, Vec<AdrSummaryEntry>) {
         let agents_guide = self
             .ports
@@ -3531,9 +3533,23 @@ impl IssueAgentRunner {
                 )
             });
 
-        let relevant_paths = select_relevant_adr_paths(&adr_index, subsystems);
+        let selection = select_relevant_adrs(&adr_index, subsystems);
+        if selection.unmatched_subsystem_count > 0 {
+            let mut fields = Map::new();
+            fields.insert(
+                "subsystem_count".into(),
+                json!(selection.unmatched_subsystem_count),
+            );
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::PROMPT_ADR_SUBSYSTEMS_UNMATCHED,
+                corr,
+                self.ports.runtime.now_utc(),
+                fields,
+            ));
+        }
         let mut relevant_adrs = Vec::new();
-        for rel_path in relevant_paths {
+        for rel_path in selection.paths {
             if let Some(content) = self.ports.git.read_origin_main_file(&rel_path) {
                 relevant_adrs.push(AdrSummaryEntry {
                     path: rel_path,
@@ -5785,6 +5801,38 @@ mod tests {
         };
         IssueAgentRunner::new(config, ctx, ports)
             .with_transient_retry_base_delay(Duration::from_millis(1))
+    }
+
+    #[test]
+    fn subsystem_fallback_warns_only_for_unmatched_input_without_logging_tags() {
+        let telemetry = RecordingTelemetry::new();
+        let runner = make_runner(
+            FabricaConfig::default(),
+            FakeGitHub::new(FakeGitHubState::default()),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        let corr = runner.issue_corr(13, Some(Stage::Readiness));
+        for tags in [
+            vec![],
+            vec!["Agent".into()],
+            vec!["private-tag".into(), "custom".into()],
+        ] {
+            let (_, _, adrs) = runner.load_origin_main_guides(&tags, &corr);
+            assert_eq!(adrs.len(), 1);
+            assert_eq!(adrs[0].path, "docs/adrs/0002-life.md");
+        }
+        let events = telemetry.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "prompt.adr_subsystems_unmatched");
+        assert_eq!(events[0].issue_number, Some(13));
+        assert_eq!(events[0].level, LogLevel::Warn);
+        assert_eq!(events[0].fields.len(), 1);
+        assert_eq!(events[0].fields["subsystem_count"], 2);
     }
 
     #[tokio::test]
