@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
-    CreatedIssue, CreatedPullRequest, EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent,
-    MergePullRequestResult,
+    CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
+    IssueAssignmentEvent, MergePullRequestResult,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -65,6 +65,8 @@ pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
     };
     AgentPullRequest {
         number: raw.number,
+        node_id: raw.node_id,
+        is_draft: raw.draft,
         title: raw.title,
         body: raw.body.unwrap_or_default(),
         state: raw.state,
@@ -366,18 +368,45 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         body: &'a str,
         head: &'a str,
         base: &'a str,
+        draft: bool,
     ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>> {
         Box::pin(async move {
             let pr = self
                 .gh
-                .create_pull_request(repo, title, body, head, base)
+                .create_pull_request(repo, title, body, head, base, draft)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
             Ok(CreatedPullRequest {
                 number: pr.number,
+                node_id: pr.node_id,
+                is_draft: pr.draft,
                 url: pr.html_url,
                 head_sha: pr.head.sha,
             })
+        })
+    }
+
+    fn mark_pr_ready_for_review<'a>(
+        &'a self,
+        node_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .mark_pr_ready_for_review(node_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn convert_pr_to_draft<'a>(
+        &'a self,
+        node_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .convert_pr_to_draft(node_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 
@@ -1257,6 +1286,8 @@ mod tests {
         let make_raw =
             |user_type: &str, head_repo: Option<&str>, base_repo: Option<&str>| GhPullRequest {
                 number: 77,
+                node_id: Some("PR_77".into()),
+                draft: true,
                 title: "feat: test".to_string(),
                 body: Some("Closes #10".to_string()),
                 state: "open".to_string(),
@@ -1287,6 +1318,8 @@ mod tests {
             };
 
         let same_repo = map_pr(make_raw("Bot", Some("octo/demo"), Some("OCTO/DEMO")));
+        assert!(same_repo.is_draft);
+        assert_eq!(same_repo.node_id.as_deref(), Some("PR_77"));
         assert_eq!(same_repo.author_user_type, Some(ActorUserType::Bot));
         assert!(!same_repo.is_fork);
 

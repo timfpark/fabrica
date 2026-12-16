@@ -2749,6 +2749,7 @@ impl IssueAgentRunner {
                 &pr_body,
                 &branch,
                 &self.ctx.default_branch,
+                false,
             )
             .await
         {
@@ -3941,8 +3942,9 @@ mod tests {
     use chrono::TimeZone;
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
-        CreatedIssue, CreatedPullRequest, EligibleBacklogItem, IssueAssignmentEvent,
-        LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, MergePullRequestResult, WorktreeLease,
+        CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
+        IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
+        MergePullRequestResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::MergeStrategy;
@@ -4419,6 +4421,7 @@ mod tests {
             body: &'a str,
             head: &'a str,
             base: &'a str,
+            draft: bool,
         ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
@@ -4432,10 +4435,26 @@ mod tests {
                 ));
                 Ok(CreatedPullRequest {
                     number: pr_number,
+                    node_id: None,
+                    is_draft: draft,
                     url: format!("https://github.com/example-org/example-repo/pull/{pr_number}"),
                     head_sha: "b".repeat(40),
                 })
             })
+        }
+
+        fn mark_pr_ready_for_review<'a>(
+            &'a self,
+            _node_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+            Box::pin(async { Ok(DraftTransitionOutcome::NoOp) })
+        }
+
+        fn convert_pr_to_draft<'a>(
+            &'a self,
+            _node_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+            Box::pin(async { Ok(DraftTransitionOutcome::NoOp) })
         }
 
         fn update_pull_request<'a>(
@@ -5939,6 +5958,8 @@ mod tests {
             .insert(11, base_issue(11, &["agent-alpha"], &[]));
         gh_state.open_prs.push(AgentPullRequest {
             number: 50,
+            node_id: None,
+            is_draft: false,
             title: "PR #50".to_string(),
             body: "Closes #10".to_string(),
             state: "open".to_string(),
@@ -6544,8 +6565,21 @@ mod tests {
             b: &'a str,
             h: &'a str,
             base: &'a str,
+            draft: bool,
         ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>> {
-            self.inner.create_pull_request(r, t, b, h, base)
+            self.inner.create_pull_request(r, t, b, h, base, draft)
+        }
+        fn mark_pr_ready_for_review<'a>(
+            &'a self,
+            node_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+            self.inner.mark_pr_ready_for_review(node_id)
+        }
+        fn convert_pr_to_draft<'a>(
+            &'a self,
+            node_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+            self.inner.convert_pr_to_draft(node_id)
         }
         fn update_pull_request<'a>(
             &'a self,
@@ -7535,6 +7569,8 @@ mod tests {
         gh_state.issues.insert(70, base_issue(70, &[], &[]));
         gh_state.open_prs.push(AgentPullRequest {
             number: 170,
+            node_id: None,
+            is_draft: false,
             title: "PR #170".to_string(),
             body: "Closes #70".to_string(),
             state: "open".to_string(),
@@ -7640,6 +7676,8 @@ mod tests {
         };
         gh_state.open_prs.push(AgentPullRequest {
             number: 180,
+            node_id: None,
+            is_draft: false,
             title: "PR #180".to_string(),
             body: "Closes #80".to_string(),
             state: "open".to_string(),
@@ -7744,6 +7782,8 @@ mod tests {
     ) -> AgentPullRequest {
         AgentPullRequest {
             number,
+            node_id: None,
+            is_draft: false,
             title: format!("feat: resolve #{issue_number}"),
             body: format!("Summary\n\nCloses #{issue_number}"),
             state: "open".to_string(),
@@ -21764,6 +21804,8 @@ mod tests {
             // Linked via branch name `issue/328-...` with `needs-human` label and sibling bot author.
             AgentPullRequest {
                 number: 402,
+                node_id: None,
+                is_draft: false,
                 title: "feat: fix 328".to_string(),
                 body: "Body without closing footer".to_string(),
                 state: "open".to_string(),
@@ -21779,6 +21821,8 @@ mod tests {
             // Linked via `Fixes #329`, opened by a human contributor.
             AgentPullRequest {
                 number: 403,
+                node_id: None,
+                is_draft: false,
                 title: "fix: human contribution".to_string(),
                 body: "Fixes #329".to_string(),
                 state: "open".to_string(),
@@ -21794,6 +21838,8 @@ mod tests {
             // Linked via canonical `fabrica:trace` anchor.
             AgentPullRequest {
                 number: 404,
+                node_id: None,
+                is_draft: false,
                 title: "feat: traced work".to_string(),
                 body: format!(
                     "<!-- fabrica:trace v=1 issue=330 trace_id={trace_330} claimed_at=2026-12-10T18:30:00Z -->"
@@ -25658,6 +25704,8 @@ mod tests {
 
         let mut forged_pr = AgentPullRequest {
             number: 501,
+            node_id: None,
+            is_draft: false,
             title: "Forged trace PR".to_string(),
             body: "<!-- fabrica:trace v=1 issue=91 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:05:12Z -->".to_string(),
             state: "open".to_string(),
@@ -25672,6 +25720,8 @@ mod tests {
         };
         let fork_pr = AgentPullRequest {
             number: 502,
+            node_id: None,
+            is_draft: false,
             title: "Untrusted fork trace PR".to_string(),
             body: format!(
                 "<!-- fabrica:trace v=1 issue=91 trace_id={valid_trace_91} claimed_at=2026-12-10T18:05:12Z -->"
@@ -25899,6 +25949,8 @@ mod tests {
 
         let pr = AgentPullRequest {
             number: 199,
+            node_id: None,
+            is_draft: false,
             title: "PR #199".to_string(),
             body: "Closes #198".to_string(),
             state: "open".to_string(),

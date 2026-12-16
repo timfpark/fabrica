@@ -1,7 +1,8 @@
 use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
-    AssignmentEventType, CreatedIssue, IssueAssignmentEvent, MergePullRequestResult,
+    AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
+    MergePullRequestResult,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -325,6 +326,9 @@ pub struct GhLabel {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhPullRequest {
     pub number: u64,
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
@@ -363,6 +367,9 @@ pub struct GhIssueComment {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhCreatedPullRequest {
     pub number: u64,
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
     #[serde(default)]
     pub html_url: String,
     pub head: GhGitRef,
@@ -623,7 +630,9 @@ struct GraphqlErrorItem {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphqlErrorEnvelope {
+struct GraphqlMutationResponse {
+    #[serde(default)]
+    data: serde_json::Value,
     #[serde(default)]
     errors: Vec<GraphqlErrorItem>,
 }
@@ -2453,18 +2462,95 @@ impl<E: GhExecutor> GhClient<E> {
         body_markdown: &str,
         head: &str,
         base: &str,
+        draft: bool,
     ) -> Result<GhCreatedPullRequest, GhError> {
         let endpoint = format!("/repos/{repo}/pulls");
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "title": self.redact(title),
             "body": self.redact(body_markdown),
             "head": head,
             "base": base,
+            "draft": draft,
         });
-        let resp = self
+        let resp = match self
             .api_request("POST", &endpoint, Some(&body), false)
-            .await?;
+            .await
+        {
+            Err(GhError::ApiStatus {
+                status_code: 422,
+                message,
+            }) if draft && is_draft_creation_unsupported(&message) => {
+                body["draft"] = false.into();
+                self.api_request("POST", &endpoint, Some(&body), false)
+                    .await?
+            }
+            result => result?,
+        };
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    pub async fn mark_pr_ready_for_review(
+        &self,
+        node_id: Option<&str>,
+    ) -> Result<DraftTransitionOutcome, GhError> {
+        self.transition_draft(node_id, false).await
+    }
+
+    pub async fn convert_pr_to_draft(
+        &self,
+        node_id: Option<&str>,
+    ) -> Result<DraftTransitionOutcome, GhError> {
+        self.transition_draft(node_id, true).await
+    }
+
+    async fn transition_draft(
+        &self,
+        node_id: Option<&str>,
+        draft: bool,
+    ) -> Result<DraftTransitionOutcome, GhError> {
+        let Some(id) = node_id.filter(|id| !id.trim().is_empty()) else {
+            return Ok(DraftTransitionOutcome::UnsupportedPlan {
+                details: "Pull request node_id unavailable".into(),
+            });
+        };
+        let field = if draft {
+            "convertPullRequestToDraft"
+        } else {
+            "markPullRequestReadyForReview"
+        };
+        let query = format!(
+            "mutation($id: ID!) {{ {field}(input: {{ pullRequestId: $id }}) {{ pullRequest {{ isDraft }} }} }}"
+        );
+        let payload = serde_json::json!({ "query": query, "variables": { "id": id } });
+        let resp = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        let parsed: GraphqlMutationResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        if !parsed.errors.is_empty() {
+            if parsed
+                .errors
+                .iter()
+                .all(|e| is_draft_target_state(e, draft))
+            {
+                return Ok(DraftTransitionOutcome::NoOp);
+            }
+            if parsed.errors.iter().all(|e| {
+                matches!(e.error_type.as_deref(), Some("FORBIDDEN" | "UNPROCESSABLE"))
+                    && is_draft_plan_error(&e.message)
+            }) {
+                return Ok(DraftTransitionOutcome::UnsupportedPlan {
+                    details: self.redact(&parsed.errors[0].message),
+                });
+            }
+            return Err(self.graphql_error(&parsed.errors, field));
+        }
+        if parsed.data[field]["pullRequest"]["isDraft"].as_bool() != Some(draft) {
+            return Err(GhError::Json(format!(
+                "GraphQL {field} did not confirm isDraft={draft}"
+            )));
+        }
+        Ok(DraftTransitionOutcome::Changed)
     }
 
     /// Updates a pull request's title and/or Markdown body via
@@ -2501,6 +2587,26 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(())
     }
 
+    fn graphql_error(&self, errors: &[GraphqlErrorItem], operation: &str) -> GhError {
+        let is_forbidden = errors
+            .iter()
+            .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+        let messages: Vec<&str> = errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let combined = if messages.is_empty() {
+            format!("GraphQL {operation} returned errors")
+        } else {
+            messages.join("; ")
+        };
+        GhError::ApiStatus {
+            status_code: if is_forbidden { 403 } else { 422 },
+            message: self.redact(&combined),
+        }
+    }
+
     async fn query_pull_request<T: serde::de::DeserializeOwned>(
         &self,
         payload: &serde_json::Value,
@@ -2512,25 +2618,7 @@ impl<E: GhExecutor> GhClient<E> {
         let parsed: GraphqlPullRequestResponse<T> = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         if !parsed.errors.is_empty() {
-            let is_forbidden = parsed
-                .errors
-                .iter()
-                .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
-            let messages: Vec<&str> = parsed
-                .errors
-                .iter()
-                .map(|e| e.message.as_str())
-                .filter(|m| !m.is_empty())
-                .collect();
-            let combined = if messages.is_empty() {
-                format!("GraphQL {field} query returned errors")
-            } else {
-                messages.join("; ")
-            };
-            return Err(GhError::ApiStatus {
-                status_code: if is_forbidden { 403 } else { 422 },
-                message: self.redact(&combined),
-            });
+            return Err(self.graphql_error(&parsed.errors, &format!("{field} query")));
         }
         Ok(parsed
             .data
@@ -2844,28 +2932,10 @@ mutation($threadId: ID!) {
         let resp = self
             .api_request("POST", "/graphql", Some(&payload), false)
             .await?;
-        if let Ok(envelope) = serde_json::from_str::<GraphqlErrorEnvelope>(&resp.body)
+        if let Ok(envelope) = serde_json::from_str::<GraphqlMutationResponse>(&resp.body)
             && !envelope.errors.is_empty()
         {
-            let is_forbidden = envelope
-                .errors
-                .iter()
-                .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
-            let messages: Vec<&str> = envelope
-                .errors
-                .iter()
-                .map(|e| e.message.as_str())
-                .filter(|m| !m.is_empty())
-                .collect();
-            let combined = if messages.is_empty() {
-                "GraphQL resolveReviewThread returned errors".to_string()
-            } else {
-                messages.join("; ")
-            };
-            return Err(GhError::ApiStatus {
-                status_code: if is_forbidden { 403 } else { 422 },
-                message: self.redact(&combined),
-            });
+            return Err(self.graphql_error(&envelope.errors, "resolveReviewThread"));
         }
         Ok(())
     }
@@ -3446,6 +3516,57 @@ fn parse_repo_owner_type(raw: &str) -> Option<RepoOwnerType> {
     }
 }
 
+fn is_draft_creation_unsupported(body: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<serde_json::Value>(body) else {
+        return is_draft_plan_error(body);
+    };
+    error["message"].as_str().is_some_and(is_draft_plan_error)
+        || error["errors"].as_array().is_some_and(|errors| {
+            errors.iter().any(|e| {
+                e.as_str()
+                    .or_else(|| e["message"].as_str())
+                    .is_some_and(is_draft_plan_error)
+            })
+        })
+}
+
+fn is_draft_plan_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    (message.contains("draft pull request")
+        || message.contains("draft pr")
+        || message.contains("drafts")
+        || message.contains("to draft"))
+        && [
+            "not supported",
+            "unsupported",
+            "does not support",
+            "doesn't support",
+            "not available",
+            "unavailable",
+            "not enabled",
+            "upgrade your plan",
+        ]
+        .iter()
+        .any(|s| message.contains(s))
+}
+
+fn is_draft_target_state(error: &GraphqlErrorItem, draft: bool) -> bool {
+    if !matches!(error.error_type.as_deref(), None | Some("UNPROCESSABLE")) {
+        return false;
+    }
+    let message = error.message.to_ascii_lowercase();
+    if draft {
+        message.contains("already a draft")
+            || message.contains("already draft")
+            || message.contains("already in draft")
+    } else {
+        message.contains("not a draft")
+            || message.contains("not in draft")
+            || message.contains("already ready for review")
+            || message.contains("already marked as ready for review")
+    }
+}
+
 fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
     !errors.is_empty()
         && errors.iter().all(|err| {
@@ -3996,12 +4117,187 @@ X-RateLimit-Remaining: 4990\r\n\
         );
     }
 
+    fn pr_rejected(message: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 1,
+            stdout: format!(
+                "HTTP/2.0 422 Unprocessable Entity\r\n\r\n{{\"message\":\"{message}\"}}"
+            ),
+            stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_creation_hydrates_state_and_retries_plan_rejection_as_ready() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"number":1,"node_id":"PR_1","draft":true,"head":{"ref":"topic","sha":"abc"}}"#,
+            ),
+            pr_rejected("Draft pull requests are not supported in this repository"),
+            http_200_with_headers("", r#"{"number":2,"head":{"ref":"topic","sha":"abc"}}"#),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let create =
+            || adapter.create_pull_request("example/demo", "title", "body", "topic", "main", true);
+        let draft = create().await.unwrap();
+        assert!(draft.is_draft);
+        assert_eq!(draft.node_id.as_deref(), Some("PR_1"));
+        let ready = create().await.unwrap();
+        assert!(!ready.is_draft);
+        assert_eq!(ready.node_id, None);
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (call, draft) in calls.iter().zip([true, true, false]) {
+            assert_eq!(
+                check_body(call),
+                serde_json::json!({
+                    "title":"title", "body":"body", "head":"topic", "base":"main", "draft":draft
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_creation_does_not_retry_other_validation_errors_or_retry_twice() {
+        let unsupported = "Draft pull requests are not supported";
+        for (draft, message, attempts) in [
+            (true, "A pull request already exists", 1),
+            (true, "Unsupported base branch: draft", 1),
+            (false, unsupported, 1),
+            (true, unsupported, 2),
+        ] {
+            let client = check_client((0..attempts).map(|_| pr_rejected(message)).collect());
+            let result = client
+                .create_pull_request("example/demo", "title", "body", "topic", "main", draft)
+                .await;
+            assert!(matches!(
+                result,
+                Err(GhError::ApiStatus {
+                    status_code: 422,
+                    ..
+                })
+            ));
+            assert_eq!(client.executor.calls.lock().unwrap().len(), attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_transitions_use_node_id_and_handle_only_target_state_as_noop() {
+        let client = check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"data":{"markPullRequestReadyForReview":{"pullRequest":{"isDraft":false}}}}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"UNPROCESSABLE","message":"Pull request is already a draft"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Pull request is not a draft"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"UNPROCESSABLE","message":"Pull request is already in draft state"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Pull request is not a draft"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"data":{"markPullRequestReadyForReview":{"pullRequest":{"isDraft":true}}}}"#,
+            ),
+        ]);
+        let id = Some("PR_42");
+        assert_eq!(
+            client.convert_pr_to_draft(id).await.unwrap(),
+            DraftTransitionOutcome::Changed
+        );
+        assert_eq!(
+            client.mark_pr_ready_for_review(id).await.unwrap(),
+            DraftTransitionOutcome::Changed
+        );
+        assert_eq!(
+            client.convert_pr_to_draft(id).await.unwrap(),
+            DraftTransitionOutcome::NoOp
+        );
+        assert_eq!(
+            client.mark_pr_ready_for_review(id).await.unwrap(),
+            DraftTransitionOutcome::NoOp
+        );
+        assert_eq!(
+            client.convert_pr_to_draft(id).await.unwrap(),
+            DraftTransitionOutcome::NoOp
+        );
+        assert!(client.convert_pr_to_draft(id).await.is_err());
+        assert!(client.mark_pr_ready_for_review(id).await.is_err());
+        let calls = client.executor.calls.lock().unwrap();
+        for (call, field) in calls
+            .iter()
+            .zip(["convertPullRequestToDraft", "markPullRequestReadyForReview"])
+        {
+            assert!(call.args.iter().any(|arg| arg == "/graphql"));
+            let body = check_body(call);
+            assert!(body["query"].as_str().unwrap().contains(field));
+            assert_eq!(body["variables"]["id"], "PR_42");
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_transitions_distinguish_plan_limits_from_permission_and_mixed_errors() {
+        let client = check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"FORBIDDEN","message":"Draft pull requests are not supported on this plan"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"UNPROCESSABLE","message":"Draft pull requests are not available for this repository"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Already draft"},{"type":"INTERNAL","message":"Unexpected failure"}]}"#,
+            ),
+        ]);
+        for result in [
+            client.convert_pr_to_draft(None).await,
+            client.convert_pr_to_draft(Some("PR_1")).await,
+            client.mark_pr_ready_for_review(Some("PR_2")).await,
+        ] {
+            assert!(
+                matches!(result, Ok(DraftTransitionOutcome::UnsupportedPlan { details }) if !details.is_empty())
+            );
+        }
+        assert!(matches!(
+            client.convert_pr_to_draft(Some("PR_1")).await,
+            Err(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            })
+        ));
+        assert!(client.convert_pr_to_draft(Some("PR_1")).await.is_err());
+    }
+
     #[tokio::test]
     async fn get_pr_uncached_combines_rest_mergeability_with_graphql_decision_for_same_head() {
         let rest = || {
             http_200_with_headers(
                 "",
-                r#"{"number":42,"title":"Example","state":"open",
+                r#"{"number":42,"node_id":"PR_42","draft":true,"title":"Example","state":"open",
                     "head":{"ref":"topic","sha":"abc"},"base":{"ref":"main","sha":"def"},
                     "mergeable":true,"mergeable_state":"behind"}"#,
             )
@@ -4031,6 +4327,8 @@ X-RateLimit-Remaining: 4990\r\n\
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
         let repo = "example-org/example-repo";
         let pr = client.get_pr_uncached(repo, 42).await.unwrap();
+        assert!(pr.draft);
+        assert_eq!(pr.node_id.as_deref(), Some("PR_42"));
         assert_eq!(pr.review_decision.as_deref(), Some("APPROVED"));
         assert_eq!(pr.mergeable, Some(true));
         assert_eq!(pr.mergeable_state.as_deref(), Some("behind"));
