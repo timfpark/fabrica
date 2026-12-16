@@ -640,12 +640,21 @@ Canonical event catalog emitted by the outer runner:
 | `ci.run.completed`               | `info`/`warn` | `branch_context` (`pr`, `main`, `main_baseline`), `outcome` (`passed`, `failed`, `cancelled`), `ci_started_at`, `ci_completed_at`, `wait_ms`, `check_count`, `failed_count`, optional `timed_out` and `source`                                                   |
 | `retry.checked`                  | `info`        | `counter` (`local_flake_retries`, `local_fix_attempts`, `review_rounds`, `ci_fix_attempts`, `ci_infra_reruns`, `sync_attempts`, `review_failures`), `current`, `limit`, `exceeded`                                                                               |
 | `budget.exceeded`                | `warn`        | `scope` (`session`, `issue`), `credits_used`, `credit_limit`                                                                                                                                                                                                     |
-| `escalation.triggered`           | `warn`        | `label` (`needs-clarification`, `needs-human`), `reason_code`, `assigned_to`                                                                                                                                                                                     |
+| `escalation.triggered`           | `warn`        | `label` (`needs-clarification`, `needs-human`), `reason_code`, `assigned_to`, optional `diagnostic_comment` and `checks` ([Escalation diagnostics](#escalation-diagnostics))                                                                                     |
 | `pr.handoff_human_merge`         | `info`        | `matched_paths`, `has_label`, `assigned_to`, `claim_to_handoff_ms`                                                                                                                                                                                               |
 | `pr.merged`                      | `info`        | `strategy`, `base_sha`, `head_sha`, `merge_commit_sha`, `branch_deleted`, `claim_to_merge_ms`, `pr_open_to_merge_ms`                                                                                                                                             |
 | `issue.completed`                | `info`        | `outcome`, `lead_time_ms`, `triage_to_merge_ms`, `cycle_time_ms`, `end_to_end_ms`, `review_rounds`, `ci_fix_attempts`, `sync_attempts`, `followup_issues_filed`, `total_ai_credits`, lifecycle timestamps                                                        |
 | `backlog.updated`                | `info`        | `action` (`claim`, `outcome`, `release`, `complete`), `affected_issues`                                                                                                                                                                                          |
 | `backlog.not_owned`              | `warn`        | `backlog_issue`, `action` (`release`, `outcome`), `issue_number`, `expected_owner`, `current_owner`                                                                                                                                                              |
+
+#### Escalation diagnostics
+
+`escalation.triggered` keeps the original timestamp, repository, agent, stage and work correlation. A peer review can have a `pr_number` without an `issue_number` or `issue_trace_id`. Posting on both threads retains both work numbers but emits one event and increments the same counter once.
+
+* `diagnostic_comment` contains `target_kind` (`issue` or `pr`), `target_number` and the positive numeric `comment_id` from the successful GitHub conversation comment POST. For dual posts, prefer the PR diagnostic, falling back to the issue diagnostic when only its ID is available. Never look up the latest comment or repeat a successful write to obtain an ID.
+* `checks` lists relevant known `check_kind` (`check_run` or `commit_status`) and `check_id` pairs with optional GitHub Actions `workflow_run_id`. The event's `run_id` still identifies the Fabrica runner.
+
+Both fields are optional in schema version 1. Omit unavailable references. Diagnostic bodies, provider descriptions and URLs are not part of these fields or metric labels.
 
 #### End-to-end issue lifecycle traceability
 

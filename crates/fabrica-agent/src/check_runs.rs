@@ -5,7 +5,8 @@ use fabrica_core::check_run::{
 };
 use fabrica_core::completion::{HumanMergeGateDecision, evaluate_human_merge_gate};
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
-use fabrica_core::telemetry::{CorrelationContext, LogRecord, events};
+use fabrica_core::convergence::CiCheckKind;
+use fabrica_core::telemetry::{CorrelationContext, EscalationCheck, LogRecord, events};
 use serde_json::{Map, json};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -254,7 +255,7 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         conclusion: Option<CheckConclusion>,
         summary: &str,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<EscalationCheck>, AgentError> {
         if self.check_runs_enabled()
             && pr.author.as_deref().is_some_and(|author| {
                 !author.trim().is_empty()
@@ -262,8 +263,15 @@ impl IssueAgentRunner {
             })
         {
             let request = self.check_request(corr, CheckGate::PeerReview, conclusion, summary);
-            self.publish_check(corr, &request).await?;
+            return Ok(self
+                .publish_check(corr, &request)
+                .await?
+                .map(|check_id| EscalationCheck {
+                    check_kind: CiCheckKind::CheckRun,
+                    check_id,
+                    workflow_run_id: None,
+                }));
         }
-        Ok(())
+        Ok(None)
     }
 }

@@ -39,9 +39,9 @@ use fabrica_core::output::{
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CiBranchContext, CiRunOutcome, CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS,
-    METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
-    fields_from_serialize,
+    CiBranchContext, CiRunOutcome, CorrelationContext, DiagnosticTarget, EscalationCheck,
+    LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT,
+    MetricRecord, event_fields, events, fields_from_serialize,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -935,6 +935,7 @@ impl IssueAgentRunner {
                 if let PushChecks::Failed(detail) = checks {
                     let _ = worktree.cleanup();
                     drop(publication);
+                    live_detail.pr.head_sha = new_head_sha;
                     return self
                         .escalate_pr_to_human(
                             issue.number,
@@ -1054,6 +1055,7 @@ impl IssueAgentRunner {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
+                    checks,
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
                     let detail = match last_poll_error {
@@ -1073,18 +1075,24 @@ impl IssueAgentRunner {
                     let _ = worktree.cleanup();
                     drop(timeout);
                     return self
-                        .escalate_pr_to_human(
+                        .escalate_pr_with_checks(
                             issue.number,
                             &live_detail.pr,
                             Stage::CiFix,
                             "ci_timeout",
                             &detail,
                             &issue_budget,
+                            &checks,
                         )
                         .await;
                 }
             };
 
+            let failed_checks: Vec<_> = ci_summary
+                .failed_checks
+                .iter()
+                .map(EscalationCheck::from)
+                .collect();
             if let Some(prior) = inherited {
                 let remaining = remaining_inherited_checks(&prior.checks, &ci_summary);
                 if !remaining.is_empty() {
@@ -1104,13 +1112,14 @@ impl IssueAgentRunner {
                             let _ = worktree.cleanup();
                             drop(rerun);
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
                                     reason_code,
                                     &detail,
                                     &issue_budget,
+                                    &failed_checks,
                                 )
                                 .await;
                         }
@@ -1204,7 +1213,7 @@ impl IssueAgentRunner {
                             let _ = worktree.cleanup();
                             drop(setup);
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
@@ -1214,6 +1223,7 @@ impl IssueAgentRunner {
                                         counts.ci_fix_attempts, max_ci_fixes
                                     ),
                                     &issue_budget,
+                                    &failed_checks,
                                 )
                                 .await;
                         }
@@ -1242,13 +1252,14 @@ impl IssueAgentRunner {
                                     Err(err) => {
                                         drop(setup);
                                         return self
-                                            .escalate_pr_to_human(
+                                            .escalate_pr_with_checks(
                                                 issue.number,
                                                 &live_detail.pr,
                                                 Stage::CiFix,
                                                 "worktree_reconstruct_failed",
                                                 &err.to_string(),
                                                 &issue_budget,
+                                                &failed_checks,
                                             )
                                             .await;
                                     }
@@ -1258,7 +1269,7 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(setup);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
@@ -1267,6 +1278,7 @@ impl IssueAgentRunner {
                                             "Local worktree HEAD `{from_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."
                                         ),
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1339,7 +1351,7 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
@@ -1348,6 +1360,7 @@ impl IssueAgentRunner {
                                             "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
                                         ),
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1358,13 +1371,14 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
                                         &reason_code,
                                         &detail,
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1377,13 +1391,14 @@ impl IssueAgentRunner {
                                     let _ = worktree.cleanup();
                                     drop(post_run);
                                     return self
-                                        .escalate_pr_to_human(
+                                        .escalate_pr_with_checks(
                                             issue.number,
                                             &live_detail.pr,
                                             Stage::CiFix,
                                             "schema_error",
                                             "ci_fix stage did not return a valid CiFixOutput payload.",
                                             &issue_budget,
+                                            &failed_checks,
                                         )
                                         .await;
                                 }
@@ -1399,13 +1414,14 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
                                         "ci_fix_unfixable",
                                         detail,
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1420,7 +1436,7 @@ impl IssueAgentRunner {
                                     let _ = worktree.cleanup();
                                     drop(rerun);
                                     return self
-                                        .escalate_pr_to_human(
+                                        .escalate_pr_with_checks(
                                             issue.number,
                                             &live_detail.pr,
                                             Stage::CiFix,
@@ -1429,6 +1445,7 @@ impl IssueAgentRunner {
                                                 "ci_fix reported transient_flake, but local worktree HEAD `{post_ci_fix_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}`."
                                             ),
                                             &issue_budget,
+                                            &failed_checks,
                                         )
                                         .await;
                                 }
@@ -1458,13 +1475,14 @@ impl IssueAgentRunner {
                                         let _ = worktree.cleanup();
                                         drop(rerun);
                                         return self
-                                            .escalate_pr_to_human(
+                                            .escalate_pr_with_checks(
                                                 issue.number,
                                                 &live_detail.pr,
                                                 Stage::CiFix,
                                                 reason_code,
                                                 &detail,
                                                 &issue_budget,
+                                                &failed_checks,
                                             )
                                             .await;
                                     }
@@ -1505,13 +1523,14 @@ impl IssueAgentRunner {
                             } => {
                                 let _ = worktree.cleanup();
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         stage,
                                         &reason_code,
                                         &detail,
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1522,13 +1541,14 @@ impl IssueAgentRunner {
                         if new_head_sha.eq_ignore_ascii_case(&from_sha) {
                             let _ = worktree.cleanup();
                             drop(push);
-                            return self.escalate_pr_to_human(
+                            return self.escalate_pr_with_checks(
                                 issue.number,
                                 &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_fix_no_commit",
                                 "ci_fix reported fixed but HEAD did not advance after local checks.",
                                 &issue_budget,
+                                &failed_checks,
                             ).await;
                         }
                         // Validate and format the attempt marker before pushing so a marker
@@ -1553,13 +1573,14 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(push);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
                                         ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                         &detail,
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1581,13 +1602,14 @@ impl IssueAgentRunner {
                             let _ = worktree.cleanup();
                             drop(push);
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
                                     "git_push_failed",
                                     &err.to_string(),
                                     &issue_budget,
+                                    &failed_checks,
                                 )
                                 .await;
                         }
@@ -1618,6 +1640,7 @@ impl IssueAgentRunner {
                         if let PushChecks::Failed(detail) = checks {
                             let _ = worktree.cleanup();
                             drop(push);
+                            live_detail.pr.head_sha = new_head_sha;
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
@@ -1753,13 +1776,14 @@ impl IssueAgentRunner {
                         let _ = worktree.cleanup();
                         drop(recovery);
                         return self
-                            .escalate_pr_to_human(
+                            .escalate_pr_with_checks(
                                 issue.number,
                                 &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_inherited_from_main",
                                 &detail,
                                 &issue_budget,
+                                &failed_checks,
                             )
                             .await;
                     }
@@ -1789,13 +1813,14 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(rerun);
                                 return self
-                                    .escalate_pr_to_human(
+                                    .escalate_pr_with_checks(
                                         issue.number,
                                         &live_detail.pr,
                                         Stage::CiFix,
                                         reason_code,
                                         &detail,
                                         &issue_budget,
+                                        &failed_checks,
                                     )
                                     .await;
                             }
@@ -1822,13 +1847,14 @@ impl IssueAgentRunner {
                         let _ = worktree.cleanup();
                         drop(setup);
                         return self
-                            .escalate_pr_to_human(
+                            .escalate_pr_with_checks(
                                 issue.number,
                                 &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_failure_unknown",
                                 &detail,
                                 &issue_budget,
+                                &failed_checks,
                             )
                             .await;
                     }
@@ -2405,6 +2431,7 @@ impl IssueAgentRunner {
             if let PushChecks::Failed(detail) = checks {
                 let _ = worktree.cleanup();
                 drop(push);
+                merge_detail.pr.head_sha = new_head_sha;
                 return self
                     .escalate_pr_to_human(
                         issue.number,
@@ -2818,6 +2845,7 @@ impl IssueAgentRunner {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
         let mut summary = summarize_check_runs(&[]);
+        let mut pending = Vec::new();
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -2829,9 +2857,14 @@ impl IssueAgentRunner {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
 
+                    pending.clear();
                     for check in &latest_checks {
-                        if check.kind == CiCheckKind::CheckRun && !is_check_completed(check) {
-                            observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
+                        if !is_check_completed(check) {
+                            pending.push(EscalationCheck::from(*check));
+                            if check.kind == CiCheckKind::CheckRun {
+                                observed_non_terminal
+                                    .insert(check.name.trim().to_ascii_lowercase());
+                            }
                         }
                     }
 
@@ -2901,10 +2934,12 @@ impl IssueAgentRunner {
                     );
                 }
                 let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
+                pending.extend(summary.failed_checks.iter().map(EscalationCheck::from));
                 return CiWatchOutcome::TimedOut {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
+                    checks: pending,
                 };
             }
 
@@ -3182,8 +3217,32 @@ impl IssueAgentRunner {
         detail: &str,
         issue_budget: &IssueCreditBudget,
     ) -> Result<CycleOutcome, AgentError> {
+        self.escalate_pr_with_checks(
+            issue_number,
+            pr,
+            stage,
+            reason_code,
+            detail,
+            issue_budget,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn escalate_pr_with_checks(
+        &self,
+        issue_number: u64,
+        pr: &AgentPullRequest,
+        stage: Stage,
+        reason_code: &str,
+        detail: &str,
+        issue_budget: &IssueCreditBudget,
+        checks: &[EscalationCheck],
+    ) -> Result<CycleOutcome, AgentError> {
         let pr_number = pr.number;
-        let corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        let mut corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        corr.head_sha = Some(self.redact(&pr.head_sha));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(
             reason_code,
@@ -3195,13 +3254,11 @@ impl IssueAgentRunner {
         ));
 
         // Post diagnostic summary on BOTH PR and linked issue.
-        self.ports
-            .github
-            .comment_issue(&self.ctx.repo, pr_number, &comment)
+        let pr_diagnostic = self
+            .post_diagnostic_comment(DiagnosticTarget::Pr(pr_number), &comment)
             .await?;
-        self.ports
-            .github
-            .comment_issue(&self.ctx.repo, issue_number, &comment)
+        let issue_diagnostic = self
+            .post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), &comment)
             .await?;
 
         // Clear `needs-review` on PR and apply `needs-human` on both PR and issue.
@@ -3280,6 +3337,8 @@ impl IssueAgentRunner {
             LABEL_NEEDS_HUMAN,
             reason_code,
             human.assignee.as_deref(),
+            pr_diagnostic.or(issue_diagnostic),
+            checks,
         );
 
         Ok(CycleOutcome::Escalated {
@@ -3322,6 +3381,7 @@ enum CiWatchOutcome {
         elapsed_secs: u64,
         last_poll_error: Option<String>,
         waiting_for_rerun: bool,
+        checks: Vec<EscalationCheck>,
     },
 }
 
