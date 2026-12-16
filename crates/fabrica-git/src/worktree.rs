@@ -507,6 +507,40 @@ pub fn resolve_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
     Ok(PathBuf::from(raw))
 }
 
+/// Onboarding has no explicit repository override. Require one GitHub.com destination
+/// for both fetch and push, including Git's URL rewrites, without surfacing raw URLs.
+pub fn resolve_onboarding_origin(dir: &Path) -> Result<String, &'static str> {
+    let resolve = |args: &[&str]| {
+        let urls = run_git_raw(dir, args).map_err(|_| "missing or unreadable git origin")?;
+        let mut lines = urls.lines();
+        let url = lines.next().ok_or("missing git origin URL")?;
+        if lines.next().is_some() {
+            return Err("ambiguous origin: expected a single URL");
+        }
+        if ![
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+        ]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+        {
+            return Err(
+                "origin must be a GitHub.com HTTPS or SSH URL without embedded credentials",
+            );
+        }
+        fabrica_core::pool::parse_owner_repo_from_git_url(url)
+            .filter(|repo| !repo.split('/').any(|part| matches!(part, "." | "..")))
+            .ok_or("invalid origin: expected a GitHub owner/repository")
+    };
+    let repo = resolve(&["remote", "get-url", "--all", "origin"])?;
+    let push = resolve(&["remote", "get-url", "--push", "--all", "origin"])?;
+    if !repo.eq_ignore_ascii_case(&push) {
+        return Err("ambiguous origin: fetch and push repositories differ");
+    }
+    Ok(repo)
+}
+
 /// Resolves `<owner>/<repo>` from the local Git `origin` remote URL.
 pub fn resolve_origin_repo(dir: &Path) -> Result<String, WorktreeError> {
     let url = run_git(dir, &["remote", "get-url", "origin"])?;

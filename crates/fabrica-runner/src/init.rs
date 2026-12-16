@@ -146,60 +146,11 @@ pub async fn run_init(args: &InitArgs) -> Result<InitOutcome, String> {
         }
     }
 
-    // Scaffold local starter files idempotently (never clobbering existing files).
-    for starter in starter_repository_files(target_repo.as_deref()) {
-        let dest = target_dir.join(starter.relative_path);
-        if dest.exists() {
-            items.push(InitItemReport {
-                category: "file".to_string(),
-                target: starter.relative_path.to_string(),
-                status: InitActionStatus::AlreadyExists,
-                message: "already exists (preserved)".to_string(),
-            });
-            continue;
-        }
-
-        if args.dry_run {
-            items.push(InitItemReport {
-                category: "file".to_string(),
-                target: starter.relative_path.to_string(),
-                status: InitActionStatus::WouldCreate,
-                message: "would write starter file".to_string(),
-            });
-            continue;
-        }
-
-        if let Some(parent) = dest.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            ok = false;
-            items.push(InitItemReport {
-                category: "file".to_string(),
-                target: starter.relative_path.to_string(),
-                status: InitActionStatus::Failed,
-                message: format!("failed to create parent directory: {err}"),
-            });
-            continue;
-        }
-
-        match std::fs::write(&dest, starter.content) {
-            Ok(()) => items.push(InitItemReport {
-                category: "file".to_string(),
-                target: starter.relative_path.to_string(),
-                status: InitActionStatus::Created,
-                message: "created starter file".to_string(),
-            }),
-            Err(err) => {
-                ok = false;
-                items.push(InitItemReport {
-                    category: "file".to_string(),
-                    target: starter.relative_path.to_string(),
-                    status: InitActionStatus::Failed,
-                    message: format!("failed to write starter file: {err}"),
-                });
-            }
-        }
-    }
+    let files = scaffold_files(&target_dir, target_repo.as_deref(), args.dry_run);
+    ok &= files
+        .iter()
+        .all(|item| item.status != InitActionStatus::Failed);
+    items.extend(files);
 
     if let (Some(payload), Some(repo)) = (ruleset, &target_repo) {
         let item = provision_ruleset(&gh_client, repo, &payload, args.dry_run).await;
@@ -217,4 +168,65 @@ pub async fn run_init(args: &InitArgs) -> Result<InitOutcome, String> {
         },
         redactor,
     ))
+}
+
+pub(crate) fn scaffold_files(
+    target_dir: &std::path::Path,
+    repo: Option<&str>,
+    dry_run: bool,
+) -> Vec<InitItemReport> {
+    let mut items = Vec::new();
+    for starter in starter_repository_files(repo) {
+        let dest = target_dir.join(starter.relative_path);
+        if dest.exists() {
+            items.push(InitItemReport {
+                category: "file".to_string(),
+                target: starter.relative_path.to_string(),
+                status: InitActionStatus::AlreadyExists,
+                message: "already exists (preserved)".to_string(),
+            });
+            continue;
+        }
+
+        if dry_run {
+            items.push(InitItemReport {
+                category: "file".to_string(),
+                target: starter.relative_path.to_string(),
+                status: InitActionStatus::WouldCreate,
+                message: "would write starter file".to_string(),
+            });
+            continue;
+        }
+
+        if let Some(parent) = dest.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            items.push(InitItemReport {
+                category: "file".to_string(),
+                target: starter.relative_path.to_string(),
+                status: InitActionStatus::Failed,
+                message: format!("failed to create parent directory: {err}"),
+            });
+            continue;
+        }
+
+        match std::fs::write(&dest, starter.content) {
+            Ok(()) => items.push(InitItemReport {
+                category: "file".to_string(),
+                target: starter.relative_path.to_string(),
+                status: InitActionStatus::Created,
+                message: "created starter file".to_string(),
+            }),
+            Err(err) => {
+                items.push(InitItemReport {
+                    category: "file".to_string(),
+                    target: starter.relative_path.to_string(),
+                    status: InitActionStatus::Failed,
+                    message: format!("failed to write starter file: {err}"),
+                });
+            }
+        }
+    }
+
+    items
 }

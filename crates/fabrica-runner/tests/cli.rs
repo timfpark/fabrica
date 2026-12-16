@@ -170,6 +170,7 @@ hdr() {{
   printf 'HTTP/2.0 %s\r\nDate: Tue, 15 Dec 2026 11:00:00 GMT\r\n\r\n' "$1"
 }}
 if [[ "$ARGS" == *"/user"* ]]; then
+  if [[ -n "${{TEST_NO_AUTH:-}}" ]]; then echo 'private-auth-error' >&2; exit 1; fi
   hdr "200 OK"
   cat <<'JSON'
 {{"login":"agent-alpha","type":"User"}}
@@ -207,6 +208,7 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/8"* ]]; then
 JSON
 elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
   hdr "200 OK"
+  if [[ -n "${{TEST_FRESH:-}}" ]]; then echo '[]'; exit 0; fi
   cat <<'JSON'
 [{{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}}]
 JSON
@@ -248,8 +250,11 @@ elif [[ "$ARGS" == *"/labels"* ]]; then
   hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"/repos/acme/demo"* ]]; then
   hdr "200 OK"
+  if [[ -n "${{TEST_RENAMED:-}}" ]]; then
+    echo '{{"full_name":"other/demo","default_branch":"trunk","has_issues":true}}'; exit 0
+  fi
   cat <<'JSON'
-{{"default_branch":"trunk","owner":{{"type":"Organization"}}}}
+{{"full_name":"acme/demo","default_branch":"trunk","has_issues":true,"owner":{{"type":"Organization"}}}}
 JSON
 else
   hdr "200 OK"
@@ -265,6 +270,215 @@ fi
     let fake_gh = bin_dir.join("gh");
     std::fs::write(&fake_gh, gh_script).unwrap();
     std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+mod onboard {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Stdio;
+
+    fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    fn checkout(dir: &Path) -> Command {
+        install_fake_cli_tools(dir, true, &dir.join("calls"));
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["remote", "add", "origin", "git@github.com:acme/demo.git"],
+        );
+        fs::write(root.join("notes"), "staged").unwrap();
+        git(&root, &["add", "notes"]);
+        fs::write(root.join("notes"), "unrelated edit").unwrap();
+        let mut cmd = fabrica_bin();
+        cmd.arg("onboard")
+            .current_dir(root.join("src"))
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("GH_TOKEN", "synthetic-operator-secret");
+        cmd
+    }
+
+    fn run(cmd: &mut Command, input: &str, success: bool) -> String {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), success, "{text}");
+        assert!(!text.contains("synthetic-operator-secret"));
+        text
+    }
+
+    #[test]
+    fn fresh_preview_is_repeatable_and_does_not_touch_checkout_or_github() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin")
+            .env("TEST_FRESH", "1")
+            .env("TEST_RULES", "empty");
+        let root = dir.path().join("repo");
+        let before = git(&root, &["status", "--porcelain"]);
+        let answers = "yes\ncargo test\n@acme/team\n";
+        let text = run(&mut cmd, answers, true);
+        assert_eq!(text, run(&mut cmd, answers, true));
+        for expected in [
+            "Preview only",
+            "acme/demo",
+            "trunk",
+            "@agent-alpha",
+            "Local files",
+            "create .fabrica/config.yml",
+            "create .github/ISSUE_TEMPLATE/work-item.yml",
+            "GitHub changes",
+            "create label: needs-review",
+            "create and pin",
+            "Pending operator steps",
+            "@acme/team",
+            "activate",
+            "at least 2",
+            "not verified",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert_eq!(before, git(&root, &["status", "--porcelain"]));
+        assert_eq!(
+            fs::read_to_string(root.join("notes")).unwrap(),
+            "unrelated edit"
+        );
+        assert_eq!(git(&root, &["show", ":notes"]), b"staged");
+        assert!(!dir.path().join("fabrica").exists());
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .all(|line| line.starts_with("api --include --method GET "))
+        );
+        assert!(calls.contains("/rules/branches/trunk?"));
+    }
+
+    #[test]
+    fn existing_decisions_and_pool_are_inspected_not_requested_again() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin");
+        let root = dir.path().join("repo");
+        fs::create_dir(root.join(".fabrica")).unwrap();
+        fs::create_dir(root.join(".github")).unwrap();
+        let config = "version: 1\nrepo: acme/demo\nbacklog:\n  issue: 8\nchecks:\n  local_command: 'never-run-me'\nmerge:\n  require_human_paths: [.github/CODEOWNERS]\nreview:\n  required_approvals: 2\n";
+        fs::write(root.join(".fabrica/config.yml"), config).unwrap();
+        fs::write(
+            root.join(".github/CODEOWNERS"),
+            "/.github/CODEOWNERS @acme/team\n",
+        )
+        .unwrap();
+        let pool = dir.path().join("fabrica/pools/shared");
+        fs::create_dir_all(&pool).unwrap();
+        fs::write(pool.join("pool.json"), r#"{"agents":{"a":{"display_name":"A","slug_key":"a","app_id":"1","app_slug":"a","app_name":"a","bot_login":"a[bot]","key_file":"private-path","html_url":"","created_at":"2026-12-01T00:00:00Z"}}}"#).unwrap();
+        let text = run(&mut cmd, "y\n", true);
+        for expected in [
+            "preserve .fabrica/config.yml",
+            "preserve Backlog Issue #8",
+            "structural coverage",
+            "shared pool: 1",
+            "read-only App missing",
+            "at least 3",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("private-path") && !text.contains("never-run-me"));
+        assert_eq!(
+            fs::read_to_string(root.join(".fabrica/config.yml")).unwrap(),
+            config
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("/issues/8") && !calls.contains("/issues?"));
+        assert!(calls.lines().all(|line| line.contains("--method GET ")
+            || (line.contains("POST /graphql")
+                && line.contains("isPinned")
+                && !line.contains("mutation"))));
+    }
+
+    #[test]
+    fn missing_authentication_and_renamed_repositories_stop_before_confirmation() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin").env("TEST_NO_AUTH", "1");
+        let text = run(&mut cmd, "", false);
+        assert!(text.contains("gh authentication") && !text.contains("private-auth-error"));
+        cmd.env_remove("TEST_NO_AUTH").env("TEST_RENAMED", "1");
+        let text = run(&mut cmd, "", false);
+        assert!(text.contains("differs from origin") && !text.contains("Preview this target"));
+    }
+
+    #[test]
+    fn confirmation_is_required_and_eof_never_accepts_defaults() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        assert!(run(&mut cmd, "", false).contains("terminal"));
+        assert!(!dir.path().join("calls").exists());
+        cmd.arg("--stdin");
+        assert!(run(&mut cmd, "no\n", false).contains("cancelled"));
+        assert!(run(&mut cmd, "", false).contains("input ended"));
+        assert!(
+            !fs::read_to_string(dir.path().join("calls"))
+                .unwrap()
+                .contains("/labels")
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_conflicting_targets_fail_without_exposing_urls_or_calling_gh() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin").env("FABRICA_REPO", "other/repo");
+        assert!(run(&mut cmd, "", false).contains("FABRICA_REPO"));
+        cmd.env_remove("FABRICA_REPO");
+        git(
+            &dir.path().join("repo"),
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "origin",
+                "https://private-url-value@github.com/other/repo.git",
+            ],
+        );
+        let text = run(&mut cmd, "", false);
+        assert!(text.contains("origin") && !text.contains("private-url-value"));
+        assert!(!dir.path().join("calls").exists());
+    }
 }
 
 #[cfg(unix)]

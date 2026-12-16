@@ -47,12 +47,14 @@ fabrica version
 
 ### 2. Initialize a target repository
 
+From the target checkout, run [`fabrica onboard`](./docs/cli.md#fabrica-onboard) to preview setup, branch protection and identity requirements. Confirming the target does **not** apply the plan. To provision the starter files, labels and Backlog Issue separately:
+
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run
 fabrica init --repo <owner>/<repo>
 ```
 
-Commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your `AGENTS.md` on `main` (Fabrica reads `.fabrica/config.yml` and `.fabrica/prompts/` exclusively from `origin/main`). Queue work by removing `needs-triage` from an issue and adding a row to the central Backlog Issue table.
+Commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your `AGENTS.md` on the default branch. Queue work by removing `needs-triage` from an issue and adding a row to the central Backlog Issue table.
 
 ### 3. Provision agent identities and configure Copilot auth
 

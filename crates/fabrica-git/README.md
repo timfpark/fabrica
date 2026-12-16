@@ -20,6 +20,7 @@ estimated_reading_time: 1
 `fabrica-git` encapsulates local Git repository and worktree side effects per ADRs 0002, 0003, and 0005:
 
 * Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config, `.fabrica/prompts/` overrides, and Stage 4 `scoped_guides` loading (`origin_main`).
+* `worktree::resolve_onboarding_origin` requires one matching GitHub.com fetch and push destination without disclosing raw remote URLs.
 * `preview`: Read-only worktree guide and ADR inputs for `render-prompt --fixture` only. Shares ancestor guide discovery with `origin_main` but does not implement the production `OriginMainReader` port.
 * Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions.
 * `GitWorkspacePort::is_working_tree_clean` checks porcelain status for staged, unstaged and untracked changes, propagating Git errors.
