@@ -131,7 +131,7 @@ cargo run --locked -p fabrica-runner -- render-prompt --stage review --issue 42 
 cargo test --locked -p fabrica-core -p fabrica-git scoped_guides
 ```
 
-The [preview](./cli.md#fabrica-render-prompt) uses synthetic issue/PR data and locally compiled templates. The [guide loader](../crates/fabrica-git/src/origin_main.rs) reads guides and prompt overrides from `origin/<default>`, **not local edits**, even with `--config`. Repeat `--changed-file` to check combined scope. Inspect truncation warnings: `prompts.budgets.scoped_guides_bytes` covers matched guides together; root guidance and the rest of the prompt count toward `total_prompt_bytes`. The ADR index and summaries share `adrs_bytes`.
+The [default preview](./cli.md#fabrica-render-prompt) uses synthetic issue/PR data and locally compiled templates. The [guide loader](../crates/fabrica-git/src/origin_main.rs) reads guides and prompt overrides from `origin/<default>`, **not local edits**, even with `--config`. Use the [offline `--fixture` example](./cli.md#preview-an-unmerged-guide) to check unmerged guides and cited ADR summaries. Repeat `--changed-file` to check combined scope. Inspect truncation warnings: `prompts.budgets.scoped_guides_bytes` covers matched guides together; root guidance and the rest of the prompt count toward `total_prompt_bytes`. The ADR index and summaries share `adrs_bytes`.
 
 Changes to `**/AGENTS.md`, `.github/instructions/**`, `.fabrica/**` or built-in prompt templates require human sign-off at Stage 6 (`needs-human`); see [merge.require_human_paths](../.fabrica/config.yml).
 

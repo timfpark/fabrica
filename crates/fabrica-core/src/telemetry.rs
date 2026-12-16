@@ -1364,7 +1364,8 @@ impl HeartbeatStatePort for NoopHeartbeatStatePort {
     }
 }
 
-fn redact_json_value(value: &Value, redactor: &SecretRedactor) -> Value {
+/// Scrub strings in structured diagnostics without rewriting serialized JSON syntax or numbers.
+pub fn redact_json_value(value: &Value, redactor: &SecretRedactor) -> Value {
     match value {
         Value::String(s) => Value::String(redactor.redact(s)),
         Value::Array(arr) => {

@@ -121,24 +121,8 @@ impl OriginMainReader for OriginMainPromptLoader {
     fn load_scoped_guides(&self, changed_files: &[String]) -> Result<ScopedGuideSources, String> {
         let copilot_instructions = self.read_optional(".github/copilot-instructions.md");
 
-        // Collect all unique ancestor directory prefixes for changed files to locate subdirectory AGENTS.md.
-        let mut candidate_agent_paths: BTreeSet<String> = BTreeSet::new();
-        for changed in changed_files {
-            let clean = changed.trim_start_matches("./");
-            let mut parts: Vec<&str> = clean.split('/').collect();
-            if parts.len() <= 1 {
-                continue;
-            }
-            // Drop filename; walk up every parent directory prefix.
-            parts.pop();
-            while !parts.is_empty() {
-                candidate_agent_paths.insert(format!("{}/AGENTS.md", parts.join("/")));
-                parts.pop();
-            }
-        }
-
         let mut subdir_agents = Vec::new();
-        for path in candidate_agent_paths {
+        for path in candidate_agent_paths(changed_files) {
             if let Some(content) = self.read_optional(&path) {
                 subdir_agents.push((path, content));
             }
@@ -167,6 +151,18 @@ impl OriginMainReader for OriginMainPromptLoader {
             instruction_files,
         })
     }
+}
+
+pub(crate) fn candidate_agent_paths(changed_files: &[String]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for changed in changed_files {
+        let mut path = changed.trim_start_matches("./");
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            paths.insert(format!("{parent}/AGENTS.md"));
+            path = parent;
+        }
+    }
+    paths
 }
 
 /// Inspects Git post-exit invariants for read-only and mutating stages (ADR 0003).

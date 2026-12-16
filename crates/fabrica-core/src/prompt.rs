@@ -168,6 +168,18 @@ pub struct PromptContext {
     pub max_attempts: Option<u32>,
 }
 
+/// Context selection before interpolation. Scoped guides match before clipping; ADRs
+/// are complete summaries that survived packing, including any total-budget repack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PromptSelection {
+    pub matched_scoped_guides: Vec<String>,
+    pub packed_adrs: Vec<String>,
+    pub agents_guide_bytes: usize,
+    pub scoped_guides_bytes: usize,
+    pub adr_index_bytes: usize,
+    pub relevant_adrs_bytes: usize,
+}
+
 /// Rendered prompt ready to write to `<ephemeral_dir>/prompt.md` plus telemetry metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedPrompt {
@@ -176,6 +188,7 @@ pub struct RenderedPrompt {
     pub append_files: Vec<String>,
     pub rendered_bytes: usize,
     pub truncations: Vec<TruncationRecord>,
+    pub selection: PromptSelection,
 }
 
 /// Returns the built-in embedded Markdown template for `stage`.
@@ -450,13 +463,22 @@ pub fn interpolate_single_pass(
     Ok(output)
 }
 
-/// Assembles Stage 4 `scoped_guides` exclusively from `origin/main` sources (ADR 0003 Section 1):
+/// Assembles Stage 4 `scoped_guides` (production sources: `origin/<default>`, ADR 0003 Section 1):
 /// prioritizes deepest path-matched `AGENTS.md` and `.github/instructions/*.instructions.md`
 /// matching `changed_files` via `applyTo` globs, plus `.github/copilot-instructions.md`.
 pub fn assemble_scoped_guides(
     changed_files: &[String],
     sources: &ScopedGuideSources,
     budget_bytes: usize,
+) -> (String, Option<TruncationRecord>) {
+    assemble_scoped_guides_with_paths(changed_files, sources, budget_bytes, &mut Vec::new())
+}
+
+fn assemble_scoped_guides_with_paths(
+    changed_files: &[String],
+    sources: &ScopedGuideSources,
+    budget_bytes: usize,
+    matched_paths: &mut Vec<String>,
 ) -> (String, Option<TruncationRecord>) {
     let normalized_changed: Vec<String> = changed_files
         .iter()
@@ -546,6 +568,7 @@ pub fn assemble_scoped_guides(
         .map(|s| s.3.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    matched_paths.extend(sections.into_iter().map(|s| s.2));
     truncate_head_with_record("scoped_guides", &full, budget_bytes, None)
 }
 
@@ -638,7 +661,8 @@ pub fn render_stage_prompt(
     }
 
     let mut truncations = Vec::new();
-    let mut vars = build_stage_variables(stage, ctx, budgets, &mut truncations);
+    let mut selection = PromptSelection::default();
+    let mut vars = build_stage_variables(stage, ctx, budgets, &mut truncations, &mut selection);
 
     let preamble = immutable_preamble(stage);
     let output_contract = immutable_output_contract(stage);
@@ -658,7 +682,14 @@ pub fn render_stage_prompt(
     if assembled.len() > budgets.total_prompt_bytes {
         let original_total = assembled.len();
         let excess = original_total - budgets.total_prompt_bytes;
-        trim_variables_for_total_budget(&mut vars, excess, &template_body, ctx, &mut truncations);
+        trim_variables_for_total_budget(
+            &mut vars,
+            excess,
+            &template_body,
+            ctx,
+            &mut truncations,
+            &mut selection.packed_adrs,
+        );
         interpolated = interpolate_single_pass(stage, &template_body, &vars)?;
         assembled = format!("{preamble}\n\n{interpolated}\n\n{output_contract}");
 
@@ -680,12 +711,17 @@ pub fn render_stage_prompt(
     }
 
     let rendered_bytes = assembled.len();
+    selection.agents_guide_bytes = vars["agents_guide"].len();
+    selection.scoped_guides_bytes = vars.get("scoped_guides").map_or(0, String::len);
+    selection.adr_index_bytes = vars["adr_index"].len();
+    selection.relevant_adrs_bytes = vars["relevant_adrs"].len();
     Ok(RenderedPrompt {
         content: assembled,
         template_source,
         append_files,
         rendered_bytes,
         truncations,
+        selection,
     })
 }
 
@@ -724,6 +760,7 @@ fn build_stage_variables(
     ctx: &PromptContext,
     budgets: &PromptBudgetsConfig,
     truncations: &mut Vec<TruncationRecord>,
+    selection: &mut PromptSelection,
 ) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
 
@@ -763,7 +800,8 @@ fn build_stage_variables(
         wrap_untrusted("issue_comments", &issue_comments),
     );
 
-    let (adr_index, relevant_adrs, rec) = format_adrs_with_budget(ctx, budgets.adrs_bytes);
+    let (adr_index, relevant_adrs, rec) =
+        format_adrs_with_budget(ctx, budgets.adrs_bytes, &mut selection.packed_adrs);
     if let Some(r) = rec {
         truncations.push(r);
     }
@@ -822,9 +860,12 @@ fn build_stage_variables(
                 ctx.head_sha.as_deref().unwrap_or("").to_string(),
             );
             let (scoped, rec) = match &ctx.scoped_guide_sources {
-                Some(sources) => {
-                    assemble_scoped_guides(&ctx.changed_files, sources, budgets.scoped_guides_bytes)
-                }
+                Some(sources) => assemble_scoped_guides_with_paths(
+                    &ctx.changed_files,
+                    sources,
+                    budgets.scoped_guides_bytes,
+                    &mut selection.matched_scoped_guides,
+                ),
                 None => ("(none)".to_string(), None),
             };
             if let Some(r) = rec {
@@ -1162,7 +1203,9 @@ fn prioritized_adrs(ctx: &PromptContext) -> Vec<&AdrSummaryEntry> {
 fn format_adrs_with_budget(
     ctx: &PromptContext,
     budget_bytes: usize,
+    packed_paths: &mut Vec<String>,
 ) -> (String, String, Option<TruncationRecord>) {
+    packed_paths.clear();
     let index = &ctx.adr_index;
     let mut original_bytes = index.len();
     let mut out = String::new();
@@ -1174,6 +1217,7 @@ fn format_adrs_with_budget(
         original_bytes += size + if i == 0 { 0 } else { 2 };
         let separator = if out.is_empty() { "" } else { "\n\n" };
         if index.len() + out.len() + separator.len() + size <= budget_bytes {
+            packed_paths.push(adr.path.clone());
             out.push_str(separator);
             out.push_str(&heading);
             out.push_str(summary);
@@ -1430,6 +1474,7 @@ fn trim_variables_for_total_budget(
     template: &str,
     ctx: &PromptContext,
     truncations: &mut Vec<TruncationRecord>,
+    packed_paths: &mut Vec<String>,
 ) {
     // Lower-priority artifact categories trimmed first when total_prompt_bytes is exceeded.
     const TRIM_ORDER: &[&str] = &[
@@ -1471,7 +1516,7 @@ fn trim_variables_for_total_budget(
             } else {
                 ctx.adr_index.len() + target
             };
-            let (index, summaries, record) = format_adrs_with_budget(ctx, cap);
+            let (index, summaries, record) = format_adrs_with_budget(ctx, cap, packed_paths);
             truncations.retain(|r| r.category != "adrs");
             truncations.extend(record);
             if trim_index { index } else { summaries }
@@ -1944,7 +1989,7 @@ mod tests {
         ctx.adr_index = "é".repeat(100);
         let index = &ctx.adr_index;
         for cap in [0, 1, 33, 129, 199, 200, 201] {
-            let (head, summaries, rec) = format_adrs_with_budget(&ctx, cap);
+            let (head, summaries, rec) = format_adrs_with_budget(&ctx, cap, &mut Vec::new());
             assert!(head.len() + summaries.len() <= cap);
             if cap >= index.len() {
                 assert_eq!(&head, index);
@@ -1966,6 +2011,8 @@ mod tests {
         budgets.total_prompt_bytes = full.rendered_bytes - 100;
         let packed = render_stage_prompt(Stage::Readiness, &ctx, &overrides, &budgets).unwrap();
         assert!(packed.rendered_bytes <= budgets.total_prompt_bytes);
+        assert_eq!(full.selection.packed_adrs, ["docs/adrs/0003.md"]);
+        assert_eq!(packed.selection.packed_adrs, Vec::<String>::new());
         assert!(!packed.content.contains("long summary"));
         assert!(packed.content.contains(&ctx.adr_index));
         assert!(packed.truncations.iter().any(|r| r.category == "adrs"));
