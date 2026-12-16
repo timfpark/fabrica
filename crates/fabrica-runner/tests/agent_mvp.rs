@@ -1137,8 +1137,8 @@ fi
 
 if grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
   cd "$WORKDIR" || exit 1
-  printf 'recovered\n' > recovered.txt
-  git -c user.name="Synthetic Bot" -c user.email="bot@example.invalid" add recovered.txt
+  printf 'MARKER_FIXED\n' > feature.txt
+  git -c user.name="Synthetic Bot" -c user.email="bot@example.invalid" add feature.txt
   git -c user.name="Synthetic Bot" -c user.email="bot@example.invalid" commit -q -m "feat: recover after crash"
   printf '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\\n```json\\n{\\"schema_version\\":1,\\"stage\\":\\"implementation\\",\\"summary\\":\\"Recovered cleanly.\\",\\"status\\":\\"completed\\",\\"commit_summary\\":\\"feat: recover after crash\\",\\"pr_title\\":\\"feat: recover after crash\\",\\"pr_summary_bullets\\":[\\"Reaped dead worktree\\"],\\"tests_run\\":[],\\"blocking_reason\\":null}\\n```\\n<!-- fabrica:output:end -->"}}\n'
   exit 0
@@ -1234,7 +1234,6 @@ exit 1
     );
 
     let mut config = FabricaConfig::default();
-    config.checks.local_command = None;
     config.copilot.sandbox = false;
 
     let ctx = RunnerContext {

@@ -783,6 +783,11 @@ impl IssueAgentRunner {
             return Ok(CycleOutcome::Shutdown);
         }
 
+        // Refresh `.fabrica/config.yml` from `origin/<default>` once at Stage 1 cycle entry so
+        // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
+        // observe a consistent snapshot without redundant fetches.
+        self.refresh_config_from_origin_main().await?;
+
         let is_bot = self.is_bot_actor();
 
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
@@ -849,7 +854,6 @@ impl IssueAgentRunner {
                     )
                     .await
                 {
-                    self.refresh_config_from_origin_main().await?;
                     let live_detail = self
                         .ports
                         .github
@@ -890,7 +894,6 @@ impl IssueAgentRunner {
                 .cloned()
                 .collect();
             for interrupted_pr in interrupted_prs {
-                self.refresh_config_from_origin_main().await?;
                 let live_detail = self
                     .ports
                     .github
@@ -1025,7 +1028,6 @@ impl IssueAgentRunner {
                 continue;
             }
 
-            self.refresh_config_from_origin_main().await?;
             let live_issue = self
                 .ports
                 .github
@@ -1044,9 +1046,6 @@ impl IssueAgentRunner {
             self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
             return Box::pin(self.execute_stage5_convergence(live_issue, live_detail)).await;
         }
-
-        // Refresh `.fabrica/config.yml` from `origin/main` before Tier 2 & Tier 3 evaluations.
-        self.refresh_config_from_origin_main().await?;
 
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
@@ -1850,7 +1849,7 @@ impl IssueAgentRunner {
     /// uncached live PR state before escalating to `needs-human` with
     /// `changes_requested_awaiting_reviewer`.
     async fn try_escalate_offline_blocking_bot_reviewer(
-        &mut self,
+        &self,
         issue_number: u64,
         linked_pr: &AgentPullRequest,
         checks: &[CheckRunInfo],
@@ -1943,11 +1942,6 @@ impl IssueAgentRunner {
         }
 
         // Re-verify uncached live PR, CI, review, claim, and reset-window state before escalating.
-        self.refresh_config_from_origin_main().await?;
-        let live_claim_timeout =
-            Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
-        let live_blocking_timeout =
-            Duration::from_secs(self.config.polling.blocking_reviewer_timeout_seconds);
         let live_detail = self
             .ports
             .github
@@ -2001,7 +1995,7 @@ impl IssueAgentRunner {
                 &live_detail.pr,
                 &live_comments,
                 live_now,
-                live_claim_timeout,
+                claim_timeout,
                 None,
             )
             .await
@@ -2019,7 +2013,7 @@ impl IssueAgentRunner {
                 &live_detail.pr.assignees,
                 &live_timeline,
                 live_now,
-                live_claim_timeout,
+                claim_timeout,
             )
             .is_none()
             {
@@ -2060,9 +2054,7 @@ impl IssueAgentRunner {
         ) else {
             return Ok(None);
         };
-        let live_timeout_chrono =
-            chrono::Duration::from_std(live_blocking_timeout).unwrap_or(chrono::Duration::MAX);
-        if live_now.signed_duration_since(live_wait_since) < live_timeout_chrono {
+        if live_now.signed_duration_since(live_wait_since) < timeout_chrono {
             return Ok(None);
         }
 
@@ -4898,6 +4890,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
         pushed_branches: Mutex<Vec<String>>,
@@ -4918,6 +4911,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
                 pushed_branches: Mutex::new(Vec::new()),
@@ -4946,6 +4940,7 @@ mod tests {
 
     impl GitWorkspacePort for FakeGitWorkspace {
         fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
+            self.refresh_config_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.refreshed_config_yaml.lock().unwrap().clone())
         }
 
@@ -6867,6 +6862,290 @@ mod tests {
         assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         assert_eq!(runner.config().limits.max_active_backlog_items, 3);
         assert!(hb.runtime_configs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tier1b_resume_refreshes_origin_main_config_and_updates_heartbeat_before_stage2() {
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(11, base_issue(11, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  interval_seconds: 45\nlimits:\n  max_active_backlog_items: 2\nmodels:\n  readiness: claude-opus-4.6\nchecks:\n  local_command: null\n"
+                .to_string(),
+        );
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let hb_for_stage2 = hb.clone();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(move |cfg, req, _| {
+                assert_eq!(req.stage, Stage::Readiness);
+                assert_eq!(req.correlation.issue_number, Some(11));
+                assert_eq!(
+                    cfg.models.readiness.as_deref(),
+                    Some("claude-opus-4.6"),
+                    "Tier 1b must enter Stage 2 with refreshed origin/<default> config"
+                );
+                assert!(cfg.checks.local_command.is_none());
+                assert_eq!(
+                    *hb_for_stage2.runtime_configs.lock().unwrap(),
+                    vec![HeartbeatRuntimeConfig {
+                        polling_interval_seconds: 45,
+                        max_active_backlog_items: Some(2),
+                    }],
+                    "HeartbeatRuntimeConfig must be updated before Stage 2 runs"
+                );
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Implementation);
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Done".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: None,
+                        pr_title: Some("feat: resumed #11".to_string()),
+                        pr_summary_bullets: vec![],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+        ]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_heartbeat(hb.clone());
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 11,
+                ..
+            }
+        ));
+        assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.config().polling.interval_seconds, 45);
+        assert_eq!(runner.config().limits.max_active_backlog_items, 2);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![HeartbeatRuntimeConfig {
+                polling_interval_seconds: 45,
+                max_active_backlog_items: Some(2),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn updated_review_claim_timeout_takes_effect_in_same_stage1_cycle() {
+        let sha_head = "a".repeat(40);
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("agent-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state.issues.insert(70, base_issue(70, &[], &[]));
+        gh_state.open_prs.push(AgentPullRequest {
+            number: 170,
+            title: "PR #170".to_string(),
+            body: "Closes #70".to_string(),
+            state: "open".to_string(),
+            head_ref: "issue/70-peer".to_string(),
+            head_sha: sha_head.clone(),
+            base_ref: "main".to_string(),
+            author: Some("agent-alejandro[bot]".to_string()),
+            author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+            is_fork: false,
+            labels: vec![LABEL_NEEDS_REVIEW.to_string()],
+            assignees: vec![],
+        });
+        gh_state.check_runs.insert(
+            sha_head.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(70))],
+        );
+        // Another peer claimed PR #170 400s ago: still active under initial 900s timeout,
+        // but expired once reloaded config lowers `polling.review_claim_timeout_seconds` to 300s.
+        gh_state.pr_conversation_comments.insert(
+            170,
+            vec![PrConversationComment {
+                id: "claim-carlos-1".to_string(),
+                author_login: "agent-carlos[bot]".to_string(),
+                author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t_now - chrono::Duration::seconds(400),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-carlos[bot] sha={sha_head} state=claimed -->"
+                ),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  review_claim_timeout_seconds: 300\nagents:\n  trusted_logins:\n    - agent-alejandro[bot]\n    - agent-beatriz[bot]\n    - agent-carlos[bot]\n"
+                .to_string(),
+        );
+        let runtime = FakeRuntime::new();
+        *runtime.now.lock().unwrap() = t_now;
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Looks good.".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM.".to_string(),
+                    findings: vec![],
+                }),
+                0.25,
+            ))
+        })]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.review_claim_timeout_seconds = 900;
+        cfg.agents.trusted_logins = vec![
+            "agent-alejandro[bot]".to_string(),
+            "agent-beatriz[bot]".to_string(),
+            "agent-carlos[bot]".to_string(),
+        ];
+
+        let mut runner = make_runner(
+            cfg,
+            github,
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            runtime,
+            RecordingTelemetry::new(),
+        );
+        runner.ctx.agent_login = "agent-beatriz[bot]".to_string();
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    pr_number: 170,
+                    verdict: ReviewVerdict::Approve,
+                    ..
+                }
+            ),
+            "reloaded polling.review_claim_timeout_seconds must take effect in the same Stage 1 cycle, got {outcome:?}"
+        );
+        assert_eq!(runner.config().polling.review_claim_timeout_seconds, 300);
+        assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stage1_refreshes_origin_main_config_once_even_on_tier1a_fallthrough() {
+        let sha_old = "1".repeat(40);
+        let sha_new = "2".repeat(40);
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("agent-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state.open_prs.push(AgentPullRequest {
+            number: 180,
+            title: "PR #180".to_string(),
+            body: "Closes #80".to_string(),
+            state: "open".to_string(),
+            head_ref: "issue/80-fallthrough".to_string(),
+            head_sha: sha_old.clone(),
+            base_ref: "main".to_string(),
+            author: Some("agent-alejandro[bot]".to_string()),
+            author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+            is_fork: false,
+            labels: vec![LABEL_NEEDS_REVIEW.to_string()],
+            assignees: vec![],
+        });
+        // Bot holds a live Tier 1a claim on `sha_old`, but the live uncached PR check observes
+        // a newly pushed `sha_new`, causing Tier 1a to release the claim and fall through.
+        gh_state.pr_conversation_comments.insert(
+            180,
+            vec![PrConversationComment {
+                id: "claim-beatriz-1".to_string(),
+                author_login: "agent-beatriz[bot]".to_string(),
+                author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t_now - chrono::Duration::seconds(30),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-beatriz[bot] sha={sha_old} state=claimed -->"
+                ),
+            }],
+        );
+        gh_state
+            .pr_head_sha_on_get
+            .insert(180, VecDeque::from([sha_new]));
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\npolling:\n  interval_seconds: 50\n".to_string());
+        let runtime = FakeRuntime::new();
+        *runtime.now.lock().unwrap() = t_now;
+
+        let mut cfg = FabricaConfig::default();
+        cfg.agents.trusted_logins = vec![
+            "agent-alejandro[bot]".to_string(),
+            "agent-beatriz[bot]".to_string(),
+        ];
+
+        let mut runner = make_runner(
+            cfg,
+            github,
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime,
+            RecordingTelemetry::new(),
+        );
+        runner.ctx.agent_login = "agent-beatriz[bot]".to_string();
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            git.refresh_config_calls.load(Ordering::SeqCst),
+            1,
+            "Tier 1a fallthrough into Tiers 2/3 must refresh origin/<default> config exactly once"
+        );
     }
 
     fn make_check(
