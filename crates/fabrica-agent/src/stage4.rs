@@ -4,12 +4,12 @@ use crate::runner::{
     StageAttemptOutcome,
 };
 use fabrica_core::agent::{
-    AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
+    AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_subsystems_from_issue_body, format_escalation_comment,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::check_run::CheckConclusion;
-use fabrica_core::config::LogLevel;
+use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
     CiCheckStatus, DiffLineMap, ReviewSubmissionOutcome, ValidatedReviewSuggestion,
     build_review_submission_with_suggestions, build_stage4_review_context_entries,
@@ -479,8 +479,10 @@ impl IssueAgentRunner {
         // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
         self.release_peer_review_claim(pr.number, &reviewed_head_sha)
             .await;
-        self.publish_peer_review(corr, pr, Some(conclusion), &summary)
-            .await?;
+        // The review is already on GitHub. Finish its bookkeeping before escalating a failed check.
+        let publication = self
+            .publish_peer_review(corr, pr, Some(conclusion), &summary)
+            .await;
 
         // 7. Update `needs-review` per ADR 0002 & ADR 0003.
         let required_approvals = self.config.review.required_approvals;
@@ -553,11 +555,38 @@ impl IssueAgentRunner {
             }
         }
 
-        Ok(CycleOutcome::PeerReviewSubmitted {
-            pr_number: pr.number,
-            verdict: review_output.verdict,
-            needs_review_removed,
-        })
+        match publication {
+            Ok(()) => Ok(CycleOutcome::PeerReviewSubmitted {
+                pr_number: pr.number,
+                verdict: review_output.verdict,
+                needs_review_removed,
+            }),
+            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+                if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
+            {
+                let reason = "check_run_publish_failed";
+                self.ports
+                    .github
+                    .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+                    .await?;
+                let comment = format_escalation_comment(
+                    reason,
+                    Stage::Review,
+                    &format!("Submitted review {review_id} on `{reviewed_head_sha}`.\n\n{detail}"),
+                    0,
+                    issue_budget.spent(),
+                    issue_budget.limit(),
+                );
+                self.notify_peer_review_escalation(pr, corr, reason, &comment)
+                    .await?;
+                Ok(CycleOutcome::PeerReviewFailed {
+                    pr_number: pr.number,
+                    escalated: true,
+                    reason_code: reason.into(),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn validate_review_suggestions(
@@ -756,31 +785,13 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            let esc_comment = self.redact(&format_review_escalation_comment(
-                next_failures,
-                limit,
-                head_sha,
-                detail,
-            ));
-            self.ports
-                .github
-                .comment_issue(&self.ctx.repo, pr.number, &esc_comment)
-                .await?;
-
-            if let Some(issue_number) = linked_issue_number {
-                self.request_human_review(
-                    &corr,
-                    pr,
-                    HumanReviewRequest::PeerEscalation { issue_number },
-                )
-                .await;
-            }
-            self.emit_escalation_triggered(
+            self.notify_peer_review_escalation(
+                pr,
                 &corr,
-                LABEL_NEEDS_HUMAN,
                 "max_review_failures_exceeded",
-                None,
-            );
+                &format_review_escalation_comment(next_failures, limit, head_sha, detail),
+            )
+            .await?;
         }
 
         Ok(CycleOutcome::PeerReviewFailed {
@@ -788,6 +799,29 @@ impl IssueAgentRunner {
             escalated: exceeded,
             reason_code: reason_code.to_string(),
         })
+    }
+
+    async fn notify_peer_review_escalation(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        reason: &str,
+        comment: &str,
+    ) -> Result<(), AgentError> {
+        self.ports
+            .github
+            .comment_issue(&self.ctx.repo, pr.number, &self.redact(comment))
+            .await?;
+        if let Some(issue_number) = corr.issue_number {
+            self.request_human_review(
+                corr,
+                pr,
+                HumanReviewRequest::PeerEscalation { issue_number },
+            )
+            .await;
+        }
+        self.emit_escalation_triggered(corr, LABEL_NEEDS_HUMAN, reason, None);
+        Ok(())
     }
 }
 
