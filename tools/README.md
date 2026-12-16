@@ -31,7 +31,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [run-agent](./run-agent)       | Runs a local agent and rebuilds between phases when the default branch advances    |
 | Development      | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials |
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
-| Development      | [check](./check)               | Runs deterministic validation checks across the repository                         |
+| Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
 | Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  |
 | Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
