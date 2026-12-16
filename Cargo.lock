@@ -613,6 +613,7 @@ dependencies = [
  "fabrica-telemetry-postgres",
  "fabrica-telemetry-sqlite",
  "reqwest",
+ "rusqlite",
  "rust-embed",
  "serde_json",
  "sqlx-core",

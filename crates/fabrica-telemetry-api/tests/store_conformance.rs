@@ -16,17 +16,19 @@ use fabrica_core::telemetry::{
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
-    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
-    IngestEventsRequest, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash,
-    project_execution_baselines, project_fleet_states, unknown_host_profile,
+    EventWorkItemFilter, ExecutionBaselineRecord, IngestEventsRequest, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssueLoopSummary, IssueParticipantRecord, IssuesQuery, PaginationQuery,
+    RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity, SpanPassKind, StoredGitHubTimelineEvent,
+    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyEdgeKind,
+    TopologyLoopKind, TopologyQuery, TopologyStatus, UNKNOWN_RUNNER_VERSION,
+    UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
+    WorkflowTransitionItem, compute_host_profile_hash, project_execution_baselines,
+    project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
-    KpisQueryService, StreamNotification, TelemetryEventHub, TelemetryIngestionService,
+    InMemoryTelemetryStore, KpisQueryService, StreamNotification, TelemetryEventHub,
+    TelemetryIngestionService,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -38,7 +40,7 @@ use sqlx_core::executor::Executor;
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const TEST_POSTGRES_URL_ENV: &str = "FABRICA_TEST_POSTGRES_URL";
@@ -189,305 +191,6 @@ fn make_lifecycle(
         total_input_tokens: 12_000,
         total_output_tokens: 3_000,
         updated_at,
-    }
-}
-
-/// Minimal in-memory `TelemetryStore` double whose `ingest_events` stores raw events without
-/// projecting `execution_baselines`, exercising `TelemetryIngestionService`'s in-memory
-/// projection path for parity comparison against SQLite and PostgreSQL.
-#[derive(Default)]
-struct InMemoryBaselineStore {
-    inner: Mutex<InMemoryBaselineState>,
-}
-
-#[derive(Default)]
-struct InMemoryBaselineState {
-    next_seq: i64,
-    event_ids: BTreeSet<String>,
-    events: Vec<StoredTelemetryEvent>,
-    fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
-    baseline_event_ids: BTreeSet<String>,
-    baselines: Vec<ExecutionBaselineRecord>,
-}
-
-impl TelemetryStore for InMemoryBaselineStore {
-    fn backend_name(&self) -> &'static str {
-        "in_memory"
-    }
-
-    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
-        Box::pin(async { Ok(1) })
-    }
-
-    fn ingest_events<'a>(
-        &'a self,
-        events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
-        Box::pin(async move {
-            let mut state = self.inner.lock().unwrap();
-            let mut accepted = 0usize;
-            let mut duplicates = 0usize;
-            let mut accepted_event_ids = Vec::new();
-            let mut accepted_event_seqs = Vec::new();
-
-            for record in events {
-                if !state.event_ids.insert(record.event_id.clone()) {
-                    duplicates += 1;
-                    continue;
-                }
-                state.next_seq += 1;
-                let seq = state.next_seq;
-                state.events.push(StoredTelemetryEvent {
-                    seq,
-                    record: record.clone(),
-                });
-                accepted_event_ids.push(record.event_id.clone());
-                accepted_event_seqs.push((record.event_id.clone(), seq));
-                accepted += 1;
-            }
-
-            Ok(IngestEventsOutcome {
-                response: IngestResponse {
-                    accepted,
-                    duplicates,
-                    rejected: 0,
-                },
-                accepted_event_ids,
-                accepted_event_seqs,
-                projections_applied: false,
-                updated_fleet_states: Vec::new(),
-            })
-        })
-    }
-
-    fn ingest_metrics<'a>(
-        &'a self,
-        _metrics: &'a [MetricRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
-        Box::pin(async { Ok(IngestResponse::default()) })
-    }
-
-    fn upsert_github_timeline_events<'a>(
-        &'a self,
-        _events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
-        Box::pin(async { Ok(0) })
-    }
-
-    fn get_fleet_state<'a>(
-        &'a self,
-        repo: &'a str,
-        agent: &'a str,
-    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
-        Box::pin(async move {
-            let state = self.inner.lock().unwrap();
-            Ok(state
-                .fleet_state
-                .get(&(repo.to_string(), agent.to_string()))
-                .cloned())
-        })
-    }
-
-    fn upsert_fleet_state<'a>(
-        &'a self,
-        record: &'a AgentFleetStateRecord,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(async move {
-            let mut state = self.inner.lock().unwrap();
-            let key = (record.repo.clone(), record.agent.clone());
-            if let Some(existing) = state.fleet_state.get(&key)
-                && record.last_seen_at < existing.last_seen_at
-            {
-                return Ok(());
-            }
-            state.fleet_state.insert(key, record.clone());
-            Ok(())
-        })
-    }
-
-    fn list_fleet_agents<'a>(
-        &'a self,
-        repo: Option<&'a str>,
-        agent: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
-        Box::pin(async move {
-            let state = self.inner.lock().unwrap();
-            let list = state
-                .fleet_state
-                .values()
-                .filter(|r| repo.is_none_or(|target| r.repo == target))
-                .filter(|r| agent.is_none_or(|target| r.agent == target))
-                .cloned()
-                .collect();
-            Ok(list)
-        })
-    }
-
-    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
-        Box::pin(async move {
-            let state = self.inner.lock().unwrap();
-            Ok(state.events.iter().map(|e| e.seq).max().unwrap_or(0))
-        })
-    }
-
-    fn list_events_after_seq<'a>(
-        &'a self,
-        _repo: Option<&'a str>,
-        _agent: Option<&'a str>,
-        _after_seq: i64,
-        _limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn list_agent_events<'a>(
-        &'a self,
-        _query: &'a TimeRangeQuery,
-        _pagination: &'a PaginationQuery,
-    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
-        Box::pin(async { Ok(EventsPageResponse::default()) })
-    }
-
-    fn list_events_by_names<'a>(
-        &'a self,
-        _event_names: &'a [&'a str],
-        _query: &'a TimeRangeQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn list_events_for_work_items<'a>(
-        &'a self,
-        _event_names: &'a [&'a str],
-        _work_items: &'a [EventWorkItemFilter],
-        _to: Option<DateTime<Utc>>,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn get_issue_events<'a>(
-        &'a self,
-        _repo: &'a str,
-        _issue_trace_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn get_issue_github_timeline<'a>(
-        &'a self,
-        _repo: &'a str,
-        _issue_number: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn get_issue_lifecycle<'a>(
-        &'a self,
-        _repo: &'a str,
-        _issue_number: u64,
-    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn get_issue_lifecycles_batch<'a>(
-        &'a self,
-        _keys: &'a [IssueLifecycleKey],
-    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
-        Box::pin(async { Ok(BTreeMap::new()) })
-    }
-
-    fn list_issue_lifecycles<'a>(
-        &'a self,
-        _query: &'a IssuesQuery,
-        _pagination: &'a PaginationQuery,
-    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
-        Box::pin(async { Ok(IssuesListResponse::default()) })
-    }
-
-    fn list_merged_issue_throughput_records<'a>(
-        &'a self,
-        _repo: Option<&'a str>,
-        _agent: Option<&'a str>,
-        _workflow: Option<&'a WorkflowId>,
-        _from: DateTime<Utc>,
-        _to: DateTime<Utc>,
-    ) -> BoxFuture<
-        'a,
-        Result<Vec<fabrica_core::telemetry_api::MergedIssueThroughputRecord>, TelemetryStoreError>,
-    > {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn upsert_issue_lifecycle<'a>(
-        &'a self,
-        _summary: &'a IssueLifecycleSummary,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn delete_issue_lifecycle<'a>(
-        &'a self,
-        _repo: &'a str,
-        _issue_number: u64,
-    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    fn upsert_issue_participants<'a>(
-        &'a self,
-        _participants: &'a [IssueParticipantRecord],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
-        Box::pin(async { Ok(0) })
-    }
-
-    fn list_issue_participants<'a>(
-        &'a self,
-        _query: &'a TimeRangeQuery,
-        _role: Option<AgentIssueRole>,
-    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn insert_execution_baselines<'a>(
-        &'a self,
-        baselines: &'a [ExecutionBaselineRecord],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
-        Box::pin(async move {
-            let mut state = self.inner.lock().unwrap();
-            let mut inserted = 0usize;
-            for baseline in baselines {
-                if state.baseline_event_ids.insert(baseline.event_id.clone()) {
-                    state.baselines.push(baseline.clone());
-                    inserted += 1;
-                }
-            }
-            Ok(inserted)
-        })
-    }
-
-    fn query_execution_baselines<'a>(
-        &'a self,
-        source: Option<BaselineSourceFilter<'a>>,
-        query: &'a TimeRangeQuery,
-    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
-        Box::pin(async move {
-            let state = self.inner.lock().unwrap();
-            let list = state
-                .baselines
-                .iter()
-                .filter(|b| source.is_none_or(|f| f.matches(&b.source)))
-                .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
-                .filter(|b| query.agent.as_deref().is_none_or(|a| b.agent == a))
-                .filter(|b| query.from.is_none_or(|from| b.ts >= from))
-                .filter(|b| query.to.is_none_or(|to| b.ts <= to))
-                .cloned()
-                .collect();
-            Ok(list)
-        })
     }
 }
 
@@ -1663,7 +1366,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     assert_eq!(parity_ingest.response.accepted, 5);
 
     // In-memory store fed through TelemetryIngestionService (in-memory projector path)
-    let mem_store = Arc::new(InMemoryBaselineStore::default());
+    let mem_store = Arc::new(InMemoryTelemetryStore::default());
     let mem_ingest = TelemetryIngestionService::new(mem_store.clone());
     let mem_resp = mem_ingest
         .ingest_events(IngestEventsRequest {
@@ -1738,7 +1441,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         1
     );
 
-    // Cross-backend BaselineSourceFilter parity between persistent store and InMemoryBaselineStore
+    // Cross-backend BaselineSourceFilter parity between persistent store and InMemoryTelemetryStore
     // on projected rows (command, runner_gate, ci_check, ci_run) plus directly inserted test_validity.
     let source_filter_cases: &[(Option<BaselineSourceFilter<'_>>, &[&str])] = &[
         (
@@ -2586,7 +2289,7 @@ fn make_fleet_stopped_record(
 
 async fn ingest_fleet_batches<S: TelemetryStore + 'static>(
     store: &Arc<S>,
-    mem_store: &Arc<InMemoryBaselineStore>,
+    mem_store: &Arc<InMemoryTelemetryStore>,
     direct_repo: &str,
     svc_repo: &str,
     batches: &[Vec<LogRecord>],
@@ -2630,7 +2333,7 @@ async fn ingest_fleet_batches<S: TelemetryStore + 'static>(
 
 async fn assert_fleet_parity<S: TelemetryStore + 'static>(
     store: &Arc<S>,
-    mem_store: &Arc<InMemoryBaselineStore>,
+    mem_store: &Arc<InMemoryTelemetryStore>,
     direct_repo: &str,
     svc_repo: &str,
     agent: &str,
@@ -2670,7 +2373,7 @@ async fn assert_fleet_parity<S: TelemetryStore + 'static>(
 }
 
 async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
-    let mem_store = Arc::new(InMemoryBaselineStore::default());
+    let mem_store = Arc::new(InMemoryTelemetryStore::default());
     let direct_repo = "octo/fleet-parity-direct";
     let svc_repo = "octo/fleet-parity-svc";
     let base_ts = dt("2026-12-13T14:00:00Z");
@@ -4452,6 +4155,476 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
     ));
 }
 
+fn topology_unit(number: u64, at: DateTime<Utc>) -> UnitTopologyProjection {
+    let agent = Some("author".to_owned());
+    let model = Some(format!("model-{number}"));
+    let loop_id = "review_feedback".to_owned();
+    let end = at + Duration::seconds(1);
+    UnitTopologyProjection {
+        repo: "test/topology".into(),
+        workflow: WorkflowId::default(),
+        unit_key: compute_issue_trace_id("test/topology", number),
+        issue_number: Some(number),
+        has_runner_telemetry: true,
+        stage_executions: vec![WorkflowStageExecutionRecord {
+            visit_index: 1,
+            node_id: "feedback".into(),
+            stage: Some(Stage::Feedback.into()),
+            agent: agent.clone(),
+            model: model.clone(),
+            pass_kind: SpanPassKind::BackwardLoop,
+            loop_id: Some(loop_id.clone()),
+            loop_cycle: Some(1),
+            started_at: at,
+            ended_at: end,
+            wall_clock_ms: 1000,
+            active_duration_ms: 600,
+            ai_credits: 0.125,
+        }],
+        transitions: vec![WorkflowTransitionItem {
+            transition_index: 1,
+            from_node: "review".into(),
+            to_node: "feedback".into(),
+            edge_kind: TopologyEdgeKind::BackwardLoop,
+            loop_id: Some(loop_id.clone()),
+            loop_cycle: Some(1),
+            agent: Some("peer".into()),
+            model: None,
+            occurred_at: at,
+        }],
+        loop_cycles: vec![WorkflowLoopCycleItem {
+            loop_id,
+            loop_kind: TopologyLoopKind::Backward,
+            cycle_number: 1,
+            trigger_node: "review".into(),
+            return_node: "feedback".into(),
+            agent,
+            model,
+            started_at: at,
+            ended_at: end,
+            wall_clock_ms: 1000,
+            active_duration_ms: 600,
+        }],
+    }
+}
+
+async fn topology_conformance(store: &dyn TelemetryStore) {
+    let at = dt("2026-12-14T12:00:00Z");
+    let repo = "test/topology";
+    let mut first = topology_unit(1, at);
+    let second = topology_unit(2, at + Duration::minutes(1));
+    let mut summary = make_lifecycle(repo, 1, IssueLifecycleStatus::Merged, None, at);
+    store.upsert_issue_lifecycle(&summary).await.unwrap();
+    let pending = store
+        .list_topology_backfill_units(Some(repo), 1)
+        .await
+        .unwrap();
+    assert_eq!(pending[0].unit_key, first.unit_key);
+    summary.has_runner_telemetry = true;
+    summary.human_wait_ms = 20;
+    summary.pre_claim_human_wait_ms = 10;
+    summary.first_pass_ms = 2000;
+    summary.backward_loop_ms = 1000;
+    summary.intra_phase_loop_ms = 50;
+    summary.backward_loop_cycles = 1;
+    summary.intra_phase_loop_cycles = 2;
+    summary.loop_breakdown.push(IssueLoopSummary {
+        loop_id: "review_feedback".into(),
+        kind: TopologyLoopKind::Backward,
+        cycles: 1,
+        wall_clock_ms: 1000,
+    });
+    for _ in 0..2 {
+        store
+            .replace_unit_topology_projection(&first, Some(&summary))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.get_issue_lifecycle(repo, 1).await.unwrap().as_ref(),
+        Some(&summary)
+    );
+    assert_eq!(
+        store
+            .get_issue_lifecycles_batch(&[(repo.into(), 1)])
+            .await
+            .unwrap()
+            .values()
+            .next(),
+        Some(&summary)
+    );
+    assert_eq!(
+        store
+            .list_issue_lifecycles(&IssuesQuery::default(), &PaginationQuery::default())
+            .await
+            .unwrap()
+            .issues,
+        std::slice::from_ref(&summary)
+    );
+    store
+        .replace_unit_topology_projection(&second, None)
+        .await
+        .unwrap();
+    let mut empty = topology_unit(3, at);
+    empty.has_runner_telemetry = false;
+    empty.stage_executions.clear();
+    empty.transitions.clear();
+    empty.loop_cycles.clear();
+    let untracked = make_lifecycle(repo, 3, IssueLifecycleStatus::Open, None, at);
+    store
+        .replace_unit_topology_projection(&empty, Some(&untracked))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        Vec::new()
+    );
+    let mut query = TopologyQuery::default();
+    query.range.repo = Some(repo.into());
+    let observed = store.list_observed_workflows(&query.range).await.unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].observed_unit_count, 3);
+    assert_eq!(observed[0].last_activity_at, second.loop_cycles[0].ended_at);
+    let page = store.query_topology_projections(&query, 1).await.unwrap();
+    assert_eq!(page.units, std::slice::from_ref(&second));
+    assert!(page.truncated);
+    assert_eq!(page.untracked_units_excluded, 1);
+    let zero = store.query_topology_projections(&query, 0).await.unwrap();
+    assert_eq!(zero.units, Vec::new());
+    assert!(zero.truncated);
+    assert_eq!(zero.available_models, ["model-1", "model-2"]);
+    let mut other_repo = second.clone();
+    other_repo.repo = "test/other".into();
+    store
+        .replace_unit_topology_projection(&other_repo, None)
+        .await
+        .unwrap();
+    let mut other_workflow = second.clone();
+    other_workflow.workflow = WorkflowId::new("alternate").unwrap();
+    store
+        .replace_unit_topology_projection(&other_workflow, None)
+        .await
+        .unwrap();
+    query.status = TopologyStatus::Active;
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 10)
+            .await
+            .unwrap()
+            .units,
+        std::slice::from_ref(&second)
+    );
+    query.status = TopologyStatus::All;
+    query.model = Some("model-1".into());
+    query.range.agent = Some("author".into());
+    let page = store.query_topology_projections(&query, 1).await.unwrap();
+    assert_eq!(page.available_models, ["model-1", "model-2"]);
+    assert!(!page.truncated);
+    let mut filtered = first.clone();
+    filtered.transitions.clear();
+    assert_eq!(page.units, [filtered]);
+    query.model = None;
+    query.range.agent = None;
+    query.range.from = Some(at);
+    query.range.to = Some(at);
+    query.status = TopologyStatus::Completed;
+    assert!(
+        store
+            .replace_unit_topology_projection(&second, Some(&summary))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 1)
+            .await
+            .unwrap()
+            .units,
+        std::slice::from_ref(&first)
+    );
+    first.stage_executions.clear();
+    first.loop_cycles.clear();
+    first.transitions[0].transition_index = 2;
+    store
+        .replace_unit_topology_projection(&first, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 1)
+            .await
+            .unwrap()
+            .units,
+        [first]
+    );
+    store.delete_issue_lifecycle(repo, 1).await.unwrap();
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 1)
+            .await
+            .unwrap()
+            .units,
+        Vec::new()
+    );
+}
+
+async fn run_event_conformance(store: &dyn TelemetryStore) {
+    let at = dt("2026-12-14T12:00:00Z");
+    let mut end = make_event(
+        "end",
+        "security_review.completed",
+        "test/runs",
+        "agent",
+        at,
+        None,
+        None,
+    );
+    end.workflow = WorkflowId::new("security_review").unwrap();
+    end.fields.insert("workflow_run_id".into(), json!("r1"));
+    store
+        .ingest_events(std::slice::from_ref(&end))
+        .await
+        .unwrap();
+    let mut start = end.clone();
+    start.event_id = "start".into();
+    start.event = "security_review.started".into();
+    start.ts -= Duration::minutes(1);
+    let mut tied = start.clone();
+    tied.event_id = "also-start".into();
+    let mut other = end.clone();
+    other.event_id = "other".into();
+    other.workflow = WorkflowId::new("custom").unwrap();
+    let mut wrong_repo = end.clone();
+    wrong_repo.event_id = "repo".into();
+    wrong_repo.repo = "test/other".into();
+    let mut wrong_run = end.clone();
+    wrong_run.event_id = "run".into();
+    wrong_run
+        .fields
+        .insert("workflow_run_id".into(), json!("r2"));
+    store
+        .ingest_events(&[start, tied, other, wrong_repo, wrong_run, end.clone()])
+        .await
+        .unwrap();
+    let events = store
+        .get_workflow_run_events(&end.repo, &end.workflow, "r1")
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.record.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["start", "also-start", "end"]
+    );
+    let mut run = topology_unit(1, at);
+    run.repo.clone_from(&end.repo);
+    run.workflow.clone_from(&end.workflow);
+    run.unit_key = "r1".into();
+    run.issue_number = None;
+    store
+        .replace_unit_topology_projection(&run, None)
+        .await
+        .unwrap();
+    let query = TopologyQuery {
+        workflow: end.workflow,
+        status: TopologyStatus::Completed,
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 10)
+            .await
+            .unwrap()
+            .units,
+        [run]
+    );
+    let pending = store
+        .list_topology_backfill_units(Some(&end.repo), 2)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].workflow.as_str(), "custom");
+    assert_eq!(pending[1].unit_key, "r2");
+}
+
+#[tokio::test]
+async fn topology_store_conformance() {
+    let memory = InMemoryTelemetryStore::default();
+    topology_conformance(&memory).await;
+    run_event_conformance(&memory).await;
+    let sqlite = SqliteTelemetryStore::open_in_memory().unwrap();
+    topology_conformance(&sqlite).await;
+    run_event_conformance(&sqlite).await;
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        topology_conformance(&env.store).await;
+        run_event_conformance(&env.store).await;
+        env.teardown().await;
+    }
+}
+
+const LEGACY_TOPOLOGY: &str = r#"
+    INSERT INTO issue_lifecycles (repo, issue_number, issue_trace_id, status, updated_at,
+        pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, remote_ci_wait_ms,
+        peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, rework_ms, rework_rounds,
+        review_rounds, escalation_count, total_ai_credits, total_input_tokens, total_output_tokens)
+    VALUES ('test/topology', 1, 'trace-1', 'open', '2026-12-14T12:00:00.000000000Z',
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent, repo,
+        run_id, workflow, issue_number, issue_trace_id, fields_json)
+    VALUES ('legacy-run', 1, '2026-12-14T12:00:00.000000000Z', 'info', 'security_review.failed',
+        'agent', 'test/topology', 'runner', 'security_review', NULL, NULL, '{"workflow_run_id":"run-1"}'),
+        ('legacy-issue', 1, '2026-12-14T12:00:00.000000000Z', 'info', 'issue.claimed',
+        'agent', 'test/topology', 'runner', 'feature_delivery', 2, 'trace-2', '{}');
+"#;
+
+async fn check_topology_upgrade(store: &dyn TelemetryStore) {
+    let repo = "test/topology";
+    let mut summary = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
+    assert_eq!(summary.workflow, WorkflowId::default());
+    assert!(!summary.has_runner_telemetry);
+    assert_eq!(summary.loop_breakdown, Vec::new());
+    let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|u| (u.unit_key.as_str(), u.issue_number))
+            .collect::<Vec<_>>(),
+        [("trace-1", Some(1)), ("trace-2", Some(2)), ("run-1", None)]
+    );
+    let events = store
+        .get_workflow_run_events(repo, &pending[2].workflow, "run-1")
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].record.event_id, "legacy-run");
+    let mut unit = topology_unit(1, summary.updated_at);
+    unit.unit_key.clone_from(&summary.issue_trace_id);
+    unit.workflow = WorkflowId::new("custom").unwrap();
+    summary.workflow.clone_from(&unit.workflow);
+    summary.has_runner_telemetry = true;
+    store
+        .replace_unit_topology_projection(&unit, Some(&summary))
+        .await
+        .unwrap();
+
+    // Fail while binding the lifecycle, after replacing all three child row sets.
+    let mut bad_summary = summary.clone();
+    bad_summary.first_pass_ms = u64::MAX;
+    let mut revised = unit.clone();
+    revised.transitions.clear();
+    assert!(
+        store
+            .replace_unit_topology_projection(&revised, Some(&bad_summary))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_issue_lifecycle(repo, 1).await.unwrap(),
+        Some(summary)
+    );
+    let query = TopologyQuery {
+        workflow: unit.workflow.clone(),
+        status: TopologyStatus::Active,
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .query_topology_projections(&query, 10)
+            .await
+            .unwrap()
+            .units,
+        [unit]
+    );
+}
+
+fn check_topology_indexes(definitions: &[String]) {
+    let indexes = definitions.join("\n").to_lowercase().replace(
+        "(coalesce(merged_at, closed_at, updated_at))",
+        "coalesce(merged_at, closed_at, updated_at)",
+    );
+    for columns in [
+        "workflow, coalesce(merged_at, closed_at, updated_at) desc, repo, issue_number desc",
+        "repo, workflow, status, coalesce(merged_at, closed_at, updated_at) desc",
+        "workflow, backward_loop_ms desc, repo, issue_number desc",
+        "workflow, cycle_time_ms desc, repo, issue_number desc",
+        "workflow, lead_time_ms desc, repo, issue_number desc",
+        "workflow, backward_loop_cycles desc, repo, issue_number desc",
+        "repo, workflow, workflow_run_id, ts",
+    ] {
+        assert!(
+            indexes.contains(columns),
+            "missing index on {columns}: {indexes}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn topology_upgrade_conformance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)").unwrap();
+        for migration in fabrica_telemetry_sqlite::MIGRATIONS
+            .iter()
+            .filter(|m| m.version <= 5)
+        {
+            conn.execute_batch(migration.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, CURRENT_TIMESTAMP)",
+                [migration.version],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(LEGACY_TOPOLOGY).unwrap();
+    }
+    let sqlite = SqliteTelemetryStore::open(&path).unwrap();
+    assert_eq!(sqlite.run_migrations().unwrap(), 0);
+    let indexes = rusqlite::Connection::open(&path)
+        .unwrap()
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL
+                  AND tbl_name IN ('issue_lifecycles', 'telemetry_events')",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    check_topology_indexes(&indexes);
+    check_topology_upgrade(&sqlite).await;
+
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        let pool = env.store.pool();
+        for migration in fabrica_telemetry_postgres::MIGRATIONS
+            .iter()
+            .filter(|m| m.version <= 5)
+        {
+            pool.execute(migration.sql).await.unwrap();
+            sqlx_core::query::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+                .bind(i32::try_from(migration.version).unwrap())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        pool.execute(LEGACY_TOPOLOGY).await.unwrap();
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        let indexes = sqlx_core::query_scalar::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+             AND tablename IN ('issue_lifecycles', 'telemetry_events')",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        check_topology_indexes(&indexes);
+        check_topology_upgrade(&env.store).await;
+        env.teardown().await;
+    }
+}
+
 #[tokio::test]
 async fn sqlite_store_conformance() {
     let store =
@@ -4489,6 +4662,13 @@ struct IsolatedPostgresSchema {
 
 impl IsolatedPostgresSchema {
     async fn setup() -> Option<Self> {
+        let env = Self::empty(8).await?;
+        let version = env.store.migrate().await.expect("run postgres migrations");
+        assert_eq!(version, PG_LATEST_SCHEMA_VERSION);
+        Some(env)
+    }
+
+    async fn empty(max_connections: u32) -> Option<Self> {
         let Ok(url) = std::env::var(TEST_POSTGRES_URL_ENV) else {
             eprintln!("skipping postgres conformance test ({TEST_POSTGRES_URL_ENV} not set)");
             return None;
@@ -4514,7 +4694,7 @@ impl IsolatedPostgresSchema {
 
         let schema_for_hook = schema_name.clone();
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(max_connections)
             .after_connect(move |conn, _meta| {
                 let schema = schema_for_hook.clone();
                 Box::pin(async move {
@@ -4528,8 +4708,6 @@ impl IsolatedPostgresSchema {
             .expect("connect isolated conformance pool");
 
         let store = PostgresTelemetryStore::from_pool(pool);
-        let version = store.migrate().await.expect("run postgres migrations");
-        assert_eq!(version, PG_LATEST_SCHEMA_VERSION);
 
         Some(Self {
             admin_pool,

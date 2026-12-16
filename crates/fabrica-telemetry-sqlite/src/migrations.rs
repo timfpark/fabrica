@@ -38,10 +38,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_issue_lifecycle_recency_indexes",
         sql: include_str!("../migrations/0005_issue_lifecycle_recency_indexes.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_topology_projections",
+        sql: include_str!("../migrations/0006_topology_projections.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

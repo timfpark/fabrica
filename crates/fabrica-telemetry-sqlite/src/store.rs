@@ -9,6 +9,7 @@ use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
     insert_baseline_tx, project_execution_baseline, project_fleet_batch, upsert_participant_tx,
 };
+use crate::topology;
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{
     DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricRecord, WorkflowId, events,
@@ -18,9 +19,10 @@ use fabrica_core::telemetry_api::{
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
     ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
     IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MergedIssueThroughputRecord, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    derive_issue_participant, normalize_issue_lifecycle_statuses,
+    IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -80,6 +82,15 @@ const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
     "total_input_tokens",
     "total_output_tokens",
     "updated_at",
+    "workflow",
+    "has_runner_telemetry",
+    "pre_claim_human_wait_ms",
+    "first_pass_ms",
+    "backward_loop_ms",
+    "intra_phase_loop_ms",
+    "backward_loop_cycles",
+    "intra_phase_loop_cycles",
+    "loop_summary_json",
 ];
 
 static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
@@ -586,15 +597,16 @@ fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, Te
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
-        workflow: fabrica_core::telemetry::WorkflowId::default(),
-        has_runner_telemetry: false,
-        pre_claim_human_wait_ms: 0,
-        first_pass_ms: 0,
-        backward_loop_ms: 0,
-        intra_phase_loop_ms: 0,
-        backward_loop_cycles: 0,
-        intra_phase_loop_cycles: 0,
-        loop_breakdown: Vec::new(),
+        workflow: str_to_workflow(&get_col::<String>(row, "workflow")?)?,
+        has_runner_telemetry: get_col(row, "has_runner_telemetry")?,
+        pre_claim_human_wait_ms: get_u64("pre_claim_human_wait_ms")?,
+        first_pass_ms: get_u64("first_pass_ms")?,
+        backward_loop_ms: get_u64("backward_loop_ms")?,
+        intra_phase_loop_ms: get_u64("intra_phase_loop_ms")?,
+        backward_loop_cycles: get_u32("backward_loop_cycles")?,
+        intra_phase_loop_cycles: get_u32("intra_phase_loop_cycles")?,
+        loop_breakdown: serde_json::from_str(&get_col::<String>(row, "loop_summary_json")?)
+            .map_err(|e| TelemetryStoreError::Query(format!("invalid loop_summary_json: {e}")))?,
         rework_rounds: get_u32("rework_rounds")?,
         review_rounds: get_u32("review_rounds")?,
         escalation_count: get_u32("escalation_count")?,
@@ -952,6 +964,156 @@ fn decode_merged_issue_throughput_row(
     })
 }
 
+pub(crate) fn upsert_lifecycle(
+    conn: &rusqlite::Transaction<'_>,
+    s: &IssueLifecycleSummary,
+) -> Result<(), TelemetryStoreError> {
+    let issue_i64 = u64_to_i64(s.issue_number, "issue_number")?;
+    let pr_i64 = opt_u64_to_i64(s.pr_number, "pr_number")?;
+    let lead_i64 = opt_u64_to_i64(s.lead_time_ms, "lead_time_ms")?;
+    let cycle_i64 = opt_u64_to_i64(s.cycle_time_ms, "cycle_time_ms")?;
+
+    conn.execute(
+        "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, latest_activity, completed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6 IN ('merged', 'closed'))
+         ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
+            latest_activity = excluded.latest_activity, completed = excluded.completed",
+        params![
+            s.repo, s.workflow.as_str(), s.issue_trace_id, issue_i64,
+            format_ts(s.effective_recency_at()), lifecycle_status_to_str(s.status)
+        ],
+    )
+    .map_err(topology::db_error)?;
+    conn.execute(
+        "INSERT INTO issue_lifecycles (
+            repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+            issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+            handoff_at, merged_at, closed_at, merged_by,
+            lead_time_ms, cycle_time_ms,
+            pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+            active_agent_execution_ms, remote_ci_wait_ms,
+            peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+            rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+            rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+            escalation_count, total_ai_credits, total_input_tokens,
+            total_output_tokens, updated_at, workflow, has_runner_telemetry,
+            pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14,
+            ?15, ?16,
+            ?17, ?18,
+            ?19, ?20,
+            ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27,
+            ?28, ?29, ?30,
+            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43
+        )
+        ON CONFLICT(repo, issue_number) DO UPDATE SET
+            issue_trace_id = excluded.issue_trace_id,
+            status = excluded.status,
+            owner_agent = excluded.owner_agent,
+            pr_number = excluded.pr_number,
+            issue_created_at = excluded.issue_created_at,
+            triage_completed_at = excluded.triage_completed_at,
+            first_claimed_at = excluded.first_claimed_at,
+            pr_opened_at = excluded.pr_opened_at,
+            handoff_at = excluded.handoff_at,
+            merged_at = excluded.merged_at,
+            closed_at = excluded.closed_at,
+            merged_by = excluded.merged_by,
+            lead_time_ms = excluded.lead_time_ms,
+            cycle_time_ms = excluded.cycle_time_ms,
+            pre_claim_triage_wait_ms = excluded.pre_claim_triage_wait_ms,
+            pre_claim_backlog_wait_ms = excluded.pre_claim_backlog_wait_ms,
+            active_agent_execution_ms = excluded.active_agent_execution_ms,
+            remote_ci_wait_ms = excluded.remote_ci_wait_ms,
+            peer_review_queue_wait_ms = excluded.peer_review_queue_wait_ms,
+            human_wait_ms = excluded.human_wait_ms,
+            unattributed_gap_ms = excluded.unattributed_gap_ms,
+            rework_ms = excluded.rework_ms,
+            rework_active_agent_execution_ms = excluded.rework_active_agent_execution_ms,
+            rework_remote_ci_wait_ms = excluded.rework_remote_ci_wait_ms,
+            rework_peer_review_queue_wait_ms = excluded.rework_peer_review_queue_wait_ms,
+            rework_rounds = excluded.rework_rounds,
+            review_rounds = excluded.review_rounds,
+            escalation_count = excluded.escalation_count,
+            total_ai_credits = excluded.total_ai_credits,
+            total_input_tokens = excluded.total_input_tokens,
+            total_output_tokens = excluded.total_output_tokens,
+            updated_at = excluded.updated_at,
+            workflow = excluded.workflow,
+            has_runner_telemetry = excluded.has_runner_telemetry,
+            pre_claim_human_wait_ms = excluded.pre_claim_human_wait_ms,
+            first_pass_ms = excluded.first_pass_ms,
+            backward_loop_ms = excluded.backward_loop_ms,
+            intra_phase_loop_ms = excluded.intra_phase_loop_ms,
+            backward_loop_cycles = excluded.backward_loop_cycles,
+            intra_phase_loop_cycles = excluded.intra_phase_loop_cycles,
+            loop_summary_json = excluded.loop_summary_json",
+        params![
+            s.repo,
+            issue_i64,
+            s.issue_trace_id,
+            lifecycle_status_to_str(s.status),
+            s.owner_agent,
+            pr_i64,
+            s.issue_created_at.map(format_ts),
+            s.triage_completed_at.map(format_ts),
+            s.first_claimed_at.map(format_ts),
+            s.pr_opened_at.map(format_ts),
+            s.handoff_at.map(format_ts),
+            s.merged_at.map(format_ts),
+            s.closed_at.map(format_ts),
+            s.merged_by,
+            lead_i64,
+            cycle_i64,
+            u64_to_i64(s.pre_claim_triage_wait_ms, "pre_claim_triage_wait_ms")?,
+            u64_to_i64(s.pre_claim_backlog_wait_ms, "pre_claim_backlog_wait_ms")?,
+            u64_to_i64(s.active_agent_execution_ms, "active_agent_execution_ms")?,
+            u64_to_i64(s.remote_ci_wait_ms, "remote_ci_wait_ms")?,
+            u64_to_i64(s.peer_review_queue_wait_ms, "peer_review_queue_wait_ms")?,
+            u64_to_i64(s.human_wait_ms, "human_wait_ms")?,
+            u64_to_i64(s.unattributed_gap_ms, "unattributed_gap_ms")?,
+            u64_to_i64(s.rework_ms, "rework_ms")?,
+            u64_to_i64(
+                s.rework_active_agent_execution_ms,
+                "rework_active_agent_execution_ms"
+            )?,
+            u64_to_i64(s.rework_remote_ci_wait_ms, "rework_remote_ci_wait_ms")?,
+            u64_to_i64(
+                s.rework_peer_review_queue_wait_ms,
+                "rework_peer_review_queue_wait_ms"
+            )?,
+            i64::from(s.rework_rounds),
+            i64::from(s.review_rounds),
+            i64::from(s.escalation_count),
+            s.total_ai_credits,
+            u64_to_i64(s.total_input_tokens, "total_input_tokens")?,
+            u64_to_i64(s.total_output_tokens, "total_output_tokens")?,
+            format_ts(s.updated_at),
+            s.workflow.as_str(),
+            s.has_runner_telemetry,
+            u64_to_i64(s.pre_claim_human_wait_ms, "pre_claim_human_wait_ms")?,
+            u64_to_i64(s.first_pass_ms, "first_pass_ms")?,
+            u64_to_i64(s.backward_loop_ms, "backward_loop_ms")?,
+            u64_to_i64(s.intra_phase_loop_ms, "intra_phase_loop_ms")?,
+            s.backward_loop_cycles,
+            s.intra_phase_loop_cycles,
+            serde_json::to_string(&s.loop_breakdown).map_err(|e| {
+                TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}"))
+            })?,
+        ],
+    )
+    .map_err(|err| {
+        TelemetryStoreError::Query(format!("failed upserting issue_lifecycles: {err}"))
+    })?;
+
+    Ok(())
+}
+
 impl TelemetryStore for SqliteTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
@@ -992,17 +1154,18 @@ impl TelemetryStore for SqliteTelemetryStore {
                     })?;
                     let issue_i64 = opt_u64_to_i64(record.issue_number, "issue_number")?;
                     let pr_i64 = opt_u64_to_i64(record.pr_number, "pr_number")?;
+                    let unit = TopologyEventUnit::from_record(record);
 
                     let inserted = tx
                         .execute(
                             "INSERT INTO telemetry_events (
                                 event_id, telemetry_schema_version, ts, level, event, agent, repo,
                                 run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
-                                base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                                base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json, workflow_run_id
                             ) VALUES (
                                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                                 ?8, ?9, ?10, ?11, ?12, ?13,
-                                ?14, ?15, ?16, ?17, ?18
+                                ?14, ?15, ?16, ?17, ?18, ?19
                             )
                             ON CONFLICT(event_id) DO NOTHING",
                             params![
@@ -1024,6 +1187,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                                 record.merge_commit_sha,
                                 record.copilot_session_id,
                                 fields_json,
+                                unit.and_then(TopologyEventUnit::workflow_run_id),
                             ],
                         )
                         .map_err(|err| {
@@ -1039,6 +1203,9 @@ impl TelemetryStore for SqliteTelemetryStore {
 
                     resp.accepted += 1;
                     let seq = tx.last_insert_rowid();
+                    if let Some(unit) = unit {
+                        topology::index_event(&tx, record, unit)?;
+                    }
                     accepted_event_ids.push(record.event_id.clone());
                     accepted_event_seqs.push((record.event_id.clone(), seq));
                     if matches!(
@@ -1468,6 +1635,69 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn get_workflow_run_events<'a>(
+        &'a self,
+        repo: &'a str,
+        workflow: &'a WorkflowId,
+        workflow_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        let key = (
+            repo.to_owned(),
+            workflow.to_string(),
+            workflow_run_id.to_owned(),
+        );
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let sql = format!("{TELEMETRY_EVENT_SELECT} WHERE repo = ?1 AND workflow = ?2 AND workflow_run_id = ?3 ORDER BY ts, seq");
+                let mut stmt = conn.prepare(&sql).map_err(topology::db_error)?;
+                let mut rows = stmt.query(key).map_err(topology::db_error)?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(topology::db_error)? {
+                    out.push(decode_stored_event(row)?);
+                }
+                Ok(out)
+            }).await
+        })
+    }
+
+    fn replace_unit_topology_projection<'a>(
+        &'a self,
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        let projection = projection.clone();
+        let lifecycle = lifecycle.cloned();
+        Box::pin(
+            self.with_conn(move |conn| topology::replace(conn, &projection, lifecycle.as_ref())),
+        )
+    }
+
+    fn list_observed_workflows<'a>(
+        &'a self,
+        range: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
+        let range = range.clone();
+        Box::pin(self.with_conn(move |conn| topology::observed(conn, &range)))
+    }
+
+    fn query_topology_projections<'a>(
+        &'a self,
+        query: &'a TopologyQuery,
+        unit_limit: usize,
+    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
+        let query = query.clone();
+        Box::pin(self.with_conn(move |conn| topology::page(conn, &query, unit_limit)))
+    }
+
+    fn list_topology_backfill_units<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        let repo = repo.map(str::to_owned);
+        Box::pin(self.with_conn(move |conn| topology::backfill(conn, repo.as_deref(), limit)))
+    }
+
     fn get_issue_github_timeline<'a>(
         &'a self,
         repo: &'a str,
@@ -1642,117 +1872,9 @@ impl TelemetryStore for SqliteTelemetryStore {
         let s = summary.clone();
         Box::pin(async move {
             self.with_conn(move |conn| {
-                let issue_i64 = u64_to_i64(s.issue_number, "issue_number")?;
-                let pr_i64 = opt_u64_to_i64(s.pr_number, "pr_number")?;
-                let lead_i64 = opt_u64_to_i64(s.lead_time_ms, "lead_time_ms")?;
-                let cycle_i64 = opt_u64_to_i64(s.cycle_time_ms, "cycle_time_ms")?;
-
-                conn.execute(
-                    "INSERT INTO issue_lifecycles (
-                        repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
-                        issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
-                        handoff_at, merged_at, closed_at, merged_by,
-                        lead_time_ms, cycle_time_ms,
-                        pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
-                        active_agent_execution_ms, remote_ci_wait_ms,
-                        peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-                        rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
-                        rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
-                        escalation_count, total_ai_credits, total_input_tokens,
-                        total_output_tokens, updated_at
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14,
-                        ?15, ?16,
-                        ?17, ?18,
-                        ?19, ?20,
-                        ?21, ?22, ?23,
-                        ?24, ?25, ?26, ?27,
-                        ?28, ?29, ?30,
-                        ?31, ?32, ?33, ?34
-                    )
-                    ON CONFLICT(repo, issue_number) DO UPDATE SET
-                        issue_trace_id = excluded.issue_trace_id,
-                        status = excluded.status,
-                        owner_agent = excluded.owner_agent,
-                        pr_number = excluded.pr_number,
-                        issue_created_at = excluded.issue_created_at,
-                        triage_completed_at = excluded.triage_completed_at,
-                        first_claimed_at = excluded.first_claimed_at,
-                        pr_opened_at = excluded.pr_opened_at,
-                        handoff_at = excluded.handoff_at,
-                        merged_at = excluded.merged_at,
-                        closed_at = excluded.closed_at,
-                        merged_by = excluded.merged_by,
-                        lead_time_ms = excluded.lead_time_ms,
-                        cycle_time_ms = excluded.cycle_time_ms,
-                        pre_claim_triage_wait_ms = excluded.pre_claim_triage_wait_ms,
-                        pre_claim_backlog_wait_ms = excluded.pre_claim_backlog_wait_ms,
-                        active_agent_execution_ms = excluded.active_agent_execution_ms,
-                        remote_ci_wait_ms = excluded.remote_ci_wait_ms,
-                        peer_review_queue_wait_ms = excluded.peer_review_queue_wait_ms,
-                        human_wait_ms = excluded.human_wait_ms,
-                        unattributed_gap_ms = excluded.unattributed_gap_ms,
-                        rework_ms = excluded.rework_ms,
-                        rework_active_agent_execution_ms = excluded.rework_active_agent_execution_ms,
-                        rework_remote_ci_wait_ms = excluded.rework_remote_ci_wait_ms,
-                        rework_peer_review_queue_wait_ms = excluded.rework_peer_review_queue_wait_ms,
-                        rework_rounds = excluded.rework_rounds,
-                        review_rounds = excluded.review_rounds,
-                        escalation_count = excluded.escalation_count,
-                        total_ai_credits = excluded.total_ai_credits,
-                        total_input_tokens = excluded.total_input_tokens,
-                        total_output_tokens = excluded.total_output_tokens,
-                        updated_at = excluded.updated_at",
-                    params![
-                        s.repo,
-                        issue_i64,
-                        s.issue_trace_id,
-                        lifecycle_status_to_str(s.status),
-                        s.owner_agent,
-                        pr_i64,
-                        s.issue_created_at.map(format_ts),
-                        s.triage_completed_at.map(format_ts),
-                        s.first_claimed_at.map(format_ts),
-                        s.pr_opened_at.map(format_ts),
-                        s.handoff_at.map(format_ts),
-                        s.merged_at.map(format_ts),
-                        s.closed_at.map(format_ts),
-                        s.merged_by,
-                        lead_i64,
-                        cycle_i64,
-                        u64_to_i64(s.pre_claim_triage_wait_ms, "pre_claim_triage_wait_ms")?,
-                        u64_to_i64(s.pre_claim_backlog_wait_ms, "pre_claim_backlog_wait_ms")?,
-                        u64_to_i64(s.active_agent_execution_ms, "active_agent_execution_ms")?,
-                        u64_to_i64(s.remote_ci_wait_ms, "remote_ci_wait_ms")?,
-                        u64_to_i64(s.peer_review_queue_wait_ms, "peer_review_queue_wait_ms")?,
-                        u64_to_i64(s.human_wait_ms, "human_wait_ms")?,
-                        u64_to_i64(s.unattributed_gap_ms, "unattributed_gap_ms")?,
-                        u64_to_i64(s.rework_ms, "rework_ms")?,
-                        u64_to_i64(
-                            s.rework_active_agent_execution_ms,
-                            "rework_active_agent_execution_ms"
-                        )?,
-                        u64_to_i64(s.rework_remote_ci_wait_ms, "rework_remote_ci_wait_ms")?,
-                        u64_to_i64(
-                            s.rework_peer_review_queue_wait_ms,
-                            "rework_peer_review_queue_wait_ms"
-                        )?,
-                        i64::from(s.rework_rounds),
-                        i64::from(s.review_rounds),
-                        i64::from(s.escalation_count),
-                        s.total_ai_credits,
-                        u64_to_i64(s.total_input_tokens, "total_input_tokens")?,
-                        u64_to_i64(s.total_output_tokens, "total_output_tokens")?,
-                        format_ts(s.updated_at),
-                    ],
-                )
-                .map_err(|err| {
-                    TelemetryStoreError::Query(format!("failed upserting issue_lifecycles: {err}"))
-                })?;
-
-                Ok(())
+                let tx = conn.transaction().map_err(topology::db_error)?;
+                upsert_lifecycle(&tx, &s)?;
+                tx.commit().map_err(topology::db_error)
             })
             .await
         })
@@ -2343,6 +2465,11 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ))
                 })?;
 
+                tx.execute(
+                    "DELETE FROM workflow_units WHERE repo = ?1 AND issue_number = ?2",
+                    params![&repo, issue_i64],
+                )
+                .map_err(topology::db_error)?;
                 let deleted_lifecycles = tx
                     .execute(
                         "DELETE FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2",

@@ -173,7 +173,7 @@ pub fn i32_to_u32(value: i32, field: &str) -> Result<u32, TelemetryStoreError> {
         .map_err(|_| TelemetryStoreError::Query(format!("{field} is negative: {value}")))
 }
 
-const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
+pub(crate) const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, \
     head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
 
@@ -184,7 +184,9 @@ pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace
     remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
     rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms, \
     rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
-    total_ai_credits, total_input_tokens, total_output_tokens, updated_at FROM issue_lifecycles";
+    total_ai_credits, total_input_tokens, total_output_tokens, updated_at, workflow, \
+    has_runner_telemetry, pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, \
+    intra_phase_loop_ms, backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json FROM issue_lifecycles";
 
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
@@ -452,7 +454,9 @@ pub fn push_list_issue_lifecycles_query<'a>(
          l.unattributed_gap_ms, l.rework_ms, l.rework_active_agent_execution_ms, \
          l.rework_remote_ci_wait_ms, l.rework_peer_review_queue_wait_ms, l.rework_rounds, \
          l.review_rounds, l.escalation_count, l.total_ai_credits, l.total_input_tokens, \
-         l.total_output_tokens, l.updated_at FROM issue_lifecycles l WHERE TRUE",
+         l.total_output_tokens, l.updated_at, l.workflow, l.has_runner_telemetry, \
+         l.pre_claim_human_wait_ms, l.first_pass_ms, l.backward_loop_ms, l.intra_phase_loop_ms, \
+         l.backward_loop_cycles, l.intra_phase_loop_cycles, l.loop_summary_json FROM issue_lifecycles l WHERE TRUE",
     );
     if let Some(r) = query.range.repo.as_deref() {
         qb.push(" AND l.repo = ").push_bind(r);
@@ -1028,15 +1032,25 @@ pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, Tele
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
-        workflow: fabrica_core::telemetry::WorkflowId::default(),
-        has_runner_telemetry: false,
-        pre_claim_human_wait_ms: 0,
-        first_pass_ms: 0,
-        backward_loop_ms: 0,
-        intra_phase_loop_ms: 0,
-        backward_loop_cycles: 0,
-        intra_phase_loop_cycles: 0,
-        loop_breakdown: Vec::new(),
+        workflow: WorkflowId::from_str(
+            row.try_get("workflow")
+                .map_err(|e| map_row_err("workflow", &e))?,
+        )
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid workflow: {e}")))?,
+        has_runner_telemetry: row
+            .try_get("has_runner_telemetry")
+            .map_err(|e| map_row_err("has_runner_telemetry", &e))?,
+        pre_claim_human_wait_ms: get_u64("pre_claim_human_wait_ms")?,
+        first_pass_ms: get_u64("first_pass_ms")?,
+        backward_loop_ms: get_u64("backward_loop_ms")?,
+        intra_phase_loop_ms: get_u64("intra_phase_loop_ms")?,
+        backward_loop_cycles: get_u32("backward_loop_cycles")?,
+        intra_phase_loop_cycles: get_u32("intra_phase_loop_cycles")?,
+        loop_breakdown: serde_json::from_str(
+            row.try_get("loop_summary_json")
+                .map_err(|e| map_row_err("loop_summary_json", &e))?,
+        )
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid loop_summary_json: {e}")))?,
         rework_rounds: get_u32("rework_rounds")?,
         review_rounds: get_u32("review_rounds")?,
         escalation_count: get_u32("escalation_count")?,

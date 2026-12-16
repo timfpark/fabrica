@@ -2,6 +2,7 @@ pub mod migrations;
 pub mod projection;
 pub mod query;
 pub mod store;
+mod topology;
 pub mod watermark;
 
 pub use migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS, Migration, run_migrations};

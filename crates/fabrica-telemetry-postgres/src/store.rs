@@ -15,6 +15,7 @@ use crate::query::{
     row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
     row_to_merged_issue_throughput_record, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
+use crate::topology;
 use crate::watermark::acquire_ingest_seq_lock;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
@@ -25,9 +26,10 @@ use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
     IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery,
+    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
 };
 use serde_json::Value;
 use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
@@ -372,6 +374,204 @@ async fn insert_baseline_tx(
     Ok(result.rows_affected() > 0)
 }
 
+pub(crate) async fn upsert_lifecycle(
+    tx: &mut Transaction<'_, Postgres>,
+    summary: &IssueLifecycleSummary,
+) -> Result<(), TelemetryStoreError> {
+    let issue_number = u64_to_i64(summary.issue_number, "issue_number")?;
+    let pr_number = summary
+        .pr_number
+        .map(|n| u64_to_i64(n, "pr_number"))
+        .transpose()?;
+    let lead_time_ms = summary
+        .lead_time_ms
+        .map(|n| u64_to_i64(n, "lead_time_ms"))
+        .transpose()?;
+    let cycle_time_ms = summary
+        .cycle_time_ms
+        .map(|n| u64_to_i64(n, "cycle_time_ms"))
+        .transpose()?;
+
+    sqlx_core::query::query(
+        "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, latest_activity, completed)
+         VALUES ($1, $2, $3, $4, $5, $6 IN ('merged', 'closed'))
+         ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
+            latest_activity = excluded.latest_activity, completed = excluded.completed",
+    )
+    .bind(&summary.repo)
+    .bind(summary.workflow.as_str())
+    .bind(&summary.issue_trace_id)
+    .bind(issue_number)
+    .bind(summary.effective_recency_at())
+    .bind(issue_status_as_str(summary.status))
+    .execute(&mut **tx)
+    .await
+    .map_err(topology::db_error)?;
+    sqlx_core::query::query(
+        "INSERT INTO issue_lifecycles (
+            repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+            issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+            handoff_at, merged_at, closed_at, merged_by,
+            lead_time_ms, cycle_time_ms,
+            pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+            active_agent_execution_ms, remote_ci_wait_ms,
+            peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+            rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+            rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+            escalation_count, total_ai_credits, total_input_tokens,
+            total_output_tokens, updated_at, workflow, has_runner_telemetry,
+            pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+         ) VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10,
+            $11, $12, $13, $14,
+            $15, $16,
+            $17, $18,
+            $19, $20,
+            $21, $22, $23,
+            $24, $25, $26, $27,
+            $28, $29, $30,
+            $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43
+         )
+         ON CONFLICT (repo, issue_number) DO UPDATE SET
+            issue_trace_id = EXCLUDED.issue_trace_id,
+            status = EXCLUDED.status,
+            owner_agent = EXCLUDED.owner_agent,
+            pr_number = EXCLUDED.pr_number,
+            issue_created_at = EXCLUDED.issue_created_at,
+            triage_completed_at = EXCLUDED.triage_completed_at,
+            first_claimed_at = EXCLUDED.first_claimed_at,
+            pr_opened_at = EXCLUDED.pr_opened_at,
+            handoff_at = EXCLUDED.handoff_at,
+            merged_at = EXCLUDED.merged_at,
+            closed_at = EXCLUDED.closed_at,
+            merged_by = EXCLUDED.merged_by,
+            lead_time_ms = EXCLUDED.lead_time_ms,
+            cycle_time_ms = EXCLUDED.cycle_time_ms,
+            pre_claim_triage_wait_ms = EXCLUDED.pre_claim_triage_wait_ms,
+            pre_claim_backlog_wait_ms = EXCLUDED.pre_claim_backlog_wait_ms,
+            active_agent_execution_ms = EXCLUDED.active_agent_execution_ms,
+            remote_ci_wait_ms = EXCLUDED.remote_ci_wait_ms,
+            peer_review_queue_wait_ms = EXCLUDED.peer_review_queue_wait_ms,
+            human_wait_ms = EXCLUDED.human_wait_ms,
+            unattributed_gap_ms = EXCLUDED.unattributed_gap_ms,
+            rework_ms = EXCLUDED.rework_ms,
+            rework_active_agent_execution_ms = EXCLUDED.rework_active_agent_execution_ms,
+            rework_remote_ci_wait_ms = EXCLUDED.rework_remote_ci_wait_ms,
+            rework_peer_review_queue_wait_ms = EXCLUDED.rework_peer_review_queue_wait_ms,
+            rework_rounds = EXCLUDED.rework_rounds,
+            review_rounds = EXCLUDED.review_rounds,
+            escalation_count = EXCLUDED.escalation_count,
+            total_ai_credits = EXCLUDED.total_ai_credits,
+            total_input_tokens = EXCLUDED.total_input_tokens,
+            total_output_tokens = EXCLUDED.total_output_tokens,
+            updated_at = EXCLUDED.updated_at,
+            workflow = EXCLUDED.workflow,
+            has_runner_telemetry = EXCLUDED.has_runner_telemetry,
+            pre_claim_human_wait_ms = EXCLUDED.pre_claim_human_wait_ms,
+            first_pass_ms = EXCLUDED.first_pass_ms,
+            backward_loop_ms = EXCLUDED.backward_loop_ms,
+            intra_phase_loop_ms = EXCLUDED.intra_phase_loop_ms,
+            backward_loop_cycles = EXCLUDED.backward_loop_cycles,
+            intra_phase_loop_cycles = EXCLUDED.intra_phase_loop_cycles,
+            loop_summary_json = EXCLUDED.loop_summary_json",
+    )
+    .bind(&summary.repo)
+    .bind(issue_number)
+    .bind(&summary.issue_trace_id)
+    .bind(issue_status_as_str(summary.status))
+    .bind(&summary.owner_agent)
+    .bind(pr_number)
+    .bind(summary.issue_created_at)
+    .bind(summary.triage_completed_at)
+    .bind(summary.first_claimed_at)
+    .bind(summary.pr_opened_at)
+    .bind(summary.handoff_at)
+    .bind(summary.merged_at)
+    .bind(summary.closed_at)
+    .bind(&summary.merged_by)
+    .bind(lead_time_ms)
+    .bind(cycle_time_ms)
+    .bind(u64_to_i64(
+        summary.pre_claim_triage_wait_ms,
+        "pre_claim_triage_wait_ms",
+    )?)
+    .bind(u64_to_i64(
+        summary.pre_claim_backlog_wait_ms,
+        "pre_claim_backlog_wait_ms",
+    )?)
+    .bind(u64_to_i64(
+        summary.active_agent_execution_ms,
+        "active_agent_execution_ms",
+    )?)
+    .bind(u64_to_i64(summary.remote_ci_wait_ms, "remote_ci_wait_ms")?)
+    .bind(u64_to_i64(
+        summary.peer_review_queue_wait_ms,
+        "peer_review_queue_wait_ms",
+    )?)
+    .bind(u64_to_i64(summary.human_wait_ms, "human_wait_ms")?)
+    .bind(u64_to_i64(
+        summary.unattributed_gap_ms,
+        "unattributed_gap_ms",
+    )?)
+    .bind(u64_to_i64(summary.rework_ms, "rework_ms")?)
+    .bind(u64_to_i64(
+        summary.rework_active_agent_execution_ms,
+        "rework_active_agent_execution_ms",
+    )?)
+    .bind(u64_to_i64(
+        summary.rework_remote_ci_wait_ms,
+        "rework_remote_ci_wait_ms",
+    )?)
+    .bind(u64_to_i64(
+        summary.rework_peer_review_queue_wait_ms,
+        "rework_peer_review_queue_wait_ms",
+    )?)
+    .bind(u32_to_i32(summary.rework_rounds, "rework_rounds")?)
+    .bind(u32_to_i32(summary.review_rounds, "review_rounds")?)
+    .bind(u32_to_i32(summary.escalation_count, "escalation_count")?)
+    .bind(summary.total_ai_credits)
+    .bind(u64_to_i64(
+        summary.total_input_tokens,
+        "total_input_tokens",
+    )?)
+    .bind(u64_to_i64(
+        summary.total_output_tokens,
+        "total_output_tokens",
+    )?)
+    .bind(summary.updated_at)
+    .bind(summary.workflow.as_str())
+    .bind(summary.has_runner_telemetry)
+    .bind(u64_to_i64(
+        summary.pre_claim_human_wait_ms,
+        "pre_claim_human_wait_ms",
+    )?)
+    .bind(u64_to_i64(summary.first_pass_ms, "first_pass_ms")?)
+    .bind(u64_to_i64(summary.backward_loop_ms, "backward_loop_ms")?)
+    .bind(u64_to_i64(
+        summary.intra_phase_loop_ms,
+        "intra_phase_loop_ms",
+    )?)
+    .bind(u32_to_i32(
+        summary.backward_loop_cycles,
+        "backward_loop_cycles",
+    )?)
+    .bind(u32_to_i32(
+        summary.intra_phase_loop_cycles,
+        "intra_phase_loop_cycles",
+    )?)
+    .bind(
+        serde_json::to_string(&summary.loop_breakdown)
+            .map_err(|e| TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}")))?,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}")))?;
+
+    Ok(())
+}
+
 impl TelemetryStore for PostgresTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "postgres"
@@ -439,16 +639,17 @@ impl TelemetryStore for PostgresTelemetryStore {
                     .map(|n| u64_to_i64(n, "pr_number"))
                     .transpose()?;
                 let fields_json = Value::Object(record.fields.clone());
+                let unit = TopologyEventUnit::from_record(record);
 
                 let inserted = sqlx_core::query::query(
                     "INSERT INTO telemetry_events (
                         event_id, telemetry_schema_version, ts, level, event, agent, repo,
                         run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
-                        base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                        base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json, workflow_run_id
                      ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7,
                         $8, $9, $10, $11, $12, $13,
-                        $14, $15, $16, $17, $18
+                        $14, $15, $16, $17, $18, $19
                      )
                      ON CONFLICT (event_id) DO NOTHING
                      RETURNING seq",
@@ -471,6 +672,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .bind(&record.merge_commit_sha)
                 .bind(&record.copilot_session_id)
                 .bind(fields_json)
+                .bind(unit.and_then(TopologyEventUnit::workflow_run_id))
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| {
@@ -489,6 +691,9 @@ impl TelemetryStore for PostgresTelemetryStore {
                 response.accepted += 1;
                 accepted_event_ids.push(record.event_id.clone());
                 accepted_event_seqs.push((record.event_id.clone(), seq));
+                if let Some(unit) = unit {
+                    topology::index_event(&mut tx, record, unit).await?;
+                }
 
                 if matches!(
                     record.event.as_str(),
@@ -806,6 +1011,59 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn get_workflow_run_events<'a>(
+        &'a self,
+        repo: &'a str,
+        workflow: &'a WorkflowId,
+        workflow_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let sql = format!(
+                "{} WHERE repo = $1 AND workflow = $2 AND workflow_run_id = $3 ORDER BY ts, seq",
+                crate::query::TELEMETRY_EVENT_SELECT
+            );
+            let rows = sqlx_core::query::query(&sql)
+                .bind(repo)
+                .bind(workflow.as_str())
+                .bind(workflow_run_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(topology::db_error)?;
+            rows.iter().map(row_to_stored_event).collect()
+        })
+    }
+
+    fn replace_unit_topology_projection<'a>(
+        &'a self,
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(topology::replace(&self.pool, projection, lifecycle))
+    }
+
+    fn list_observed_workflows<'a>(
+        &'a self,
+        range: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
+        Box::pin(topology::observed(&self.pool, range))
+    }
+
+    fn query_topology_projections<'a>(
+        &'a self,
+        query: &'a TopologyQuery,
+        unit_limit: usize,
+    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
+        Box::pin(topology::page(&self.pool, query, unit_limit))
+    }
+
+    fn list_topology_backfill_units<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        Box::pin(topology::backfill(&self.pool, repo, limit))
+    }
+
     fn get_issue_github_timeline<'a>(
         &'a self,
         repo: &'a str,
@@ -910,150 +1168,9 @@ impl TelemetryStore for PostgresTelemetryStore {
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
-            let issue_number = u64_to_i64(summary.issue_number, "issue_number")?;
-            let pr_number = summary
-                .pr_number
-                .map(|n| u64_to_i64(n, "pr_number"))
-                .transpose()?;
-            let lead_time_ms = summary
-                .lead_time_ms
-                .map(|n| u64_to_i64(n, "lead_time_ms"))
-                .transpose()?;
-            let cycle_time_ms = summary
-                .cycle_time_ms
-                .map(|n| u64_to_i64(n, "cycle_time_ms"))
-                .transpose()?;
-
-            sqlx_core::query::query(
-                "INSERT INTO issue_lifecycles (
-                    repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
-                    issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
-                    handoff_at, merged_at, closed_at, merged_by,
-                    lead_time_ms, cycle_time_ms,
-                    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
-                    active_agent_execution_ms, remote_ci_wait_ms,
-                    peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-                    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
-                    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
-                    escalation_count, total_ai_credits, total_input_tokens,
-                    total_output_tokens, updated_at
-                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6,
-                    $7, $8, $9, $10,
-                    $11, $12, $13, $14,
-                    $15, $16,
-                    $17, $18,
-                    $19, $20,
-                    $21, $22, $23,
-                    $24, $25, $26, $27,
-                    $28, $29, $30,
-                    $31, $32, $33, $34
-                 )
-                 ON CONFLICT (repo, issue_number) DO UPDATE SET
-                    issue_trace_id = EXCLUDED.issue_trace_id,
-                    status = EXCLUDED.status,
-                    owner_agent = EXCLUDED.owner_agent,
-                    pr_number = EXCLUDED.pr_number,
-                    issue_created_at = EXCLUDED.issue_created_at,
-                    triage_completed_at = EXCLUDED.triage_completed_at,
-                    first_claimed_at = EXCLUDED.first_claimed_at,
-                    pr_opened_at = EXCLUDED.pr_opened_at,
-                    handoff_at = EXCLUDED.handoff_at,
-                    merged_at = EXCLUDED.merged_at,
-                    closed_at = EXCLUDED.closed_at,
-                    merged_by = EXCLUDED.merged_by,
-                    lead_time_ms = EXCLUDED.lead_time_ms,
-                    cycle_time_ms = EXCLUDED.cycle_time_ms,
-                    pre_claim_triage_wait_ms = EXCLUDED.pre_claim_triage_wait_ms,
-                    pre_claim_backlog_wait_ms = EXCLUDED.pre_claim_backlog_wait_ms,
-                    active_agent_execution_ms = EXCLUDED.active_agent_execution_ms,
-                    remote_ci_wait_ms = EXCLUDED.remote_ci_wait_ms,
-                    peer_review_queue_wait_ms = EXCLUDED.peer_review_queue_wait_ms,
-                    human_wait_ms = EXCLUDED.human_wait_ms,
-                    unattributed_gap_ms = EXCLUDED.unattributed_gap_ms,
-                    rework_ms = EXCLUDED.rework_ms,
-                    rework_active_agent_execution_ms = EXCLUDED.rework_active_agent_execution_ms,
-                    rework_remote_ci_wait_ms = EXCLUDED.rework_remote_ci_wait_ms,
-                    rework_peer_review_queue_wait_ms = EXCLUDED.rework_peer_review_queue_wait_ms,
-                    rework_rounds = EXCLUDED.rework_rounds,
-                    review_rounds = EXCLUDED.review_rounds,
-                    escalation_count = EXCLUDED.escalation_count,
-                    total_ai_credits = EXCLUDED.total_ai_credits,
-                    total_input_tokens = EXCLUDED.total_input_tokens,
-                    total_output_tokens = EXCLUDED.total_output_tokens,
-                    updated_at = EXCLUDED.updated_at",
-            )
-            .bind(&summary.repo)
-            .bind(issue_number)
-            .bind(&summary.issue_trace_id)
-            .bind(issue_status_as_str(summary.status))
-            .bind(&summary.owner_agent)
-            .bind(pr_number)
-            .bind(summary.issue_created_at)
-            .bind(summary.triage_completed_at)
-            .bind(summary.first_claimed_at)
-            .bind(summary.pr_opened_at)
-            .bind(summary.handoff_at)
-            .bind(summary.merged_at)
-            .bind(summary.closed_at)
-            .bind(&summary.merged_by)
-            .bind(lead_time_ms)
-            .bind(cycle_time_ms)
-            .bind(u64_to_i64(
-                summary.pre_claim_triage_wait_ms,
-                "pre_claim_triage_wait_ms",
-            )?)
-            .bind(u64_to_i64(
-                summary.pre_claim_backlog_wait_ms,
-                "pre_claim_backlog_wait_ms",
-            )?)
-            .bind(u64_to_i64(
-                summary.active_agent_execution_ms,
-                "active_agent_execution_ms",
-            )?)
-            .bind(u64_to_i64(summary.remote_ci_wait_ms, "remote_ci_wait_ms")?)
-            .bind(u64_to_i64(
-                summary.peer_review_queue_wait_ms,
-                "peer_review_queue_wait_ms",
-            )?)
-            .bind(u64_to_i64(summary.human_wait_ms, "human_wait_ms")?)
-            .bind(u64_to_i64(
-                summary.unattributed_gap_ms,
-                "unattributed_gap_ms",
-            )?)
-            .bind(u64_to_i64(summary.rework_ms, "rework_ms")?)
-            .bind(u64_to_i64(
-                summary.rework_active_agent_execution_ms,
-                "rework_active_agent_execution_ms",
-            )?)
-            .bind(u64_to_i64(
-                summary.rework_remote_ci_wait_ms,
-                "rework_remote_ci_wait_ms",
-            )?)
-            .bind(u64_to_i64(
-                summary.rework_peer_review_queue_wait_ms,
-                "rework_peer_review_queue_wait_ms",
-            )?)
-            .bind(u32_to_i32(summary.rework_rounds, "rework_rounds")?)
-            .bind(u32_to_i32(summary.review_rounds, "review_rounds")?)
-            .bind(u32_to_i32(summary.escalation_count, "escalation_count")?)
-            .bind(summary.total_ai_credits)
-            .bind(u64_to_i64(
-                summary.total_input_tokens,
-                "total_input_tokens",
-            )?)
-            .bind(u64_to_i64(
-                summary.total_output_tokens,
-                "total_output_tokens",
-            )?)
-            .bind(summary.updated_at)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| {
-                TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}"))
-            })?;
-
-            Ok(())
+            let mut tx = self.pool.begin().await.map_err(topology::db_error)?;
+            upsert_lifecycle(&mut tx, summary).await?;
+            tx.commit().await.map_err(topology::db_error)
         })
     }
 
@@ -1280,6 +1397,14 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
+            sqlx_core::query::query(
+                "DELETE FROM workflow_units WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(topology::db_error)?;
             let lifecycle_result = sqlx_core::query::query(
                 "DELETE FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2",
             )
