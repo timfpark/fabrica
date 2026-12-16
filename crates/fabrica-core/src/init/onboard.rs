@@ -5,8 +5,9 @@ use crate::completion::evaluate_human_merge_gate;
 use crate::config::{CliOverrides, ConfigTrustSource, EnvOverrides, FabricaConfig, MergeStrategy};
 use crate::governance::{
     CODEOWNERS_BLOCK_END, CODEOWNERS_BLOCK_START, CODEOWNERS_CANONICAL_PATH, CodeownersFile,
-    RepositoryRule, RulesetOptions, build_default_branch_ruleset, render_managed_codeowners_block,
-    sync_managed_codeowners_block, verify_codeowners_parity,
+    RepositoryRule, RulesetAudit, RulesetOptions, RulesetPayload, audit_effective_rules,
+    build_default_branch_ruleset, render_managed_codeowners_block, sync_managed_codeowners_block,
+    verify_codeowners_parity,
 };
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
@@ -86,14 +87,7 @@ impl SetupDecisions {
             if !raw["merge"]["require_human_paths"].is_null() {
                 choices.paths = Some(config.merge.require_human_paths);
             }
-            for note in yaml.lines().filter_map(|line| line.strip_prefix(CI_NOTE)) {
-                if choices.contexts.is_some() {
-                    return Err("duplicate required CI context notes in .fabrica/config.yml");
-                }
-                choices.contexts = Some(
-                    serde_json::from_str(note).map_err(|_| "invalid required CI context note")?,
-                );
-            }
+            choices.contexts = required_contexts(yaml)?;
         }
         let mut contexts = Vec::new();
         let mut approvals = 0;
@@ -124,7 +118,7 @@ impl SetupDecisions {
                 _ => {}
             }
         }
-        if !contexts.is_empty() {
+        if !contexts.is_empty() && choices.contexts.is_none() {
             choices.active_contexts = true;
             choices.contexts = Some(contexts);
         }
@@ -189,20 +183,87 @@ impl SetupDecisions {
             return Err(MANUAL);
         }
         let config = parse_config(yaml, repo)?;
-        build_default_branch_ruleset(
-            &config,
-            &RulesetOptions {
-                required_checks: contexts.clone(),
-                ..RulesetOptions::default()
-            },
-        )
-        .map_err(|_| "CI contexts cannot be blank")?;
+        ruleset_plan(&config, contexts)?;
         let guide = files.entry(GUIDE.into()).or_insert_with(|| "---\ntitle: Agent Guide\ndescription: Repository checks and human review requirements\n---\n".into());
         if !guide.to_ascii_lowercase().contains("fabrica") {
             append(guide, &format!("\n{GUIDANCE}"));
         }
         Ok((files, config))
     }
+}
+
+fn required_contexts(yaml: &str) -> Result<Option<Vec<String>>, &'static str> {
+    let mut notes = yaml.lines().filter_map(|line| line.strip_prefix(CI_NOTE));
+    let Some(note) = notes.next() else {
+        return Ok(None);
+    };
+    if notes.next().is_some() {
+        return Err("duplicate required CI context notes in .fabrica/config.yml");
+    }
+    serde_json::from_str(note)
+        .map(Some)
+        .map_err(|_| "invalid required CI context note")
+}
+
+fn ruleset_plan(cfg: &FabricaConfig, contexts: &[String]) -> Result<RulesetPayload, &'static str> {
+    build_default_branch_ruleset(
+        cfg,
+        &RulesetOptions {
+            required_checks: contexts.to_vec(),
+            ..RulesetOptions::default()
+        },
+    )
+    .map_err(|_| "CI contexts cannot be blank")
+}
+
+pub struct MergedPolicy {
+    pub config: FabricaConfig,
+    contexts: Option<Vec<String>>,
+}
+
+pub fn merged_policy(
+    repo: &str,
+    files: &SetupFiles,
+    tracked: &[String],
+) -> Result<MergedPolicy, &'static str> {
+    let yaml = files.get(CONFIG).ok_or("merge .fabrica/config.yml first")?;
+    let cfg = parse_config(yaml, repo)?;
+    let owners = files
+        .get(CODEOWNERS_CANONICAL_PATH)
+        .ok_or("merge scoped .github/CODEOWNERS first")?;
+    let parsed = CodeownersFile::parse(owners);
+    if !parsed.anomalies.is_empty()
+        || verify_codeowners_parity(&parsed, &cfg.merge.require_human_paths, Some(tracked), &[])
+            .has_errors()
+    {
+        return Err(
+            "fix scoped .github/CODEOWNERS coverage on the default branch, including self-protection",
+        );
+    }
+    Ok(MergedPolicy {
+        config: cfg,
+        contexts: required_contexts(yaml)?,
+    })
+}
+
+/// Check the reviewed CI names in addition to doctor's effective-rule baseline.
+pub fn audit_onboarding_rules(
+    policy: &MergedPolicy,
+    rules: &[RepositoryRule],
+) -> Result<(RulesetAudit, Option<RulesetPayload>), &'static str> {
+    if rules.is_empty() {
+        let contexts = policy
+            .contexts
+            .as_deref()
+            .ok_or("record required CI contexts in a reviewed setup PR before activating rules")?;
+        return Ok((
+            RulesetAudit::default(),
+            Some(ruleset_plan(&policy.config, contexts)?),
+        ));
+    }
+    let contexts = policy.contexts.as_deref().unwrap_or_default();
+    let audit = audit_effective_rules(&policy.config, rules, Some(contexts));
+    Ok((audit, None))
 }
 
 fn append(text: &mut String, addition: &str) {

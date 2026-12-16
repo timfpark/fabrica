@@ -260,7 +260,11 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
   cat <<'JSON'
 [{{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}}]
 JSON
+elif [[ "$ARGS" == *"/codeowners/errors?ref="* ]]; then
+  hdr "200 OK"
+  if [[ -f "$HOME/owner-errors" ]]; then cat "$HOME/owner-errors"; else echo '{{"errors":[]}}'; fi
 elif [[ "$ARGS" == *"/rules/branches/trunk?"* ]]; then
+  if [[ -f "$HOME/active" ]]; then hdr "200 OK"; cat "$HOME/active"; exit 0; fi
   case "${{TEST_RULES:-}}" in
     plan) hdr "403 Forbidden"; echo '{{"message":"Upgrade to GitHub Pro"}}'; exit 1 ;;
     empty) hdr "200 OK"; echo '[]' ;;
@@ -272,6 +276,11 @@ elif [[ "$ARGS" == *"/rulesets?includes_parents=true"* ]]; then
     hdr "403 Forbidden"; echo '{{}}'; exit 1
   fi
   hdr "200 OK"
+  if [[ -f "$HOME/policies" ]]; then
+    cat "$HOME/policies"
+    if [[ -f "$HOME/next-policies" ]]; then mv "$HOME/next-policies" "$HOME/policies"; fi
+    exit 0
+  fi
   echo '[{{"id":1,"name":"org","source_type":"Organization","target":"branch","enforcement":"active"}},{{"id":2,"name":"local","source_type":"Repository","target":"branch","enforcement":"active"}}]'
 elif [[ "$ARGS" == *"/rulesets/1?"* ]]; then
   hdr "404 Not Found"; echo '{{}}'; exit 1
@@ -294,6 +303,7 @@ elif [[ "$ARGS" == *"/rulesets?includes_parents=false"* ]]; then
 elif [[ "$ARGS" == *"/rulesets"* ]]; then
   hdr "${{TEST_WRITE_STATUS:-200}} response"; echo '{{}}'
   if [[ -n "${{TEST_WRITE_STATUS:-}}" ]]; then exit 1; fi
+  if [[ -f "$HOME/after" ]]; then cp "$HOME/after" "$HOME/active"; fi
 elif [[ "$ARGS" == *"POST /repos/acme/demo/labels"* ]]; then
   echo "$BODY_DATA" >> "$HOME/labels"; hdr "201 Created"; echo '{{}}'
 elif [[ "$ARGS" == *"/labels"* ]]; then
@@ -328,6 +338,8 @@ fi
 mod onboard {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use fabrica_core::governance::{RulesetOptions, build_default_branch_ruleset};
+    use fabrica_core::init::{ADR_0002_LABELS, starter_repository_files};
     use serde_json::json;
     use std::fs;
     use std::io::Write;
@@ -412,6 +424,171 @@ mod onboard {
 
     const CHOICES: &str =
         "yes\ncargo test\nbuild, unit tests\n2\nrebase\n.fabrica/**,tools/check\n@acme/team\n";
+
+    fn merged(dir: &Path) -> (Command, Value) {
+        let mut cmd = checkout(dir);
+        cmd.arg("--stdin").env("TEST_RULES", "empty");
+        let yaml = "version: 1\nchecks:\n  local_command: cargo test\nreview:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n";
+        let mut files: Vec<_> = starter_repository_files(None)
+            .into_iter()
+            .map(|f| json!({"path":f.relative_path, "content":f.content}))
+            .collect();
+        files[0]["content"] = json!(yaml);
+        files.push(json!({"path":"AGENTS.md","content":"Fabrica"}));
+        files.push(
+            json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+        );
+        snapshot(dir, "tree", &files);
+        let labels = ADR_0002_LABELS
+            .iter()
+            .map(|l| json!({"name":l.name}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.join("labels"), labels).unwrap();
+        fs::write(dir.join("policies"), "[]").unwrap();
+        let cfg = fabrica_core::init::onboard::parse_config(yaml, "acme/demo").unwrap();
+        let plan = build_default_branch_ruleset(
+            &cfg,
+            &RulesetOptions {
+                required_checks: vec!["build".into(), "unit tests".into()],
+                ..RulesetOptions::default()
+            },
+        )
+        .unwrap();
+        (cmd, plan.as_json().clone())
+    }
+
+    #[test]
+    fn governance_requires_separate_consent_and_verifies_activation_before_noop_rerun() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        fs::write(dir.join("after"), plan["rules"].to_string()).unwrap();
+        let text = run(&mut cmd, "y\nno\n", false);
+        assert!(
+            text.contains("fabrica-default-branch") && text.contains("rerun `fabrica onboard`"),
+            "{text}"
+        );
+        assert!(!dir.join("active").exists());
+        let text = run(&mut cmd, "y\nyes\n", true);
+        assert!(text.contains("Governance verified"), "{text}");
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let (_, after) = calls.split_once("POST /repos/acme/demo/rulesets ").unwrap();
+        assert!(after.contains(&plan.to_string()), "{after}");
+        assert!(after.contains("/git/blobs/") && after.contains("/rules/branches/trunk?"));
+        assert!(after.contains(&format!("/codeowners/errors?ref={}", "a".repeat(40))));
+        let text = run(&mut cmd, "y\n", true);
+        assert!(
+            text.contains("Governance verified") && !text.contains("Create and activate"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("POST /repos/").count(), 1);
+        assert!(!calls.contains("PUT ") && !calls.contains("PATCH "));
+    }
+
+    #[test]
+    fn governance_does_not_overwrite_policy_that_appears_during_confirmation() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, _) = merged(dir);
+        fs::write(
+            dir.join("next-policies"),
+            r#"[{"id":9,"name":"fabrica-default-branch","target":"branch","source_type":"Repository","enforcement":"evaluate"}]"#,
+        ).unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            text.contains("Create and activate") && text.contains("changed since preview"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(!calls.contains("POST /repos/") && !calls.contains("PUT "));
+    }
+
+    #[test]
+    fn governance_blocks_denied_creation_and_failed_readback() {
+        let dir = tempdir().unwrap();
+        let (mut cmd, plan) = merged(dir.path());
+        cmd.env("TEST_WRITE_STATUS", "403");
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("administration: write") && text.contains("rerun `fabrica onboard`"),
+            "{text}"
+        );
+        cmd.env_remove("TEST_WRITE_STATUS");
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("not active") && !text.contains("Governance verified"),
+            "{text}"
+        );
+        let mut partial = plan["rules"].clone();
+        partial[4]["parameters"]["required_status_checks"] = json!([{"context":"build"}]);
+        fs::write(dir.path().join("after"), partial.to_string()).unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("Missing required CI context") && !text.contains("Governance verified"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("POST /repos/acme/demo/rulesets ").count(), 3);
+    }
+
+    #[test]
+    fn governance_rejects_invalid_owners_unsupported_plans_and_inactive_or_inherited_drift() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        fs::write(
+            dir.join("owner-errors"),
+            r#"{"errors":[{"kind":"Invalid owner"}]}"#,
+        )
+        .unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("CODEOWNERS") && text.contains("write access"),
+            "{text}"
+        );
+        fs::remove_file(dir.join("owner-errors")).unwrap();
+        cmd.env("TEST_RULES", "plan");
+        assert!(run(&mut cmd, "y\ny\n", false).contains("GitHub Pro"));
+        cmd.env("TEST_RULES", "empty");
+        for mode in ["evaluate", "disabled"] {
+            let policy = json!([{"id":42,"name":"fabrica-default-branch","target":"branch","source_type":"Repository","enforcement":mode}]);
+            fs::write(dir.join("policies"), policy.to_string()).unwrap();
+            let text = run(&mut cmd, "y\ny\n", false);
+            assert!(
+                text.contains(mode) && !text.contains("Governance verified"),
+                "{text}"
+            );
+        }
+        let mut rules = plan["rules"].clone();
+        rules.as_array_mut().unwrap().push(json!({
+            "type":"pull_request", "ruleset_source_type":"Organization",
+            "parameters":{"allowed_merge_methods":["squash"],"required_approving_review_count":3}
+        }));
+        rules[4]["parameters"]["required_status_checks"] = json!([{"context":"build"}]);
+        fs::write(dir.join("active"), rules.to_string()).unwrap();
+        fs::write(dir.join("policies"), r#"[{"id":1,"name":"org","target":"branch","source_type":"Organization","enforcement":"active"}]"#).unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        for expected in [
+            "allowed_merge_methods",
+            "required_approving_review_count=3",
+            "Missing required CI context",
+            "rerun `fabrica onboard`",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Governance verified"));
+        let mut pinned = plan["rules"].clone();
+        pinned[4]["parameters"]["required_status_checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"context":"fabrica/local-check","integration_id":19}));
+        fs::write(dir.join("active"), pinned.to_string()).unwrap();
+        assert!(run(&mut cmd, "y\n", false).contains("pins integration_id"));
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(!calls.contains("POST /repos/") && !calls.contains("PUT "));
+    }
 
     #[test]
     fn eof_secrets_and_a_changed_default_head_never_authorize_writes() {
@@ -520,11 +697,29 @@ mod onboard {
                 "{text}"
             );
             assert!(!text.contains("Local check command"));
+            assert!(!text.contains("Governance verified"));
         }
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("/codeowners/errors")
+        );
         fs::copy(dir.join("pending"), dir.join("tree")).unwrap();
         fs::remove_file(dir.join("pr")).unwrap();
+        let policy = build_default_branch_ruleset(
+            &cfg,
+            &RulesetOptions {
+                required_checks: vec!["build".into(), "unit tests".into()],
+                ..RulesetOptions::default()
+            },
+        )
+        .unwrap();
+        fs::write(dir.join("active"), policy.as_json()["rules"].to_string()).unwrap();
         let text = run(&mut cmd, "yes\n", true);
-        assert!(text.contains("already configured"), "{text}");
+        assert!(
+            text.contains("already configured") && text.contains("Governance verified"),
+            "{text}"
+        );
         assert_eq!(before, git(&root, &["status", "--porcelain"]));
         assert_eq!(git(&root, &["show", ":notes"]), b"staged");
         assert_eq!(
