@@ -43,7 +43,7 @@ estimated_reading_time: 1
 
 Stages 1, 4, 5b, and 6 gate on external Check Runs and Commit Statuses, excluding `fabrica/` Check Runs per ADR 0020. Stage 5b supplies redacted status context to `ci_fix` and escalates external infrastructure flakes with a retrigger URL when available, without spending a fix attempt. `ci.check.completed` distinguishes both kinds and records durations only for Check Runs.
 
-Commit Statuses can extend a `ci.run.completed` interval but cannot establish its start. For status-only PRs, Stage 5b measures from the start of its watch. Tier 2 omits the interval but still uses the latest completion to measure review queue time.
+Commit Statuses can extend a `ci.run.completed` interval but cannot establish its start. For status-only PRs, Stage 5b measures from the start of its watch. If the latest status completed at or before the watch started, Stage 5b keeps the per-check events but omits `ci.run.completed` and the CI wait metric. Tier 2 omits the interval but still uses the latest completion to measure review queue time.
 
 For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and post-run work (including local `ci_fix`), push, PR creation, backlog update, and cleanup. These intervals exclude Copilot execution, retry backoff, and local check commands.
 
