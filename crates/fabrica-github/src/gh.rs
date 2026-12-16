@@ -2,7 +2,7 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    MergePullRequestResult,
+    MergePullRequestResult, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -2489,6 +2489,23 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    pub async fn request_pr_reviewers(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        reviewer: &str,
+    ) -> Result<ReviewRequestOutcome, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/requested_reviewers");
+        let body = serde_json::json!({"reviewers": [reviewer]});
+        let response = self
+            .api_request_allowing_statuses("POST", &endpoint, Some(&body), false, &[403, 404, 422])
+            .await?;
+        match response.status_code {
+            200 | 201 => Ok(ReviewRequestOutcome::Requested),
+            status_code => Ok(ReviewRequestOutcome::Rejected { status_code }),
+        }
+    }
+
     pub async fn mark_pr_ready_for_review(
         &self,
         node_id: Option<&str>,
@@ -4129,6 +4146,59 @@ X-RateLimit-Remaining: 4990\r\n\
             ),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn human_review_request_posts_one_reviewer_and_preserves_rejection_status() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        for status_code in [200, 201, 403, 404, 422] {
+            let client = Arc::new(check_client(vec![GhCommandOutput {
+                status_code: i32::from(status_code >= 400),
+                stdout: format!("HTTP/2.0 {status_code} Response\r\n\r\n{{}}"),
+                stderr: String::new(),
+            }]));
+            let adapter = GitHubAgentAdapter::new(client.clone());
+            let outcome = adapter
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                if status_code < 400 {
+                    ReviewRequestOutcome::Requested
+                } else {
+                    ReviewRequestOutcome::Rejected { status_code }
+                }
+            );
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                &calls[0].args[2..5],
+                [
+                    "--method",
+                    "POST",
+                    "/repos/example/demo/pulls/42/requested_reviewers"
+                ]
+            );
+            assert_eq!(
+                check_body(&calls[0]),
+                serde_json::json!({"reviewers":["owner"]})
+            );
+        }
+
+        let client = check_client(vec![GhCommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "connection lost".to_string(),
+        }]);
+        assert!(matches!(
+            client
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await,
+            Err(GhError::CommandFailed { .. })
+        ));
     }
 
     #[tokio::test]

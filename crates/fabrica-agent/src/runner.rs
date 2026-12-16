@@ -2146,7 +2146,7 @@ impl IssueAgentRunner {
         let outcome = self
             .escalate_pr_to_human(
                 live_issue.number,
-                live_detail.pr.number,
+                &live_detail.pr,
                 Stage::Feedback,
                 "changes_requested_awaiting_reviewer",
                 &detail,
@@ -3916,6 +3916,21 @@ impl IssueAgentRunner {
         }
     }
 
+    pub(crate) async fn resolve_human_owner(
+        &self,
+        issue_number: u64,
+    ) -> Result<fabrica_core::routing::HumanOwnerResolution, AgentPortError> {
+        self.ports
+            .github
+            .resolve_human_owner(
+                &self.ctx.repo,
+                issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
+                std::slice::from_ref(&self.ctx.agent_login),
+            )
+            .await
+    }
+
     pub(crate) fn emit_escalation_triggered(
         &self,
         corr: &CorrelationContext,
@@ -3973,10 +3988,10 @@ mod tests {
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
         IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
-        MergePullRequestResult, WorktreeLease,
+        MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
-    use fabrica_core::config::MergeStrategy;
+    use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, CiCheckKind, MergeOriginMainResult, PrDiffSnapshot,
         PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
@@ -4170,6 +4185,8 @@ mod tests {
         rerun_workflows: Vec<u64>,
         rerun_workflow_error: HashMap<u64, String>,
         submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
+        review_requests: Vec<(u64, String)>,
+        review_request_result: Option<Result<ReviewRequestOutcome, AgentPortError>>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
         thread_replies: Vec<(u64, String, String)>,
         resolved_threads: Vec<(u64, String)>,
@@ -4488,6 +4505,24 @@ mod tests {
             _node_id: Option<&'a str>,
         ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
             Box::pin(async { Ok(DraftTransitionOutcome::NoOp) })
+        }
+
+        fn request_pr_reviewers<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            reviewer: &'a str,
+        ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                state
+                    .review_requests
+                    .push((pr_number, reviewer.to_string()));
+                state
+                    .review_request_result
+                    .take()
+                    .unwrap_or(Ok(ReviewRequestOutcome::Requested))
+            })
         }
 
         fn update_pull_request<'a>(
@@ -6784,6 +6819,14 @@ mod tests {
             node_id: Option<&'a str>,
         ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
             self.inner.convert_pr_to_draft(node_id)
+        }
+        fn request_pr_reviewers<'a>(
+            &'a self,
+            repo: &'a str,
+            pr_number: u64,
+            reviewer: &'a str,
+        ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>> {
+            self.inner.request_pr_reviewers(repo, pr_number, reviewer)
         }
         fn update_pull_request<'a>(
             &'a self,
@@ -11376,7 +11419,10 @@ mod tests {
         }
 
         // Case B: terminal Stage 4 failure posts review_failure marker and escalates once max_review_failures reached
-        let mut gh_b = FakeGitHubState::default();
+        let mut gh_b = FakeGitHubState {
+            human_owner: Some("owner".to_string()),
+            ..Default::default()
+        };
         gh_b.issues.insert(12, base_issue(12, &["agent-beta"], &[]));
         gh_b.open_prs = vec![make_pr(
             61,
@@ -11455,6 +11501,12 @@ mod tests {
         assert_eq!(git_b.live_worktree_count(), 0);
         let gb = github_b.0.lock().unwrap();
         assert_eq!(gb.submitted_reviews.len(), 0);
+        assert_eq!(gb.review_requests, [(61, "owner".to_string())]);
+        assert!(telemetry_b.events().iter().any(|e| {
+            e.event == events::PR_REVIEW_REQUESTED
+                && e.fields["context"] == "stage4_escalation"
+                && e.fields["reviewer"] == "owner"
+        }));
         assert!(
             gb.posted_comments
                 .iter()
@@ -18772,6 +18824,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5_human_review_request_skips_ineligible_targets_and_fails_open() {
+        use HumanReviewRequestMode::{All, HandoffOnly, Off};
+
+        for (mode, owner, skip, status) in [
+            (Off, Some("owner"), Some("disabled_by_config"), None),
+            (HandoffOnly, Some("owner"), Some("disabled_by_config"), None),
+            (All, None, Some("no_human_resolved"), None),
+            (All, Some("Author"), Some("pr_author"), None),
+            (All, Some("peer[BOT]"), Some("bot_actor"), None),
+            (All, Some("owner"), None, Some(403)),
+            (All, Some("owner"), None, Some(404)),
+            (All, Some("owner"), None, Some(422)),
+            (All, Some("owner"), None, None),
+        ] {
+            let pr = make_pr(
+                61,
+                12,
+                "author",
+                &"4".repeat(40),
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            );
+            let github = FakeGitHub::new(FakeGitHubState {
+                issues: HashMap::from([(12, base_issue(12, &["agent-alpha"], &[]))]),
+                open_prs: vec![pr.clone()],
+                human_owner: owner.map(str::to_string),
+                review_request_result: Some(match status {
+                    Some(status_code) => Ok(ReviewRequestOutcome::Rejected { status_code }),
+                    None => Err(AgentPortError::GitHub("connection lost".to_string())),
+                }),
+                ..Default::default()
+            });
+            let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+            let telemetry = RecordingTelemetry::new();
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = mode;
+            let runner = make_runner(
+                config,
+                github.clone(),
+                backlog.clone(),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner
+                .escalate_pr_to_human(
+                    12,
+                    &pr,
+                    Stage::Feedback,
+                    "blocked",
+                    "needs help",
+                    &IssueCreditBudget::new(None, 0.0),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    ..
+                }
+            ));
+            let g = github.0.lock().unwrap();
+            assert!(g.issues[&12].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(g.open_prs[0].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(g.posted_comments.iter().any(|(n, _)| *n == 61));
+            assert!(g.posted_comments.iter().any(|(n, _)| *n == 12));
+            if let Some(owner) = owner {
+                assert!(g.issues[&12].has_assignee(owner));
+            }
+            assert_eq!(
+                *backlog.recorded_mutations.lock().unwrap(),
+                [BacklogMutation::escalate_needs_human(12, "agent-alpha")]
+            );
+            let events = telemetry.events();
+            let event = events
+                .iter()
+                .find(|e| e.event.starts_with("pr.review_request"))
+                .unwrap();
+            assert_eq!(event.fields["context"], "stage5_escalation");
+            assert_eq!(event.fields["reviewer"], json!(owner));
+            if let Some(reason) = skip {
+                assert_eq!(g.review_requests.len(), 0);
+                assert_eq!(event.event, events::PR_REVIEW_REQUEST_SKIPPED);
+                assert_eq!(event.fields["reason"], reason);
+            } else {
+                assert_eq!(g.review_requests, [(61, "owner".to_string())]);
+                assert_eq!(event.event, events::PR_REVIEW_REQUEST_FAILED);
+                assert_eq!(event.level, LogLevel::Warn);
+                assert_eq!(event.fields["status_code"], json!(status));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stage6_human_merge_gate_stops_before_merge_for_reserved_paths_and_label() {
         let sha_1 = "2".repeat(40);
 
@@ -18836,8 +18985,10 @@ mod tests {
             };
 
             let telemetry = RecordingTelemetry::new();
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = HumanReviewRequestMode::HandoffOnly;
             let mut runner = make_runner(
-                FabricaConfig::default(),
+                config,
                 github.clone(),
                 backlog.clone(),
                 git.clone(),
@@ -18862,6 +19013,10 @@ mod tests {
 
             let g = github.0.lock().unwrap();
             assert!(g.merged_prs.is_empty(), "must NOT merge reserved-path PR");
+            assert_eq!(g.review_requests, [(102, "maintainer-alice".to_string())]);
+            assert!(telemetry.events().iter().any(|e| {
+                e.event == events::PR_REVIEW_REQUESTED && e.fields["context"] == "stage6_handoff"
+            }));
             assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
             assert!(
                 g.open_prs
@@ -18898,10 +19053,16 @@ mod tests {
         }
 
         // Case B: A human adds the label to the PR or linked issue during Stage 5 CI.
-        for number in [13, 103] {
+        for (number, mode) in [
+            (13, HumanReviewRequestMode::All),
+            (103, HumanReviewRequestMode::Off),
+        ] {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
                 labels_during_ci: Some((number, vec![LABEL_REQUIRE_HUMAN_MERGE.to_string()])),
+                review_request_result: Some(Ok(ReviewRequestOutcome::Rejected {
+                    status_code: 422,
+                })),
                 ..Default::default()
             };
             gh_state
@@ -18936,8 +19097,10 @@ mod tests {
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = mode;
             let mut runner = make_runner(
-                FabricaConfig::default(),
+                config,
                 github.clone(),
                 FakeBacklog::new(
                     BacklogScanSnapshot {
@@ -18970,6 +19133,10 @@ mod tests {
             );
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
             let state = github.0.lock().unwrap();
+            assert_eq!(
+                state.review_requests.len(),
+                usize::from(mode == HumanReviewRequestMode::All)
+            );
             assert_eq!(state.published[0]["name"], "fabrica/human-merge-gate");
             assert_eq!(state.published[0]["conclusion"], "action_required");
             assert_eq!(git.live_worktree_count(), 0);
@@ -20166,6 +20333,7 @@ mod tests {
 
         // Case A: Human-approved PR touching `.github/workflows/ci.yml` falls back cleanly
         {
+            let telemetry = RecordingTelemetry::new();
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
                 write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
@@ -20227,7 +20395,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             )
             .with_checks_write(true);
 
@@ -20244,6 +20412,12 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.review_requests.len(), 0);
+            assert!(telemetry.events().iter().any(|event| {
+                event.event == events::PR_REVIEW_REQUEST_SKIPPED
+                    && event.fields["reason"] == "already_approved_head"
+                    && event.fields["context"] == "stage6_handoff"
+            }));
             assert_eq!(g.published[0]["conclusion"], "success");
             let summary = g.published[0]["output"]["summary"].as_str().unwrap();
             assert!(summary.contains("maintainer-alice") && summary.contains("manual merge"));

@@ -1,8 +1,9 @@
+use crate::review_requests::HumanReviewRequest;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
-    AgentIssue, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE,
-    StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
+    AgentIssue, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
+    LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
 };
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
@@ -107,10 +108,8 @@ impl IssueAgentRunner {
     async fn handoff_for_human_merge(
         &self,
         issue_number: u64,
-        pr_number: u64,
+        pr: &AgentPullRequest,
         base_sha: &str,
-        head_sha: &str,
-        pr_author: &str,
         reviews: &[PrReview],
         total_checks: usize,
         first_claimed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -118,22 +117,16 @@ impl IssueAgentRunner {
         feature_worktree: Box<dyn WorktreeLease>,
         manual_merge_only_reason: Option<&str>,
     ) -> Result<Stage6Outcome, AgentError> {
+        let pr_number = pr.number;
+        let head_sha = pr.head_sha.as_str();
+        let pr_author = pr.author.as_deref().unwrap_or("").trim();
         let mut handoff_corr = self.pr_corr(Some(issue_number), pr_number, None);
         handoff_corr.base_sha = Some(base_sha.to_string());
         handoff_corr.head_sha = Some(head_sha.to_string());
         handoff_corr.stage = Some(StageId::merge());
         let handoff = self.stage_phase(&handoff_corr, "human_handoff");
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         let approvals_count = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
         let handoff_comment = self.redact(&format_human_merge_handoff_comment(
@@ -185,6 +178,16 @@ impl IssueAgentRunner {
                 .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
                 .await?;
         }
+
+        self.request_human_review(
+            &handoff_corr,
+            pr,
+            HumanReviewRequest::Handoff {
+                reviewer: human.assignee.as_deref(),
+                manual_merge_reviews: manual_merge_only_reason.map(|_| reviews),
+            },
+        )
+        .await;
 
         // Update Backlog under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
         let release_mutation =
@@ -295,7 +298,7 @@ impl IssueAgentRunner {
             return Ok(Stage6Outcome::Completed(
                 self.escalate_pr_to_human(
                     live_issue.number,
-                    pr_number,
+                    live_pr,
                     Stage::Feedback,
                     "missing_pr_author",
                     &format!(
@@ -382,10 +385,8 @@ impl IssueAgentRunner {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
                         &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
@@ -400,10 +401,8 @@ impl IssueAgentRunner {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
                         &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
@@ -449,10 +448,8 @@ impl IssueAgentRunner {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
                         &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
@@ -509,7 +506,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         Stage::ConflictResolution,
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),

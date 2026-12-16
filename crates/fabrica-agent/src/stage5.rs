@@ -1,3 +1,4 @@
+use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     LocalGateOutcome, StageAttemptOutcome, StagePhase,
@@ -106,7 +107,7 @@ impl IssueAgentRunner {
             return self
                 .escalate_pr_to_human(
                     issue.number,
-                    pr_number,
+                    &initial_pr_detail.pr,
                     Stage::Feedback,
                     "missing_pr_author",
                     &format!(
@@ -125,7 +126,7 @@ impl IssueAgentRunner {
             return self
                 .escalate_pr_to_human(
                     issue.number,
-                    pr_number,
+                    &initial_pr_detail.pr,
                     Stage::Feedback,
                     "budget_exceeded",
                     &format!(
@@ -153,7 +154,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &initial_pr_detail.pr,
                         Stage::Feedback,
                         "worktree_reconstruct_failed",
                         &err.to_string(),
@@ -245,7 +246,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &live_detail.pr,
                         Stage::Feedback,
                         "missing_pr_author",
                         &format!(
@@ -305,7 +306,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -339,7 +340,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -369,7 +370,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "max_review_rounds_exceeded",
                             &format!(
@@ -449,7 +450,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 "budget_exceeded",
                                 &format!(
@@ -468,7 +469,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 &reason_code,
                                 &detail,
@@ -487,7 +488,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::Feedback,
                                     "schema_error",
                                     "Feedback stage did not return a valid FeedbackOutput payload.",
@@ -508,7 +509,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "feedback_blocked",
                             detail,
@@ -555,7 +556,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     stage,
                                     &reason_code,
                                     &detail,
@@ -602,7 +603,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                 &detail,
@@ -625,7 +626,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 "git_push_failed",
                                 &err.to_string(),
@@ -793,7 +794,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -880,7 +881,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::CiFix,
                             "ci_timeout",
                             &detail,
@@ -978,7 +979,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::CiFix,
                                     "max_ci_fix_attempts_exceeded",
                                     &format!(
@@ -1016,7 +1017,7 @@ impl IssueAgentRunner {
                                         return self
                                             .escalate_pr_to_human(
                                                 issue.number,
-                                                pr_number,
+                                                &live_detail.pr,
                                                 Stage::CiFix,
                                                 "worktree_reconstruct_failed",
                                                 &err.to_string(),
@@ -1032,7 +1033,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "worktree_head_mismatch",
                                         &format!(
@@ -1113,7 +1114,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "budget_exceeded",
                                         &format!(
@@ -1132,7 +1133,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         &reason_code,
                                         &detail,
@@ -1151,7 +1152,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "schema_error",
                                             "ci_fix stage did not return a valid CiFixOutput payload.",
@@ -1173,7 +1174,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "ci_fix_unfixable",
                                         detail,
@@ -1194,7 +1195,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "worktree_head_mismatch",
                                             &format!(
@@ -1232,7 +1233,7 @@ impl IssueAgentRunner {
                                         return self
                                             .escalate_pr_to_human(
                                                 issue.number,
-                                                pr_number,
+                                                &live_detail.pr,
                                                 Stage::CiFix,
                                                 reason_code,
                                                 &detail,
@@ -1279,7 +1280,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         stage,
                                         &reason_code,
                                         &detail,
@@ -1315,7 +1316,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                         &detail,
@@ -1337,7 +1338,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::CiFix,
                                     "git_push_failed",
                                     &err.to_string(),
@@ -1489,7 +1490,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "ci_inherited_rerun_unavailable",
                                         &detail,
@@ -1515,7 +1516,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "ci_inherited_rerun_failed",
                                             &detail,
@@ -1550,7 +1551,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_inherited_from_main",
                                 &detail,
@@ -1586,7 +1587,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         reason_code,
                                         &detail,
@@ -1619,7 +1620,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_failure_unknown",
                                 &detail,
@@ -1713,7 +1714,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &merge_detail.pr,
                                 Stage::ConflictResolution,
                                 "worktree_reconstruct_failed",
                                 &err.to_string(),
@@ -1737,7 +1738,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::Feedback,
                         "missing_pr_author",
                         &format!(
@@ -1824,7 +1825,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &initial_pr_detail.pr,
                                             Stage::ConflictResolution,
                                             "worktree_reconstruct_failed",
                                             &err.to_string(),
@@ -1863,7 +1864,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "max_sync_attempts_exceeded",
                         &format!(
@@ -1895,7 +1896,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             Stage::ConflictResolution,
                             "merge_state_inconsistent",
                             &format!(
@@ -1969,7 +1970,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &merge_detail.pr,
                                     Stage::ConflictResolution,
                                     "budget_exceeded",
                                     &format!(
@@ -1989,7 +1990,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &merge_detail.pr,
                                     Stage::ConflictResolution,
                                     &reason_code,
                                     &detail,
@@ -2009,7 +2010,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &merge_detail.pr,
                                         Stage::ConflictResolution,
                                         "schema_error",
                                         "conflict_resolution did not return a valid ConflictResolutionOutput payload.",
@@ -2031,7 +2032,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &merge_detail.pr,
                                 Stage::ConflictResolution,
                                 "conflict_unresolvable",
                                 detail,
@@ -2050,7 +2051,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "contract_violation",
                         &format!(
@@ -2101,7 +2102,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             stage,
                             &reason_code,
                             &detail,
@@ -2136,7 +2137,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             Stage::ConflictResolution,
                             ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                             &detail,
@@ -2158,7 +2159,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "git_push_failed",
                         &err.to_string(),
@@ -2225,7 +2226,7 @@ impl IssueAgentRunner {
         drop(cleanup);
         self.escalate_pr_to_human(
             issue.number,
-            pr_number,
+            &initial_pr_detail.pr,
             Stage::ConflictResolution,
             "convergence_loop_limit",
             "Stage 5 convergence loop exceeded maximum bounded iterations without converging.",
@@ -2830,12 +2831,13 @@ impl IssueAgentRunner {
     pub(crate) async fn escalate_pr_to_human(
         &self,
         issue_number: u64,
-        pr_number: u64,
+        pr: &AgentPullRequest,
         stage: Stage,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
     ) -> Result<CycleOutcome, AgentError> {
+        let pr_number = pr.number;
         let corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(
@@ -2876,16 +2878,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         if !self.is_bot_actor() {
             self.ports
@@ -2912,6 +2905,15 @@ impl IssueAgentRunner {
                 .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
                 .await?;
         }
+
+        self.request_human_review(
+            &corr,
+            pr,
+            HumanReviewRequest::Escalation {
+                reviewer: human.assignee.as_deref(),
+            },
+        )
+        .await;
 
         let backlog_mutation =
             BacklogMutation::escalate_needs_human(issue_number, &self.ctx.agent_login);

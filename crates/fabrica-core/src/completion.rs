@@ -142,6 +142,30 @@ pub fn human_merge_approval_candidates(
         .collect()
 }
 
+/// Returns the eligible reviewer or the ADR 0022 telemetry reason for skipping the request.
+/// Only manual-merge handoffs suppress an existing approval.
+pub fn human_review_request_target<'a>(
+    reviewer: Option<&'a str>,
+    pr_author: &str,
+    manual_merge: Option<(&str, &[PrReview])>,
+) -> Result<&'a str, &'static str> {
+    let login = reviewer.ok_or("no_human_resolved")?;
+    if login.eq_ignore_ascii_case(pr_author.trim()) {
+        return Err("pr_author");
+    }
+    if is_bot_login(login) {
+        return Err("bot_actor");
+    }
+    if let Some((head_sha, reviews)) = manual_merge
+        && human_merge_approval_candidates(pr_author, head_sha, reviews)
+            .iter()
+            .any(|author| author.eq_ignore_ascii_case(login))
+    {
+        return Err("already_approved_head");
+    }
+    Ok(login)
+}
+
 /// Returns the first reviewer login that satisfies the Stage 6 human merge gate on `head_sha`:
 ///
 /// - Reviewer is not `pr_author` and is not a bot account (`!is_bot_login`).
@@ -687,6 +711,26 @@ mod tests {
             body: String::new(),
             submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, minute, 0).unwrap()),
         }
+    }
+
+    #[test]
+    fn human_review_request_only_skips_active_owner_approval_for_manual_merge() {
+        let mut reviews = vec![
+            make_review(1, "owner", "APPROVED", Some("old"), 1),
+            make_review(2, "other", "APPROVED", Some("head"), 2),
+        ];
+        let target = |reviews: &[PrReview]| {
+            human_review_request_target(Some("Owner"), "author", Some(("head", reviews)))
+        };
+        assert_eq!(target(&reviews), Ok("Owner"));
+        reviews.push(make_review(3, "owner", "APPROVED", Some("head"), 3));
+        assert_eq!(target(&reviews), Err("already_approved_head"));
+        assert_eq!(
+            human_review_request_target(Some("Owner"), "author", None),
+            Ok("Owner")
+        );
+        reviews.push(make_review(4, "owner", "DISMISSED", None, 4));
+        assert_eq!(target(&reviews), Ok("Owner"));
     }
 
     #[test]
