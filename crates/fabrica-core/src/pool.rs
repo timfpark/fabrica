@@ -809,12 +809,7 @@ pub fn format_roster_table(output: &RosterOutput) -> String {
     out
 }
 
-/// Builds the GitHub App Manifest payload for a per-agent write GitHub App (ADR 0006).
-pub fn build_agent_app_manifest(
-    app_name: &str,
-    repo: &str,
-    callback_url: &str,
-) -> GitHubAppManifest {
+fn agent_app_permissions() -> BTreeMap<String, String> {
     let mut default_permissions = BTreeMap::new();
     default_permissions.insert("metadata".to_string(), "read".to_string());
     default_permissions.insert("contents".to_string(), "write".to_string());
@@ -823,7 +818,15 @@ pub fn build_agent_app_manifest(
     default_permissions.insert("actions".to_string(), "write".to_string());
     default_permissions.insert("checks".to_string(), "write".to_string());
     default_permissions.insert("statuses".to_string(), "read".to_string());
+    default_permissions
+}
 
+/// Builds the GitHub App Manifest payload for a per-agent write GitHub App (ADR 0006).
+pub fn build_agent_app_manifest(
+    app_name: &str,
+    repo: &str,
+    callback_url: &str,
+) -> GitHubAppManifest {
     GitHubAppManifest {
         name: app_name.to_string(),
         url: format!("https://github.com/{repo}"),
@@ -833,17 +836,12 @@ pub fn build_agent_app_manifest(
         },
         redirect_url: callback_url.to_string(),
         public: false,
-        default_permissions,
+        default_permissions: agent_app_permissions(),
         default_events: Vec::new(),
     }
 }
 
-/// Builds the GitHub App Manifest payload for the shared strictly read-only context App (ADR 0006).
-pub fn build_read_only_app_manifest(
-    app_name: &str,
-    repo: &str,
-    callback_url: &str,
-) -> GitHubAppManifest {
+fn read_only_app_permissions() -> BTreeMap<String, String> {
     let mut default_permissions = BTreeMap::new();
     default_permissions.insert("metadata".to_string(), "read".to_string());
     default_permissions.insert("contents".to_string(), "read".to_string());
@@ -852,7 +850,15 @@ pub fn build_read_only_app_manifest(
     default_permissions.insert("actions".to_string(), "read".to_string());
     default_permissions.insert("checks".to_string(), "read".to_string());
     default_permissions.insert("statuses".to_string(), "read".to_string());
+    default_permissions
+}
 
+/// Builds the GitHub App Manifest payload for the shared strictly read-only context App (ADR 0006).
+pub fn build_read_only_app_manifest(
+    app_name: &str,
+    repo: &str,
+    callback_url: &str,
+) -> GitHubAppManifest {
     GitHubAppManifest {
         name: app_name.to_string(),
         url: format!("https://github.com/{repo}"),
@@ -862,7 +868,7 @@ pub fn build_read_only_app_manifest(
         },
         redirect_url: callback_url.to_string(),
         public: false,
-        default_permissions,
+        default_permissions: read_only_app_permissions(),
         default_events: Vec::new(),
     }
 }
@@ -1089,6 +1095,14 @@ where
     })
 }
 
+fn format_permissions(permissions: &BTreeMap<String, String>) -> String {
+    permissions
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Renders the human-readable `fabrica pool provision --dry-run` preview.
 pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
     let mut out = String::new();
@@ -1143,16 +1157,20 @@ pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
     }
 
     if !plan.agents.is_empty() {
-        out.push_str(
-            "\n[dry-run] Agent write permissions:     contents=write, issues=write, pull_requests=write, actions=write, metadata=read\n",
+        let _ = writeln!(
+            out,
+            "\n[dry-run] Agent write permissions:     {}",
+            format_permissions(&agent_app_permissions())
         );
     }
     if plan.read_only_app.is_some() {
         if plan.agents.is_empty() {
             out.push('\n');
         }
-        out.push_str(
-            "[dry-run] Read-only App permissions:   metadata=read, contents=read, issues=read, pull_requests=read, actions=read, checks=read\n",
+        let _ = writeln!(
+            out,
+            "[dry-run] Read-only App permissions:   {}",
+            format_permissions(&read_only_app_permissions())
         );
     }
     out
@@ -2261,6 +2279,56 @@ mod tests {
             |_| false,
         );
         assert!(matches!(conflict, Err(PoolError::ConflictingFlags(_))));
+    }
+
+    #[test]
+    fn provision_dry_run_matches_manifest_permissions_for_planned_roles() {
+        let repo = "acme/demo";
+        let callback = "http://127.0.0.1:4321/callback";
+        let agent = build_agent_app_manifest("acme-agent-alejandro", repo, callback);
+        let read_only = build_read_only_app_manifest("acme-agent-readonly", repo, callback);
+        let write_line = ("[dry-run] Agent write", &agent.default_permissions);
+        let read_line = ("[dry-run] Read-only App", &read_only.default_permissions);
+
+        for (readonly_only, skip_readonly, expected) in [
+            (false, true, vec![write_line]),
+            (true, false, vec![read_line]),
+            (false, false, vec![write_line, read_line]),
+        ] {
+            let plan = build_provision_plan(
+                &ProvisionPlanRequest {
+                    repo,
+                    org: None,
+                    per_repo: false,
+                    prefix: None,
+                    pool_dir: Path::new("/keys"),
+                    count: Some(2),
+                    name: None,
+                    readonly_only,
+                    skip_readonly,
+                },
+                &PoolFile::empty(repo),
+                |_| false,
+            )
+            .unwrap();
+            let preview = format_provision_dry_run(&plan);
+            let mut lines = preview
+                .lines()
+                .filter_map(|line| line.split_once(" permissions:"));
+            for (role, permissions) in expected {
+                let (label, summary) = lines.next().expect("missing permission summary");
+                assert_eq!(label, role);
+                let mut pairs = summary
+                    .trim()
+                    .split(", ")
+                    .map(|pair| pair.split_once('=').unwrap());
+                for (key, value) in permissions {
+                    assert_eq!(pairs.next(), Some((key.as_str(), value.as_str())));
+                }
+                assert_eq!(pairs.next(), None);
+            }
+            assert_eq!(lines.next(), None);
+        }
     }
 
     #[test]
