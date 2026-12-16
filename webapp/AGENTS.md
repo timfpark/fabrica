@@ -1,52 +1,22 @@
 ---
 title: Webapp Agent Guide
-description: Workspace map, quality gates, Playwright E2E testing, security and link invariants, scope-keyed state, and SVG ARIA rules for coding agents working in webapp/
+description: Required validation, security, state isolation and accessibility rules for the Fabrica dashboard
 author: Tim Park
-ms.date: 2026-12-14
+ms.date: 2026-12-16
 ms.topic: reference
-keywords:
-  - agents
-  - webapp
-  - react
-  - vite
-  - typescript
-  - oxlint
-  - playwright
-  - e2e
-  - svg
-  - aria
-  - csp
-estimated_reading_time: 5
 ---
 
 ## Workspace overview
 
-`webapp/` contains Fabrica's strictly read-only Observability Web UI, built as a client-rendered **React 19 + TypeScript 6.0 + Vite 8** single-page application per [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) and [ADR 0009](../docs/adrs/0009-webapp-implementation-architecture.md). Compiled static assets in `webapp/dist/` are embedded into `fabrica-telemetry-api` at build time; there is no Node.js runtime or SSR server in production.
+The **strictly read-only** Observability Web UI is a React 19, TypeScript 6 and Vite 8 SPA. `fabrica-telemetry-api` embeds `webapp/dist/`; production needs neither Node.js nor SSR. Follow [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) for security and live updates and [ADR 0009](../docs/adrs/0009-webapp-implementation-architecture.md) for architecture and tooling.
 
-| Path                   | Contents                                                                                                                                                     |
-|------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `package.json`         | Exact pinned dependencies (`save-exact=true`), Node.js 26 LTS pin, and npm scripts                                                                           |
-| `.npmrc`               | Supply-chain guardrails (`save-exact=true`, `engine-strict=true`, `ignore-scripts=true`)                                                                     |
-| `tsconfig.json`        | Strict TypeScript 6.0 configuration (`noEmit`, `noUncheckedIndexedAccess`, etc.)                                                                             |
-| `vite.config.ts`       | Vite 8 + `vite-css-modules` build config and `127.0.0.1:5180` `/v1` loopback dev proxy                                                                       |
-| `vitest.config.ts`     | Vitest 5 (`jsdom` + Testing Library) unit and component test configuration                                                                                   |
-| `playwright.config.ts` | Playwright Chromium E2E configuration launching embedded `fabrica-telemetry-api`                                                                             |
-| `.oxlintrc.json`       | Oxlint 1 + `oxlint-tsgolint` type-aware lint and CSP/XSS security rules                                                                                      |
-| `.prettierignore`      | Excludes generated API schemas, build artifacts, lockfile, and Markdown (`*.md`)                                                                             |
-| `e2e/`                 | Real-browser Playwright E2E harness, SQLite fixture seeder, and `*.spec.ts` suites                                                                           |
-| `src/api/`             | OpenAPI generated schema (`generated/schema.d.ts`), typed `openapi-fetch` client (`client.ts`), and SSE stream controller (`stream.ts`)                      |
-| `src/shell/`           | Shared layout and URL-synchronized scope shell (`AppShell`, `ShellContext`/`useShell`, `TopNavBar`, `FilterToolbar`, `StalenessBanner`, `useShellTelemetry`) |
-| `src/components/`      | Reusable UI primitives (`Panel`, `KeyValueList`, `DataTable`, `StatusPill`, `RepoBadge`, `StateNotice`, `ExternalGitHubLink`) via `index.ts`                 |
-| `src/charts/`          | Strict-CSP geometric SVG visualizations (`PhaseWaitStackedBar`, `PhaseGanttTimeline`, `TrendSparkline`) and pure-math geometry helpers                       |
-| `src/lib/`             | Validated GitHub URLs (`githubLinks.ts`), internal routes (`routes.ts`), URL filters (`filters.ts`), formatting (`format.ts`), `cx.ts`, `useElapsedTimer.ts` |
-| `src/pages/`           | Dashboard route views (`fleet/`, `agents/`, `kpis/`, `issues/`, `backlog/`)                                                                                  |
-| `src/styles/`          | Semantic CSS custom property tokens (`tokens.css`) supporting `prefers-color-scheme`                                                                         |
-| `src/App.tsx`          | Root `ShellProvider` wrapper and client-side `react-router` route tree                                                                                       |
-| `src/test/setup.ts`    | Shared Vitest setup registering `@testing-library/jest-dom/vitest` matchers                                                                                  |
+* [App.tsx](./src/App.tsx) defines the routes under `ShellProvider` and `AppShell`. Views live in `src/pages/`: Fleet, Agents, Factory Metrics (`/kpis`) and Issues. `/backlog` is **only a redirect** to `/kpis` that replaces the history entry and preserves valid global filters ([ADR 0018](../docs/adrs/0018-factory-metrics-view-and-backlog-retirement.md)).
+* Use [the typed client](./src/api/client.ts) (`openapi-fetch`) for same-origin REST calls and [the SSE controller](./src/api/stream.ts) for streaming. Do not hand-edit `src/api/generated/schema.d.ts`; regenerate from [openapi.json](../crates/fabrica-telemetry-api/openapi.json) with `npm run api:generate` after contract changes.
+* See the [webapp README](./README.md) for prerequisites, the loopback `/v1` development proxy and scripts. Change reusable UI in `src/components/`, charts and geometry in `src/charts/`, and shared formatting, routes and filters in `src/lib/`.
 
 ## Validation commands
 
-Run all local quality gates from `webapp/` before committing changes:
+Before committing, run the full `./tools/check` at the repository root. It includes these gates, which you can also run from `webapp/`:
 
 ```bash
 npm ci
@@ -58,80 +28,47 @@ npm run test
 npm run build
 ```
 
-* Keep `webapp/.npmrc` free of internal-only `registry=` overrides so GitHub-hosted CI runners resolve packages against the public npm registry; devcontainers and local environments inherit proxy feeds from `/etc/npmrc` or user npm config.
-* When updating `package-lock.json`, keep `resolved` URLs pointed at `https://registry.npmjs.org/` and verify Linux `x64` optional native binaries remain present so `npm ci` works across macOS and Linux CI hosts.
-* `npm run lint` runs `oxlint --type-aware --deny-warnings`; `npm run typecheck` (`tsc --noEmit`) remains the sole authority for TypeScript type checking.
-* Markdown files in `webapp/` are validated by repository `./tools/check` (`.markdownlint.json` + YAML frontmatter) and excluded from Prettier.
+* Respect the Node pin in `package.json`. Keep `.npmrc` settings `save-exact=true`, `engine-strict=true` and `ignore-scripts=true`. Document any required dependency build step here and invoke it explicitly; never enable install scripts globally.
+* Do not commit internal `registry=` overrides. Use user or system npm config for proxies. Keep `package-lock.json` resolved URLs on `https://registry.npmjs.org/` and preserve optional Linux `x64` native binaries when updating from macOS. Both platforms must support `npm ci`.
+* Oxlint runs `--type-aware --deny-warnings`; `tsc --noEmit` remains the authority for strict TypeScript checks. Prettier excludes Markdown; repository Markdown lint and YAML frontmatter rules still apply.
+* Use Vitest with jsdom and Testing Library for unit and component tests. Shared matchers live in [the test setup](./src/test/setup.ts).
 
 ## Browser E2E tests (Playwright)
 
-`webapp/playwright.config.ts` runs real-browser Chromium tests (`webapp/e2e/**/*.spec.ts`) against a local `fabrica-telemetry-api` binary serving the embedded `webapp/dist/` bundle on an ephemeral loopback port backed by a deterministically seeded multi-repo SQLite fixture (`webapp/e2e/seedFixture.ts`).
+`./tools/check` runs Vitest, **not** Playwright. Follow the [browser setup and troubleshooting instructions](./README.md#browser-e2e-tests-playwright) to run `e2e/*.spec.ts` against the rebuilt embedded UI and seeded SQLite fixture. Include WCAG 2.1 AA checks in both light and dark modes (`npm run test:e2e:a11y`).
 
-Because `webapp/.npmrc` enforces `ignore-scripts=true`, Playwright browser binaries are not downloaded during `npm ci`. Install Chromium explicitly once per machine or container:
-
-```bash
-cd webapp
-npm ci
-npm run test:e2e:install # runs: npx playwright install chromium
-```
-
-On Linux containers or CI runners missing Chromium system libraries, install OS dependencies alongside the browser binary:
-
-```bash
-cd webapp
-npx playwright install --with-deps chromium
-```
-
-Before invoking the E2E suite, build `webapp/dist/` and compile `fabrica-telemetry-api` with `--features embed-ui` (enabled by default) so the binary embeds the latest static assets:
-
-```bash
-# From the repository root
-(cd webapp && npm run build)
-cargo build -p fabrica-telemetry-api --features embed-ui
-
-# Run all Playwright E2E specs (or pass a single spec path, e.g. npm run test:e2e -- e2e/csp-navigation-scoping.spec.ts)
-cd webapp
-npm run test:e2e
-```
-
-* Set `FABRICA_TELEMETRY_API_BIN=/path/to/fabrica-telemetry-api` to target a specific binary instead of auto-discovering `target/debug/` or `target/release/`.
-* Set `PLAYWRIGHT_BROWSERS_PATH` to reuse a shared browser cache directory.
-* `./tools/check` intentionally runs only fast Vitest unit/component tests (`npm run test`) and does not invoke browser E2E tests. The dedicated `webapp-e2e` job in `.github/workflows/ci.yml` executes the full `webapp/` Playwright E2E suite on pull requests and pushes to `main`.
-* On failure, Playwright retains traces and screenshots under `webapp/test-results/` and an HTML report under `webapp/playwright-report/` (inspect traces with `npx playwright show-trace <trace.zip>`). In CI, the `webapp-e2e` job uploads both directories as the `playwright-e2e-artifacts` failure artifact.
-* **macOS `copilot --sandbox` (Seatbelt) limitation:** Automated agents running on macOS under `copilot --sandbox` (Seatbelt) cannot launch local Chromium (`MachPortRendezvousServer` permission denied). Do **not** escalate E2E or `@axe-core/playwright` tasks as `implementation_blocked` due to Seatbelt Chromium launch failures—instead, verify formatting, linting, typechecking, unit tests, and builds locally with `./tools/check`, push the branch with the new or updated specs, and rely on the CI `webapp-e2e` job plus Stage 5b `ci_fix` (and its uploaded `playwright-e2e-artifacts` on failure) for real-browser verification.
+If macOS Seatbelt blocks Chromium under `copilot --sandbox` (`MachPortRendezvousServer` permission denied), do **not** report `implementation_blocked` for that alone. Keep the Playwright or `@axe-core/playwright` specs, run `./tools/check`, and report the browser limitation. Leave publishing to the outer runner in managed stages. Use the [CI](../.github/workflows/ci.yml) `webapp-e2e` job for browser verification and its `playwright-e2e-artifacts` on failure for Stage 5b `ci_fix`.
 
 ## Security and CSP invariants
 
-Every production UI response ships under [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md)'s strict Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'; ...`).
+Preserve the production Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'`). Never relax the policy to accommodate a component or library.
 
-* **No inline styles:** Style exclusively with colocated CSS Modules (`*.module.css`) and CSS custom properties defined in `src/styles/tokens.css`. Never add CSS-in-JS libraries, `<style>` tags, or JSX `style={{ ... }}` attributes (banned by Oxlint `react/forbid-dom-props` and `react/forbid-component-props`).
-* **Text-only untrusted rendering:** Render all GitHub and telemetry fields (issue/PR titles, labels, actor logins, error strings) as React JSX text nodes. `dangerouslySetInnerHTML`, `innerHTML`, `eval`, and `new Function` are banned by Oxlint.
-* **Validated external GitHub links:** Build every external GitHub link through `ExternalGitHubLink` (`src/components/ExternalGitHubLink.tsx`) or `buildGitHubRepoUrl` / `buildGitHubIssueUrl` / `buildGitHubPullRequestUrl` in `webapp/src/lib/githubLinks.ts`. Never pass raw telemetry URLs or hand-built `https://github.com/...` strings to `<a href>`.
-* **Internal navigation & percent-encoded `[bot]` routes:** Construct internal route and tab URLs with `buildAgentPath`, `buildIssuePath`, and `buildTabHref` from `webapp/src/lib/routes.ts` rather than hand-rolling path or query strings. Always encode `{agent}` path segments with `encodeURIComponent(agent)` (handled by `buildAgentPath` for routes and required for API requests) so `[bot]` suffixes round-trip safely while preserving URL filter scope.
-* **No client-side secrets:** Never store tokens in `localStorage`/`sessionStorage` or attach credentials to query strings.
+* **No inline styles.** Use colocated CSS Modules (`*.module.css`) and semantic custom properties from [tokens.css](./src/styles/tokens.css). No CSS-in-JS, `<style>` tags, JSX `style` props or inline style attributes, including in SVG.
+* **Untrusted data is text.** Render GitHub and telemetry fields (including titles, labels, logins and errors) as JSX text nodes. Never use `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function`.
+* **Validate external links.** Use [ExternalGitHubLink](./src/components/ExternalGitHubLink.tsx) or `buildGitHubRepoUrl`, `buildGitHubIssueUrl` and `buildGitHubPullRequestUrl` in [githubLinks.ts](./src/lib/githubLinks.ts). Never put raw telemetry URLs or hand-built GitHub strings in `href`. Do not link invalid targets.
+* **Preserve scope and encode path segments.** Use `buildAgentPath`, `buildIssuePath`, `buildIssuesStatusPath` and `buildTabHref` from [routes.ts](./src/lib/routes.ts), not hand-built paths or queries. Encode agent path segments with `encodeURIComponent(agent)` for API requests as well as routes (`buildAgentPath` does this) so `[bot]` suffixes round-trip.
+* **No client-side secrets.** Never store tokens in `localStorage` or `sessionStorage`, put credentials in query strings, or introduce write credentials.
 
 ## UI primitives and visual consistency
 
-Views should compose the shared shell and component primitives rather than duplicating styling or layout chrome:
-
-* **Consume `src/shell/` for layout and scope:** Read active URL-synchronized filters, time bounds, fleet telemetry, and SSE refresh hooks via `useShell()` (`src/shell/ShellContext.tsx`) instead of re-parsing `URLSearchParams` or managing duplicate health/fleet fetches.
-* **Reuse `src/components/` primitives:** Import `Panel`, `KeyValueList`, `DataTable` (with `dataTableClasses`), `StatusPill`, `RepoBadge`, `StateNotice`, and `ExternalGitHubLink` from `src/components/index.ts` instead of creating one-off cards, tables, badges, or empty/error banners.
-* **Use `src/styles/tokens.css` semantic tokens:** Preserve the Better Stack-inspired design system across obsidian-slate dark mode and cool-neutral light mode (`prefers-color-scheme`), `1px` hairline borders (`--color-border`, `--color-border-subtle`), `tabular-nums` alignment for numeric and monospaced columns (`dataTableClasses.numeric` / `dataTableClasses.mono` or `font-variant-numeric: tabular-nums`), and zero inline styles.
+* Read URL-synchronized filters, time bounds, fleet telemetry and SSE refresh hooks through `useShell()` in [ShellContext.tsx](./src/shell/ShellContext.tsx). Do not reparse `URLSearchParams` in views or duplicate health and fleet fetches. Recompute rolling preset bounds on refresh, polling and SSE reconnect.
+* Import `Panel`, `KeyValueList`, `DataTable`, `StatusPill`, `RepoBadge`, `StateNotice` and `ExternalGitHubLink` from [the component index](./src/components/index.ts). Reuse them for layout, tables, status and empty/error states.
+* Preserve obsidian-slate dark and cool-neutral light themes via `prefers-color-scheme`. Use `1px` borders (`--color-border`, `--color-border-subtle`) and tabular figures in numeric and monospaced columns (`dataTableClasses.numeric`, `dataTableClasses.mono` or `font-variant-numeric: tabular-nums`).
 
 ## Route and filter-scoped async state
 
-Views that fetch remote telemetry data must prevent stale payloads or pagination cursors from leaking across route or filter transitions:
+Never display one scope's data under another scope, even while the next request is pending.
 
-* **Single scope-keyed state object:** Store fetched entity/list data, pagination cursors (`nextCursor`), `notFound`, and `errorMessage` in a single React state object keyed by the active route and filter scope (`key`, matching `src/pages/issues/IssueDetailPage.tsx`, `src/pages/issues/IssuesPage.tsx`, and `src/pages/agents/AgentDetailPage.tsx`). Guard async writes with a monotonic request sequence counter and mount flag so out-of-order responses from superseded scopes are ignored.
-* **Preserve prior data only on same-scope refresh errors:** When a fetch fails with a network or non-`404` HTTP error, retain prior rendered data **only** if `prev !== null && prev.key === targetKey` (same-scope background refresh). On any cross-scope transition or HTTP `404` response, immediately clear stale payloads and pagination cursors so prior-scope data is never displayed under the new scope.
-* **Cross-scope `404`/error Vitest regression tests:** Every route- or filter-scoped page must include Vitest regression tests proving that switching from a loaded scope to a scope returning `404` or an HTTP/network error clears previously loaded payloads and pagination cursors (see `src/pages/issues/IssueDetailPage.test.tsx`).
+1. Key a **single state object** by active route and filters. Keep entity or list data, `nextCursor`, `notFound` and `errorMessage` together. Scope live tails too. See [IssuesPage](./src/pages/issues/IssuesPage.tsx) and [AgentDetailPage](./src/pages/agents/AgentDetailPage.tsx).
+2. Guard async writes with a monotonic request sequence counter and a mount flag. Ignore late successes and errors from superseded requests.
+3. Clear payloads and pagination cursors immediately on **any scope change or HTTP `404`**, including a same-scope `404`. For network and non-`404` HTTP errors, retain prior data only on a same-scope refresh (`prev !== null && prev.key === targetKey`).
+4. Every route- or filter-scoped page needs Vitest regressions switching from a loaded scope to one returning `404` or another HTTP/network error. Assert that old data and cursors disappear. See [IssueDetailPage tests](./src/pages/issues/IssueDetailPage.test.tsx).
 
 ## SVG visualization rules
 
-All charts and timelines (stacked phase-wait bars, Gantt phase-span timelines, and baseline sparklines) must follow these rules:
-
-* **Keep `<svg>` strictly geometric:** Render only geometric primitives (`<rect>`, `<line>`, `<path>`, `<polygon>`, marker lines) and native `<title>` elements inside `<svg>`. Emit zero inline `style="..."` attributes so `style-src 'self'` holds without `'unsafe-inline'`; drive fills, strokes, and focus rings via CSS Module classes and `tokens.css` variables.
-* **Render chrome and data readouts in HTML + CSS Modules:** Build legends, axis labels, docked hover-or-focus inspectors, and companion accessible data tables in semantic HTML styled with CSS Modules rather than cramming text layout or floating tooltips into SVG.
-* **Accessible ARIA patterns for interactive SVG charts:** Never place `tabIndex` or interactive controls inside `<svg role="img">` (`role="img"` implies `children presentational: true`, stripping descendant interactive semantics for assistive technology and failing `@axe-core/playwright`). Prefer keeping `<svg role="img" aria-label="...">` non-focusable (with pointer hover/click and native `<title>` elements) and exposing keyboard navigation, focus, and selection/pinning via companion semantic HTML `<button>` / keyboard controls paired with an `aria-live="polite"` HTML inspector (matching `PhaseWaitStackedBar`, `PhaseGanttTimeline`, and `TrendSparkline`). Alternatively, when individual geometric SVG elements must be directly focusable, use `<svg role="group" aria-label="...">` (never `role="img"`) with `role="button"`, `tabIndex={0}`, `aria-label`, and `aria-pressed` (plus `Enter`/`Space` handling) on the focusable geometric elements.
-* **Enforce minimum visible and focusable widths:** Clamp very short timeline spans to a minimum rendered/interactive width so sub-second stages remain visible, clickable, and keyboard-focusable without overlapping adjacent segments.
-* **Pure-math scale helpers only:** Start with small pure TypeScript geometry helpers; if scale, domain, or tick math grows beyond simple helpers, pure-math `d3-scale` / `d3-time` packages are permitted. Never introduce DOM-mutating or inline-style chart frameworks (such as Chart.js, ECharts, Recharts, or `d3-selection`).
+* **Geometry only:** Inside `<svg>` use only geometric primitives (rectangles, lines, paths, polygons) and native `<title>`. No SVG `<text>` or inline styles. Use CSS Module classes and tokens for fills, strokes and focus rings.
+* **Semantic HTML:** Put legends, axes, docked hover/focus inspectors and companion accessible data tables in HTML styled with CSS Modules, not floating SVG tooltips. Provide keyboard equivalents for pointer interactions.
+* **Preferred interaction:** Keep `<svg role="img" aria-label="...">` non-focusable. Never put `tabIndex` or controls inside it: descendants are presentational to assistive technology. Pair pointer hover/click with companion HTML buttons for focus, navigation and pinning, and an `aria-live="polite"` HTML inspector. See [PhaseWaitStackedBar](./src/charts/PhaseWaitStackedBar.tsx), `PhaseGanttTimeline` and `TrendSparkline`.
+* **Direct SVG focus:** If shapes must receive focus, use `<svg role="group" aria-label="...">` instead. Give each interactive shape `role="button"`, `tabIndex={0}`, `aria-label`, `aria-pressed` and Enter/Space handlers. See [ThroughputBarChart](./src/charts/ThroughputBarChart.tsx).
+* **Minimum width:** Clamp short timeline spans to a visible, clickable and keyboard-focusable width without overlapping adjacent segments, even for sub-second stages.
+* **Pure math:** Start with small TypeScript geometry helpers. For complex scales, domains or ticks, pure `d3-scale` or `d3-time` math is allowed. Never introduce DOM-mutating or inline-style frameworks such as Chart.js, ECharts, Recharts or `d3-selection`.
