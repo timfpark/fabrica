@@ -4347,7 +4347,54 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
     assert_eq!(wf_sec.total_merged_prs, 1);
     assert_eq!(wf_sec.total_human_merged_prs, 1);
 
-    // 6. Overflow (> 366 buckets) and inverted range fail with Validation error
+    // 6. Compare merges of the same machine user's PRs in tp-b. Only the peer
+    // merge (#104) has a pr.merged event, outside both the author and time filters.
+    for (issue, merged_at, merger) in [
+        (108, "2026-12-10T12:00:00Z", "  Fabrica-Agent-1 "),
+        (109, "2026-12-11T12:00:00Z", "maintainer-alice"),
+    ] {
+        let mut lc = make_lifecycle(
+            "octo/tp-b",
+            issue,
+            IssueLifecycleStatus::Merged,
+            Some("fabrica-agent-1"),
+            dt(merged_at),
+        );
+        lc.merged_by = Some(merger.to_string());
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+    }
+    let range = TimeRangeQuery {
+        repo: Some("octo/tp-b".to_string()),
+        agent: Some("fabrica-agent-1".to_string()),
+        from: Some(from),
+        to: Some(to),
+    };
+    let summary = service.get_kpis_summary(&range, to).await.unwrap();
+    let series = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                repo: range.repo,
+                agent: range.agent,
+                from: range.from,
+                to: range.to,
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.total_merged_prs, 3);
+    assert_eq!(series.buckets[2].autonomous_merged_prs, 1); // #104 peer
+    assert_eq!(series.buckets[3].autonomous_merged_prs, 1); // #108 owner
+    assert_eq!(series.buckets[4].human_merged_prs, 1); // #109 manual, no handoff
+    assert_eq!(series.total_merged_prs, summary.merged_prs);
+    assert_eq!(series.total_human_merged_prs, summary.human_merged_prs);
+    assert_eq!(
+        series.total_autonomous_merged_prs,
+        summary.merged_prs - summary.human_merged_prs
+    );
+
+    // 7. Overflow (> 366 buckets) and inverted range fail with Validation error
     assert!(matches!(
         service
             .get_kpis_throughput(
