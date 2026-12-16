@@ -4,7 +4,7 @@ use crate::worktree::{
     current_head_sha, is_origin_branch_ancestor_with_token, is_working_tree_clean,
     merge_origin_branch_with_token, normalize_default_branch, paths_equivalent,
     push_branch_with_token, read_file_from_origin_branch, refresh_origin_branch_with_token,
-    resolve_local_default_branch,
+    remote_branch_sha_with_token, resolve_local_default_branch,
 };
 use fabrica_core::agent::{AgentPortError, GitWorkspacePort, WorktreeLease};
 use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
@@ -100,7 +100,7 @@ impl GitWorkspaceAdapter {
     }
 
     /// Attaches a live Git authentication token provider resolved dynamically before each remote
-    /// fetch against `repo_root` (propagated to the underlying [`WorktreeManager`]).
+    /// fetch or branch lookup against `repo_root` (propagated to the underlying [`WorktreeManager`]).
     ///
     /// Fetches against an independent `update_repo_root` (`update_repo_root != repo_root`) remain
     /// isolated and do not receive this token.
@@ -212,6 +212,12 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
             .create_detached_review_worktree(pr_number, head_sha, head_ref)
             .map_err(|e| AgentPortError::Git(e.to_string()))?;
         Ok(Box::new(WorktreeGuardLease(guard)))
+    }
+
+    fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError> {
+        let token = self.resolve_token()?;
+        remote_branch_sha_with_token(&self.repo_root, branch, token.as_ref())
+            .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn create_feature_worktree(
@@ -364,6 +370,59 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn remote_branch_sha_reads_only_the_exact_live_head_without_changing_refs() {
+        let tmp = tempdir().unwrap();
+        let (origin, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager);
+        let branch = "issue/11-work";
+        let remote_refs = || git(&origin, &["--git-dir=.", "show-ref"]);
+        assert_eq!(adapter.remote_branch_sha(branch).unwrap(), None);
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/issue/11-work", "HEAD"],
+        );
+        git(&origin, &["--git-dir=.", "tag", branch]);
+        git(
+            &origin,
+            &["--git-dir=.", "branch", "nested/refs/heads/issue/11-work"],
+        );
+        let refs = remote_refs();
+        assert_eq!(adapter.remote_branch_sha(branch).unwrap(), None);
+        assert_eq!(remote_refs(), refs);
+
+        git(&origin, &["--git-dir=.", "branch", branch]);
+        let refs = remote_refs();
+        assert_eq!(
+            adapter.remote_branch_sha(branch).unwrap(),
+            Some(git(
+                &origin,
+                &["--git-dir=.", "rev-parse", "refs/heads/issue/11-work"]
+            ))
+        );
+        assert_eq!(remote_refs(), refs);
+    }
+
+    #[test]
+    fn remote_branch_sha_redacts_unreachable_origin_instead_of_reporting_absence() {
+        let tmp = tempdir().unwrap();
+        let (origin, repo) = init_repo_with_branch(tmp.path(), "synthetic-private-value", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter =
+            GitWorkspaceAdapter::new(&repo, manager).with_token_provider(Arc::new(|| {
+                Ok(Some(SecretString::new("synthetic-private-value")))
+            }));
+        std::fs::rename(origin, tmp.path().join("offline")).unwrap();
+        let err = adapter
+            .remote_branch_sha("issue/11-work")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ls-remote"));
+        assert!(err.contains("[REDACTED]"));
+        assert!(!err.contains("synthetic-private-value"));
     }
 
     #[test]
