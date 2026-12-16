@@ -2760,20 +2760,21 @@ impl IssueAgentRunner {
                         &observed_non_terminal,
                     );
                     if summary.all_terminal && !waiting_for_rerun {
-                        let interval = compute_pr_ci_run_interval(
+                        if let Some(interval) = compute_pr_ci_run_interval(
                             &latest_checks,
                             post_rerun_baselines,
                             watch_start,
                             now,
-                        );
-                        self.emit_ci_run_completed(
-                            corr,
-                            CiBranchContext::Pr,
-                            interval,
-                            now,
-                            &summary,
-                            None,
-                        );
+                        ) {
+                            self.emit_ci_run_completed(
+                                corr,
+                                CiBranchContext::Pr,
+                                interval,
+                                now,
+                                &summary,
+                                None,
+                            );
+                        }
                         return CiWatchOutcome::Completed(summary);
                     }
                     (None, waiting_for_rerun)
@@ -3247,7 +3248,8 @@ fn summarize_main_baseline_checks(
 }
 
 /// Computes `(ci_started_at, ci_completed_at)` for a terminal PR CI snapshot from
-/// deduplicated latest check runs. When watching a post-rerun attempt (`post_rerun_baselines`
+/// deduplicated latest checks, or `None` if only Commit Statuses finished at or before
+/// the watch started. When watching a post-rerun attempt (`post_rerun_baselines`
 /// non-empty), timestamps are scoped to the rerun target checks and guarded against unchanged
 /// timestamps predating `watch_start`.
 fn compute_pr_ci_run_interval(
@@ -3255,7 +3257,7 @@ fn compute_pr_ci_run_interval(
     post_rerun_baselines: &[RerunCheckBaseline],
     watch_start: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> (DateTime<Utc>, DateTime<Utc>) {
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     let scoped_checks: Vec<&CheckRunInfo> = if post_rerun_baselines.is_empty() {
         latest_checks.to_vec()
     } else {
@@ -3282,11 +3284,18 @@ fn compute_pr_ci_run_interval(
     let latest_completed = scoped_checks.iter().filter_map(|c| c.completed_at).max();
 
     if post_rerun_baselines.is_empty() {
+        if latest_completed.is_some_and(|end| end <= watch_start)
+            && scoped_checks
+                .iter()
+                .all(|c| c.kind == CiCheckKind::CommitStatus)
+        {
+            return None;
+        }
         // Bound ci_end to latest_completed when available and not ahead of now so
         // already-terminal PR checks never inflate wait_ms across prior idle time.
         let ci_end = latest_completed.map_or(now, |lc| lc.min(now));
         let ci_start = earliest_start.unwrap_or(watch_start).min(ci_end);
-        (ci_start, ci_end)
+        Some((ci_start, ci_end))
     } else {
         // Guard post-rerun intervals against unchanged timestamps predating watch_start.
         let ci_end = latest_completed
@@ -3296,6 +3305,6 @@ fn compute_pr_ci_run_interval(
             .filter(|&es| es >= watch_start)
             .unwrap_or(watch_start)
             .min(ci_end);
-        (ci_start, ci_end)
+        Some((ci_start, ci_end))
     }
 }
