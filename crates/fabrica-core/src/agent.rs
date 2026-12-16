@@ -6,6 +6,7 @@ use crate::backlog::{
     WorkGraphCapabilities,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
+use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
@@ -1372,6 +1373,20 @@ pub trait GitHubAgentPort: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
         let _ = (repo, username);
         Box::pin(async { Ok(false) })
+    }
+
+    /// Publish only under the authenticated App's identity. Preserve HTTP status for mode policy.
+    fn upsert_check_run<'a>(
+        &'a self,
+        _repo: &'a str,
+        _request: &'a CheckRunRequest<'a>,
+    ) -> BoxFuture<'a, Result<CheckRunResult, CheckRunError>> {
+        Box::pin(async {
+            Err(CheckRunError {
+                http_status: None,
+                details: "Check Run publication is not supported by this adapter".into(),
+            })
+        })
     }
 
     fn get_check_runs<'a>(

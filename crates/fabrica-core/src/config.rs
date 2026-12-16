@@ -598,12 +598,53 @@ impl Default for PollingConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitHubCheckRunsMode {
+    Off,
+    #[default]
+    Auto,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubCheckRunsConfig {
+    pub mode: GitHubCheckRunsMode,
+    pub annotations: bool,
+    pub max_annotations: usize,
+}
+
+impl Default for GitHubCheckRunsConfig {
+    fn default() -> Self {
+        Self {
+            mode: GitHubCheckRunsMode::Auto,
+            annotations: true,
+            max_annotations: 50,
+        }
+    }
+}
+
+impl GitHubCheckRunsConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=100).contains(&self.max_annotations) {
+            return Err(ConfigError::InvalidValue {
+                field: "checks.github_check_runs.max_annotations".to_string(),
+                message: "must be in 1..=100".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksConfig {
     pub local_command: Option<String>,
     pub local_timeout_seconds: u64,
     #[serde(default = "default_true")]
     pub include_commit_statuses: bool,
+    #[serde(default)]
+    pub github_check_runs: GitHubCheckRunsConfig,
 }
 
 impl Default for ChecksConfig {
@@ -612,6 +653,7 @@ impl Default for ChecksConfig {
             local_command: Some("./tools/check".to_string()),
             local_timeout_seconds: 300,
             include_commit_statuses: true,
+            github_check_runs: GitHubCheckRunsConfig::default(),
         }
     }
 }
@@ -1052,6 +1094,7 @@ struct RawChecksConfig {
     local_command: Nullable<String>,
     local_timeout_seconds: Option<u64>,
     include_commit_statuses: Option<bool>,
+    github_check_runs: Option<GitHubCheckRunsConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1529,6 +1572,9 @@ impl FabricaConfig {
             if let Some(v) = checks.include_commit_statuses {
                 self.checks.include_commit_statuses = v;
             }
+            if let Some(v) = checks.github_check_runs {
+                self.checks.github_check_runs = v;
+            }
         }
 
         if let Some(review) = raw.review {
@@ -1992,6 +2038,7 @@ impl FabricaConfig {
             "checks.local_timeout_seconds",
             self.checks.local_timeout_seconds,
         )?;
+        self.checks.github_check_runs.validate()?;
 
         if !(1..=2).contains(&self.review.required_approvals) {
             return Err(ConfigError::InvalidValue {
@@ -2360,6 +2407,43 @@ fn require_positive_f64(field: &str, value: f64) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn github_check_runs_default_and_validate_partial_overrides() {
+        let load = |settings: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!(
+                    "version: 1\nchecks:\n  github_check_runs: {{{settings}}}\n"
+                )),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let defaults = load("").unwrap().checks.github_check_runs;
+        assert_eq!(defaults.mode, GitHubCheckRunsMode::Auto);
+        assert!(defaults.annotations);
+        assert_eq!(defaults.max_annotations, 50);
+        assert_eq!(
+            load("mode: off").unwrap().checks.github_check_runs.mode,
+            GitHubCheckRunsMode::Off
+        );
+        let custom = load("mode: enforce, annotations: false, max_annotations: 100")
+            .unwrap()
+            .checks
+            .github_check_runs;
+        assert_eq!(custom.mode, GitHubCheckRunsMode::Enforce);
+        assert!(!custom.annotations);
+        assert_eq!(custom.max_annotations, 100);
+        assert!(load("max_annotations: 1").is_ok());
+        for invalid in [
+            "mode: enabled",
+            "max_annotations: 0",
+            "max_annotations: 101",
+            "annotations: 1",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn loads_repo_config_yml_cleanly() {
