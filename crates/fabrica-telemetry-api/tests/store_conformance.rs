@@ -3965,6 +3965,19 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
     assert_eq!(daily.total_merged_prs, 4);
     assert_eq!(daily.total_autonomous_merged_prs, 2);
     assert_eq!(daily.total_human_merged_prs, 2);
+    let summary = service
+        .get_kpis_summary(
+            &TimeRangeQuery {
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.merged_prs, daily.total_merged_prs);
+    assert_eq!(summary.human_merged_prs, daily.total_human_merged_prs);
     assert!((daily.rate_per_bucket - (4.0 / 9.5)).abs() < 1e-9);
     // Dec 7 (idx 0): 1 auto; Dec 8 (idx 1): 0; Dec 9 (idx 2): 1 auto + 1 human; Dec 15 (idx 8): 1 human
     assert_eq!(daily.buckets[0].autonomous_merged_prs, 1);

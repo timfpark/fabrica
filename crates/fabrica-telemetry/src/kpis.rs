@@ -199,8 +199,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 continue;
             }
 
-            let effective_merged_ts = lc.merged_at.or(Some(lc.updated_at));
-            if !timestamp_in_range(effective_merged_ts, query.from, query.to) {
+            if !timestamp_in_range(Some(lc.effective_recency_at()), query.from, query.to) {
                 continue;
             }
 
@@ -3411,6 +3410,55 @@ mod tests {
             + pb.human_wait_ms.mean_ms.unwrap()
             + pb.unattributed_gap_ms.mean_ms.unwrap();
         assert!((eight_bucket_mean_sum - sampled_mean_lead_time).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn summary_and_throughput_use_close_time_not_update_time_when_merge_time_is_missing() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let closed_at = dt("2026-12-13T12:00:00Z");
+        let updated_at = closed_at + Duration::days(1);
+        let mut lc = make_merged_lifecycle(
+            "octo/alpha",
+            1,
+            "octo-agent-beatriz[bot]",
+            closed_at,
+            Some(closed_at - Duration::seconds(10)),
+            100_000,
+            60_000,
+            0,
+        );
+        lc.merged_at = None;
+        lc.updated_at = updated_at;
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+        let service = KpisQueryService::new(store);
+
+        for (to, expected) in [(closed_at, 1), (updated_at, 0)] {
+            let range = TimeRangeQuery {
+                from: Some(to - Duration::hours(1)),
+                to: Some(to),
+                ..Default::default()
+            };
+            let summary = service.get_kpis_summary(&range, updated_at).await.unwrap();
+            let series = service
+                .get_kpis_throughput(
+                    &ThroughputQuery {
+                        from: range.from,
+                        to: range.to,
+                        ..Default::default()
+                    },
+                    updated_at,
+                )
+                .await
+                .unwrap();
+            assert_eq!(series.total_merged_prs, expected);
+            assert_eq!(series.total_human_merged_prs, expected);
+            assert_eq!(summary.merged_prs, series.total_merged_prs);
+            assert_eq!(summary.human_merged_prs, series.total_human_merged_prs);
+            assert_eq!(
+                summary.phase_breakdown.active_agent_execution_ms.count,
+                expected
+            );
+        }
     }
 
     #[tokio::test]
