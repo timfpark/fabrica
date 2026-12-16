@@ -2304,8 +2304,9 @@ impl IssueAgentRunner {
             {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
+                    let latest_checks = latest_check_runs_by_name(&checks);
 
-                    for check in latest_check_runs_by_name(&checks) {
+                    for check in &latest_checks {
                         if !is_check_completed(check) {
                             observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
                         }
@@ -2329,16 +2330,12 @@ impl IssueAgentRunner {
                         &observed_non_terminal,
                     );
                     if summary.all_terminal && !waiting_for_rerun {
-                        let earliest_start = checks.iter().filter_map(|c| c.started_at).min();
-                        let latest_completed = checks.iter().filter_map(|c| c.completed_at).max();
-                        // Bound ci_end to latest_completed when available and not ahead of now so
-                        // already-terminal PR checks never inflate wait_ms across prior idle time.
-                        let ci_end = latest_completed.map_or(now, |lc| lc.min(now));
-                        let ci_start = earliest_start.unwrap_or(watch_start).min(ci_end);
-                        let wait_ms = u64::try_from(
-                            ci_end.signed_duration_since(ci_start).num_milliseconds(),
-                        )
-                        .unwrap_or(0);
+                        let (ci_start, ci_end, wait_ms) = compute_pr_ci_run_interval(
+                            &latest_checks,
+                            post_rerun_baselines,
+                            watch_start,
+                            now,
+                        );
 
                         let outcome_str = match summary.status {
                             CiCheckStatus::Passed => "passed",
@@ -2841,4 +2838,54 @@ fn summarize_main_baseline_checks(
     } else {
         summarize_check_runs(&relevant)
     }
+}
+
+/// Computes `(ci_started_at, ci_completed_at, wait_ms)` for a terminal PR CI snapshot from
+/// deduplicated latest check runs. When watching a post-rerun attempt (`post_rerun_baselines`
+/// non-empty), timestamps are scoped to the rerun target checks and guarded against unchanged
+/// timestamps predating `watch_start`.
+fn compute_pr_ci_run_interval(
+    latest_checks: &[&CheckRunInfo],
+    post_rerun_baselines: &[RerunCheckBaseline],
+    watch_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>, u64) {
+    let scoped_checks: Vec<&CheckRunInfo> = if post_rerun_baselines.is_empty() {
+        latest_checks.to_vec()
+    } else {
+        let rerun_names: BTreeSet<String> = post_rerun_baselines
+            .iter()
+            .map(|b| b.check_name.trim().to_ascii_lowercase())
+            .collect();
+        latest_checks
+            .iter()
+            .copied()
+            .filter(|c| rerun_names.contains(&c.name.trim().to_ascii_lowercase()))
+            .collect()
+    };
+
+    let earliest_start = scoped_checks.iter().filter_map(|c| c.started_at).min();
+    let latest_completed = scoped_checks.iter().filter_map(|c| c.completed_at).max();
+
+    let (ci_start, ci_end) = if post_rerun_baselines.is_empty() {
+        // Bound ci_end to latest_completed when available and not ahead of now so
+        // already-terminal PR checks never inflate wait_ms across prior idle time.
+        let ci_end = latest_completed.map_or(now, |lc| lc.min(now));
+        let ci_start = earliest_start.unwrap_or(watch_start).min(ci_end);
+        (ci_start, ci_end)
+    } else {
+        // Guard post-rerun intervals against unchanged timestamps predating watch_start.
+        let ci_end = latest_completed
+            .filter(|&lc| lc >= watch_start)
+            .map_or(now, |lc| lc.min(now));
+        let ci_start = earliest_start
+            .filter(|&es| es >= watch_start)
+            .unwrap_or(watch_start)
+            .min(ci_end);
+        (ci_start, ci_end)
+    };
+
+    let wait_ms =
+        u64::try_from(ci_end.signed_duration_since(ci_start).num_milliseconds()).unwrap_or(0);
+    (ci_start, ci_end, wait_ms)
 }
