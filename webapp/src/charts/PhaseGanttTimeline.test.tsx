@@ -822,6 +822,32 @@ describe("PhaseGanttTimeline component", () => {
     expect(inspector).toHaveTextContent("5 phase spans");
   });
 
+  it("keeps the expanding inspector after all bars and table rows during hover and pinning", () => {
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={makeFullLifecycleSpans()}
+        entries={makeFullLifecycleEntries()}
+      />,
+    );
+
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    const humanRow = screen.getByTestId("gantt-table-row-4");
+    fireEvent.mouseEnter(humanRow);
+    expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
+    for (const trigger of screen.getAllByTestId(/^gantt-(bar|table-row)-/)) {
+      expect(trigger).toAppearBefore(inspector);
+    }
+
+    fireEvent.click(humanRow);
+    fireEvent.mouseLeave(humanRow);
+    expect(within(humanRow).getByRole("button")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
+    expect(humanRow).toAppearBefore(inspector);
+  });
+
   it("synchronizes docked span inspector on SVG hover/click and companion table controls", () => {
     render(
       <PhaseGanttTimeline

@@ -358,156 +358,6 @@ export function PhaseGanttTimeline({
           </div>
         </div>
 
-        {/* Docked HTML span detail inspector */}
-        <div
-          className={styles["inspector"]}
-          aria-live="polite"
-          data-testid="phase-gantt-inspector"
-        >
-          {activeBar !== null ? (
-            <>
-              <div className={styles["inspectorHeader"]}>
-                <span className={styles["inspectorTitle"]}>
-                  <span
-                    className={cx(
-                      styles["swatch"],
-                      BUCKET_CLASS_MAP[activeBar.bucket],
-                    )}
-                    aria-hidden="true"
-                  />
-                  {`Span #${activeBar.index + 1} · ${activeBar.label}`}
-                  {activeBar.stageLabel !== null ? (
-                    <span className={styles["stagePill"]}>
-                      {activeBar.stageLabel}
-                    </span>
-                  ) : null}
-                </span>
-                <div className={styles["inspectorMetrics"]}>
-                  <span>{`Duration ${formatDurationMs(activeBar.durationMs)} (${formatPercent(activeBar.share)})`}</span>
-                  <span>{`${formatCompactUtc(activeBar.startAt)} → ${formatCompactUtc(activeBar.endAt)}`}</span>
-                  {isPinnedActive && pinnedSpanId === activeBar.id ? (
-                    <button
-                      type="button"
-                      className={styles["clearPinButton"]}
-                      onClick={() => setPinnedSpanId(null)}
-                    >
-                      Clear selection
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              {hasActiveMetaRow ? (
-                <div className={styles["inspectorMetaRow"]}>
-                  {activeBar.isHumanPause ? (
-                    <>
-                      {activeBar.pauseReasons.map((reason) => (
-                        <span key={reason} className={styles["pausePill"]}>
-                          {`Human pause: ${reason}`}
-                        </span>
-                      ))}
-                    </>
-                  ) : null}
-                  {activeBar.agents.map((agent) => (
-                    <span key={agent} className={styles["agentPill"]}>
-                      {agent}
-                    </span>
-                  ))}
-                  {activeBar.handoffs.map((handoff) => (
-                    <span key={handoff.id} className={styles["handoffPill"]}>
-                      {`${handoff.label}: ${handoff.fromAgent} → ${handoff.toAgent}`}
-                    </span>
-                  ))}
-                  {activeBar.compressed ? (
-                    <span className={styles["inspectorHint"]}>
-                      Bar expanded to minimum clickable width
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              {activeBar.gapContext !== null ? (
-                <div
-                  className={styles["gapDiagnostics"]}
-                  data-testid="phase-gantt-gap-diagnostics"
-                >
-                  {activeGapAdjacent !== null ? (
-                    <div className={styles["gapAdjacentRow"]}>
-                      <span className={styles["gapDiagnosticsLabel"]}>
-                        {`${activeGapAdjacent.label} `}
-                      </span>
-                      <span>{activeGapAdjacent.text}</span>
-                    </div>
-                  ) : null}
-                  <div className={styles["gapBoundaryRow"]}>
-                    <span className={styles["gapDiagnosticsLabel"]}>
-                      {"Boundary events (±1s): "}
-                    </span>
-                    {activeBar.gapContext.boundaryEvents.length > 0 ? (
-                      <ul
-                        className={styles["boundaryEventList"]}
-                        aria-label="Boundary events around unattributed gap"
-                      >
-                        {activeBar.gapContext.boundaryEvents.map((ev, idx) => (
-                          <li
-                            key={`${ev.ts}-${ev.source}-${ev.event}-${idx}`}
-                            className={styles["boundaryEventItem"]}
-                          >
-                            <span className={styles["boundaryEventName"]}>
-                              {ev.event}
-                            </span>
-                            {ev.actor !== null ? (
-                              <span className={styles["boundaryEventActor"]}>
-                                {` · ${ev.actor}`}
-                              </span>
-                            ) : null}
-                          </li>
-                        ))}
-                        {activeBar.gapContext.totalBoundaryEventCount >
-                        activeBar.gapContext.boundaryEvents.length ? (
-                          <li className={styles["boundaryEventMore"]}>
-                            {`+${activeBar.gapContext.totalBoundaryEventCount - activeBar.gapContext.boundaryEvents.length} more`}
-                          </li>
-                        ) : null}
-                      </ul>
-                    ) : (
-                      <span className={styles["inspectorHint"]}>
-                        No non-heartbeat events recorded within ±1s
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <div className={styles["inspectorHeader"]}>
-              <span className={styles["inspectorTitle"]}>
-                {layout.hiddenMinorGapCount > 0
-                  ? `${layout.bars.length} of ${layout.totalSpanCount} phase ${layout.totalSpanCount === 1 ? "span" : "spans"} shown · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`
-                  : `${layout.bars.length} phase ${layout.bars.length === 1 ? "span" : "spans"} · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`}
-              </span>
-              <div className={styles["inspectorMetrics"]}>
-                {traceId !== undefined && traceId.length > 0 ? (
-                  <span>{traceId}</span>
-                ) : null}
-                {layout.humanPauseCount > 0 ? (
-                  <span>
-                    {`${layout.humanPauseCount} human ${layout.humanPauseCount === 1 ? "pause" : "pauses"} (${formatDurationMs(layout.humanPauseDurationMs)})`}
-                  </span>
-                ) : null}
-                {layout.handoffs.length > 0 ? (
-                  <span>
-                    {`${layout.handoffs.length} agent ${layout.handoffs.length === 1 ? "handoff" : "handoffs"}`}
-                  </span>
-                ) : null}
-                <span className={styles["inspectorHint"]}>
-                  {layout.bars.length === 0 && layout.hiddenMinorGapCount > 0
-                    ? "Reveal minor gaps to inspect hidden spans"
-                    : "Hover, focus, or click a span or table row to inspect"}
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* HTML legend */}
         <ul className={styles["legend"]} aria-label="Phase timeline legend">
           {layout.presentBuckets.map((entry) => (
@@ -716,6 +566,156 @@ export function PhaseGanttTimeline({
           </tbody>
         </DataTable>
       )}
+
+      {/* Keep expanding details below all hover targets so rows stay under the pointer. */}
+      <div
+        className={styles["inspector"]}
+        aria-live="polite"
+        data-testid="phase-gantt-inspector"
+      >
+        {activeBar !== null ? (
+          <>
+            <div className={styles["inspectorHeader"]}>
+              <span className={styles["inspectorTitle"]}>
+                <span
+                  className={cx(
+                    styles["swatch"],
+                    BUCKET_CLASS_MAP[activeBar.bucket],
+                  )}
+                  aria-hidden="true"
+                />
+                {`Span #${activeBar.index + 1} · ${activeBar.label}`}
+                {activeBar.stageLabel !== null ? (
+                  <span className={styles["stagePill"]}>
+                    {activeBar.stageLabel}
+                  </span>
+                ) : null}
+              </span>
+              <div className={styles["inspectorMetrics"]}>
+                <span>{`Duration ${formatDurationMs(activeBar.durationMs)} (${formatPercent(activeBar.share)})`}</span>
+                <span>{`${formatCompactUtc(activeBar.startAt)} → ${formatCompactUtc(activeBar.endAt)}`}</span>
+                {isPinnedActive && pinnedSpanId === activeBar.id ? (
+                  <button
+                    type="button"
+                    className={styles["clearPinButton"]}
+                    onClick={() => setPinnedSpanId(null)}
+                  >
+                    Clear selection
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {hasActiveMetaRow ? (
+              <div className={styles["inspectorMetaRow"]}>
+                {activeBar.isHumanPause ? (
+                  <>
+                    {activeBar.pauseReasons.map((reason) => (
+                      <span key={reason} className={styles["pausePill"]}>
+                        {`Human pause: ${reason}`}
+                      </span>
+                    ))}
+                  </>
+                ) : null}
+                {activeBar.agents.map((agent) => (
+                  <span key={agent} className={styles["agentPill"]}>
+                    {agent}
+                  </span>
+                ))}
+                {activeBar.handoffs.map((handoff) => (
+                  <span key={handoff.id} className={styles["handoffPill"]}>
+                    {`${handoff.label}: ${handoff.fromAgent} → ${handoff.toAgent}`}
+                  </span>
+                ))}
+                {activeBar.compressed ? (
+                  <span className={styles["inspectorHint"]}>
+                    Bar expanded to minimum clickable width
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            {activeBar.gapContext !== null ? (
+              <div
+                className={styles["gapDiagnostics"]}
+                data-testid="phase-gantt-gap-diagnostics"
+              >
+                {activeGapAdjacent !== null ? (
+                  <div className={styles["gapAdjacentRow"]}>
+                    <span className={styles["gapDiagnosticsLabel"]}>
+                      {`${activeGapAdjacent.label} `}
+                    </span>
+                    <span>{activeGapAdjacent.text}</span>
+                  </div>
+                ) : null}
+                <div className={styles["gapBoundaryRow"]}>
+                  <span className={styles["gapDiagnosticsLabel"]}>
+                    {"Boundary events (±1s): "}
+                  </span>
+                  {activeBar.gapContext.boundaryEvents.length > 0 ? (
+                    <ul
+                      className={styles["boundaryEventList"]}
+                      aria-label="Boundary events around unattributed gap"
+                    >
+                      {activeBar.gapContext.boundaryEvents.map((ev, idx) => (
+                        <li
+                          key={`${ev.ts}-${ev.source}-${ev.event}-${idx}`}
+                          className={styles["boundaryEventItem"]}
+                        >
+                          <span className={styles["boundaryEventName"]}>
+                            {ev.event}
+                          </span>
+                          {ev.actor !== null ? (
+                            <span className={styles["boundaryEventActor"]}>
+                              {` · ${ev.actor}`}
+                            </span>
+                          ) : null}
+                        </li>
+                      ))}
+                      {activeBar.gapContext.totalBoundaryEventCount >
+                      activeBar.gapContext.boundaryEvents.length ? (
+                        <li className={styles["boundaryEventMore"]}>
+                          {`+${activeBar.gapContext.totalBoundaryEventCount - activeBar.gapContext.boundaryEvents.length} more`}
+                        </li>
+                      ) : null}
+                    </ul>
+                  ) : (
+                    <span className={styles["inspectorHint"]}>
+                      No non-heartbeat events recorded within ±1s
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className={styles["inspectorHeader"]}>
+            <span className={styles["inspectorTitle"]}>
+              {layout.hiddenMinorGapCount > 0
+                ? `${layout.bars.length} of ${layout.totalSpanCount} phase ${layout.totalSpanCount === 1 ? "span" : "spans"} shown · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`
+                : `${layout.bars.length} phase ${layout.bars.length === 1 ? "span" : "spans"} · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`}
+            </span>
+            <div className={styles["inspectorMetrics"]}>
+              {traceId !== undefined && traceId.length > 0 ? (
+                <span>{traceId}</span>
+              ) : null}
+              {layout.humanPauseCount > 0 ? (
+                <span>
+                  {`${layout.humanPauseCount} human ${layout.humanPauseCount === 1 ? "pause" : "pauses"} (${formatDurationMs(layout.humanPauseDurationMs)})`}
+                </span>
+              ) : null}
+              {layout.handoffs.length > 0 ? (
+                <span>
+                  {`${layout.handoffs.length} agent ${layout.handoffs.length === 1 ? "handoff" : "handoffs"}`}
+                </span>
+              ) : null}
+              <span className={styles["inspectorHint"]}>
+                {layout.bars.length === 0 && layout.hiddenMinorGapCount > 0
+                  ? "Reveal minor gaps to inspect hidden spans"
+                  : "Hover, focus, or click a span or table row to inspect"}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
