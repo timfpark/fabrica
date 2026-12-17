@@ -324,10 +324,9 @@ impl IssueAgentRunner {
             let active_changes_requested = active_changes_requested_reviews(&pr_author, &reviews);
             let changes_requested = !active_changes_requested.is_empty();
 
-            let post_rerun_baselines = pending_post_rerun
+            let post_rerun = pending_post_rerun
                 .take()
-                .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha))
-                .map_or_default(|exp| exp.baselines);
+                .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha));
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
@@ -1056,7 +1055,7 @@ impl IssueAgentRunner {
                     &current_head_sha,
                     &ci_corr,
                     &mut seen_completed_checks,
-                    &post_rerun_baselines,
+                    post_rerun,
                     rerun_request.is_some(),
                 )
                 .await
@@ -1108,14 +1107,22 @@ impl IssueAgentRunner {
                 .iter()
                 .map(EscalationCheck::from)
                 .collect();
-            if let Some(prior) = rerun_request {
-                let remaining = remaining_failed_checks(&prior.checks, &ci_summary);
+            if let Some(prior) = rerun_request
+                && !has_new_failure(&prior.checks, &ci_summary)
+            {
+                let remaining = match &prior.reason {
+                    CiRerunReason::Inherited { targets } => {
+                        remaining_failed_checks(targets, &ci_summary)
+                    }
+                    CiRerunReason::Flake { .. } => ci_summary.failed_checks.clone(),
+                };
                 if !remaining.is_empty() {
                     let rerun = self.stage_phase(&ci_corr, "rerun");
                     match self
                         .rerun_failed_checks(
                             &live_detail.pr,
                             remaining,
+                            &ci_summary,
                             prior.reason,
                             &ci_corr,
                             &mut infra_reruns_by_head,
@@ -1747,8 +1754,10 @@ impl IssueAgentRunner {
                             // or manual retry during the baseline wait supersedes the old snapshot.
                             pending_rerun = Some(PendingCiRerun {
                                 head_sha: current_head_sha,
-                                checks: inherited_checks.into_iter().cloned().collect(),
-                                reason: CiRerunReason::Inherited,
+                                reason: CiRerunReason::Inherited {
+                                    targets: inherited_checks.into_iter().cloned().collect(),
+                                },
+                                checks: ci_summary.failed_checks,
                             });
                             continue;
                         }
@@ -2527,12 +2536,13 @@ impl IssueAgentRunner {
         &self,
         pr: &AgentPullRequest,
         failed: Vec<CheckRunInfo>,
+        snapshot: &CiChecksSummary,
         reason: CiRerunReason,
         ci_corr: &CorrelationContext,
         infra_reruns_by_head: &mut BTreeMap<String, u32>,
     ) -> Result<CiRerunOutcome, AgentError> {
         let (reason_code, context, mut next_rerun) = match reason {
-            CiRerunReason::Inherited => {
+            CiRerunReason::Inherited { .. } => {
                 let names = failed
                     .iter()
                     .map(|c| c.name.as_str())
@@ -2580,6 +2590,7 @@ impl IssueAgentRunner {
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
         let mut baselines = Vec::new();
+        let mut refreshed_checks = None;
         let mut runs: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for check in failed {
             if let Some(run_id) = check.run_id {
@@ -2608,15 +2619,22 @@ impl IssueAgentRunner {
                                 .iter()
                                 .any(|c| c.run_id == Some(id) && !is_check_completed(c))
                         };
-                        if running(run_id)
-                            || !is_post_rerun_snapshot_stale(&before, &checks, &BTreeSet::new())
-                        {
-                            let summary = summarize_check_runs(&checks);
+                        let summary = summarize_check_runs(&checks);
+                        let retry_observed = running(run_id)
+                            || !is_post_rerun_snapshot_stale(&before, &checks, &BTreeSet::new());
+                        if retry_observed {
+                            baselines.extend(before);
+                        }
+                        if has_new_failure(&snapshot.failed_checks, &summary) {
+                            // Start the watch with this evidence, not a potentially stale poll.
+                            refreshed_checks = Some(checks);
+                            break;
+                        }
+                        if retry_observed {
                             runs.retain(|id, targets| {
                                 *targets = remaining_failed_checks(targets, &summary);
                                 !targets.is_empty() && !running(*id)
                             });
-                            baselines.extend(before);
                             continue;
                         }
                         err.to_string()
@@ -2639,6 +2657,7 @@ impl IssueAgentRunner {
         Ok(CiRerunOutcome::Watch(PostRerunExpectation {
             head_sha: pr.head_sha.clone(),
             baselines,
+            refreshed_checks,
         }))
     }
 
@@ -2810,9 +2829,11 @@ impl IssueAgentRunner {
         head_sha: &str,
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
-        post_rerun_baselines: &[RerunCheckBaseline],
+        post_rerun: Option<PostRerunExpectation>,
         rechecking_before_rerun: bool,
     ) -> CiWatchOutcome {
+        let (post_rerun_baselines, mut refreshed_checks) =
+            post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
         let previously_seen = seen_completed.len();
         let watch_start = self.ports.runtime.now_utc();
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
@@ -2838,7 +2859,11 @@ impl IssueAgentRunner {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let (last_poll_error, waiting_for_rerun) = match self.get_ci_checks(head_sha).await {
+            let poll = match refreshed_checks.take() {
+                Some(checks) => Ok(checks),
+                None => self.get_ci_checks(head_sha).await,
+            };
+            let (last_poll_error, waiting_for_rerun) = match poll {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
@@ -2879,7 +2904,7 @@ impl IssueAgentRunner {
 
                     summary = summarize_check_runs(&checks);
                     let waiting_for_rerun = is_post_rerun_snapshot_stale(
-                        post_rerun_baselines,
+                        &post_rerun_baselines,
                         &checks,
                         &observed_non_terminal,
                     );
@@ -2893,7 +2918,7 @@ impl IssueAgentRunner {
                         }
                         if let Some(interval) = compute_pr_ci_run_interval(
                             &latest_checks,
-                            post_rerun_baselines,
+                            &post_rerun_baselines,
                             watch_start,
                             now,
                         ) {
@@ -3346,7 +3371,9 @@ impl IssueAgentRunner {
 }
 
 enum CiRerunReason {
-    Inherited,
+    Inherited {
+        targets: Vec<CheckRunInfo>,
+    },
     Flake {
         label: &'static str,
         root_cause: Option<String>,
@@ -3359,15 +3386,26 @@ struct PendingCiRerun {
     reason: CiRerunReason,
 }
 
+fn same_failed_attempt(old: &CheckRunInfo, check: &CheckRunInfo) -> bool {
+    old.same_check_as(check)
+        && old.run_id == check.run_id
+        && old.id == check.id
+        && old.run_attempt == check.run_attempt
+}
+
+// Attribution is aggregate: even one new failure can change the action for the whole batch.
+fn has_new_failure(prior: &[CheckRunInfo], current: &CiChecksSummary) -> bool {
+    current
+        .failed_checks
+        .iter()
+        .any(|check| !prior.iter().any(|old| same_failed_attempt(old, check)))
+}
+
 fn remaining_failed_checks(prior: &[CheckRunInfo], current: &CiChecksSummary) -> Vec<CheckRunInfo> {
     current
         .failed_checks
         .iter()
-        .filter(|check| {
-            prior
-                .iter()
-                .any(|old| old.same_check_as(check) && old.run_id == check.run_id)
-        })
+        .filter(|check| prior.iter().any(|old| same_failed_attempt(old, check)))
         .cloned()
         .collect()
 }
@@ -3375,6 +3413,7 @@ fn remaining_failed_checks(prior: &[CheckRunInfo], current: &CiChecksSummary) ->
 struct PostRerunExpectation {
     head_sha: String,
     baselines: Vec<RerunCheckBaseline>,
+    refreshed_checks: Option<Vec<CheckRunInfo>>,
 }
 
 struct RerunDiagnostic {
