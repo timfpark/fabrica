@@ -8,7 +8,7 @@ use fabrica_core::agent::{AgentIssueComment, WorktreeLease};
 use fabrica_core::copilot::PlanningCreditError;
 use fabrica_core::decomposition::{
     CritiqueVerdict, DecompositionCritiqueOutput, DecompositionOutput, DecompositionRequest,
-    DecompositionVerdict, DeliverySurface, TriggerSource,
+    DecompositionVerdict, DeliverySurface, ParentDisposition, TriggerSource,
 };
 use fabrica_core::marker::{
     ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext,
@@ -744,16 +744,25 @@ impl DecompositionProposal {
         let marker = format_decomposition_marker(id, &self.hash, trigger, depth)
             .map_err(|e| Stop::Failure(Failure::SchemaInvalid, e.to_string()))?;
         let mut out = format!(
-            "{marker}\nIssue fingerprint: {}\n\n## Decomposition Proposal\n\n{}\n\n{}\n\nParent: `{}`\n",
+            "{marker}\nIssue fingerprint: {}\n\n## Decomposition Proposal\n\n{}\n\n{}\n\n",
             self.issue_hash,
             cell(&self.plan.summary),
             cell(&self.plan.rationale),
-            match self.plan.parent_disposition.expect("validated disposition") {
-                fabrica_core::decomposition::ParentDisposition::ReplaceWithChildren =>
-                    "replace_with_children",
-                fabrica_core::decomposition::ParentDisposition::RescopeParent => "rescope_parent",
-            }
         );
+        match self.plan.parent_disposition.expect("validated disposition") {
+            ParentDisposition::ReplaceWithChildren => {
+                out.push_str("Parent: `replace_with_children`\n");
+            }
+            ParentDisposition::RescopeParent => {
+                out.push_str("Parent: `rescope_parent`\n\n");
+                let blockers = if self.plan.parent_depends_on_local.is_empty() {
+                    "None".to_owned()
+                } else {
+                    self.plan.parent_depends_on_local.join(", ")
+                };
+                writeln!(out, "New child prerequisites for parent: {blockers}").unwrap();
+            }
+        }
         out.push_str("\n| Child | Story | Subsystems | Prerequisites | Review surface | Human merge |\n|---|---|---|---|---|---|\n");
         for child in &self.plan.children {
             let deps = child
