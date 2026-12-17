@@ -18,11 +18,25 @@ import {
   SSE_EVENT_TELEMETRY_EVENT,
 } from "../../api/stream";
 import { App } from "../../App";
+import { FleetAgentCard } from "./FleetAgentCard";
 import { MAX_LIVE_TAIL_EVENTS } from "./fleetHelpers";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type FleetAgentView = components["schemas"]["FleetAgentView"];
+type Escalation = components["schemas"]["FleetEscalationSummary"];
+
+function makeEscalation(overrides: Partial<Escalation> = {}): Escalation {
+  return {
+    event_id: "handoff-42",
+    state: "outstanding",
+    occurred_at: new Date(Date.now() - 12 * 60_000).toISOString(),
+    issue_number: 42,
+    stage: "readiness",
+    reason_code: "needs_clarification",
+    ...overrides,
+  };
+}
 
 class StubEventSource {
   static instances: StubEventSource[] = [];
@@ -527,17 +541,235 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     }
   });
 
+  it("keeps a previous handoff separate from active work and the last error", async () => {
+    const escalation = makeEscalation({
+      stage: "ci_fix",
+      reason_code: "max_ci_fix_attempts_exceeded",
+      pr_number: 51,
+      assigned_to: "maintainer",
+      diagnostic_comment: {
+        target_kind: "pr",
+        target_number: 51,
+        comment_id: 99,
+      },
+      checks: [
+        { check_kind: "check_run", check_id: 7, workflow_run_id: 8 },
+        { check_kind: "check_run", check_id: 9 },
+        { check_kind: "commit_status", check_id: 10 },
+      ],
+    });
+    stubFetch(() => ({
+      agents: [
+        makeAgent({
+          escalation,
+          outstanding_escalation_count: 3,
+          last_error: "Fetch failed",
+        }),
+      ],
+    }));
+    render(
+      <MemoryRouter initialEntries={["/?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const card = await screen.findByRole("article");
+    expect(card).toHaveTextContent("Fetch failed");
+    expect(within(card).getByRole("link", { name: "#164" })).toHaveAttribute(
+      "href",
+      "/issues/164?repo=timfpark%2Ffabrica",
+    );
+    expect(within(card).getByRole("link", { name: "PR #210" })).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/210",
+    );
+    const handoff = within(card).getByRole("note", { name: "Escalation" });
+    expect(handoff).toHaveTextContent("Needs attention");
+    expect(handoff).toHaveTextContent("Previous work");
+    expect(handoff).toHaveTextContent("Assigned to @maintainer");
+    expect(handoff).toHaveTextContent("CI repair attempts exhausted");
+    expect(handoff).toHaveTextContent("Stage 5 · CI Fix");
+    expect(handoff).toHaveTextContent("Inspect the failing checks");
+    expect(within(handoff).getByText("12m ago")).toHaveAttribute(
+      "datetime",
+      escalation.occurred_at,
+    );
+    expect(within(handoff).getByText("12m ago")).toHaveAttribute(
+      "title",
+      expect.stringContaining("UTC"),
+    );
+    const link = (name: string | RegExp) =>
+      within(handoff).getByRole("link", { name });
+    const github = "https://github.com/timfpark/fabrica";
+    expect(link("View escalation on GitHub")).toHaveAttribute(
+      "href",
+      `${github}/pull/51#issuecomment-99`,
+    );
+    expect(link("View escalation on GitHub")).toHaveAttribute(
+      "rel",
+      "noopener noreferrer",
+    );
+    expect(link("Issue #42 on GitHub")).toHaveAttribute(
+      "href",
+      `${github}/issues/42`,
+    );
+    expect(link("PR #51 on GitHub")).toHaveAttribute(
+      "href",
+      `${github}/pull/51`,
+    );
+    expect(link("Issue timeline")).toHaveAttribute(
+      "href",
+      "/issues/42?repo=timfpark%2Ffabrica",
+    );
+    expect(link("Workflow run #8")).toHaveAttribute(
+      "href",
+      `${github}/actions/runs/8`,
+    );
+    expect(link("Check #9")).toHaveAttribute("href", `${github}/runs/9`);
+    expect(handoff).not.toHaveTextContent("Check #10");
+    expect(link(/3 outstanding items/)).toHaveAttribute(
+      "href",
+      "/issues?window=7d&repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&escalation=outstanding",
+    );
+  });
+
+  it("uses only original targets for issue-only and PR-only updates, including unsafe or missing diagnostics", async () => {
+    const escalation = makeEscalation({
+      issue_number: 164,
+      diagnostic_comment: {
+        target_kind: "issue",
+        target_number: 164,
+        comment_id: 88,
+      },
+    });
+    stubFetch(() => ({ agents: [makeAgent({ escalation })] }));
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+    const handoff = await screen.findByRole("note", { name: "Escalation" });
+    expect(handoff).toHaveTextContent("Current work");
+    expect(handoff).toHaveTextContent("Answer the readiness questions");
+    expect(handoff).not.toHaveTextContent("PR #");
+    expect(
+      within(handoff).getByRole("link", { name: "View escalation on GitHub" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/164#issuecomment-88",
+    );
+
+    const update = (changes: Partial<Escalation>) => {
+      act(() =>
+        StubEventSource.instances[0]?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+          agent: makeAgent({ escalation: makeEscalation(changes) }),
+        }),
+      );
+    };
+    update({
+      issue_number: null,
+      pr_number: 51,
+      reason_code: "max_review_failures_exceeded",
+      stage: "review",
+      diagnostic_comment: {
+        target_kind: "pr",
+        target_number: 210,
+        comment_id: 77,
+      },
+    });
+    const note = () => screen.getByRole("note", { name: "Escalation" });
+    expect(note()).toHaveTextContent("Investigate the review failures");
+    expect(within(note()).getAllByRole("link")).toHaveLength(1);
+    expect(
+      within(note()).getByRole("link", { name: "PR #51 on GitHub" }),
+    ).toHaveAttribute("href", "https://github.com/timfpark/fabrica/pull/51");
+    update({
+      reason_code: "future_reason",
+      diagnostic_comment: {
+        target_kind: "issue",
+        target_number: 42,
+        comment_id: Number.MAX_SAFE_INTEGER + 1,
+      },
+      checks: [{ check_kind: "check_run", check_id: -1, workflow_run_id: 0 }],
+    });
+    expect(note()).toHaveTextContent("Read the escalation diagnostic");
+    expect(within(note()).getAllByRole("link")).toHaveLength(2);
+    expect(note()).not.toHaveTextContent("View escalation on GitHub");
+    update({ state: "unknown", issue_number: null, reason_code: null });
+    expect(note()).toHaveTextContent("Status unknown");
+    expect(note()).not.toHaveTextContent("Needs attention");
+    expect(within(note()).queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("expires only dated resolutions at the original 15-minute deadline, even across reloads", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00Z"));
+    const card = (escalation: Escalation) => (
+      <MemoryRouter>
+        <FleetAgentCard
+          entry={makeAgent({ status: "offline", escalation })}
+          showRepoBadge={false}
+          onSelectRepo={vi.fn<(repo: string) => void>()}
+          searchParams={new URLSearchParams()}
+        />
+      </MemoryRouter>
+    );
+    const old = makeEscalation({ occurred_at: "2026-11-01T00:00:00Z" });
+    const view = render(card(old));
+    expect(screen.getByText("Needs attention")).toBeInTheDocument();
+    const resolved = {
+      ...old,
+      state: "resolved" as const,
+      resolved_at: "2026-12-13T09:46:00Z",
+    };
+    view.rerender(card(resolved));
+    expect(screen.getByText("Resolved")).toBeInTheDocument();
+    expect(screen.getByText("14m ago")).toHaveAttribute(
+      "datetime",
+      resolved.resolved_at,
+    );
+    expect(screen.queryByText("Next step:")).not.toBeInTheDocument();
+    view.unmount();
+    act(() => {
+      vi.advanceTimersByTime(59_500);
+    });
+    const reloaded = render(card(resolved));
+    expect(screen.getByText("Resolved")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    reloaded.unmount();
+    const afterExpiry = render(card(resolved));
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    afterExpiry.rerender(card({ ...resolved, resolved_at: null }));
+    act(() => {
+      vi.advanceTimersByTime(16 * 60_000);
+    });
+    expect(screen.getByRole("note")).toHaveTextContent("Time unavailable");
+  });
+
   it("recovers fleet state via REST snapshot on stream.resync_required", async () => {
+    const escalation = makeEscalation();
     let callCount = 0;
     stubFetch(() => {
       callCount += 1;
       if (callCount <= 2) {
         return {
-          agents: [makeAgent({ stage: "readiness" })],
+          agents: [makeAgent({ stage: "readiness", escalation })],
         };
       }
       return {
-        agents: [makeAgent({ stage: "review", pr_number: 305 })],
+        agents: [
+          makeAgent({
+            stage: "review",
+            pr_number: 305,
+            escalation: {
+              ...escalation,
+              state: "resolved",
+              resolved_at: new Date().toISOString(),
+            },
+          }),
+        ],
       };
     });
 
@@ -551,11 +783,12 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       name: "octo-agent-alejandro[bot] on timfpark/fabrica",
     });
     expect(card).toHaveTextContent("Stage 2 · Readiness");
+    expect(card).toHaveTextContent("Needs attention");
 
     const sse = StubEventSource.instances[0];
     act(() => {
       sse?.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
-        reason: "lagged",
+        reason: "projection_topic_reconnect",
         replay_window: 256,
         last_event_id: 10,
       });
@@ -563,6 +796,9 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
 
     await waitFor(() => {
       expect(card).toHaveTextContent("Stage 4 · Review");
+      expect(card).toHaveTextContent("Resolved");
+      expect(card).toHaveTextContent("Issue #42 on GitHub");
+      expect(card).not.toHaveTextContent("Needs attention");
       expect(
         within(card).getByRole("link", { name: "PR #305" }),
       ).toBeInTheDocument();
@@ -647,12 +883,12 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     ).not.toBeInTheDocument();
     expect(within(eventList).getByText("stage.tick.16")).toBeInTheDocument();
 
-    // Recent escalation callout shown on agent card
+    // Raw events belong only in the tail, never in the projected handoff.
     const alejandroCard = screen.getByRole("article", {
       name: "octo-agent-alejandro[bot] on timfpark/fabrica",
     });
-    expect(alejandroCard).toHaveTextContent("Recent escalation");
-    expect(alejandroCard).toHaveTextContent("issue.escalated");
+    expect(within(alejandroCard).queryByRole("note")).not.toBeInTheDocument();
+    expect(alejandroCard).not.toHaveTextContent("issue.escalated");
 
     // Repository badges visible inside event rows in All repositories mode
     expect(
@@ -713,11 +949,12 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     ).toBeInTheDocument();
   });
 
-  it("re-filters LiveEventTail and recentEscalations and reconciles local dropdowns when global repo scope narrows or switches", async () => {
+  it("scopes projected handoffs and reconciles live tail dropdowns when the global repo narrows or switches", async () => {
     const allAgents: FleetAgentView[] = [
       makeAgent({
         repo: "timfpark/fabrica",
         agent: "octo-agent-alejandro[bot]",
+        escalation: makeEscalation({ reason_code: "budget_exceeded" }),
       }),
       makeAgent({
         repo: "octo/demo",
@@ -787,8 +1024,8 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       );
     });
 
-    expect(alejandroCard).toHaveTextContent("issue.escalated");
-    expect(beatrizCard).toHaveTextContent("pr.escalated");
+    expect(alejandroCard).toHaveTextContent("Compare cumulative AI spend");
+    expect(beatrizCard).not.toHaveTextContent("pr.escalated");
     expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
       "2 / 2 (max 100)",
     );
@@ -844,9 +1081,9 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       screen.getByRole("article", {
         name: "octo-agent-alejandro[bot] on timfpark/fabrica",
       }),
-    ).toHaveTextContent("issue.escalated");
+    ).toHaveTextContent("Issue credit budget exceeded");
 
-    // Switching global repo to octo/demo drops timfpark/fabrica events and does not resurrect evicted escalations
+    // Switching global repo to octo/demo drops timfpark/fabrica events and handoffs.
     const globalRepoSelect =
       screen.getByLabelText<HTMLSelectElement>("Repository");
     fireEvent.change(globalRepoSelect, { target: { value: "octo/demo" } });
@@ -867,11 +1104,11 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     const switchedBeatrizCard = await screen.findByRole("article", {
       name: "octo-agent-beatriz[bot] on octo/demo",
     });
-    expect(switchedBeatrizCard).not.toHaveTextContent("Recent escalation");
+    expect(switchedBeatrizCard).not.toHaveTextContent("Needs attention");
     expect(switchedBeatrizCard).not.toHaveTextContent("pr.escalated");
   });
 
-  it("re-filters LiveEventTail and recentEscalations and reconciles local dropdowns when global agent scope narrows or switches", async () => {
+  it("keeps handoffs on the correct repo and reconciles live tail dropdowns when the global agent narrows or switches", async () => {
     const allAgents: FleetAgentView[] = [
       makeAgent({
         repo: "timfpark/fabrica",
@@ -880,6 +1117,10 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       makeAgent({
         repo: "octo/demo",
         agent: "octo-agent-alejandro[bot]",
+        escalation: makeEscalation({
+          reason_code: "conflict_unresolvable",
+          stage: "conflict_resolution",
+        }),
       }),
       makeAgent({
         repo: "octo/other",
@@ -1004,7 +1245,18 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       Array.from(eventAgentSelect.options).map((option) => option.value),
     ).not.toContain("octo-agent-beatriz[bot]");
 
-    // Switching global agent to beatriz removes alejandro's events and does not keep evicted beatriz escalation
+    expect(
+      screen.getByRole("article", {
+        name: "octo-agent-alejandro[bot] on octo/demo",
+      }),
+    ).toHaveTextContent("resolve any conflicts");
+    expect(
+      screen.getByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).not.toHaveTextContent("Needs attention");
+
+    // Switching global agent to beatriz removes alejandro's events and handoff.
     fireEvent.change(globalAgentSelect, {
       target: { value: "octo-agent-beatriz[bot]" },
     });
@@ -1021,7 +1273,7 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     const switchedBeatrizCard = await screen.findByRole("article", {
       name: "octo-agent-beatriz[bot] on octo/other",
     });
-    expect(switchedBeatrizCard).not.toHaveTextContent("Recent escalation");
+    expect(switchedBeatrizCard).not.toHaveTextContent("Needs attention");
     expect(switchedBeatrizCard).not.toHaveTextContent("review.escalated");
   });
 

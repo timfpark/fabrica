@@ -38,12 +38,6 @@ export interface FleetScopeFilter {
   readonly agent: string | null;
 }
 
-export interface RecentEscalationEntry {
-  readonly repo: string;
-  readonly agent: string;
-  readonly event: string;
-}
-
 export interface LiveTailFilterState {
   readonly repo: string;
   readonly agent: string;
@@ -199,25 +193,6 @@ export function filterLiveTailEventsByScope(
   return filtered.length === events.length ? events : filtered;
 }
 
-export function filterRecentEscalationsByScope(
-  escalations: Readonly<Record<string, RecentEscalationEntry>>,
-  scope: FleetScopeFilter,
-): Readonly<Record<string, RecentEscalationEntry>> {
-  if (scope.repo === null && scope.agent === null) {
-    return escalations;
-  }
-  const next: Record<string, RecentEscalationEntry> = {};
-  let removed = false;
-  for (const [key, entry] of Object.entries(escalations)) {
-    if (matchesFleetScope(entry, scope)) {
-      next[key] = entry;
-    } else {
-      removed = true;
-    }
-  }
-  return removed ? next : escalations;
-}
-
 export function reconcileLiveTailFilters(
   filters: LiveTailFilterState,
   scope: FleetScopeFilter,
@@ -252,8 +227,4 @@ export function reconcileLiveTailFilters(
     repo: nextRepo,
     agent: nextAgent,
   };
-}
-
-export function isEscalationEvent(eventName: string): boolean {
-  return eventName.toLowerCase().includes("escalat");
 }
