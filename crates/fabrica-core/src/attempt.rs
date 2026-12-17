@@ -542,6 +542,8 @@ pub struct PrAttemptCounts {
     pub review_failures: u32,
     pub feedback_attempts: u32,
     pub reset_at: Option<DateTime<Utc>>,
+    /// Diagnostic only: the trusted reset corroborated by verified attempts on this head.
+    pub current_head_reset_at: Option<DateTime<Utc>>,
     pub cumulative_credits: f64,
 }
 
@@ -585,6 +587,17 @@ pub fn evaluate_pr_attempt_counts(
     let mut lifetime_verified_feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut cumulative_credits = 0.0_f64;
     let mut rejections = Vec::new();
+    let mut latest_match = None;
+    let mut latest_conflict = None;
+    let mut observe_head = |marker: &AttemptMarker, created_at| {
+        if marker.head.eq_ignore_ascii_case(current_head_sha) {
+            if reset_at.is_some_and(|reset| created_at <= reset) {
+                latest_match = Some(created_at);
+            }
+        } else {
+            latest_conflict = Some(created_at);
+        }
+    };
 
     for comment in ordered {
         let actor = comment.to_marker_actor();
@@ -613,6 +626,7 @@ pub fn evaluate_pr_attempt_counts(
             match verify_attempt_marker(parsed, &active_ctx, policy) {
                 Ok(true) => match attempt_marker_from_parsed(parsed) {
                     Ok(Some(marker)) => {
+                        observe_head(&marker, comment.created_at);
                         if let Some(c) = marker.credits {
                             cumulative_credits += c;
                         }
@@ -665,6 +679,7 @@ pub fn evaluate_pr_attempt_counts(
                         ) {
                             match attempt_marker_from_parsed(parsed) {
                                 Ok(Some(marker)) => {
+                                    observe_head(&marker, comment.created_at);
                                     if let Some(c) = marker.credits {
                                         cumulative_credits += c;
                                     }
@@ -701,6 +716,8 @@ pub fn evaluate_pr_attempt_counts(
             review_failures: u32::try_from(review_failure_comment_ids.len()).unwrap_or(u32::MAX),
             feedback_attempts: u32::try_from(feedback_comment_ids.len()).unwrap_or(u32::MAX),
             reset_at,
+            // A tie is ambiguous, regardless of comment-ID ordering.
+            current_head_reset_at: reset_at.filter(|_| latest_match > latest_conflict),
             cumulative_credits,
         },
         rejections,

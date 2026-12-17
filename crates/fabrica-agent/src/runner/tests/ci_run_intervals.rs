@@ -209,15 +209,15 @@ async fn tier2_status_only_claim_keeps_queue_wait_without_ci_interval() {
         .find(|e| e.event == events::WORK_CLAIMED)
         .unwrap();
     assert_eq!(claim.fields["queue_wait_ms"], 30_010);
+    assert!(!claim.fields.contains_key("wait_trigger"));
+    let metrics = telemetry.metrics.lock().unwrap();
+    let mut waits = metrics
+        .iter()
+        .filter(|m| m.name == METRIC_REVIEW_QUEUE_WAIT_MS);
+    assert_eq!(waits.next().unwrap().value, 30_010.0);
+    assert!(waits.next().is_none());
     assert!(!events.iter().any(|e| e.event == events::CI_RUN_COMPLETED));
-    assert!(
-        !telemetry
-            .metrics
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|m| m.name == METRIC_CI_WAIT_MS)
-    );
+    assert!(!metrics.iter().any(|m| m.name == METRIC_CI_WAIT_MS));
 }
 
 #[tokio::test]

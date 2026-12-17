@@ -5,7 +5,7 @@ use fabrica_core::telemetry::{LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
     EventWorkItemFilter, ReviewEffectivenessGroup, ReviewsEffectivenessResponse,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    compute_duration_distribution,
+    compute_duration_distribution, peer_review_claim_wait_ms,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -507,7 +507,7 @@ pub fn compute_reviews_effectiveness(
                 author_ctx.record_author_agent(rec);
             }
             events::WORK_CLAIMED if is_pr_review_claim(rec) => {
-                if let Some(wait_ms) = field_u64(rec, event_fields::QUEUE_WAIT_MS) {
+                if let Some(wait_ms) = peer_review_claim_wait_ms(rec) {
                     review_claims.push(ReviewClaim {
                         work_item: work_item_key(rec),
                         agent: rec.agent.clone(),
@@ -940,6 +940,67 @@ mod tests {
             ts,
             fields,
         )
+    }
+
+    #[test]
+    fn tier1_reclaim_does_not_supply_or_supersede_review_wait_samples() {
+        let start = dt("2026-12-11T10:00:00Z");
+        for tier in [None, Some(2), Some(1)] {
+            let mut first = pr_review_claim("first", "octo/demo", "peer", 1, 2, 30_000, start);
+            if let Some(tier) = tier {
+                first.fields.insert("tier".into(), json!(tier));
+            }
+            let mut resume = pr_review_claim(
+                "resume",
+                "octo/demo",
+                "peer",
+                1,
+                2,
+                5_000,
+                start + chrono::Duration::minutes(1),
+            );
+            resume.fields.insert("tier".into(), json!(1));
+            let review = review_submitted(
+                "review",
+                "octo/demo",
+                "peer",
+                1,
+                2,
+                "approve",
+                0,
+                0,
+                "model",
+                start + chrono::Duration::minutes(2),
+            );
+            let mut records = [
+                StoredTelemetryEvent {
+                    seq: 1,
+                    record: first,
+                },
+                StoredTelemetryEvent {
+                    seq: 2,
+                    record: resume,
+                },
+                StoredTelemetryEvent {
+                    seq: 3,
+                    record: review,
+                },
+            ];
+            let result = compute_reviews_effectiveness(&records, None, None, None);
+            for event in &mut records[..2] {
+                if event.record.fields.get("tier") == Some(&json!(1)) {
+                    event.record.fields.remove("queue_wait_ms");
+                }
+            }
+            assert_eq!(
+                result,
+                compute_reviews_effectiveness(&records, None, None, None)
+            );
+            assert_eq!(
+                result.groups[0].review_queue_wait_ms.mean_ms,
+                (tier != Some(1)).then_some(30_000.0)
+            );
+        }
     }
 
     #[tokio::test]
