@@ -164,6 +164,10 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
         });
 
         Ok(Some(IssueTimelineResponse {
+            // The stored summary can lag newly ingested timeline evidence.
+            post_escalation_requeue_ms: breakdown
+                .post_escalation_requeue_ms
+                .min(summary.unattributed_gap_ms),
             summary,
             entries,
             phase_spans: breakdown.spans,
