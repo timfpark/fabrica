@@ -2083,6 +2083,15 @@ pub(crate) fn is_pr_review_claim(ev: &LogRecord) -> bool {
     target_is_pr || stage_is_review
 }
 
+/// Tier 1 PR reclaims measure resumption, not time waiting for a peer.
+/// Older review claims have no tier and still supply a queue wait.
+pub fn peer_review_claim_wait_ms(ev: &LogRecord) -> Option<u64> {
+    if ev.fields.get("tier").and_then(serde_json::Value::as_u64) == Some(1) {
+        return None;
+    }
+    ev.fields.get(event_fields::QUEUE_WAIT_MS)?.as_u64()
+}
+
 /// Inclusive-endpoint CI observation window (`end_ms >= start_ms`), preserving valid
 /// zero-duration check completions for chronological ordering and replay deduplication
 /// independently of positive-duration [`Interval`] wait accounting.
@@ -2481,11 +2490,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 }
             }
             events::WORK_CLAIMED if is_pr_review_claim(ev) => {
-                if let Some(wait_ms) = ev
-                    .fields
-                    .get(event_fields::QUEUE_WAIT_MS)
-                    .and_then(serde_json::Value::as_u64)
-                {
+                if let Some(wait_ms) = peer_review_claim_wait_ms(ev) {
                     let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
                     let start = ev_ms.saturating_sub(wait_i64);
                     if let Some(iv) =

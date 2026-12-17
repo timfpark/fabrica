@@ -7,7 +7,7 @@ use crate::telemetry_api::{
     CiWindow, Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
     TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, extract_ci_window,
     extract_stage_completed_interval, is_pr_review_claim, merge_intervals, ms_to_dt,
-    recover_interrupted_copilot, subtract_intervals, sum_intervals_ms,
+    peer_review_claim_wait_ms, recover_interrupted_copilot, subtract_intervals, sum_intervals_ms,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -2909,11 +2909,7 @@ pub(crate) fn attribute_unit_with_waits(
         match ev.event.as_str() {
             events::WORK_CLAIMED if is_feature_delivery => {
                 if is_pr_review_claim(ev) {
-                    let queue_wait = ev
-                        .fields
-                        .get(event_fields::QUEUE_WAIT_MS)
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let queue_wait = peer_review_claim_wait_ms(ev).unwrap_or(0);
                     if queue_wait > 0 {
                         let q_start =
                             ev_ms.saturating_sub(i64::try_from(queue_wait).unwrap_or(i64::MAX));
@@ -3996,11 +3992,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
                 }
             }
             events::WORK_CLAIMED if is_feature_delivery && is_pr_review_claim(ev) => {
-                if let Some(wait_ms) = ev
-                    .fields
-                    .get(event_fields::QUEUE_WAIT_MS)
-                    .and_then(Value::as_u64)
-                {
+                if let Some(wait_ms) = peer_review_claim_wait_ms(ev) {
                     let start = ev_ms.saturating_sub(i64::try_from(wait_ms).unwrap_or(i64::MAX));
                     if let Some(iv) = Interval::new(start, ev_ms)
                         .and_then(|i| i.clamp(wait_floor_ms, window_end_ms))
@@ -6478,6 +6470,70 @@ mod tests {
             assert_eq!(proj.stage_executions, b.stage_executions);
             assert_eq!(proj.transitions, b.transitions);
             assert_eq!(proj.loop_cycles, b.loop_cycles);
+        }
+    }
+
+    #[test]
+    fn tier1_reclaim_wait_does_not_change_timeline_or_workflow_attribution() {
+        let reviewer = base_corr("peer", Some(Stage::Review.into()), Some(443), Some(512));
+        let author = base_corr("author", None, Some(443), Some(512));
+        let calculate = |runner_events: Vec<LogRecord>| {
+            let merged_at = Some(dt("2026-12-15T10:20:00Z"));
+            let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+                issue_created_at: dt("2026-12-15T10:00:00Z"),
+                triage_completed_at: None,
+                merged_at,
+                closed_at: None,
+                as_of: None,
+                runner_events: runner_events.clone(),
+                github_events: vec![],
+            });
+            let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+                repo: "octo/demo".into(),
+                workflow: WorkflowId::feature_delivery(),
+                unit_key: "trace-443".into(),
+                issue_number: Some(443),
+                merged_at,
+                closed_at: None,
+                as_of: None,
+                runner_events,
+                github_events: vec![],
+            });
+            (timeline, unit)
+        };
+        for corr in [&reviewer, &author] {
+            let mut records = vec![
+                ev(
+                    events::WORK_CLAIMED,
+                    &author,
+                    "2026-12-15T10:01:00Z",
+                    json!({"target_type":"issue","tier":3}),
+                ),
+                ev(
+                    events::WORK_CLAIMED,
+                    &reviewer,
+                    "2026-12-15T10:05:00Z",
+                    json!({"target_type":"pr","tier":2,"queue_wait_ms":60_000}),
+                ),
+                ev(
+                    events::WORK_CLAIMED,
+                    &reviewer,
+                    "2026-12-15T10:10:00Z",
+                    json!({"target_type":"pr","queue_wait_ms":120_000}),
+                ),
+                ev(
+                    events::WORK_CLAIMED,
+                    corr,
+                    "2026-12-15T10:15:00Z",
+                    json!({"target_type":"pr","tier":1}),
+                ),
+            ];
+            let baseline = calculate(records.clone());
+            assert_eq!(baseline.0.peer_review_queue_wait_ms, 180_000);
+            let fields = &mut records.last_mut().unwrap().fields;
+            fields.insert("wait_trigger".into(), json!("review_submitted"));
+            fields.insert("queue_wait_ms".into(), json!(90_000));
+            assert_eq!(calculate(records), baseline);
         }
     }
 
