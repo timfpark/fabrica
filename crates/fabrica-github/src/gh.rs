@@ -694,6 +694,17 @@ pub(crate) struct GraphqlResponse {
     errors: Vec<GraphqlErrorItem>,
 }
 
+impl GraphqlResponse {
+    pub(crate) fn is_rate_limited(&self) -> bool {
+        self.errors.iter().any(|error| {
+            error
+                .error_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("RATE_LIMITED"))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GraphqlBlockedByRepo {
     #[serde(rename = "nameWithOwner", default)]
@@ -2702,9 +2713,9 @@ impl<E: GhExecutor> GhClient<E> {
             .await?;
         let numbers: Vec<_> = prs.iter().map(|pr| pr.number).collect();
         let results = read_closing_issues(repo, &numbers, |payload| async move {
-            self.query_graphql(&payload).await
+            Ok::<_, GhError>(self.query_graphql(&payload).await.ok())
         })
-        .await;
+        .await?;
         for (pr, result) in prs.iter_mut().zip(results) {
             self.set_closing_issues(repo, pr, result);
         }
@@ -3944,16 +3955,17 @@ pub(crate) fn url_encode_query_component(raw: &str) -> String {
 }
 
 /// Returns one complete local connection or fallback reason per PR, in input order.
+/// A missing batch permits fallback; a query error stops all remaining batches.
 pub(crate) async fn read_closing_issues<E, F>(
     repo: &str,
     numbers: &[u64],
     query: impl Fn(serde_json::Value) -> F,
-) -> Vec<Result<Vec<u64>, &'static str>>
+) -> Result<Vec<Result<Vec<u64>, &'static str>>, E>
 where
-    F: Future<Output = Result<GraphqlResponse, E>>,
+    F: Future<Output = Result<Option<GraphqlResponse>, E>>,
 {
     let Some((owner, name)) = repo.split_once('/') else {
-        return vec![Err("request_failed"); numbers.len()];
+        return Ok(vec![Err("request_failed"); numbers.len()]);
     };
     let mut results = Vec::with_capacity(numbers.len());
     for chunk in numbers.chunks(CLOSING_ISSUES_BATCH_SIZE) {
@@ -3964,13 +3976,13 @@ where
                 "pr{number}: pullRequest(number: {number}) {{ {CLOSING_ISSUES_FIELD} }}"
             );
         }
-        let Ok(batch) = query(serde_json::json!({
+        let Some(batch) = query(serde_json::json!({
             "query": format!("query($owner: String!, $name: String!) {{
                 repository(owner: $owner, name: $name) {{ {fields} }}
             }}"),
             "variables": { "owner": owner, "name": name }
         }))
-        .await
+        .await?
         else {
             results.extend(std::iter::repeat_n(Err("request_failed"), chunk.len()));
             continue;
@@ -3992,7 +4004,7 @@ where
             }
         }
     }
-    results
+    Ok(results)
 }
 
 fn parse_closing_issues(
