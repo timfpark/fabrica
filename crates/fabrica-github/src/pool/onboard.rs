@@ -1,40 +1,28 @@
 //! Selected-only pool onboarding. A recorded App is never a registration candidate,
 //! even when its key is missing or GitHub cannot verify the installation.
 
+use super::registration::{
+    INVALID, RECOVER, check_recovery, ensure_empty, parse_pool, record, snapshot,
+    store_registration,
+};
 use super::{
-    AgentAppCapabilities, GitHubAppError, ManifestConversionResult, ProvisionOptions,
-    ensure_pool_dir_secure, fetch_authenticated_app_info_with_base_url,
-    inspect_agent_app_installation, save_pool_json, start_manifest_loopback_server,
-    write_file_atomically_with,
+    AgentAppCapabilities, GitHubAppError, ProvisionOptions,
+    fetch_authenticated_app_info_with_base_url, inspect_agent_app_installation,
+    start_manifest_loopback_server,
 };
 use fabrica_core::config::{FabricaConfig, GitHubCheckRunsMode};
 use fabrica_core::pool::{
-    POOL_FILE_VERSION, PoolAppRecord, PoolFile, ProvisionAppPlan, ProvisionPlanRequest,
-    READ_ONLY_APP_SLUG_KEY, SPANISH_ROSTER, app_installation_url, build_agent_app_manifest,
-    build_provision_plan, build_read_only_app_manifest, describe_browser_identity,
-    format_manifest_permissions, pool_json_path, sanitize_slug_segment,
-    validate_github_api_base_url,
+    PoolAppRecord, PoolFile, ProvisionAppPlan, ProvisionPlanRequest, READ_ONLY_APP_SLUG_KEY,
+    SPANISH_ROSTER, app_installation_url, build_agent_app_manifest, build_provision_plan,
+    build_read_only_app_manifest, describe_browser_identity, format_manifest_permissions,
+    sanitize_slug_segment, validate_github_api_base_url,
 };
 use fabrica_core::secret::SecretRedactor;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::Path;
 
 const CHANGED: &str = "pool changed since preview; review the selection again";
-const INVALID: &str = "check pool.json version, repository binding and App records";
-const RECOVER: &str = "recover the existing App and key before retrying; do not register it again";
-
-fn snapshot(opts: &ProvisionOptions) -> Result<Value, &'static str> {
-    let path = pool_json_path(&opts.pool_dir);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| INVALID),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-            serde_json::to_value(PoolFile::empty(&opts.repo)).map_err(|_| INVALID)
-        }
-        Err(_) => Err("cannot read pool.json"),
-    }
-}
 
 fn resolve(pool: &PoolFile, name: &str) -> Result<String, &'static str> {
     if name.is_empty() || name.eq_ignore_ascii_case(READ_ONLY_APP_SLUG_KEY) {
@@ -85,11 +73,11 @@ fn selected(pool: &PoolFile, names: &str, approvals: u8) -> Result<Vec<String>, 
     Ok(keys)
 }
 
-fn record<'a>(pool: &'a PoolFile, key: &str) -> Option<&'a PoolAppRecord> {
+fn slot<'a>(snapshot: &'a Value, key: &str) -> &'a Value {
     if key == READ_ONLY_APP_SLUG_KEY {
-        pool.read_only_app.as_ref()
+        &snapshot["read_only_app"]
     } else {
-        pool.agents.get(key)
+        &snapshot["agents"][key]
     }
 }
 
@@ -182,13 +170,9 @@ impl IdentityPlan {
     ) -> Result<Self, &'static str> {
         validate_github_api_base_url(&opts.api_base_url).map_err(|_| "invalid GitHub API URL")?;
         let snapshot = snapshot(&opts)?;
-        let pool: PoolFile = serde_json::from_value(snapshot.clone()).map_err(|_| INVALID)?;
-        if pool.version != POOL_FILE_VERSION
-            || opts.per_repo && !pool.repo.eq_ignore_ascii_case(&opts.repo)
-        {
-            return Err(INVALID);
-        }
+        let pool = parse_pool(&opts, &snapshot)?;
         let keys = selected(&pool, names, cfg.review.required_approvals)?;
+        check_recovery(&opts.pool_dir, keys.iter().map(String::as_str))?;
         let roster = build_provision_plan(
             &ProvisionPlanRequest {
                 repo: &opts.repo,
@@ -228,19 +212,7 @@ impl IdentityPlan {
                     .chain(&roster.read_only_app)
                     .find(|app| app.slug_key == key)
                     .ok_or(INVALID)?;
-                if app.key_path.try_exists().map_err(|_| RECOVER)?
-                    || app.key_path.is_symlink()
-                    || pool
-                        .agents
-                        .values()
-                        .chain(&pool.read_only_app)
-                        .any(|other| {
-                            other.app_slug.eq_ignore_ascii_case(&app.app_name)
-                                || Path::new(&other.key_file) == app.key_path
-                        })
-                {
-                    return Err(RECOVER);
-                }
+                ensure_empty(&pool, app)?;
                 (app.app_name.clone(), Access::Register(app.clone()))
             };
             identities.push(Identity { key, slug, access });
@@ -300,12 +272,21 @@ impl IdentityPlan {
         Ok(self.identities.iter().any(|i| i.access != Access::Verified))
     }
 
-    /// Return only the verified selection, never unrelated pool identities or telemetry.
-    fn verified_pool(self) -> Result<PoolFile, &'static str> {
+    fn check_preview(&self) -> Result<(), &'static str> {
+        check_recovery(
+            &self.opts.pool_dir,
+            self.identities.iter().map(|i| i.key.as_str()),
+        )?;
         if snapshot(&self.opts)? != self.snapshot {
             return Err(CHANGED);
         }
-        let mut pool: PoolFile = serde_json::from_value(self.snapshot).map_err(|_| INVALID)?;
+        Ok(())
+    }
+
+    /// Return only the verified selection, never unrelated pool identities or telemetry.
+    fn verified_pool(self) -> Result<PoolFile, &'static str> {
+        self.check_preview()?;
+        let mut pool = parse_pool(&self.opts, &self.snapshot)?;
         pool.agents.retain(|key, _| {
             key != READ_ONLY_APP_SLUG_KEY && self.identities.iter().any(|i| i.key == *key)
         });
@@ -324,16 +305,12 @@ impl IdentityPlan {
             return self.verified_pool();
         }
         let opts = &self.opts;
-        if snapshot(opts)? != self.snapshot {
-            return Err(CHANGED);
-        }
         for identity in &self.identities {
             let Access::Register(app) = &identity.access else {
                 continue;
             };
-            if app.key_path.try_exists().map_err(|_| RECOVER)? || app.key_path.is_symlink() {
-                return Err(RECOVER);
-            }
+            self.check_preview()?;
+            ensure_empty(&parse_pool(opts, &self.snapshot)?, app)?;
             let session = start_manifest_loopback_server(
                 &app.app_name,
                 &opts.repo,
@@ -356,12 +333,18 @@ impl IdentityPlan {
             let (converted, _) = session.wait_for_conversion(redactor).await.map_err(
                 |_| "registration incomplete; check GitHub for an existing App before retrying",
             )?;
-            if snapshot(opts)? != self.snapshot {
+            let (latest, _) = store_registration(opts, app, converted)?;
+            // A completed conversion is durable, but no other selection was approved to change.
+            if self.identities.iter().any(|other| {
+                other.key != identity.key
+                    && slot(&latest, &other.key) != slot(&self.snapshot, &other.key)
+            }) {
                 return Err(CHANGED);
             }
-            store_registration(opts, app, converted, &mut self.snapshot)?;
+            self.snapshot = latest;
         }
-        let pool: PoolFile = serde_json::from_value(self.snapshot.clone()).map_err(|_| INVALID)?;
+        self.check_preview()?;
+        let pool = parse_pool(opts, &self.snapshot)?;
         let mut ids = BTreeSet::new();
         for identity in &mut self.identities {
             let app = record(&pool, &identity.key).ok_or(INVALID)?;
@@ -396,34 +379,4 @@ impl IdentityPlan {
         }
         self.verified_pool()
     }
-}
-
-fn store_registration(
-    opts: &ProvisionOptions,
-    app: &ProvisionAppPlan,
-    converted: ManifestConversionResult,
-    snapshot: &mut Value,
-) -> Result<(), &'static str> {
-    if converted.slug != app.app_name {
-        return Err("unexpected registered App; inspect GitHub before continuing");
-    }
-    ensure_pool_dir_secure(&opts.pool_dir).map_err(|_| RECOVER)?;
-    let path = write_file_atomically_with(
-        &opts.pool_dir,
-        &format!("{}.pem", app.slug_key),
-        0o400,
-        false,
-        |file| file.write_all(converted.pem.expose().as_bytes()),
-    )
-    .map_err(|_| RECOVER)?;
-    let record = converted.into_record(app, &path);
-    // Patch just this entry so even legacy fields and unrelated repository metadata survive.
-    let slot = if app.is_read_only {
-        &mut snapshot["read_only_app"]
-    } else {
-        &mut snapshot["agents"][&app.slug_key]
-    };
-    *slot = serde_json::to_value(record).map_err(|_| RECOVER)?;
-    save_pool_json(&opts.pool_dir, snapshot).map_err(|_| RECOVER)?;
-    Ok(())
 }
