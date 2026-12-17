@@ -597,6 +597,8 @@ To support composable workflow topologies (such as [ADR 0015](./0015-periodic-se
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "copilot_session_id": "2a9e1f00-3b4c-4d5e-8f90-1a2b3c4d5e6f",
   "model": "claude-opus-5.5",
+  "reasoning_effort": "high",
+  "context_tier": "long_context",
   "outcome": "success",
   "exit_code": 0,
   "duration_ms": 42180,
@@ -627,7 +629,7 @@ Canonical event catalog emitted by the outer runner:
 | `copilot.thrashing_detected`     | `warn`        | `tool_name`, `consecutive_failures`, `threshold`, `signature_hash`                                                                                                                                                                                               |
 | `github.read`                    | `info`/`warn` | `command` (redacted, bounded), `exit_code`, `duration_ms`                                                                                                                                                                                                        |
 | `command.completed`              | `info`/`warn` | `source` (`copilot_tool`, `runner_gate`), `category` (`build`, `test`, `check`), `command`, `command_fingerprint`, `cache_state` (`cold`, `warm`, `unknown`), `host_profile`, `exit_code`, `passed`, `duration_ms`                                               |
-| `copilot.completed`              | `info`/`warn` | `model`, `outcome`, `exit_code`, `duration_ms`, `local_build_ms`, `local_test_ms`, `local_check_ms`, `--usage-output-file`                                                                                                                                       |
+| `copilot.completed`              | `info`/`warn` | `model`, `reasoning_effort`, `context_tier` (both settings match `copilot.invoked`: string or `null`), `outcome`, `exit_code`, `duration_ms`, `local_build_ms`, `local_test_ms`, `local_check_ms`, `--usage-output-file`                                         |
 | `copilot.usage_unavailable`      | `warn`        | `reason` (`missing_file`, `read_error`, `parse_error`, `empty_usage`), `used_stdout_fallback`, optional redacted `detail`                                                                                                                                        |
 | `stage.output_fallback_used`     | `warn`        | `reason` (for example `missing_sentinels`)                                                                                                                                                                                                                       |
 | `stage.output_repaired`          | `warn`        | `validation_errors`, `succeeded`                                                                                                                                                                                                                                 |
@@ -747,12 +749,14 @@ Observability works out of the box with zero external services via NDJSON logs a
   * `fabrica.ci.check.duration_ms` (histogram, labels: `repo`, `check_name`, `conclusion`)
   * `fabrica.ci.wait_ms` (histogram, labels: `repo`, `outcome`)
   * `fabrica.lock.wait_ms` and `fabrica.lock.hold_ms` (histograms, labels: `repo`, `lock_ref`)
-  * `fabrica.copilot.tokens` (counter, labels: `repo`, `stage`, `model`, `token_type`)
-  * `fabrica.copilot.credits` (counter, labels: `repo`, `stage`, `model`)
+  * `fabrica.copilot.tokens` (counter, labels: `repo`, `agent`, `stage`, `model`, `token_type`, and `context_tier` when configured)
+  * `fabrica.copilot.credits` (counter, labels: `repo`, `agent`, `stage`, `model`, and `context_tier` when configured)
   * `fabrica.review.findings.count` (counter, labels: `repo`, `model`, `severity`, `verdict`)
   * `fabrica.feedback.dispositions.count` (counter, labels: `repo`, `action`)
   * `fabrica.escalation.count` (counter, labels: `repo`, `stage`, `label`, `reason_code`)
   * `fabrica.pr.merged.count` (counter, labels: `repo`, `strategy`)
+
+To bound counter cardinality, only `default` and `long_context` are valid `context_tier` labels. Use `copilot.completed` or the issue timeline breakdown to compare `reasoning_effort`; neither counter includes that label.
 
 #### Additions to `.fabrica/config.yml` (`version: 1`)
 

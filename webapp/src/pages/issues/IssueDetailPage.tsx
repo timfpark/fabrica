@@ -595,10 +595,10 @@ export function IssueDetailPage() {
 
           <Panel
             title="Stage Breakdown"
-            subtitle="Aggregated invocations, duration, AI credits, and tokens per runner stage"
+            subtitle="Invocations, duration, AI credits, and tokens by stage and model settings"
             actions={
               <span className={styles["countBadge"]}>
-                {`${activeStageBreakdown.length} ${activeStageBreakdown.length === 1 ? "stage" : "stages"}`}
+                {`${activeStageBreakdown.length} ${activeStageBreakdown.length === 1 ? "group" : "groups"}`}
               </span>
             }
             flush
@@ -617,6 +617,8 @@ export function IssueDetailPage() {
                   <tr>
                     <th scope="col">Stage</th>
                     <th scope="col">Model</th>
+                    <th scope="col">Reasoning Effort</th>
+                    <th scope="col">Context Tier</th>
                     <th scope="col" className={dataTableClasses.numeric}>
                       Invocations
                     </th>
@@ -633,12 +635,29 @@ export function IssueDetailPage() {
                 </thead>
                 <tbody>
                   {activeStageBreakdown.map((item) => (
-                    <tr key={`${item.stage}::${item.model ?? "none"}`}>
+                    <tr
+                      key={JSON.stringify([
+                        item.stage,
+                        item.model,
+                        item.reasoning_effort,
+                        item.context_tier,
+                      ])}
+                    >
                       <td className={styles["stageNameCell"]}>
                         {formatStageLabel(item.stage)}
                       </td>
                       <td className={styles["monoCell"]}>
                         {item.model ?? (
+                          <span className={styles["muted"]}>—</span>
+                        )}
+                      </td>
+                      <td className={styles["monoCell"]}>
+                        {item.reasoning_effort ?? (
+                          <span className={styles["muted"]}>—</span>
+                        )}
+                      </td>
+                      <td className={styles["monoCell"]}>
+                        {item.context_tier ?? (
                           <span className={styles["muted"]}>—</span>
                         )}
                       </td>
