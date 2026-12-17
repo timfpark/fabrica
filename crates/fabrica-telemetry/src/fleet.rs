@@ -1,4 +1,6 @@
+use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Utc};
+use fabrica_core::escalations::FleetEscalations;
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, TelemetryStore,
     TelemetryStoreError, compute_fleet_liveness,
@@ -7,7 +9,102 @@ pub use fabrica_core::telemetry_api::{
     RUN_TAKEOVER_GRACE_SECONDS, UNKNOWN_RUNNER_VERSION, project_fleet_event, project_fleet_events,
     project_fleet_states, sort_fleet_events, unknown_host_profile,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+
+fn project_view(
+    state: &AgentFleetStateRecord,
+    now: DateTime<Utc>,
+    escalations: &mut FleetEscalations,
+) -> FleetAgentView {
+    let mut view = FleetAgentView::from_state(state, now);
+    if let Some((summary, count)) = escalations.remove(&(state.repo.clone(), state.agent.clone())) {
+        view.escalation = Some(summary);
+        view.outstanding_escalation_count = count;
+    }
+    view
+}
+
+/// Compare projections, not event actors: completion can be reported by another
+/// runner and a new trigger can transfer work away from the original agent.
+#[derive(Default)]
+pub(crate) struct FleetChanges {
+    repos: BTreeMap<String, RepoChanges>,
+}
+
+#[derive(Default)]
+struct RepoChanges {
+    before: Option<FleetEscalations>,
+    seq: Option<i64>,
+    heartbeats: BTreeMap<String, Option<i64>>,
+}
+
+impl FleetChanges {
+    pub(crate) async fn watch<S: TelemetryStore + ?Sized>(
+        &mut self,
+        store: &S,
+        repo: &str,
+    ) -> Result<(), TelemetryStoreError> {
+        let changes = self.repos.entry(repo.to_owned()).or_default();
+        if changes.before.is_none() {
+            changes.before = Some(store.list_fleet_escalations(Some(repo), None).await?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self, repo: &str, seq: i64) {
+        if let Some(changes) = self.repos.get_mut(repo) {
+            changes.seq = changes.seq.max(Some(seq));
+        }
+    }
+
+    pub(crate) fn heartbeat(&mut self, state: &AgentFleetStateRecord, seq: Option<i64>) {
+        self.repos
+            .entry(state.repo.clone())
+            .or_default()
+            .heartbeats
+            .insert(state.agent.clone(), seq);
+    }
+
+    pub(crate) async fn publish<S: TelemetryStore + ?Sized>(
+        self,
+        store: &S,
+        hub: &TelemetryEventHub,
+    ) -> Result<(), TelemetryStoreError> {
+        for (repo, changes) in self.repos {
+            let updates = changes.heartbeats;
+            let before = changes.before.as_ref();
+            // Read committed snapshots under the hub lock so concurrent publishers
+            // cannot send a previously read, stale view after a newer one.
+            let _guard = hub.fleet_publish.lock().await;
+            let agent = if updates.len() == 1 && before.is_none() {
+                updates.keys().next().map(String::as_str)
+            } else {
+                None
+            };
+            let mut current = store.list_fleet_escalations(Some(&repo), agent).await?;
+            if updates.is_empty() && before == Some(&current) {
+                continue;
+            }
+            let now = Utc::now();
+            for state in store.list_fleet_agents(Some(&repo), agent).await? {
+                let key = (repo.clone(), state.agent.clone());
+                let changed = before.is_some_and(|old| old.get(&key) != current.get(&key));
+                let heartbeat = updates.get(&state.agent).copied();
+                if changed || heartbeat.is_some() {
+                    hub.publish_fleet_updated(
+                        if changed {
+                            changes.seq.max(heartbeat.flatten())
+                        } else {
+                            heartbeat.flatten()
+                        },
+                        project_view(&state, now, &mut current),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Classifies effective fleet liveness deterministically from `agent_fleet_state` and
 /// server time `now` per ADR 0007 Section 2.
@@ -39,10 +136,11 @@ impl<S: TelemetryStore + ?Sized> FleetLivenessService<S> {
         now: DateTime<Utc>,
     ) -> Result<FleetAgentsResponse, TelemetryStoreError> {
         let mut states = self.store.list_fleet_agents(repo, agent).await?;
+        let mut escalations = self.store.list_fleet_escalations(repo, agent).await?;
         states.sort_by(|a, b| (&a.repo, &a.agent).cmp(&(&b.repo, &b.agent)));
         let agents = states
             .iter()
-            .map(|state| FleetAgentView::from_state(state, now))
+            .map(|state| project_view(state, now, &mut escalations))
             .collect();
         Ok(FleetAgentsResponse { agents })
     }

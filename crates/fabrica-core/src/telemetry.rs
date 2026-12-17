@@ -686,20 +686,24 @@ impl CopilotUsage {
     content = "target_number",
     rename_all = "snake_case"
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum DiagnosticTarget {
     Issue(u64),
     Pr(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DiagnosticComment {
     #[serde(flatten)]
     pub target: DiagnosticTarget,
+    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
     pub comment_id: NonZeroU64,
 }
 
 /// Only identifiers belong in `escalation.triggered`, not provider URLs, logs or descriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EscalationCheck {
     pub check_kind: CiCheckKind,
     pub check_id: u64,

@@ -450,6 +450,8 @@ export interface components {
         CiBaselinesResponse: {
             groups: components["schemas"]["CiBaselineGroup"][];
         };
+        /** @enum {string} */
+        CiCheckKind: "check_run" | "commit_status";
         CommandBaselineGroup: {
             branch_context: string;
             cache_state: string;
@@ -491,6 +493,22 @@ export interface components {
             /** Format: int64 */
             repos_with_cap: number;
         };
+        DiagnosticComment: components["schemas"]["DiagnosticTarget"] & {
+            /** Format: int64 */
+            comment_id: number;
+        };
+        /** @description GitHub conversation containing the diagnostic, independent of the agent's current work. */
+        DiagnosticTarget: {
+            /** @enum {string} */
+            target_kind: "issue";
+            /** Format: int64 */
+            target_number: number;
+        } | {
+            /** @enum {string} */
+            target_kind: "pr";
+            /** Format: int64 */
+            target_number: number;
+        };
         DurationDistribution: {
             /** Format: int64 */
             count: number;
@@ -503,6 +521,14 @@ export interface components {
             /** Format: double */
             p95_ms?: number | null;
         };
+        /** @description Only identifiers belong in `escalation.triggered`, not provider URLs, logs or descriptions. */
+        EscalationCheck: {
+            /** Format: int64 */
+            check_id: number;
+            check_kind: components["schemas"]["CiCheckKind"];
+            /** Format: int64 */
+            workflow_run_id?: number | null;
+        };
         /** @enum {string} */
         FleetAgentStatus: "active" | "idle" | "stale" | "offline" | "unmonitored";
         /** @description Query view returned by `GET /v1/fleet/agents`. */
@@ -512,6 +538,7 @@ export interface components {
             agent: string;
             /** Format: int64 */
             elapsed_stage_ms?: number | null;
+            escalation?: null | components["schemas"]["FleetEscalationSummary"];
             host_profile: components["schemas"]["HostProfile"];
             /** Format: int64 */
             issue_number?: number | null;
@@ -522,6 +549,11 @@ export interface components {
             /** Format: int32 */
             max_active_backlog_items?: number | null;
             model?: string | null;
+            /**
+             * Format: int64
+             * @description Distinct work items confirmed outstanding, not historical trigger count.
+             */
+            outstanding_escalation_count?: number;
             /** Format: int64 */
             pr_number?: number | null;
             repo: string;
@@ -535,6 +567,28 @@ export interface components {
         };
         FleetAgentsResponse: {
             agents: components["schemas"]["FleetAgentView"][];
+        };
+        /** @enum {string} */
+        FleetEscalationState: "outstanding" | "resolved" | "unknown";
+        /** @description Safe references to the original work, independent of the current heartbeat. */
+        FleetEscalationSummary: {
+            assigned_to?: string | null;
+            checks?: components["schemas"]["EscalationCheck"][];
+            diagnostic_comment?: null | components["schemas"]["DiagnosticComment"];
+            event_id: string;
+            /** Format: int64 */
+            issue_number?: number | null;
+            issue_trace_id?: string | null;
+            label?: string | null;
+            /** Format: date-time */
+            occurred_at: string;
+            /** Format: int64 */
+            pr_number?: number | null;
+            reason_code?: string | null;
+            /** Format: date-time */
+            resolved_at?: string | null;
+            stage?: null | components["schemas"]["StageId"];
+            state: components["schemas"]["FleetEscalationState"];
         };
         /** @description SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes. */
         FleetUpdatedEvent: {

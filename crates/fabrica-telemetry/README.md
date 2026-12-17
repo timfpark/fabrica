@@ -39,6 +39,12 @@ estimated_reading_time: 1
 
 ## Work-level escalations
 
+`GET /v1/fleet/agents`, agent activity `fleet_states` and SSE `fleet.updated` use the same `FleetAgentView`. For each `(repo, agent)`, `outstanding_escalation_count` counts distinct outstanding work items. The optional `escalation` selects the newest outstanding item, or the newest unknown or resolved item if none are outstanding. Equal trigger times prefer the lexically greatest `event_id`. No trigger means no summary and a zero count.
+
+The summary reports `occurred_at`, `state`, known `resolved_at`, and the original issue, trace, PR, stage, `reason_code`, label, `assigned_to`, `diagnostic_comment` and `checks` when available. References contain identifiers, not diagnostic text or URLs. PR-only triggers stay PR-only. Current work, liveness, `last_error` and historical escalation metrics are independent.
+
+Migration `0008` seeds the indexed `fleet_escalations` projection. Ingestion and reconciliation update affected work in the evidence transaction. Fleet reads do not replay history or call GitHub. Changes to the selected summary or count publish a fresh Fleet view even without another heartbeat, including when the resolving actor differs from the triggering agent. After a projection reconnect, reload the scoped REST snapshot.
+
 `query_escalations(store, repo, agent)` reads one repository's `escalation.triggered` events without a rolling cutoff. It batches runner completion events, issue lifecycles and GitHub timeline evidence for the original work numbers. It needs no process cache or live GitHub requests. The optional agent filter applies to the latest trigger **after** reconstructing each history, not to the current assignee or the actor who resolved it.
 
 The key is the repository and original issue, or the original PR when no issue was recorded. A dual post contributes one item with both numbers. Triggers with neither number cannot identify work. Keep the original agent, stage, time, reason, label and optional assignee. Only use recorded check identifiers and a diagnostic comment whose target matches an original number and kind. Never infer a link from current work.

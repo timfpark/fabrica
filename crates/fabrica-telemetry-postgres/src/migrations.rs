@@ -51,10 +51,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0007_remove_ci_run_main_baseline",
         sql: include_str!("../migrations/0007_remove_ci_run_main_baseline.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_fleet_escalations",
+        sql: include_str!("../migrations/0008_fleet_escalations.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 8;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -181,6 +186,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
             })?;
         }
 
+        if migration.version == 8 {
+            crate::escalations::backfill(&mut tx).await?;
+        }
         let version_i32 = i32::try_from(migration.version).map_err(|_| {
             TelemetryStoreError::Migration(format!(
                 "migration version {} overflows i32",

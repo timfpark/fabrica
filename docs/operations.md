@@ -220,6 +220,8 @@ curl -sf \
   "http://127.0.0.1:8080/v1/fleet/agents" | jq .
 ```
 
+Fleet's `outstanding_escalation_count` and optional `escalation` refer to work escalated by that agent in that repository, not necessarily its current task. An `unknown` state means evidence is insufficient; it does not count as outstanding. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations) for selection and live update rules.
+
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
 
 ## 7. Observability dashboard and telemetry API

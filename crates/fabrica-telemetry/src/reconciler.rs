@@ -574,6 +574,39 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         existing: Option<&IssueLifecycleSummary>,
         now: DateTime<Utc>,
     ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
+        let mut changes = crate::fleet::FleetChanges::default();
+        // A subscriber may connect while the GitHub requests are in flight.
+        if self.event_hub.is_some() {
+            changes.watch(self.store.as_ref(), repo).await?;
+        }
+        let result = self
+            .reconcile_and_store(
+                repo,
+                issue_number,
+                prefetched_snapshot,
+                existing,
+                now,
+                &mut changes,
+            )
+            .await;
+        // Timeline writes can commit even if a subsequent GitHub fetch fails.
+        if let Some(hub) = &self.event_hub
+            && hub.subscriber_count() > 0
+        {
+            changes.publish(self.store.as_ref(), hub).await?;
+        }
+        result
+    }
+
+    async fn reconcile_and_store(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        prefetched_snapshot: Option<&GitHubIssueSnapshot>,
+        existing: Option<&IssueLifecycleSummary>,
+        now: DateTime<Utc>,
+        changes: &mut crate::fleet::FleetChanges,
+    ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
         let mut to_upsert: Vec<StoredGitHubTimelineEvent> = Vec::new();
         let mut pending_etags: Vec<(EtagKey, Option<String>)> = Vec::new();
 
@@ -755,6 +788,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     runner_events.push(ev.clone());
                     if let Some(&seq) = seq_by_id.get(ev.event_id.as_str()) {
                         max_synthetic_seq = Some(max_synthetic_seq.map_or(seq, |m| m.max(seq)));
+                        changes.advance(repo, seq);
                         if let Some(ref hub) = self.event_hub {
                             hub.publish_telemetry_event(StoredTelemetryEvent {
                                 seq,

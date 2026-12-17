@@ -3,7 +3,7 @@ use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
     AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
-    FleetAgentView, IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
+    IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
     TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
 };
 use serde_json::Value;
@@ -267,12 +267,10 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             to: query.to,
         };
 
-        let mut raw_fleet_states = self.store.list_fleet_agents(repo, Some(agent)).await?;
-        raw_fleet_states.sort_by(|a, b| a.repo.cmp(&b.repo));
-        let fleet_states: Vec<FleetAgentView> = raw_fleet_states
-            .iter()
-            .map(|state| FleetAgentView::from_state(state, now))
-            .collect();
+        let fleet_states = crate::fleet::FleetLivenessService::new(self.store.clone())
+            .list_fleet_agents(repo, Some(agent), now)
+            .await?
+            .agents;
         let statuses: Vec<FleetAgentStatus> = fleet_states.iter().map(|s| s.status).collect();
         let overall_status = aggregate_fleet_status(&statuses);
 

@@ -197,6 +197,7 @@ pub enum StreamNotification {
 #[derive(Debug, Clone)]
 pub struct TelemetryEventHub {
     tx: broadcast::Sender<StreamNotification>,
+    pub(crate) fleet_publish: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for TelemetryEventHub {
@@ -212,7 +213,10 @@ impl TelemetryEventHub {
 
     pub fn with_capacity(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
-        Self { tx }
+        Self {
+            tx,
+            fleet_publish: Arc::default(),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<StreamNotification> {

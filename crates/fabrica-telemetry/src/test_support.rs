@@ -333,6 +333,48 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn list_fleet_escalations<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<fabrica_core::escalations::FleetEscalations, TelemetryStoreError>>
+    {
+        use fabrica_core::escalations::{EscalationStatus, FleetEscalations, derive_escalations};
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut result = FleetEscalations::new();
+            for (r, a) in state.fleet_state.keys() {
+                if repo.is_some_and(|v| v != r) || agent.is_some_and(|v| v != a) {
+                    continue;
+                }
+                let mut snapshot = derive_escalations(
+                    r,
+                    &state.events,
+                    &state.events,
+                    &state.github_events,
+                    &state.lifecycles,
+                );
+                snapshot.items.retain(|_, item| item.latest.agent == *a);
+                let count = snapshot.outstanding_count() as u64;
+                let selected = snapshot
+                    .items
+                    .into_values()
+                    .map(|h| h.latest)
+                    .max_by_key(|e| {
+                        (
+                            e.status == EscalationStatus::Outstanding,
+                            e.occurred_at,
+                            e.event_id.clone(),
+                        )
+                    });
+                if let Some(e) = selected {
+                    result.insert((r.clone(), a.clone()), (e.into(), count));
+                }
+            }
+            Ok(result)
+        })
+    }
+
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,

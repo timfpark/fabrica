@@ -293,7 +293,9 @@ fn get_col<T: FromSql>(row: &Row<'_>, col: &str) -> Result<T, TelemetryStoreErro
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading {col}: {err}")))
 }
 
-fn decode_stored_event(row: &Row<'_>) -> Result<StoredTelemetryEvent, TelemetryStoreError> {
+pub(crate) fn decode_stored_event(
+    row: &Row<'_>,
+) -> Result<StoredTelemetryEvent, TelemetryStoreError> {
     let seq: i64 = get_col(row, "seq")?;
     let event_id: String = get_col(row, "event_id")?;
     let schema_ver_i64: i64 = get_col(row, "telemetry_schema_version")?;
@@ -500,59 +502,28 @@ pub(crate) fn upsert_fleet_state_conn(
     Ok(())
 }
 
-fn decode_github_timeline_row(
+pub(crate) fn decode_github_timeline_row(
     row: &Row<'_>,
 ) -> Result<StoredGitHubTimelineEvent, TelemetryStoreError> {
-    let repo: String = row
-        .get(0)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
-    let entity_type: String = row
-        .get(1)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading entity_type: {err}")))?;
-    let entity_number_raw: i64 = row.get(2).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading entity_number: {err}"))
-    })?;
-    let github_event_id: String = row.get(3).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading github_event_id: {err}"))
-    })?;
-    let event_type: String = row
-        .get(4)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading event_type: {err}")))?;
-    let actor: Option<String> = row
-        .get(5)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading actor: {err}")))?;
-    let label_name: Option<String> = row
-        .get(6)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading label_name: {err}")))?;
-    let pr_number_raw: Option<i64> = row
-        .get(7)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
-    let merge_commit_sha: Option<String> = row.get(8).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
-    })?;
-    let state_reason: Option<String> = row
-        .get(9)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading state_reason: {err}")))?;
-    let occurred_at_raw: String = row
-        .get(10)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading occurred_at: {err}")))?;
-
+    let occurred_at_raw: String = get_col(row, "occurred_at")?;
     Ok(StoredGitHubTimelineEvent {
-        repo,
-        entity_type,
-        entity_number: i64_to_u64(entity_number_raw, "entity_number")?,
-        github_event_id,
-        event_type,
-        actor,
-        label_name,
-        pr_number: opt_i64_to_u64(pr_number_raw, "pr_number")?,
-        merge_commit_sha,
-        state_reason,
+        repo: get_col(row, "repo")?,
+        entity_type: get_col(row, "entity_type")?,
+        entity_number: i64_to_u64(get_col(row, "entity_number")?, "entity_number")?,
+        github_event_id: get_col(row, "github_event_id")?,
+        event_type: get_col(row, "event_type")?,
+        actor: get_col(row, "actor")?,
+        label_name: get_col(row, "label_name")?,
+        pr_number: opt_i64_to_u64(get_col(row, "pr_number")?, "pr_number")?,
+        merge_commit_sha: get_col(row, "merge_commit_sha")?,
+        state_reason: get_col(row, "state_reason")?,
         occurred_at: parse_ts(&occurred_at_raw, "occurred_at")?,
     })
 }
 
-fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, TelemetryStoreError> {
+pub(crate) fn decode_issue_lifecycle_row(
+    row: &Row<'_>,
+) -> Result<IssueLifecycleSummary, TelemetryStoreError> {
     let get_u64 = |col: &str| -> Result<u64, TelemetryStoreError> {
         i64_to_u64(get_col::<i64>(row, col)?, col)
     };
@@ -1111,7 +1082,7 @@ pub(crate) fn upsert_lifecycle(
         TelemetryStoreError::Query(format!("failed upserting issue_lifecycles: {err}"))
     })?;
 
-    Ok(())
+    crate::escalations::refresh(conn, &s.repo, Some(issue_i64), None)
 }
 
 impl TelemetryStore for SqliteTelemetryStore {
@@ -1203,6 +1174,9 @@ impl TelemetryStore for SqliteTelemetryStore {
 
                     resp.accepted += 1;
                     let seq = tx.last_insert_rowid();
+                    if fabrica_core::escalations::affects_escalations(&record.event) {
+                        crate::escalations::on_event(&tx, record, issue_i64, pr_i64)?;
+                    }
                     if let Some(unit) = unit {
                         topology::index_event(&tx, record, unit)?;
                     }
@@ -1331,7 +1305,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ))
                 })?;
 
-                let mut count = 0usize;
+                let mut affected = BTreeSet::new();
                 for ev in &owned {
                     let entity_num = u64_to_i64(ev.entity_number, "entity_number")?;
                     let pr_num = opt_u64_to_i64(ev.pr_number, "pr_number")?;
@@ -1368,7 +1342,10 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "failed upserting github_timeline_events row: {err}"
                         ))
                     })?;
-                    count += 1;
+                    affected.insert((&ev.repo, entity_num, pr_num));
+                }
+                for (repo, number, pr) in affected {
+                    crate::escalations::refresh(&tx, repo, Some(number), pr)?;
                 }
 
                 tx.commit().map_err(|err| {
@@ -1377,7 +1354,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ))
                 })?;
 
-                Ok(count)
+                Ok(owned.len())
             })
             .await
         })
@@ -1405,6 +1382,19 @@ impl TelemetryStore for SqliteTelemetryStore {
             self.with_conn(move |conn| upsert_fleet_state_conn(conn, &state))
                 .await
         })
+    }
+
+    fn list_fleet_escalations<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<fabrica_core::escalations::FleetEscalations, TelemetryStoreError>>
+    {
+        let repo = repo.map(str::to_owned);
+        let agent = agent.map(str::to_owned);
+        Box::pin(self.with_conn(move |conn| {
+            crate::escalations::list(conn, repo.as_deref(), agent.as_deref())
+        }))
     }
 
     fn list_fleet_agents<'a>(
@@ -2517,6 +2507,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                         ))
                     })?;
 
+                if deleted_lifecycles > 0 {
+                    crate::escalations::refresh(&tx, &repo, Some(issue_i64), None)?;
+                }
                 let deleted_participants = tx
                     .execute(
                         "DELETE FROM issue_participants WHERE repo = ?1 AND issue_number = ?2",

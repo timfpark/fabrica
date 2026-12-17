@@ -40,6 +40,9 @@ pub(crate) async fn replace(
         unit.validate_lifecycle(summary)?;
     }
     let mut tx = pool.begin().await.map_err(db_error)?;
+    if let Some(summary) = lifecycle {
+        crate::escalations::lock(&mut tx, &summary.repo).await?;
+    }
     let issue = unit
         .issue_number
         .map(|n| u64_to_i64(n, "issue_number"))

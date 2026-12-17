@@ -191,6 +191,12 @@ pub struct FleetAgentView {
     pub last_seen_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Newest outstanding escalation, otherwise the newest known trigger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<crate::escalations::FleetEscalationSummary>,
+    /// Distinct work items confirmed outstanding, not historical trigger count.
+    #[serde(default)]
+    pub outstanding_escalation_count: u64,
 }
 
 impl FleetAgentView {
@@ -226,6 +232,8 @@ impl FleetAgentView {
             host_profile: state.host_profile.clone(),
             last_seen_at: state.last_seen_at,
             last_error: state.last_error.clone(),
+            escalation: None,
+            outstanding_escalation_count: 0,
         }
     }
 }
@@ -3131,6 +3139,13 @@ pub trait TelemetryStore: Send + Sync {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>;
 
+    /// Read the work-level projection without replaying event histories.
+    fn list_fleet_escalations<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<crate::escalations::FleetEscalations, TelemetryStoreError>>;
+
     /// Returns the highest persisted `telemetry_events.seq` across the store, or `0` when no
     /// telemetry events have been persisted yet.
     fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>>;
@@ -3510,6 +3525,24 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.list_fleet_agents(repo, agent)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_fleet_escalations [$($except)*] {
+            fn list_fleet_escalations<'a>(
+                &'a $self,
+                repo: ::core::option::Option<&'a str>,
+                agent: ::core::option::Option<&'a str>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::escalations::FleetEscalations,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_fleet_escalations(repo, agent)
             }
         });
 
@@ -3951,6 +3984,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_fleet_agents $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except list_fleet_escalations $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except latest_event_seq $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4032,6 +4068,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_fleet_agents [list_fleet_agents $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_fleet_escalations [list_fleet_escalations $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded latest_event_seq [latest_event_seq $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_events_after_seq [list_events_after_seq $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_agent_events [list_agent_events $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8067,6 +8104,15 @@ mod tests {
             ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>
             {
                 Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_fleet_escalations<'a>(
+                &'a self,
+                _repo: Option<&'a str>,
+                _agent: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<crate::escalations::FleetEscalations, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(BTreeMap::new())))
             }
 
             fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {

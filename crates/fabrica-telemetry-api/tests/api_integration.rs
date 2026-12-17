@@ -161,6 +161,24 @@ fn openapi_json_is_fresh_byte_for_byte() {
 
     let parsed: serde_json::Value = serde_json::from_str(&committed).expect("valid JSON");
     assert_eq!(parsed["openapi"], "3.1.0");
+    let schemas = &parsed["components"]["schemas"];
+    assert_eq!(
+        schemas["FleetUpdatedEvent"]["properties"]["agent"]["$ref"],
+        "#/components/schemas/FleetAgentView"
+    );
+    assert_eq!(
+        schemas["FleetAgentsResponse"]["properties"]["agents"]["items"]["$ref"],
+        "#/components/schemas/FleetAgentView"
+    );
+    assert!(
+        schemas["FleetAgentView"]["properties"]["escalation"]
+            .to_string()
+            .contains("#/components/schemas/FleetEscalationSummary")
+    );
+    assert_eq!(
+        schemas["FleetEscalationSummary"]["properties"]["checks"]["items"]["$ref"],
+        "#/components/schemas/EscalationCheck"
+    );
 }
 
 #[test]
@@ -1168,17 +1186,17 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     assert_eq!(first_fleet.id.as_deref(), Some("1"));
     drop(fleet_reader);
 
-    // Missed fleet update during disconnect (seq 2)
+    // Missed escalation during disconnect (seq 2), without a new heartbeat.
+    let mut trigger = sample_heartbeat("rc-2", "octo/demo", "agent-a[bot]", "run-1", now);
+    trigger.event = events::ESCALATION_TRIGGERED.into();
+    trigger.stage = Some(Stage::Feedback.into());
+    trigger.fields = fields_from_serialize(&serde_json::json!({
+        "label": "needs-human", "reason_code": "blocked", "diagnostic": "not-for-fleet"
+    }));
     let r2 = client
         .post(format!("{base_url}/v1/ingest/events"))
         .json(&IngestEventsRequest {
-            events: vec![sample_heartbeat(
-                "rc-2",
-                "octo/demo",
-                "agent-a[bot]",
-                "run-1",
-                now + ChronoDuration::seconds(1),
-            )],
+            events: vec![trigger],
         })
         .send()
         .await
@@ -1212,7 +1230,24 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     );
     assert_eq!(fleet_resync.last_event_id, Some(1));
     assert_eq!(fleet_resync.replay_window, 10);
-    drop(fleet_reconnect_reader);
+    let snapshot = || async {
+        client
+            .get(format!(
+                "{base_url}/v1/fleet/agents?repo=octo/demo&agent=agent-a%5Bbot%5D"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["agents"][0]
+            .clone()
+    };
+    let restored = snapshot().await;
+    assert_eq!(restored["escalation"]["state"], "unknown");
+    assert_eq!(restored["escalation"]["stage"], "feedback");
+    assert_eq!(restored["outstanding_escalation_count"], 0);
+    assert!(!restored.to_string().contains("not-for-fleet"));
 
     // 2. topics=lifecycle: reconciler emits seq: None lifecycle update while disconnected (0 new telemetry_events)
     reconciler
@@ -1322,17 +1357,18 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     );
     assert_eq!(ev_replayed.id.as_deref(), Some("2"));
 
+    let mut next = sample_heartbeat(
+        "rc-3",
+        "octo/demo",
+        "agent-a[bot]",
+        "run-1",
+        now + ChronoDuration::seconds(2),
+    );
+    next.issue_number = Some(47);
+    next.issue_trace_id = Some(compute_issue_trace_id("octo/demo", 47));
     let r3 = client
         .post(format!("{base_url}/v1/ingest/events"))
-        .json(&IngestEventsRequest {
-            events: vec![sample_heartbeat(
-                "rc-3",
-                "octo/demo",
-                "agent-a[bot]",
-                "run-1",
-                now + ChronoDuration::seconds(2),
-            )],
-        })
+        .json(&IngestEventsRequest { events: vec![next] })
         .send()
         .await
         .expect("ingest rc-3");
@@ -1344,6 +1380,45 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
         .expect("events-only live frame");
     assert_eq!(ev_live.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
     assert_eq!(ev_live.id.as_deref(), Some("3"));
+
+    let switched =
+        tokio::time::timeout(Duration::from_secs(3), fleet_reconnect_reader.next_frame())
+            .await
+            .unwrap()
+            .unwrap();
+    let switched = serde_json::from_str::<serde_json::Value>(&switched.data).unwrap();
+    assert_eq!(switched["agent"]["issue_number"], 47);
+    assert_eq!(switched["agent"]["escalation"], restored["escalation"]);
+    assert_eq!(restored["escalation"]["issue_number"], 46);
+
+    let closed = GitHubIssueSnapshot {
+        number: 46,
+        state: "closed".into(),
+        state_reason: None,
+        labels: vec![],
+        created_at: now - ChronoDuration::minutes(5),
+        updated_at: now + ChronoDuration::seconds(3),
+        closed_at: Some(now + ChronoDuration::seconds(3)),
+    };
+    reconciler
+        .reconcile_issue("octo/demo", 46, Some(&closed), closed.updated_at)
+        .await
+        .unwrap();
+    let resolved =
+        tokio::time::timeout(Duration::from_secs(3), fleet_reconnect_reader.next_frame())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(resolved.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+    let resolved = serde_json::from_str::<serde_json::Value>(&resolved.data).unwrap();
+    let current = snapshot().await;
+    assert_eq!(resolved["agent"]["escalation"], current["escalation"]);
+    assert_eq!(current["escalation"]["state"], "resolved");
+    assert_eq!(
+        current["escalation"]["resolved_at"],
+        serde_json::json!(closed.updated_at)
+    );
+    assert_eq!(current["issue_number"], 47);
 
     server_handle.abort();
 }

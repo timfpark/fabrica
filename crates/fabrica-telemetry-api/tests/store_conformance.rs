@@ -28,8 +28,8 @@ use fabrica_core::telemetry_api::{
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
-    InMemoryTelemetryStore, KpisQueryService, StreamNotification, TelemetryEventHub,
-    TelemetryIngestionService, query_escalations,
+    FleetLivenessService, InMemoryTelemetryStore, KpisQueryService, StreamNotification,
+    TelemetryEventHub, TelemetryIngestionService, query_escalations,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -4702,6 +4702,200 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
     snapshot
 }
 
+async fn fleet_escalations(store: Arc<dyn TelemetryStore>) {
+    let now = dt("2026-12-14T12:00:00Z");
+    let repo = "test/fleet";
+    let hub = TelemetryEventHub::new();
+    let mut updates = hub.subscribe();
+    let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+    let fleet = FleetLivenessService::new(store.clone());
+    let read = || async {
+        let result = fleet.list_fleet_agents(None, None, now).await.unwrap();
+        let agents = serde_json::to_value(result.agents).unwrap();
+        assert_eq!(agents.as_array().unwrap().len(), 3);
+        assert!(agents[1].get("escalation").is_none());
+        assert!(agents[2].get("escalation").is_none());
+        agents[0].clone()
+    };
+    for (r, agent) in [(repo, "a"), (repo, "b"), ("test/other", "a")] {
+        let mut state = make_fleet_state(r, agent, "live", RunnerState::Idle, None, now);
+        state.stopped_at = Some(now);
+        store.upsert_fleet_state(&state).await.unwrap();
+    }
+    let label = |n, action: &str| StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "pr".into(),
+        entity_number: n,
+        github_event_id: format!("{action}-{n}"),
+        event_type: action.into(),
+        label_name: Some("needs-human".into()),
+        actor: None,
+        pr_number: None,
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: now - Duration::minutes(3),
+    };
+    store
+        .upsert_github_timeline_events(&[label(1, "labeled"), label(2, "labeled")])
+        .await
+        .unwrap();
+    let trigger = |id: &str, n, minutes| {
+        let mut e = make_event(
+            id,
+            events::ESCALATION_TRIGGERED,
+            repo,
+            "a",
+            now - Duration::minutes(minutes),
+            None,
+            Some(Stage::Review),
+        );
+        e.pr_number = Some(n);
+        e.fields.insert("label".into(), json!("needs-human"));
+        e
+    };
+    let mut latest = trigger("z", 2, 2);
+    latest.fields.insert("assigned_to".into(), json!("human"));
+    latest.fields.insert(
+        "diagnostic_comment".into(),
+        json!({
+            "target_kind":"pr", "target_number":2, "comment_id":123, "body":"private"
+        }),
+    );
+    latest.fields.insert(
+        "checks".into(),
+        json!([{
+            "check_kind":"check_run", "check_id":4, "workflow_run_id":5, "description":"private"
+        }]),
+    );
+    let mut legacy = trigger("legacy", 3, 1);
+    legacy.fields.clear();
+    let batch = vec![latest.clone(), trigger("a", 1, 2), legacy];
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: batch.clone(),
+        })
+        .await
+        .unwrap();
+    let first = read().await;
+    assert_eq!(first["outstanding_escalation_count"], 2);
+    let summary = &first["escalation"];
+    assert_eq!(summary["event_id"], "z");
+    assert_eq!(summary["state"], "outstanding");
+    assert_eq!(summary["assigned_to"], "human");
+    assert_eq!(summary["diagnostic_comment"]["comment_id"], 123);
+    assert_eq!(summary["checks"][0]["workflow_run_id"], 5);
+    assert!(summary.get("issue_number").is_none());
+    assert!(!summary.to_string().contains("private"));
+    let mut frames = Vec::new();
+    while let Ok(notification) = updates.try_recv() {
+        if let StreamNotification::FleetUpdated { view, .. } = notification {
+            frames.push(serde_json::to_value(view).unwrap());
+        }
+    }
+    assert_eq!(frames, std::slice::from_ref(&first));
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![latest],
+        })
+        .await
+        .unwrap();
+    assert!(updates.try_recv().is_err());
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![trigger("late", 2, 4)],
+        })
+        .await
+        .unwrap();
+    ingestion.reproject_events(&batch).await.unwrap();
+    assert_eq!(read().await, first);
+    assert!(matches!(
+        updates.try_recv(),
+        Ok(StreamNotification::TelemetryEvent(_))
+    ));
+    assert!(updates.try_recv().is_err());
+    let complete = |n| {
+        let mut e = make_event(
+            &format!("merge-{n}"),
+            events::PR_MERGED,
+            repo,
+            "b",
+            now,
+            None,
+            None,
+        );
+        e.pr_number = Some(n);
+        e
+    };
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![complete(2)],
+        })
+        .await
+        .unwrap();
+    let remaining = read().await;
+    assert_eq!(remaining["outstanding_escalation_count"], 1);
+    assert_eq!(remaining["escalation"]["pr_number"], 1);
+    assert!(matches!(
+        updates.try_recv(),
+        Ok(StreamNotification::TelemetryEvent(_))
+    ));
+    let StreamNotification::FleetUpdated { view, .. } = updates.try_recv().unwrap() else {
+        panic!("expected a Fleet update for the triggering agent");
+    };
+    assert_eq!(serde_json::to_value(view).unwrap(), remaining);
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![complete(1)],
+        })
+        .await
+        .unwrap();
+    let fallback = read().await;
+    assert_eq!(fallback["outstanding_escalation_count"], 0);
+    assert_eq!(fallback["escalation"]["state"], "unknown");
+    assert_eq!(fallback["escalation"]["event_id"], "legacy");
+    assert!(fallback["escalation"].get("label").is_none());
+
+    let mut transfer = trigger("transfer", 3, 0);
+    transfer.agent = "b".into();
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![transfer],
+        })
+        .await
+        .unwrap();
+    let scoped = fleet
+        .list_fleet_agents(Some(repo), None, now)
+        .await
+        .unwrap();
+    let agents = serde_json::to_value(scoped.agents).unwrap();
+    assert_eq!(agents[0]["escalation"]["event_id"], "z");
+    assert_eq!(agents[0]["escalation"]["state"], "resolved");
+    assert_eq!(agents[0]["escalation"]["resolved_at"], json!(now));
+    assert_eq!(agents[1]["escalation"]["event_id"], "transfer");
+}
+
+#[tokio::test]
+async fn fleet_escalation_delivery() {
+    fleet_escalations(Arc::new(InMemoryTelemetryStore::default())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    fleet_escalations(Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await;
+    let fleet = FleetLivenessService::new(Arc::new(SqliteTelemetryStore::open(&path).unwrap()));
+    let scoped = fleet
+        .list_fleet_agents(Some("test/fleet"), Some("a"), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(scoped.agents.len(), 1);
+    assert_eq!(
+        serde_json::to_value(scoped).unwrap()["agents"][0]["escalation"]["event_id"],
+        "z"
+    );
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        fleet_escalations(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+}
+
 #[tokio::test]
 async fn escalation_store_conformance() {
     let expected = escalation_conformance(&InMemoryTelemetryStore::default()).await;
@@ -4865,6 +5059,56 @@ async fn init_postgres_schema(pool: &PgPool, version: u32) {
             .execute(pool)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fleet_escalation_upgrade() {
+    const LEGACY: &str = "
+        INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent,
+            repo, run_id, workflow, issue_number, pr_number, fields_json)
+        VALUES ('older', 1, '2026-12-14T12:00:00.000000000Z', 'info', 'escalation.triggered',
+            'a','test/legacy','run','feature_delivery',1,2,'{}'),
+            ('newer', 1, '2026-12-14T12:01:00.000000000Z', 'info', 'escalation.triggered',
+            'b','test/legacy','run','feature_delivery',1,2,'{}');
+        INSERT INTO github_timeline_events (repo, entity_type, entity_number, github_event_id,
+            event_type, label_name, occurred_at)
+        VALUES ('test/legacy','pr',2,'label','labeled','needs-human','2026-12-14T11:59:00.000000000Z');";
+    async fn check(store: &dyn TelemetryStore) {
+        let repo = "test/legacy";
+        for agent in ["a", "b"] {
+            store
+                .upsert_fleet_state(&make_fleet_state(
+                    repo,
+                    agent,
+                    "run",
+                    RunnerState::Idle,
+                    None,
+                    dt("2026-12-14T12:02:00Z"),
+                ))
+                .await
+                .unwrap();
+        }
+        let work = store.list_fleet_escalations(None, None).await.unwrap();
+        assert_eq!(work.len(), 1);
+        let (summary, count) = &work[&(repo.into(), "b".into())];
+        assert_eq!(summary.event_id, "newer");
+        assert_eq!(*count, 1);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        init_sqlite_schema(&conn, 7);
+        conn.execute_batch(LEGACY).unwrap();
+    }
+    check(&SqliteTelemetryStore::open(&path).unwrap()).await;
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        init_postgres_schema(env.store.pool(), 7).await;
+        env.store.pool().execute(LEGACY).await.unwrap();
+        env.store.migrate().await.unwrap();
+        check(&env.store).await;
+        env.teardown().await;
     }
 }
 
