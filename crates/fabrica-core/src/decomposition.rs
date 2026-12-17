@@ -285,10 +285,11 @@ impl DecompositionOutput {
         }
         for child in &self.children {
             let mut deps = child.depends_on_existing.clone();
-            if deps
-                .iter()
-                .any(|&n| n == 0 || n == parent || !request.backlog_snapshot.contains_key(&n))
-            {
+            if deps.iter().any(|&n| {
+                n == 0
+                    || (n == parent && disposition == ParentDisposition::ReplaceWithChildren)
+                    || (n != parent && !existing.contains(&n))
+            }) {
                 return Err(format!(
                     "{} has invalid depends_on_existing",
                     child.local_id
