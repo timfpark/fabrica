@@ -204,7 +204,7 @@ impl IssueAgentRunner {
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut base_sync_required_heads: HashSet<String> = HashSet::new();
-        let mut pending_inherited: Option<InheritedRecovery> = None;
+        let mut pending_rerun: Option<PendingCiRerun> = None;
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut prev_stage: Option<Stage> = None;
 
@@ -223,15 +223,15 @@ impl IssueAgentRunner {
                 .get_pr_uncached(&self.ctx.repo, pr_number)
                 .await?;
             let current_head_sha = live_detail.pr.head_sha.clone();
-            let mut inherited = pending_inherited.take();
-            if inherited
+            let mut rerun_request = pending_rerun.take();
+            if rerun_request
                 .as_ref()
                 .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
                 || pending_post_rerun
                     .as_ref()
                     .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
             {
-                inherited = None;
+                rerun_request = None;
                 let _ = worktree.cleanup();
                 worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
                     Ok(wt) => {
@@ -1043,7 +1043,7 @@ impl IssueAgentRunner {
                     &ci_corr,
                     &mut seen_completed_checks,
                     &post_rerun_baselines,
-                    inherited.is_some(),
+                    rerun_request.is_some(),
                 )
                 .await
             {
@@ -1094,12 +1094,18 @@ impl IssueAgentRunner {
                 .iter()
                 .map(EscalationCheck::from)
                 .collect();
-            if let Some(prior) = inherited {
-                let remaining = remaining_inherited_checks(&prior.checks, &ci_summary);
+            if let Some(prior) = rerun_request {
+                let remaining = remaining_failed_checks(&prior.checks, &ci_summary);
                 if !remaining.is_empty() {
                     let rerun = self.stage_phase(&ci_corr, "rerun");
                     match self
-                        .rerun_inherited_checks(&live_detail.pr, remaining)
+                        .rerun_failed_checks(
+                            &live_detail.pr,
+                            remaining,
+                            prior.reason,
+                            &ci_corr,
+                            &mut infra_reruns_by_head,
+                        )
                         .await?
                     {
                         CiRerunOutcome::Watch(expectation) => {
@@ -1427,15 +1433,13 @@ impl IssueAgentRunner {
                                     .await;
                             }
                             CiFixStatus::TransientFlake => {
-                                drop(post_run);
-                                let rerun = self.stage_phase(&ci_corr, "rerun");
                                 // Defense in depth: confirm worktree HEAD still equals the failing
                                 // PR SHA before authorizing a no-commit flake rerun.
                                 let post_ci_fix_sha =
                                     self.ports.git.current_head_sha(worktree.path())?;
                                 if !post_ci_fix_sha.eq_ignore_ascii_case(&current_head_sha) {
                                     let _ = worktree.cleanup();
-                                    drop(rerun);
+                                    drop(post_run);
                                     return self
                                         .escalate_pr_with_checks(
                                             issue.number,
@@ -1450,44 +1454,17 @@ impl IssueAgentRunner {
                                         )
                                         .await;
                                 }
-                                // No new commit on HEAD: do NOT push or post a `type=ci_fix`
-                                // attempt marker; instead rerun failed workflow jobs under the
-                                // bounded `limits.max_ci_infra_reruns` ceiling.
-                                match self
-                                    .attempt_ci_flake_rerun(
-                                        pr_number,
-                                        &current_head_sha,
-                                        &ci_summary.failed_checks,
-                                        &ci_corr,
-                                        &mut infra_reruns_by_head,
-                                        "transient CI flake (reported by ci_fix)",
-                                        ci_fix_out.root_cause.as_deref(),
-                                    )
-                                    .await?
-                                {
-                                    CiRerunOutcome::Watch(expectation) => {
-                                        pending_post_rerun = Some(expectation);
-                                        continue;
-                                    }
-                                    CiRerunOutcome::Escalate {
-                                        reason_code,
-                                        detail,
-                                    } => {
-                                        let _ = worktree.cleanup();
-                                        drop(rerun);
-                                        return self
-                                            .escalate_pr_with_checks(
-                                                issue.number,
-                                                &live_detail.pr,
-                                                Stage::CiFix,
-                                                reason_code,
-                                                &detail,
-                                                &issue_budget,
-                                                &failed_checks,
-                                            )
-                                            .await;
-                                    }
-                                }
+                                // No push or attempt marker: recheck the remote head and CI
+                                // through the bounded watch before spending a flake rerun.
+                                pending_rerun = Some(PendingCiRerun {
+                                    head_sha: current_head_sha,
+                                    checks: ci_summary.failed_checks,
+                                    reason: CiRerunReason::Flake {
+                                        label: "transient CI flake (reported by ci_fix)",
+                                        root_cause: ci_fix_out.root_cause,
+                                    },
+                                });
+                                continue;
                             }
                             CiFixStatus::Fixed => {}
                         }
@@ -1754,9 +1731,10 @@ impl IssueAgentRunner {
                         if main_recovered {
                             // Re-enter through the uncached PR read and bounded CI watch. A push
                             // or manual retry during the baseline wait supersedes the old snapshot.
-                            pending_inherited = Some(InheritedRecovery {
+                            pending_rerun = Some(PendingCiRerun {
                                 head_sha: current_head_sha,
                                 checks: inherited_checks.into_iter().cloned().collect(),
+                                reason: CiRerunReason::Inherited,
                             });
                             continue;
                         }
@@ -1789,43 +1767,15 @@ impl IssueAgentRunner {
                             .await;
                     }
                     CiFailureClass::InfraFlake => {
-                        drop(setup);
-                        let rerun = self.stage_phase(&ci_corr, "rerun");
-                        match self
-                            .attempt_ci_flake_rerun(
-                                pr_number,
-                                &current_head_sha,
-                                &ci_summary.failed_checks,
-                                &ci_corr,
-                                &mut infra_reruns_by_head,
-                                "infrastructure flakes",
-                                None,
-                            )
-                            .await?
-                        {
-                            CiRerunOutcome::Watch(expectation) => {
-                                pending_post_rerun = Some(expectation);
-                                continue;
-                            }
-                            CiRerunOutcome::Escalate {
-                                reason_code,
-                                detail,
-                            } => {
-                                let _ = worktree.cleanup();
-                                drop(rerun);
-                                return self
-                                    .escalate_pr_with_checks(
-                                        issue.number,
-                                        &live_detail.pr,
-                                        Stage::CiFix,
-                                        reason_code,
-                                        &detail,
-                                        &issue_budget,
-                                        &failed_checks,
-                                    )
-                                    .await;
-                            }
-                        }
+                        pending_rerun = Some(PendingCiRerun {
+                            head_sha: current_head_sha,
+                            checks: ci_summary.failed_checks,
+                            reason: CiRerunReason::Flake {
+                                label: "infrastructure flakes",
+                                root_cause: None,
+                            },
+                        });
+                        continue;
                     }
                     CiFailureClass::Unknown => {
                         let failing_names: Vec<String> = ci_summary
@@ -2559,27 +2509,59 @@ impl IssueAgentRunner {
         Ok(updates)
     }
 
-    async fn rerun_inherited_checks(
+    async fn rerun_failed_checks(
         &self,
         pr: &AgentPullRequest,
         failed: Vec<CheckRunInfo>,
+        reason: CiRerunReason,
+        ci_corr: &CorrelationContext,
+        infra_reruns_by_head: &mut BTreeMap<String, u32>,
     ) -> Result<CiRerunOutcome, AgentError> {
-        let names = failed
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let missing = missing_run_id_checks(&failed);
-        if !missing.is_empty() {
-            return Ok(CiRerunOutcome::Escalate {
-                reason_code: "ci_inherited_rerun_unavailable",
-                detail: format!(
-                    "`{}` recovered for check(s) {names}, but no workflow run ID was available for `gh run rerun --failed` on: {}; escalated without consuming ci_fix_attempts.",
-                    self.ctx.default_branch,
-                    missing.join(", ")
-                ),
-            });
-        }
+        let (reason_code, context, mut next_rerun) = match reason {
+            CiRerunReason::Inherited => {
+                let names = failed
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let context = format!(
+                    "`{}` recovered for check(s) {names}",
+                    self.ctx.default_branch
+                );
+                let missing = missing_run_id_checks(&failed);
+                if !missing.is_empty() {
+                    return Ok(CiRerunOutcome::Escalate {
+                        reason_code: "ci_inherited_rerun_unavailable",
+                        detail: format!(
+                            "{context}, but no workflow run ID was available for `gh run rerun --failed` on: {}; escalated without consuming ci_fix_attempts.",
+                            missing.join(", ")
+                        ),
+                    });
+                }
+                ("ci_inherited_rerun_failed", format!("{context}."), None)
+            }
+            CiRerunReason::Flake { label, root_cause } => {
+                let context = format!("PR #{} {label}", pr.number);
+                let suffix = root_cause
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_default(|s| format!(" Root cause: {s}"));
+                let local = infra_reruns_by_head.get(&pr.head_sha).copied().unwrap_or(0);
+                let next = match self
+                    .next_flake_rerun(&failed, ci_corr, local, &context, &suffix)
+                    .await
+                {
+                    Ok(next) => next,
+                    Err(escalation) => return Ok(escalation),
+                };
+                (
+                    "ci_infra_rerun_failed",
+                    format!("{context} detected.{suffix}"),
+                    Some(next),
+                )
+            }
+        };
 
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
@@ -2617,7 +2599,7 @@ impl IssueAgentRunner {
                         {
                             let summary = summarize_check_runs(&checks);
                             runs.retain(|id, targets| {
-                                *targets = remaining_inherited_checks(targets, &summary);
+                                *targets = remaining_failed_checks(targets, &summary);
                                 !targets.is_empty() && !running(*id)
                             });
                             baselines.extend(before);
@@ -2628,12 +2610,15 @@ impl IssueAgentRunner {
                     Err(refresh_err) => format!("{err}; PR recheck failed: {refresh_err}"),
                 };
                 return Ok(CiRerunOutcome::Escalate {
-                    reason_code: "ci_inherited_rerun_failed",
+                    reason_code,
                     detail: format!(
-                        "`{}` recovered for check(s) {names}, but rerunning PR workflow run {run_id} failed ({diagnostic}); escalated without consuming ci_fix_attempts.",
-                        self.ctx.default_branch
+                        "{context} Rerunning PR workflow run {run_id} failed ({diagnostic}); escalated without consuming ci_fix_attempts."
                     ),
                 });
+            }
+            // Charge once per batch, only after GitHub accepts a rerun.
+            if let Some(next) = next_rerun.take() {
+                infra_reruns_by_head.insert(pr.head_sha.clone(), next);
             }
             baselines.extend(before);
         }
@@ -2643,22 +2628,14 @@ impl IssueAgentRunner {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn attempt_ci_flake_rerun(
+    async fn next_flake_rerun(
         &self,
-        pr_number: u64,
-        current_head_sha: &str,
         failed_checks: &[CheckRunInfo],
         ci_corr: &CorrelationContext,
-        infra_reruns_by_head: &mut BTreeMap<String, u32>,
-        flake_label: &str,
-        root_cause: Option<&str>,
-    ) -> Result<CiRerunOutcome, AgentError> {
-        let root_cause_suffix = root_cause
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_default(|s| format!(" Root cause: {s}"));
-
+        local_reruns: u32,
+        context: &str,
+        root_cause_suffix: &str,
+    ) -> Result<u32, CiRerunOutcome> {
         let unique_runs: BTreeSet<u64> = failed_checks.iter().filter_map(|c| c.run_id).collect();
         let missing_run_id_checks = missing_run_id_checks(failed_checks);
 
@@ -2666,10 +2643,6 @@ impl IssueAgentRunner {
             .iter()
             .map(|c| c.run_attempt.saturating_sub(1))
             .max()
-            .unwrap_or(0);
-        let local_reruns = infra_reruns_by_head
-            .get(current_head_sha)
-            .copied()
             .unwrap_or(0);
         let limit = self.config.limits.max_ci_infra_reruns;
 
@@ -2691,10 +2664,10 @@ impl IssueAgentRunner {
                         observed_reruns = observed_reruns.max(attempt.saturating_sub(1));
                     }
                     Err(err) => {
-                        return Ok(CiRerunOutcome::Escalate {
+                        return Err(CiRerunOutcome::Escalate {
                             reason_code: "ci_infra_rerun_unavailable",
                             detail: format!(
-                                "PR #{pr_number} {flake_label} detected, but failed to query workflow run {run_id} attempt count ({err}); refusing to rerun without verifying limits.max_ci_infra_reruns.{root_cause_suffix}"
+                                "{context} detected, but failed to query workflow run {run_id} attempt count ({err}); refusing to rerun without verifying limits.max_ci_infra_reruns.{root_cause_suffix}"
                             ),
                         });
                     }
@@ -2707,38 +2680,25 @@ impl IssueAgentRunner {
         self.emit_retry_checked(ci_corr, "ci_infra_reruns", current_reruns, limit, exceeded);
 
         if !missing_run_id_checks.is_empty() || unique_runs.is_empty() {
-            return Ok(CiRerunOutcome::Escalate {
+            return Err(CiRerunOutcome::Escalate {
                 reason_code: "ci_infra_rerun_unavailable",
                 detail: format!(
-                    "PR #{pr_number} {flake_label} detected, but no workflow run ID was available for `gh run rerun --failed` on: {}. Retrigger the external checks manually.{root_cause_suffix}",
+                    "{context} detected, but no workflow run ID was available for `gh run rerun --failed` on: {}. Retrigger the external checks manually.{root_cause_suffix}",
                     missing_run_id_checks.join(", ")
                 ),
             });
         }
 
         if exceeded {
-            return Ok(CiRerunOutcome::Escalate {
+            return Err(CiRerunOutcome::Escalate {
                 reason_code: "max_ci_infra_reruns_exceeded",
                 detail: format!(
-                    "PR #{pr_number} {flake_label} persisted after {current_reruns}/{limit} rerun(s).{root_cause_suffix}"
+                    "{context} persisted after {current_reruns}/{limit} rerun(s).{root_cause_suffix}"
                 ),
             });
         }
 
-        for run_id in unique_runs {
-            self.ports
-                .github
-                .rerun_failed_workflow(&self.ctx.repo, run_id)
-                .await?;
-        }
-        infra_reruns_by_head.insert(
-            current_head_sha.to_string(),
-            current_reruns.saturating_add(1),
-        );
-        Ok(CiRerunOutcome::Watch(PostRerunExpectation {
-            head_sha: current_head_sha.to_string(),
-            baselines: RerunCheckBaseline::from_check_runs(failed_checks),
-        }))
+        Ok(current_reruns.saturating_add(1))
     }
 
     async fn return_to_stage1_if_review_needed_after_push(
@@ -2837,7 +2797,7 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun_baselines: &[RerunCheckBaseline],
-        rechecking_inherited: bool,
+        rechecking_before_rerun: bool,
     ) -> CiWatchOutcome {
         let previously_seen = seen_completed.len();
         let watch_start = self.ports.runtime.now_utc();
@@ -2911,7 +2871,7 @@ impl IssueAgentRunner {
                     );
                     if summary.all_terminal && !waiting_for_rerun {
                         // A pre-rerun refresh of the same failure isn't a second CI run.
-                        if rechecking_inherited
+                        if rechecking_before_rerun
                             && seen_completed.len() == previously_seen
                             && summary.status == CiCheckStatus::Failed
                         {
@@ -3371,15 +3331,21 @@ impl IssueAgentRunner {
     }
 }
 
-struct InheritedRecovery {
-    head_sha: String,
-    checks: Vec<CheckRunInfo>,
+enum CiRerunReason {
+    Inherited,
+    Flake {
+        label: &'static str,
+        root_cause: Option<String>,
+    },
 }
 
-fn remaining_inherited_checks(
-    prior: &[CheckRunInfo],
-    current: &CiChecksSummary,
-) -> Vec<CheckRunInfo> {
+struct PendingCiRerun {
+    head_sha: String,
+    checks: Vec<CheckRunInfo>,
+    reason: CiRerunReason,
+}
+
+fn remaining_failed_checks(prior: &[CheckRunInfo], current: &CiChecksSummary) -> Vec<CheckRunInfo> {
     current
         .failed_checks
         .iter()
