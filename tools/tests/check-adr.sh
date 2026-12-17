@@ -63,6 +63,11 @@ create_valid_fixture() {
 title: "ADR 0001: First Decision"
 description: Synthetic first ADR fixture
 ms.date: 2026-12-13
+subsystems:
+  - repo
+  - tools
+keywords:
+  - example
 ---
 
 ## Decision summary
@@ -81,6 +86,7 @@ EOF
 title: 'ADR 0002: Second Decision'
 description: Synthetic second ADR fixture
 ms.date: 2026-12-13
+subsystems: [agent]
 ---
 
 ## Decision summary
@@ -105,10 +111,10 @@ Record amendments as `amends [ADR NNNN](./NNNN-slug.md)`.
 
 ## Records
 
-| ADR                                        | Title           | Status   |
-|--------------------------------------------|-----------------|----------|
-| [0001](./0001-first-decision.md)           | First Decision  | Accepted |
-| [0002](./0002-second-decision.md)          | Second Decision | Accepted |
+| ADR                               | Title           | Subsystems      | Status   |
+|-----------------------------------|-----------------|-----------------|----------|
+| [0001](./0001-first-decision.md)  | First Decision  | `tools`, `repo` | Accepted |
+| [0002](./0002-second-decision.md) | Second Decision | `agent`         | Accepted |
 EOF
 }
 
@@ -120,6 +126,77 @@ test_clean_fixture_passes() {
 
 test_real_repo_adrs_pass() {
   assert_passes "real_repo_adrs_pass" "${TEST_REPO_ROOT}/docs/adrs"
+}
+
+test_decision_summary_required() {
+  local dir="${TMP_ROOT}/summary"
+  create_valid_fixture "$dir"
+  local adr="${dir}/0002-second-decision.md"
+  cat > "$adr" <<'EOF'
+---
+title: "ADR 0002: Second Decision"
+description: Missing summary
+subsystems: [agent]
+---
+
+```markdown
+## Decision summary
+
+Only an example.
+```
+EOF
+  assert_fails_with "missing_summary" "$dir" "0002-second-decision.md: missing '## Decision summary'"
+  printf '\n## Decision summary\n\n   \n## Context\n\nNot a summary.\n' >> "$adr"
+  assert_fails_with "empty_summary" "$dir" "0002-second-decision.md: empty '## Decision summary'"
+}
+
+test_summary_comments() {
+  local dir="${TMP_ROOT}/summary-comments"
+  create_valid_fixture "$dir"
+  local adr="${dir}/0002-second-decision.md"
+  sed '/^## Decision summary/,$d' "$adr" > "${dir}/header"
+  cp "${dir}/header" "$adr"
+  printf '<!--\n## Decision summary\n-->\n## Context\n' >> "$adr"
+  assert_fails_with "commented_heading" "$dir" "0002-second-decision.md: missing '## Decision summary'"
+
+  cp "${dir}/header" "$adr"
+  printf '## Decision summary\n\n<!-- draft -->\n<!--\nMore notes\n-->\n' >> "$adr"
+  assert_fails_with "comment_only_summary" "$dir" "0002-second-decision.md: empty '## Decision summary'"
+  printf '<!-- before -->Visible decision.<!-- after -->\n' >> "$adr"
+  assert_passes "visible_summary_beside_comments" "$dir"
+}
+
+test_subsystem_list_items() {
+  local dir="${TMP_ROOT}/subsystem-items"
+  create_valid_fixture "$dir"
+  local adr="${dir}/0001-first-decision.md"
+  cp "$adr" "${dir}/original"
+  sed 's/^  - repo$/  - repo, tools/; /^  - tools$/d' "${dir}/original" > "$adr"
+  assert_fails_with "combined_block_item" "$dir" "missing 'repo, tools'"
+
+  sed '/^subsystems:/,/^  - tools$/c\
+subsystems: ["repo, tools"]
+' "${dir}/original" > "$adr"
+  assert_fails_with "combined_flow_item" "$dir" "missing 'repo, tools'"
+  sed "s/\"repo, tools\"/'repo', \"tools\"/" "$adr" > "${dir}/quoted"
+  mv "${dir}/quoted" "$adr"
+  assert_passes "reordered_quoted_flow_items" "$dir"
+}
+
+test_subsystem_drift_fails() {
+  local dir="${TMP_ROOT}/subsystems"
+  create_valid_fixture "$dir"
+  sed 's/`tools`, `repo`/`repo`, `config`/' "${dir}/README.md" > "${dir}/index"
+  mv "${dir}/index" "${dir}/README.md"
+  local output=""
+  if output="$(check_adr_integrity "$dir" 2>&1)"; then
+    fail_test "subsystem_drift" "expected mismatched tags to fail"
+  elif [[ "$output" == *"docs/adrs/README.md:"* && "$output" == *"docs/adrs/0001-first-decision.md"* &&
+          "$output" == *"missing 'tools'"* && "$output" == *"unexpected 'config'"* ]]; then
+    pass_test
+  else
+    fail_test "subsystem_drift" "expected both tag differences and paths, got: ${output}"
+  fi
 }
 
 test_duplicate_adr_prefix_fails() {
@@ -444,6 +521,7 @@ EOF
   cp "${TEST_REPO_ROOT}/tools/check" "${repo}/tools/check"
   chmod +x "${repo}/tools/check"
   cp "${TEST_REPO_ROOT}/.markdownlint.json" "${repo}/.markdownlint.json"
+  cp "${TEST_REPO_ROOT}/rust-toolchain.toml" "$repo/"
 
   cat > "${repo}/README.md" <<'EOF'
 ---
@@ -459,6 +537,43 @@ EOF
 
   create_valid_fixture "${repo}/docs/adrs"
 
+  git -C "$repo" init -q
+  mkdir -p "${repo}/nested guide" "${repo}/packages/member/src" "${repo}/implicit/src" "${repo}/crates/nonmember"
+  local guide="${repo}/nested guide/AGENTS.md"
+  awk '1; END { for (i = NR; i < 299; i++) print "Guide line" }' "${repo}/README.md" > "$guide"
+  git -C "$repo" add -- "nested guide/AGENTS.md"
+  cp "$guide" "${repo}/AGENTS.md"
+  printf 'Untracked line 300\n' >> "${repo}/AGENTS.md"
+  cat > "${repo}/Cargo.toml" <<'EOF'
+[workspace]
+members = ["packages/*"] # not crates/nonmember
+resolver = "2"
+EOF
+  touch "${repo}/packages/member/src/lib.rs" "${repo}/implicit/src/lib.rs"
+  cat > "${repo}/packages/member/Cargo.toml" <<'EOF'
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.fabrica]
+kind = "contract"
+
+[dependencies]
+implicit = { path = "../../implicit" }
+EOF
+  cat > "${repo}/implicit/Cargo.toml" <<'EOF'
+[package]
+name = "implicit"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.fabrica]
+kind = "kit"
+EOF
+  cp "${repo}/README.md" "${repo}/packages/member/README.md"
+  cp "${repo}/README.md" "${repo}/implicit/README.md"
+
   local output=""
 
   # 1. --help documents ADR integrity check
@@ -468,12 +583,34 @@ EOF
     fail_test "cli_help_documents_adr_check" "expected 'ADR integrity' in --help output, got: ${output}"
   fi
 
-  # 2. Clean repo passes with --skip-rust --skip-webapp
+  # 2. A tracked 299-line guide passes; an untracked 300-line guide is out of scope.
   if output="$(PATH="${stub_bin}:${PATH}" "${repo}/tools/check" --allow-default-branch --skip-rust --skip-webapp 2>&1)"; then
     pass_test
   else
     fail_test "cli_e2e_clean_passes" "expected exit 0, got: ${output}"
   fi
+
+  printf 'Unterminated line 300' >> "$guide"
+  if output="$(PATH="${stub_bin}:${PATH}" "${repo}/tools/check" --allow-default-branch --skip-rust --skip-webapp 2>&1)"; then
+    fail_test "cli_guide_limit" "expected a 300-line guide to fail"
+  elif [[ "$output" == *"nested guide/AGENTS.md: 300 lines"* ]]; then
+    pass_test
+  else
+    fail_test "cli_guide_limit" "expected path and logical line count, got: ${output}"
+  fi
+  cp "${repo}/README.md" "$guide"
+  local member
+  for member in packages/member implicit; do
+    rm "${repo}/${member}/README.md"
+    if output="$(PATH="${stub_bin}:${PATH}" "${repo}/tools/check" --allow-default-branch --skip-rust --skip-webapp 2>&1)"; then
+      fail_test "cli_member_readme" "expected missing ${member}/README.md to fail"
+    elif [[ "$output" == *"${member}/README.md: missing"* ]]; then
+      pass_test
+    else
+      fail_test "cli_member_readme" "expected ${member}/README.md path, got: ${output}"
+    fi
+    cp "${repo}/README.md" "${repo}/${member}/README.md"
+  done
 
   # 3. Introduce duplicate ADR number and verify full check fails
   cat > "${repo}/docs/adrs/0002-duplicate.md" <<'EOF'
@@ -516,6 +653,10 @@ EOF
 main() {
   test_clean_fixture_passes
   test_real_repo_adrs_pass
+  test_decision_summary_required
+  test_summary_comments
+  test_subsystem_list_items
+  test_subsystem_drift_fails
   test_duplicate_adr_prefix_fails
   test_mismatched_frontmatter_title_number_fails
   test_missing_adr_prefix_in_title_fails

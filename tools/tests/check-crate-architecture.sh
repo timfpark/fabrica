@@ -6,6 +6,7 @@ trap 'rm -rf "$repo"' EXIT
 mkdir -p "$repo/tools"
 cp "$(dirname "${BASH_SOURCE[0]}")/../check" "$repo/tools/check"
 cp "$(dirname "${BASH_SOURCE[0]}")/../../rust-toolchain.toml" "$repo/"
+cp "$(dirname "${BASH_SOURCE[0]}")/../../.markdownlint.json" "$repo/"
 cd "$repo"
 
 cat > Cargo.toml <<'EOF'
@@ -17,6 +18,14 @@ EOF
 member() {
   mkdir -p "$1/src"
   touch "$1/src/$2.rs"
+  cat > "$1/README.md" <<EOF
+---
+title: $1
+description: Crate architecture fixture for $1
+---
+
+Fixture workspace member.
+EOF
   cat > "$1/Cargo.toml" <<EOF
 [package]
 name = "$1"
