@@ -190,6 +190,8 @@ eval "$(./tools/cli pool env --name alejandro)"
 
 Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths from the caller's directory. The server starts in that same directory, so relative database paths keep their meaning. If the build fails, the wrapper returns Cargo's exit status without starting the server.
 
+Press Ctrl+C or send `SIGTERM` to stop the API. It closes live event streams and exits as soon as requests drain and background cleanup finishes, with a five-second limit from the first signal. Press Ctrl+C again to exit immediately. A second signal or an expired deadline forces the API to exit with status `1` and prints the reason to stderr.
+
 ### Start-api prerequisites
 
 * `bash`, `jq`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`

@@ -13,6 +13,7 @@ use fabrica_telemetry::{
 };
 use fabrica_telemetry_postgres::{PostgresStoreConfig, PostgresTelemetryStore};
 use fabrica_telemetry_sqlite::{SqliteStoreConfig, SqliteTelemetryStore};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +24,7 @@ use tokio::sync::watch;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DATABASE_URL: &str = "./fabrica-telemetry.db";
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -282,7 +284,10 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    spawn_shutdown_signal_handler(shutdown_tx);
+    if let Err(err) = spawn_shutdown_signal_handler(shutdown_tx) {
+        eprintln!("error: failed to install shutdown handler: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let event_hub = TelemetryEventHub::new();
 
@@ -466,29 +471,52 @@ fn start_optional_reconciler(
     }
 }
 
-fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) -> std::io::Result<()> {
+    // Keep the deadline and signals live even if the server runtime is waiting
+    // for a blocking database task during teardown.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let guard = runtime.enter();
+    #[cfg(unix)]
+    let mut next_signal = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        async move || {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                () = async {
-                    if let Some(ref mut s) = sigterm {
-                        let _ = s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {}
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(windows)]
+    let mut next_signal = {
+        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        async move || {
+            interrupt.recv().await;
         }
-        let _ = shutdown_tx.send(true);
-    });
+    };
+    drop(guard);
+
+    let watchdog = async move {
+        next_signal().await;
+        let deadline = tokio::time::sleep(SHUTDOWN_BUDGET);
+        shutdown_tx.send_replace(true);
+        let reason = tokio::select! {
+            () = deadline => format!("{}s shutdown deadline reached", SHUTDOWN_BUDGET.as_secs()),
+            () = next_signal() => "second signal received".to_owned(),
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "fabrica-telemetry-api: forcing exit: {reason}"
+        );
+        std::process::exit(1);
+    };
+    std::thread::Builder::new()
+        .name("shutdown-watchdog".into())
+        .spawn(move || runtime.block_on(watchdog))?;
+    Ok(())
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
