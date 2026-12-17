@@ -104,8 +104,6 @@ impl IssueAgentRunner {
                     .await
             }
             Err(err) => {
-                self.release_peer_review_claim(pr.number, &pr.head_sha)
-                    .await;
                 self.handle_peer_check_failure(
                     &pr,
                     &corr,
@@ -117,8 +115,11 @@ impl IssueAgentRunner {
                 .await
             }
         };
-        // Even a failed start may have created the run before the response was lost.
         if !submitted {
+            // Hold the claim through any needs-human escalation so another peer cannot reclaim it.
+            self.release_peer_review_claim(pr.number, &pr.head_sha)
+                .await;
+            // Even a failed start may have created the run before the response was lost.
             self.publish_peer_review(
                 &corr,
                 &pr,
@@ -340,11 +341,7 @@ impl IssueAgentRunner {
         let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
 
         let review_output: ReviewOutput = match stage_attempt {
-            StageAttemptOutcome::Cancelled => {
-                self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-                    .await;
-                return Ok(CycleOutcome::Shutdown);
-            }
+            StageAttemptOutcome::Cancelled => return Ok(CycleOutcome::Shutdown),
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 self.emit_budget_exceeded(corr, "issue", spent, limit);
                 return self
@@ -407,8 +404,6 @@ impl IssueAgentRunner {
                 && summarize_check_runs(&self.get_ci_checks(&reviewed_head_sha).await?).status
                     != CiCheckStatus::Passed)
         {
-            self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-                .await;
             return Ok(CycleOutcome::PeerReviewDiscardedStale {
                 pr_number: pr.number,
                 reviewed_head_sha,
@@ -729,22 +724,16 @@ impl IssueAgentRunner {
         let marker_line = match self.format_attempt_marker_or_log(&marker, corr) {
             Ok(line) => line,
             Err(marker_err_detail) => {
-                // Apply `needs-human` before releasing the peer review claim to avoid a reclaim race.
-                let label_res = self
-                    .ports
+                self.ports
                     .github
                     .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+                    .await?;
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
                     .await;
-                if label_res.is_ok() {
-                    let _ = self
-                        .ports
-                        .github
-                        .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
-                        .await;
-                    self.label_peer_review_issue(corr).await;
-                }
-                self.release_peer_review_claim(pr.number, head_sha).await;
-                label_res?;
+                self.label_peer_review_issue(corr).await;
 
                 let esc_detail = if detail.trim().is_empty() {
                     format!("{marker_err_detail}\n\nOriginal Stage 4 failure: `{reason_code}`.")
@@ -791,9 +780,6 @@ impl IssueAgentRunner {
             .github
             .comment_issue(&self.ctx.repo, pr.number, &failure_comment)
             .await?;
-
-        // Always release our temporary PR review claim.
-        self.release_peer_review_claim(pr.number, head_sha).await;
 
         let exceeded = next_failures >= limit;
         self.emit_retry_checked(corr, "review_failures", next_failures, limit, exceeded);

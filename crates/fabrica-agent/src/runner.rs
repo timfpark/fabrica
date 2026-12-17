@@ -4428,6 +4428,7 @@ mod tests {
         draft_transitions: Vec<(u64, bool)>,
         updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
+        pr_labels_at_review_release: Option<Vec<String>>,
         missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -4704,6 +4705,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<std::num::NonZeroU64>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if body.contains("state=released") {
+                    guard.pr_labels_at_review_release = guard
+                        .open_prs
+                        .iter()
+                        .find(|pr| pr.number == issue_number)
+                        .map(|pr| pr.labels.clone());
+                }
                 guard.posted_comments.push((issue_number, body.to_string()));
                 let next_id = 1000 + guard.posted_comments.len() as u64;
                 let author = guard
@@ -4953,14 +4961,13 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.submitted_reviews.push((pr_number, request.clone()));
+                if let Some(outcome) = guard.review_submit_outcomes.pop_front() {
+                    return Ok(outcome);
+                }
                 if let Some(error) = &guard.review_submit_error {
                     return Err(AgentPortError::GitHub(error.clone()));
                 }
-                let outcome = guard
-                    .review_submit_outcomes
-                    .pop_front()
-                    .unwrap_or(ReviewSubmissionOutcome::Submitted { review_id: 1 });
-                Ok(outcome)
+                Ok(ReviewSubmissionOutcome::Submitted { review_id: 1 })
             })
         }
 
