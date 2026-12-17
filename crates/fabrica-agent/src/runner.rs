@@ -728,6 +728,12 @@ impl IssueAgentRunner {
             .is_some_and(|author| author.eq_ignore_ascii_case(&self.ctx.agent_login))
     }
 
+    pub(crate) fn can_advance_owned_pr(&self, pr: &AgentPullRequest) -> bool {
+        self.is_own_pr(pr)
+            && pr.state.eq_ignore_ascii_case("open")
+            && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+    }
+
     /// Ensures ADR 0019 host work-graph capabilities are probed whenever `dependency_source`
     /// requires native GraphQL hydration (`merged` or `native`), and enforces them: fails fast
     /// with [`AgentError::UnsupportedCapability`] when `native` is requested on an unsupported
@@ -1187,6 +1193,9 @@ impl IssueAgentRunner {
                 .await?;
             if !self.is_own_pr(&live_detail.pr)
                 || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+                || !self
+                    .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                    .await
             {
                 continue;
             }
@@ -2065,9 +2074,7 @@ impl IssueAgentRunner {
             .github
             .get_pr_uncached(&self.ctx.repo, linked_pr.number)
             .await?;
-        if !self.is_own_pr(&live_detail.pr)
-            || !live_detail.pr.state.eq_ignore_ascii_case("open")
-            || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+        if !self.can_advance_owned_pr(&live_detail.pr)
             || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
             || !live_detail
                 .pr
@@ -4468,6 +4475,7 @@ mod tests {
         final_publish_error: Option<u16>,
         human_gate_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
+        closing_issues_on_check: HashMap<usize, (u64, Vec<u64>)>,
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
@@ -4533,6 +4541,7 @@ mod tests {
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
+        get_pr_errors: VecDeque<Option<String>>,
         pr_author_on_get: HashMap<u64, Option<String>>,
         /// Optional override: updates PR mergeability metadata on each `get_pr_uncached` call.
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
@@ -4992,6 +5001,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if let Some(Some(error)) = guard.get_pr_errors.pop_front() {
+                    return Err(AgentPortError::GitHub(error));
+                }
                 if let Some(err) = &guard.pr_get_error {
                     return Err(AgentPortError::GitHub(err.clone()));
                 }
@@ -5262,7 +5274,16 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.check_runs_calls.push(git_ref.to_string());
-                if guard.check_runs_calls.len() == 2
+                let call = guard.check_runs_calls.len();
+                if let Some((number, issues)) = guard.closing_issues_on_check.remove(&call) {
+                    let pr = guard
+                        .open_prs
+                        .iter_mut()
+                        .find(|p| p.number == number)
+                        .unwrap();
+                    pr.closing_issues = Some(issues);
+                }
+                if call == 2
                     && let Some((number, labels)) = guard.labels_during_ci.take()
                 {
                     if let Some(issue) = guard.issues.get_mut(&number) {

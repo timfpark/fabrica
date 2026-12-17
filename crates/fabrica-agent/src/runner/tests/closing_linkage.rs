@@ -96,6 +96,7 @@ async fn closing_linkage_checks_live_trace_against_manual_links_and_falls_back_b
         "Closes #42\n<!-- fabrica:trace v=1 issue=42 trace_id={} claimed_at=2026-12-10T18:30:00Z -->",
         compute_issue_trace_id(&runner.ctx.repo, 42)
     );
+    assert!(runner.pr_links_issue_verified(&pr, 42, None).await);
     pr.closing_issues = Some(vec![99]);
     assert_eq!(runner.resolve_pr_issue_number(&pr, None).await, Some(99));
     assert!(!runner.pr_links_issue_verified(&pr, 42, None).await);
@@ -103,4 +104,94 @@ async fn closing_linkage_checks_live_trace_against_manual_links_and_falls_back_b
     assert!(telemetry.events().iter().any(|e| {
         e.event == events::MARKER_REJECTED && e.fields["reason_code"] == "scope_mismatch"
     }));
+    pr.head_ref = "issue/42-work".into();
+    assert!(runner.pr_links_issue_verified(&pr, 42, None).await);
+}
+
+async fn run_with_changed_manual_link(check_call: usize, links: Vec<u64>) -> (CycleOutcome, usize) {
+    let head = "a".repeat(40);
+    let mut pr = make_pr(100, 42, "agent-alpha", &head, &[], &[]);
+    pr.head_ref = "topic".into();
+    pr.body.clear();
+    pr.closing_issues = Some(vec![42]);
+    let mut state = FakeGitHubState::default();
+    state.open_prs.push(pr);
+    state
+        .issues
+        .insert(42, base_issue(42, &["agent-alpha"], &[]));
+    state
+        .closing_issues_on_check
+        .insert(check_call, (100, links));
+    state.pr_reviews.insert(
+        100,
+        vec![PrReview {
+            id: 1,
+            author: "agent-beta".into(),
+            author_association: AuthorAssociation::Member,
+            state: "APPROVED".into(),
+            commit_id: Some(head.clone()),
+            body: "Approved".into(),
+            submitted_at: None,
+        }],
+    );
+    state.check_runs.insert(
+        head,
+        vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+    );
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        backlog.clone(),
+        git.clone(),
+        FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups".into(),
+                    proposals: vec![],
+                }),
+                0.0,
+            ))
+        })]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+
+    let outcome = runner.run_once().await.unwrap();
+    let state = github.0.lock().unwrap();
+    assert!(state.closing_issues_on_check.is_empty());
+    assert_eq!(state.merge_pr_attempts, 0);
+    assert_eq!(state.closed_issues, Vec::<u64>::new());
+    assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+    assert_eq!(git.live_worktree_count(), 0);
+    (
+        outcome,
+        git.reconstructed_worktree_count.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn tier1c_skips_convergence_when_manual_link_is_removed_after_discovery() {
+    let (outcome, worktrees) = run_with_changed_manual_link(1, vec![]).await;
+    assert_eq!(outcome, CycleOutcome::Idle);
+    assert_eq!(worktrees, 0);
+}
+
+#[tokio::test]
+async fn stage6_skips_merge_when_manual_link_is_replaced_during_ci() {
+    let (outcome, worktrees) = run_with_changed_manual_link(2, vec![99]).await;
+    assert_eq!(worktrees, 1);
+    assert_eq!(
+        outcome,
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 42,
+            pr_number: 100,
+            head_sha: "a".repeat(40),
+        }
+    );
 }
