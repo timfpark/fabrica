@@ -26,7 +26,7 @@ Runtime settings resolve strictly in the following order (highest to lowest):
 
 1. **CLI flags** (for example `--repo`, `--model`, `--max-credits-per-issue`, `--log-format`)
 2. **Environment variables** (`FABRICA_*`)
-3. **`.fabrica/config.yml`** read from `origin/main` (or the explicit `--config <path>` file)
+3. **`.fabrica/config.yml`** read from `origin/<default>` (or the explicit `--config <path>` file)
 4. **Built-in defaults**
 
 Stage-specific model, reasoning-effort, and context-tier settings follow the per-stage precedence chain from [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md):
@@ -41,6 +41,26 @@ Delivery `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBA
 The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. The CLI validates these settings and previews both read-only prompts. Setting `manual` or `auto` alone does not schedule work or create issues.
+
+### Merge delivery, commit strategy and branch updates
+
+Existing installations need no config change or new GitHub feature. These version 1 defaults are independent:
+
+```yaml
+version: 1
+merge:
+  mode: direct
+  strategy: squash
+  update_branch: local
+```
+
+* `mode` selects who completes the merge. `direct` means the runner requests an immediate merge. `auto_merge` delegates the wait to GitHub and `merge_queue` requests queue admission.
+* `strategy` selects the commit history: `squash`, `merge` or `rebase`. It does not select a delivery mode.
+* `update_branch` controls how Stage 5c refreshes a PR that needs a base update. `local` uses the runner's worktree. `server_first` requests a GitHub update only when eligible under [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md#2-stage-5c-update-only-when-necessary).
+
+For example, `merge: {strategy: rebase}` changes only the commit history. When editing an existing `merge` block, keep `delete_branch` and `require_human_paths` intact.
+
+**This runner supports only `direct` and `local`.** It recognizes `auto_merge`, `merge_queue` and `server_first`, but `doctor` and `run` reject those opt-ins with exit `1` rather than substituting defaults. GitHub settings never opt you in. Check the `merge_policy` result with `fabrica doctor --refresh-remote` or preview an explicit file with `fabrica doctor --offline --config <path>`. The runner rechecks policy before each work cycle after refreshing `origin/<default>`; `--config` pins the startup configuration instead.
 
 ## Shared override flags
 

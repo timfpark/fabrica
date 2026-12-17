@@ -145,6 +145,23 @@ impl FromStr for ContextTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    #[default]
+    Direct,
+    AutoMerge,
+    MergeQueue,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchUpdatePolicy {
+    #[default]
+    Local,
+    ServerFirst,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeStrategy {
@@ -874,6 +891,10 @@ impl Default for LocksConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeConfig {
+    #[serde(default)]
+    pub mode: MergeMode,
+    #[serde(default)]
+    pub update_branch: BranchUpdatePolicy,
     pub strategy: MergeStrategy,
     pub delete_branch: bool,
     pub require_human_paths: Vec<String>,
@@ -882,6 +903,8 @@ pub struct MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
+            mode: MergeMode::default(),
+            update_branch: BranchUpdatePolicy::default(),
             strategy: MergeStrategy::Squash,
             delete_branch: true,
             require_human_paths: vec![
@@ -889,6 +912,80 @@ impl Default for MergeConfig {
                 ".github/CODEOWNERS".to_string(),
                 ".github/workflows/**".to_string(),
             ],
+        }
+    }
+}
+
+/// Verified facts for the requested operations on the resolved default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeTargetCapabilities {
+    pub allowed_methods: Vec<MergeStrategy>,
+    pub protected: bool,
+    pub auto_merge_enabled: bool,
+    pub required_queue: Option<MergeQueueRequirements>,
+    pub api_supported: bool,
+    pub actor_permitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeQueueRequirements {
+    pub method: MergeStrategy,
+    pub all_green: bool,
+    pub group_ci_covered: bool,
+}
+
+impl MergeConfig {
+    /// Keep dispatch readiness separate from parsing and repository compatibility.
+    pub fn check_runner_support(&self) -> Result<(), &'static str> {
+        match self.mode {
+            MergeMode::Direct => {}
+            MergeMode::AutoMerge => {
+                return Err("merge.mode: auto_merge is not supported by this runner; use direct");
+            }
+            MergeMode::MergeQueue => {
+                return Err("merge.mode: merge_queue is not supported by this runner; use direct");
+            }
+        }
+        match self.update_branch {
+            BranchUpdatePolicy::Local => Ok(()),
+            BranchUpdatePolicy::ServerFirst => {
+                Err("merge.update_branch: server_first is not supported by this runner; use local")
+            }
+        }
+    }
+
+    /// Check ADR 0023 target compatibility without inferring a mode from GitHub.
+    pub fn check_target(&self, target: &MergeTargetCapabilities) -> Result<(), &'static str> {
+        if !target.api_supported {
+            return Err("GitHub does not support the requested merge or branch update operation");
+        }
+        if !target.actor_permitted {
+            return Err(
+                "the agent lacks permission for the requested merge or branch update operation",
+            );
+        }
+        if !target.allowed_methods.contains(&self.strategy) {
+            return Err("the target does not allow merge.strategy");
+        }
+        match (self.mode, target.required_queue) {
+            (MergeMode::Direct | MergeMode::AutoMerge, Some(_)) => {
+                Err("the target requires merge.mode: merge_queue")
+            }
+            (MergeMode::AutoMerge, None) if !target.auto_merge_enabled || !target.protected => {
+                Err("merge.mode: auto_merge requires repository auto-merge and a protected target")
+            }
+            (MergeMode::MergeQueue, None) => {
+                Err("merge.mode: merge_queue requires a queue on the target")
+            }
+            (MergeMode::MergeQueue, Some(queue)) if queue.method != self.strategy => {
+                Err("the queue merge method must match merge.strategy")
+            }
+            (MergeMode::MergeQueue, Some(queue)) if !queue.all_green || !queue.group_ci_covered => {
+                Err("merge.mode: merge_queue requires ALLGREEN and merge group CI coverage")
+            }
+            (MergeMode::Direct | MergeMode::AutoMerge, None) | (MergeMode::MergeQueue, Some(_)) => {
+                Ok(())
+            }
         }
     }
 }
@@ -1288,6 +1385,10 @@ struct RawLocksConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawMergeConfig {
+    #[serde(default)]
+    mode: MergeMode,
+    #[serde(default)]
+    update_branch: BranchUpdatePolicy,
     strategy: Option<MergeStrategy>,
     delete_branch: Option<bool>,
     require_human_paths: Option<Vec<String>>,
@@ -1874,6 +1975,8 @@ impl FabricaConfig {
         }
 
         if let Some(merge) = raw.merge {
+            self.merge.mode = merge.mode;
+            self.merge.update_branch = merge.update_branch;
             if let Some(v) = merge.strategy {
                 self.merge.strategy = v;
             }
@@ -2811,6 +2914,145 @@ mod tests {
     }
 
     #[test]
+    fn merge_policies_preserve_legacy_settings_and_round_trip_independently() {
+        let load = |yaml: Option<&str>| {
+            FabricaConfig::load_from_yaml_str(
+                yaml,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .map(|cfg| cfg.merge)
+        };
+        for yaml in [None, Some("version: 1"), Some("version: 1\nmerge: {}")] {
+            let merge = load(yaml).unwrap();
+            assert_eq!(merge, MergeConfig::default());
+            assert_eq!(merge.mode, MergeMode::Direct);
+            assert_eq!(merge.update_branch, BranchUpdatePolicy::Local);
+        }
+
+        for (mode, expected_mode) in [
+            ("", MergeMode::Direct),
+            ("mode: direct,", MergeMode::Direct),
+            ("mode: auto_merge,", MergeMode::AutoMerge),
+            ("mode: merge_queue,", MergeMode::MergeQueue),
+        ] {
+            for (update, expected_update) in [
+                ("", BranchUpdatePolicy::Local),
+                ("update_branch: local,", BranchUpdatePolicy::Local),
+                (
+                    "update_branch: server_first,",
+                    BranchUpdatePolicy::ServerFirst,
+                ),
+            ] {
+                for strategy in [
+                    MergeStrategy::Squash,
+                    MergeStrategy::Merge,
+                    MergeStrategy::Rebase,
+                ] {
+                    let yaml = format!(
+                        "version: 1\nmerge: {{{mode} {update} strategy: {}, delete_branch: false, require_human_paths: ['policy/**']}}",
+                        serde_json::json!(strategy)
+                    );
+                    let merge = load(Some(&yaml)).unwrap();
+                    assert_eq!(merge.mode, expected_mode);
+                    assert_eq!(merge.update_branch, expected_update);
+                    assert_eq!(merge.strategy, strategy);
+                    assert!(!merge.delete_branch);
+                    assert_eq!(merge.require_human_paths, ["policy/**"]);
+                    assert_eq!(
+                        merge.check_runner_support().is_ok(),
+                        expected_mode == MergeMode::Direct
+                            && expected_update == BranchUpdatePolicy::Local
+                    );
+                    let serialized = format!("version: 1\nmerge: {}", serde_json::json!(merge));
+                    assert_eq!(load(Some(&serialized)).unwrap(), merge);
+                }
+            }
+        }
+        for setting in [
+            "mode: auto-merge",
+            "mode: queue",
+            "mode: null",
+            "update_branch: server-first",
+            "update_branch: remote",
+            "update_branch: null",
+        ] {
+            assert!(
+                matches!(
+                    load(Some(&format!("version: 1\nmerge: {{{setting}}}"))),
+                    Err(ConfigError::Yaml(_))
+                ),
+                "{setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_policy_checks_target_without_selecting_a_different_mode() {
+        let mut merge = MergeConfig::default();
+        let mut target = MergeTargetCapabilities {
+            allowed_methods: vec![MergeStrategy::Squash],
+            protected: true,
+            auto_merge_enabled: false,
+            required_queue: None,
+            api_supported: true,
+            actor_permitted: true,
+        };
+        assert!(merge.check_target(&target).is_ok());
+        assert!(
+            merge
+                .check_target(&MergeTargetCapabilities {
+                    api_supported: false,
+                    ..target.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            merge
+                .check_target(&MergeTargetCapabilities {
+                    actor_permitted: false,
+                    ..target.clone()
+                })
+                .is_err()
+        );
+        merge.strategy = MergeStrategy::Merge;
+        assert!(merge.check_target(&target).is_err());
+        merge.strategy = MergeStrategy::Squash;
+        merge.mode = MergeMode::AutoMerge;
+        assert!(merge.check_target(&target).is_err());
+        target.auto_merge_enabled = true;
+        assert!(merge.check_target(&target).is_ok());
+        target.protected = false;
+        assert!(merge.check_target(&target).is_err());
+        target.protected = true;
+        merge.mode = MergeMode::MergeQueue;
+        assert!(merge.check_target(&target).is_err());
+        target.required_queue = Some(MergeQueueRequirements {
+            method: MergeStrategy::Squash,
+            all_green: true,
+            group_ci_covered: true,
+        });
+        assert!(merge.check_target(&target).is_ok());
+        for mode in [MergeMode::Direct, MergeMode::AutoMerge] {
+            merge.mode = mode;
+            assert!(merge.check_target(&target).is_err());
+        }
+        merge.mode = MergeMode::MergeQueue;
+        for (method, all_green, group_ci_covered) in [
+            (MergeStrategy::Rebase, true, true),
+            (MergeStrategy::Squash, false, true),
+            (MergeStrategy::Squash, true, false),
+        ] {
+            target.required_queue = Some(MergeQueueRequirements {
+                method,
+                all_green,
+                group_ci_covered,
+            });
+            assert!(merge.check_target(&target).is_err());
+        }
+    }
+
+    #[test]
     fn loads_repo_config_yml_cleanly() {
         let yaml = include_str!("../../../.fabrica/config.yml");
         let cfg = FabricaConfig::load_from_yaml_str(
@@ -2838,6 +3080,8 @@ mod tests {
         assert_eq!(cfg.locks.initial_backoff_ms, 500);
         assert_eq!(cfg.locks.max_verify_retries, 1);
         assert_eq!(cfg.merge.strategy, MergeStrategy::Squash);
+        assert_eq!(cfg.merge.mode, MergeMode::Direct);
+        assert_eq!(cfg.merge.update_branch, BranchUpdatePolicy::Local);
         let gate = crate::completion::evaluate_human_merge_gate(
             &[
                 "AGENTS.md".to_string(),

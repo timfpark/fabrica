@@ -552,6 +552,7 @@ where
             !matches!(
                 c.name.as_str(),
                 "config"
+                    | "merge_policy"
                     | "runner_min_version"
                     | "model_diversity"
                     | "decomposition_model_diversity"
@@ -984,7 +985,7 @@ fn draft_sensitive_workflow(root: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
     out.push(CheckResult {
         name: "config".to_string(),
         status: CheckStatus::Pass,
@@ -999,6 +1000,24 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
                 .config
                 .resolved_model(fabrica_core::stage::Stage::Review),
         ),
+    });
+
+    let merge = &loaded.config.merge;
+    let (status, detail) = match merge.check_runner_support() {
+        Ok(()) => (
+            CheckStatus::Pass,
+            format!(
+                "merge.mode: {}, merge.update_branch: {}",
+                serde_json::json!(merge.mode),
+                serde_json::json!(merge.update_branch)
+            ),
+        ),
+        Err(detail) => (CheckStatus::Fail, detail.into()),
+    };
+    out.push(CheckResult {
+        name: "merge_policy".into(),
+        status,
+        detail,
     });
 
     match loaded.config.check_runner_min_version(runner_semver) {
@@ -1866,7 +1885,7 @@ mod tests {
         std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
         std::fs::write(
             seed.join(".fabrica/config.yml"),
-            "version: 1\nrepo: acme/demo\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
+            "version: 1\nrepo: acme/demo\nmerge: {mode: merge_queue}\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
         )
         .unwrap();
         run_git(&seed, &["add", ".fabrica/config.yml"]);
@@ -1905,6 +1924,15 @@ mod tests {
         .await;
 
         assert_eq!(outcome.report.default_branch.as_deref(), Some("master"));
+        let policy: Vec<_> = outcome
+            .report
+            .checks
+            .iter()
+            .filter(|c| c.name == "merge_policy")
+            .collect();
+        assert_eq!(policy.len(), 1);
+        assert_eq!(policy[0].status, CheckStatus::Fail);
+        assert!(policy[0].detail.contains("merge_queue"));
         assert!(
             outcome
                 .report

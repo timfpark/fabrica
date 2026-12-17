@@ -923,6 +923,10 @@ impl IssueAgentRunner {
         // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
         // observe a consistent snapshot without redundant fetches.
         self.refresh_config_from_origin_main().await?;
+        self.config
+            .merge
+            .check_runner_support()
+            .map_err(|detail| AgentError::UnsupportedCapability(detail.into()))?;
         if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce
             && !self.check_runs_enabled()
         {
@@ -6552,6 +6556,44 @@ mod tests {
         assert_eq!(escalation.fields["reason_code"], "check_run_publish_failed");
         assert_eq!(escalation.head_sha, Some("b".repeat(40)));
         assert!(!escalation.fields.contains_key("checks"));
+    }
+
+    #[tokio::test]
+    async fn merge_policy_changes_stop_the_next_cycle_before_discovery() {
+        let git = FakeGitWorkspace::new();
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            FakeGitHub::new(FakeGitHubState::default()),
+            backlog.clone(),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nmerge: {strategy: rebase}".into());
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(runner.config().merge.strategy, MergeStrategy::Rebase);
+        let scans = backlog.recorded_dependency_sources.lock().unwrap().len();
+        for (field, value) in [
+            ("mode", "auto_merge"),
+            ("mode", "merge_queue"),
+            ("update_branch", "server_first"),
+        ] {
+            *git.refreshed_config_yaml.lock().unwrap() =
+                Some(format!("version: 1\nmerge: {{{field}: {value}}}"));
+            assert!(matches!(
+                runner.run_once().await,
+                Err(AgentError::UnsupportedCapability(detail))
+                    if detail.contains(&format!("merge.{field}")) && detail.contains(value)
+            ));
+            assert_eq!(
+                backlog.recorded_dependency_sources.lock().unwrap().len(),
+                scans
+            );
+        }
     }
 
     #[tokio::test]
