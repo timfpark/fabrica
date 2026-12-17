@@ -25,10 +25,10 @@ Run deterministic validation checks across the repository.
 Checks:
   1. Git branch check (ensures work is implemented on a non-default branch)
   2. Conventional Commits format for commits ahead of the base branch
-  3. ADR 0012 crate kinds, targets, and workspace dependencies (cargo metadata)
+  3. ADR 0012 crate kinds, targets, workspace dependencies, and member READMEs (cargo metadata)
   4. Markdown YAML frontmatter structure and required fields
   5. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  6. Tracked AGENTS.md files below 300 lines and a README.md per workspace member
+  6. Tracked AGENTS.md files below 300 lines
   7. ADR integrity (unique NNNN prefixes, frontmatter title parity, nonempty Decision summary, Records index and subsystem parity, relative ./NNNN-*.md links)
   8. Tool script self-tests (tools/tests/*.sh)
   9. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
@@ -495,52 +495,6 @@ check_guide_lengths() {
   )
 }
 
-check_workspace_readmes() {
-  if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
-    return 0
-  fi
-
-  log "Checking workspace member READMEs..."
-  # Read the explicit path array without another Cargo invocation.
-  awk '
-    !members && /^[[:space:]]*\[/ {
-      workspace = ($0 ~ /^[[:space:]]*\[workspace\][[:space:]]*(#.*)?$/)
-      next
-    }
-    workspace && sub(/^[[:space:]]*members[[:space:]]*=[[:space:]]*\[[[:space:]]*/, "") {
-      members = 1
-    }
-    members {
-      sub(/^[[:space:]]*/, "")
-      while (match($0, /^("[^"]+"|\047[^\047]+\047)/)) {
-        print substr($0, 2, RLENGTH - 2)
-        $0 = substr($0, RLENGTH + 1)
-        sub(/^[[:space:]]*,?[[:space:]]*/, "")
-      }
-      if ($0 ~ /^\][[:space:]]*(#.*)?$/) {
-        complete = 1
-        exit
-      }
-      if ($0 !~ /^(#.*)?$/) exit 1
-    }
-    END {
-      if (!complete) {
-        print "error: Cargo.toml: expected [workspace] members array of quoted paths" > "/dev/stderr"
-        exit 1
-      }
-    }
-  ' "${REPO_ROOT}/Cargo.toml" | (
-    local member status=0
-    while IFS= read -r member; do
-      if [[ ! -f "${REPO_ROOT}/${member}/README.md" ]]; then
-        err "${member}/README.md: missing workspace member README.md (Cargo.toml)"
-        status=1
-      fi
-    done
-    exit "$status"
-  )
-}
-
 should_check_adr_integrity() {
   if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
     return 0
@@ -702,15 +656,39 @@ validate_adr_readme_index() {
         return 1
       }
     }
-    function add_tags(file, list,    items, n, i, tag) {
-      n = split(list, items, ",")
-      for (i = 1; i <= n; i++) {
-        tag = trim(items[i])
-        gsub(/^["\047]|["\047]$/, "", tag)
-        if (tag != "" && !((file, tag) in expected)) {
-          expected[file, tag] = 1
-          tags[file, ++tag_count[file]] = tag
+    function strip_comments(line,    visible, pos) {
+      while (in_comment || (pos = index(line, "<!--"))) {
+        if (!in_comment) {
+          visible = visible substr(line, 1, pos - 1)
+          line = substr(line, pos + 4)
         }
+        pos = index(line, "-->")
+        in_comment = (pos == 0)
+        if (in_comment) return visible
+        line = substr(line, pos + 3)
+      }
+      return visible line
+    }
+    function add_tag(file, tag) {
+      tag = trim(tag)
+      if (tag ~ /^".*"$/ || tag ~ /^\047.*\047$/) tag = substr(tag, 2, length(tag) - 2)
+      if (tag != "" && !((file, tag) in expected)) {
+        expected[file, tag] = 1
+        tags[file, ++tag_count[file]] = tag
+      }
+    }
+    function add_flow_tags(file, list,    item) {
+      list = trim(list)
+      while (list != "") {
+        if (!match(list, /^("[^"]*"|\047[^\047]*\047|[^,"\047]+)[[:space:]]*(,|$)/)) {
+          printf "error: %s/%s:%d: expected comma-separated subsystem tags near %s\n", display_dir, file, FNR, list > "/dev/stderr"
+          errors++
+          return
+        }
+        item = substr(list, 1, RLENGTH)
+        list = trim(substr(list, RLENGTH + 1))
+        sub(/,$/, "", item)
+        add_tag(file, item)
       }
     }
     function compare_tags(file, cell,    items, n, i, tag) {
@@ -754,7 +732,7 @@ validate_adr_readme_index() {
     FNR == 1 {
       base = FILENAME
       sub(/^.*\//, "", base)
-      in_fence = in_subsystems = in_summary = 0
+      in_fence = in_comment = in_subsystems = in_summary = 0
       in_fm = ($0 ~ /^---\r?$/)
       if (in_fm) next
     }
@@ -768,20 +746,21 @@ validate_adr_readme_index() {
           sub(/^subsystems:[[:space:]]*/, "")
           sub(/[[:space:]]+#.*/, "")
           $0 = trim($0)
-          if ($0 ~ /^\[.*\]$/) add_tags(base, substr($0, 2, length($0) - 2))
+          if ($0 ~ /^\[.*\]$/) add_flow_tags(base, substr($0, 2, length($0) - 2))
         } else if (in_subsystems && $0 ~ /^[[:space:]]*-[[:space:]]+/) {
           sub(/^[[:space:]]*-[[:space:]]+/, "")
           sub(/[[:space:]]+#.*/, "")
-          add_tags(base, $0)
+          add_tag(base, $0)
         } else if ($0 ~ /^[^[:space:]#]/) {
           in_subsystems = 0
         }
         next
       }
-      if (update_fence($0)) {
+      if (!in_comment && update_fence($0)) {
         next
       }
       if (FILENAME != readme) {
+        $0 = strip_comments($0)
         if ($0 ~ /^##?[[:space:]]+/) {
           in_summary = (tolower(trim($0)) == "## decision summary")
           if (in_summary) found_summary[base] = 1
@@ -1223,7 +1202,7 @@ check_crate_architecture() {
     return 1
   fi
 
-  log "Checking Rust crate architecture (ADR 0012)..."
+  log "Checking Rust crate architecture (ADR 0012) and workspace member READMEs..."
   local metadata
   if ! metadata="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1)"; then
     err "Cannot validate ADR 0012: cargo metadata failed."
@@ -1233,7 +1212,7 @@ check_crate_architecture() {
   node -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const { packages } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const { packages, workspace_root } = JSON.parse(fs.readFileSync(0, "utf8"));
     const allowed = {
       kit: [],
       contract: ["contract", "kit"],
@@ -1261,7 +1240,13 @@ check_crate_architecture() {
       if (!targets.length || !targets.every(t => binary ? t === "bin" : library.has(t))) {
         fail(`${pkg.name} (${kind}): expected ${binary ? "binary" : "library"} only; found ${targets.join(", ") || "no library or binary target"}`);
       }
-      members.set(fs.realpathSync(path.dirname(pkg.manifest_path)), { pkg, kind });
+      const dir = path.dirname(pkg.manifest_path);
+      const readme = path.join(dir, "README.md");
+      if (!fs.statSync(readme, { throwIfNoEntry: false })?.isFile()) {
+        console.error(`error: ${path.relative(workspace_root, readme)}: missing workspace member README.md`);
+        process.exitCode = 1;
+      }
+      members.set(fs.realpathSync(dir), { pkg, kind });
     }
 
     for (const { pkg, kind } of members.values()) {
@@ -1463,9 +1448,6 @@ main() {
 
   if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
     if ! check_guide_lengths; then
-      status=1
-    fi
-    if ! check_workspace_readmes; then
       status=1
     fi
   fi

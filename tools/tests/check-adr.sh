@@ -150,6 +150,39 @@ EOF
   assert_fails_with "empty_summary" "$dir" "0002-second-decision.md: empty '## Decision summary'"
 }
 
+test_summary_comments() {
+  local dir="${TMP_ROOT}/summary-comments"
+  create_valid_fixture "$dir"
+  local adr="${dir}/0002-second-decision.md"
+  sed '/^## Decision summary/,$d' "$adr" > "${dir}/header"
+  cp "${dir}/header" "$adr"
+  printf '<!--\n## Decision summary\n-->\n## Context\n' >> "$adr"
+  assert_fails_with "commented_heading" "$dir" "0002-second-decision.md: missing '## Decision summary'"
+
+  cp "${dir}/header" "$adr"
+  printf '## Decision summary\n\n<!-- draft -->\n<!--\nMore notes\n-->\n' >> "$adr"
+  assert_fails_with "comment_only_summary" "$dir" "0002-second-decision.md: empty '## Decision summary'"
+  printf '<!-- before -->Visible decision.<!-- after -->\n' >> "$adr"
+  assert_passes "visible_summary_beside_comments" "$dir"
+}
+
+test_subsystem_list_items() {
+  local dir="${TMP_ROOT}/subsystem-items"
+  create_valid_fixture "$dir"
+  local adr="${dir}/0001-first-decision.md"
+  cp "$adr" "${dir}/original"
+  sed 's/^  - repo$/  - repo, tools/; /^  - tools$/d' "${dir}/original" > "$adr"
+  assert_fails_with "combined_block_item" "$dir" "missing 'repo, tools'"
+
+  sed '/^subsystems:/,/^  - tools$/c\
+subsystems: ["repo, tools"]
+' "${dir}/original" > "$adr"
+  assert_fails_with "combined_flow_item" "$dir" "missing 'repo, tools'"
+  sed "s/\"repo, tools\"/'repo', \"tools\"/" "$adr" > "${dir}/quoted"
+  mv "${dir}/quoted" "$adr"
+  assert_passes "reordered_quoted_flow_items" "$dir"
+}
+
 test_subsystem_drift_fails() {
   local dir="${TMP_ROOT}/subsystems"
   create_valid_fixture "$dir"
@@ -505,7 +538,7 @@ EOF
   create_valid_fixture "${repo}/docs/adrs"
 
   git -C "$repo" init -q
-  mkdir -p "${repo}/nested guide" "${repo}/packages/member/src" "${repo}/crates/nonmember"
+  mkdir -p "${repo}/nested guide" "${repo}/packages/member/src" "${repo}/implicit/src" "${repo}/crates/nonmember"
   local guide="${repo}/nested guide/AGENTS.md"
   awk '1; END { for (i = NR; i < 299; i++) print "Guide line" }' "${repo}/README.md" > "$guide"
   git -C "$repo" add -- "nested guide/AGENTS.md"
@@ -513,10 +546,10 @@ EOF
   printf 'Untracked line 300\n' >> "${repo}/AGENTS.md"
   cat > "${repo}/Cargo.toml" <<'EOF'
 [workspace]
-members = ["packages/member"] # not crates/nonmember
+members = ["packages/*"] # not crates/nonmember
 resolver = "2"
 EOF
-  touch "${repo}/packages/member/src/lib.rs"
+  touch "${repo}/packages/member/src/lib.rs" "${repo}/implicit/src/lib.rs"
   cat > "${repo}/packages/member/Cargo.toml" <<'EOF'
 [package]
 name = "member"
@@ -524,9 +557,22 @@ version = "0.1.0"
 edition = "2024"
 
 [package.metadata.fabrica]
+kind = "contract"
+
+[dependencies]
+implicit = { path = "../../implicit" }
+EOF
+  cat > "${repo}/implicit/Cargo.toml" <<'EOF'
+[package]
+name = "implicit"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.fabrica]
 kind = "kit"
 EOF
   cp "${repo}/README.md" "${repo}/packages/member/README.md"
+  cp "${repo}/README.md" "${repo}/implicit/README.md"
 
   local output=""
 
@@ -553,15 +599,18 @@ EOF
     fail_test "cli_guide_limit" "expected path and logical line count, got: ${output}"
   fi
   cp "${repo}/README.md" "$guide"
-  rm "${repo}/packages/member/README.md"
-  if output="$(PATH="${stub_bin}:${PATH}" "${repo}/tools/check" --allow-default-branch --skip-rust --skip-webapp 2>&1)"; then
-    fail_test "cli_member_readme" "expected missing member README to fail"
-  elif [[ "$output" == *"packages/member/README.md: missing"* ]]; then
-    pass_test
-  else
-    fail_test "cli_member_readme" "expected missing member README path, got: ${output}"
-  fi
-  cp "${repo}/README.md" "${repo}/packages/member/README.md"
+  local member
+  for member in packages/member implicit; do
+    rm "${repo}/${member}/README.md"
+    if output="$(PATH="${stub_bin}:${PATH}" "${repo}/tools/check" --allow-default-branch --skip-rust --skip-webapp 2>&1)"; then
+      fail_test "cli_member_readme" "expected missing ${member}/README.md to fail"
+    elif [[ "$output" == *"${member}/README.md: missing"* ]]; then
+      pass_test
+    else
+      fail_test "cli_member_readme" "expected ${member}/README.md path, got: ${output}"
+    fi
+    cp "${repo}/README.md" "${repo}/${member}/README.md"
+  done
 
   # 3. Introduce duplicate ADR number and verify full check fails
   cat > "${repo}/docs/adrs/0002-duplicate.md" <<'EOF'
@@ -605,6 +654,8 @@ main() {
   test_clean_fixture_passes
   test_real_repo_adrs_pass
   test_decision_summary_required
+  test_summary_comments
+  test_subsystem_list_items
   test_subsystem_drift_fails
   test_duplicate_adr_prefix_fails
   test_mismatched_frontmatter_title_number_fails
