@@ -407,7 +407,13 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             self.corr_for(Some(mutation.issue_number())),
         )
         .with_dependency_source(self.dependency_source);
-        resolver.prefetch_for_backlog(&doc).await?;
+        // Unlike an eligibility scan, cycle validation includes prerequisites of owned rows.
+        let mut issues = Vec::new();
+        for (_, row) in doc.valid_rows() {
+            issues.push(row.issue_number);
+            issues.extend_from_slice(&row.prerequisites);
+        }
+        resolver.prefetch_issue_states(&issues).await?;
         Ok(doc.verify_acyclic(&resolver.same_repo_native_edges()).err())
     }
 
@@ -2072,18 +2078,20 @@ mod tests {
             prerequisites: vec![],
         };
         let parent = "| 9 | #9 Parent | | | Open | None |\n";
-        let owned = EDIT_BODY.replace("| | Waiting | #9", "| @other | Waiting | #11");
+        let owned = EDIT_BODY.replace("| | Waiting", "| @other | Waiting");
         for (body, mutation) in [
             (EDIT_BODY.to_owned(), rewrite_prerequisite()),
+            // Owned #10 gains a prerequisite on #11, which has no row of its own.
+            (owned.clone(), rewrite_prerequisite()),
             (
-                owned.clone(),
+                owned.replace("#9", "#11"),
                 BacklogMutation::InsertRow {
                     position: InsertPosition::EndOfTable,
                     row: child.clone(),
                 },
             ),
             (
-                owned + parent,
+                owned.replace("#9", "#11") + parent,
                 BacklogMutation::ReplaceRow {
                     issue_number: 9,
                     agent: "agent-alpha".into(),
@@ -2127,6 +2135,11 @@ mod tests {
         for (fresh, graph) in [
             // Same issue numbers, but #11 is now blocked by local #10.
             (EDIT_BODY.to_owned(), edit_graph("example-org/example-repo")),
+            // A new owner must not hide the off-table #11 -> #10 blocker on retry.
+            (
+                EDIT_BODY.replace("| | Waiting", "| @other | Waiting"),
+                edit_graph("example-org/example-repo"),
+            ),
             // Same blockers, but the retry would rewrite new row #12 to depend on #11.
             (
                 format!("{EDIT_BODY}| 12 | #12 Added | | | Waiting | #9 |\n"),
