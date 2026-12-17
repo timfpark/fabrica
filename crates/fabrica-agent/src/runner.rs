@@ -60,6 +60,7 @@ use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use fabrica_core::worktree::issue_branch_name;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -257,6 +258,12 @@ pub(crate) enum StageAttemptOutcome {
     Cancelled,
     BudgetExceeded { spent: f64, limit: f64 },
     Failed { reason_code: String, detail: String },
+}
+
+#[derive(Default)]
+pub(crate) struct StageRetries {
+    transient: u32,
+    timeout: u32,
 }
 
 pub(crate) enum LocalGateOutcome {
@@ -3378,86 +3385,83 @@ impl IssueAgentRunner {
         req: &StageRunRequest,
         issue_budget: &mut IssueCreditBudget,
     ) -> StageAttemptOutcome {
-        self.run_stage_with_retries_while(req, issue_budget, || true)
-            .await
+        let mut retries = StageRetries::default();
+        loop {
+            if let Break(outcome) = self
+                .run_stage_attempt(req, issue_budget, &mut retries)
+                .await
+            {
+                return outcome;
+            }
+        }
     }
 
-    pub(crate) async fn run_stage_with_retries_while(
+    /// Continue only when another attempt is allowed and any backoff has elapsed.
+    pub(crate) async fn run_stage_attempt(
         &self,
         req: &StageRunRequest,
         issue_budget: &mut IssueCreditBudget,
-        can_attempt: impl Fn() -> bool,
-    ) -> StageAttemptOutcome {
-        let mut transient_retries: u32 = 0;
-        let mut timeout_retries: u32 = 0;
+        retries: &mut StageRetries,
+    ) -> ControlFlow<StageAttemptOutcome> {
+        if self.ports.runtime.is_shutdown() {
+            return Break(StageAttemptOutcome::Cancelled);
+        }
         let is_readonly = matches!(
             req.stage.workspace_mode(),
             fabrica_core::stage::WorkspaceMode::ReadOnly
         );
-
-        loop {
-            if self.ports.runtime.is_shutdown() || !can_attempt() {
-                return StageAttemptOutcome::Cancelled;
+        let res = match self
+            .ports
+            .stage_runner
+            .execute_stage(&self.config, req, issue_budget)
+            .await
+        {
+            Ok(res) => res,
+            Err(StageRunError::Cancelled) => return Break(StageAttemptOutcome::Cancelled),
+            Err(StageRunError::IssueBudgetExceeded { spent, limit }) => {
+                return Break(StageAttemptOutcome::BudgetExceeded { spent, limit });
             }
-
-            match self
-                .ports
-                .stage_runner
-                .execute_stage(&self.config, req, issue_budget)
-                .await
+            Err(StageRunError::Harness(msg)) => {
+                return Break(StageAttemptOutcome::Failed {
+                    reason_code: "harness_error".to_string(),
+                    detail: self.redact(&msg),
+                });
+            }
+        };
+        if res.cancelled {
+            return Break(StageAttemptOutcome::Cancelled);
+        }
+        if res.issue_budget_exceeded {
+            return Break(StageAttemptOutcome::BudgetExceeded {
+                spent: issue_budget.spent(),
+                limit: issue_budget.limit().unwrap_or(0.0),
+            });
+        }
+        match res.outcome {
+            StageOutcome::Success => Break(StageAttemptOutcome::Completed(Box::new(res))),
+            StageOutcome::TransientError if retries.transient < MAX_TRANSIENT_STAGE_RETRIES => {
+                let backoff = self
+                    .transient_retry_base_delay
+                    .saturating_mul(1u32 << retries.transient.min(4));
+                retries.transient += 1;
+                if self.ports.runtime.sleep_or_shutdown(backoff).await {
+                    Break(StageAttemptOutcome::Cancelled)
+                } else {
+                    Continue(())
+                }
+            }
+            StageOutcome::Timeout
+                if is_readonly && retries.timeout < MAX_READONLY_TIMEOUT_RETRIES =>
             {
-                Ok(res) => {
-                    if res.cancelled {
-                        return StageAttemptOutcome::Cancelled;
-                    }
-                    if res.issue_budget_exceeded {
-                        return StageAttemptOutcome::BudgetExceeded {
-                            spent: issue_budget.spent(),
-                            limit: issue_budget.limit().unwrap_or(0.0),
-                        };
-                    }
-                    match res.outcome {
-                        StageOutcome::Success => {
-                            return StageAttemptOutcome::Completed(Box::new(res));
-                        }
-                        StageOutcome::TransientError
-                            if transient_retries < MAX_TRANSIENT_STAGE_RETRIES =>
-                        {
-                            let backoff = self
-                                .transient_retry_base_delay
-                                .saturating_mul(1u32 << transient_retries.min(4));
-                            transient_retries = transient_retries.saturating_add(1);
-                            if self.ports.runtime.sleep_or_shutdown(backoff).await {
-                                return StageAttemptOutcome::Cancelled;
-                            }
-                        }
-                        StageOutcome::Timeout
-                            if is_readonly && timeout_retries < MAX_READONLY_TIMEOUT_RETRIES =>
-                        {
-                            timeout_retries = timeout_retries.saturating_add(1);
-                        }
-                        other => {
-                            let detail = res
-                                .detail
-                                .unwrap_or_else(|| format!("stage exited with {}", other.as_str()));
-                            return StageAttemptOutcome::Failed {
-                                reason_code: other.as_str().to_string(),
-                                detail,
-                            };
-                        }
-                    }
-                }
-                Err(StageRunError::Cancelled) => return StageAttemptOutcome::Cancelled,
-                Err(StageRunError::IssueBudgetExceeded { spent, limit }) => {
-                    return StageAttemptOutcome::BudgetExceeded { spent, limit };
-                }
-                Err(StageRunError::Harness(msg)) => {
-                    return StageAttemptOutcome::Failed {
-                        reason_code: "harness_error".to_string(),
-                        detail: self.redact(&msg),
-                    };
-                }
+                retries.timeout += 1;
+                Continue(())
             }
+            other => Break(StageAttemptOutcome::Failed {
+                reason_code: other.as_str().to_string(),
+                detail: res
+                    .detail
+                    .unwrap_or_else(|| format!("stage exited with {}", other.as_str())),
+            }),
         }
     }
 

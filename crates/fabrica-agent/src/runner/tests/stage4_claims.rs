@@ -236,6 +236,109 @@ async fn stage4_claim_stays_exclusive_through_timeout_retry_and_internal_repair(
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn stage4_transfer_after_renewal_prevents_timeout_retry() {
+    for owner in ["alpha", "alpha[bot]"] {
+        let (github, mut runner, review) = long_review(owner, false);
+        let (result, ()) = tokio::join!(runner.run_once(), async {
+            tokio::time::sleep(Duration::from_mins(20)).await;
+            let mut state = github.0.lock().unwrap();
+            let claims = state
+                .posted_comments
+                .iter()
+                .filter(|(_, body)| body.contains("state=claimed"))
+                .count();
+            assert_eq!(claims, if owner == "alpha" { 1 } else { 2 });
+            state.pr_conversation_comments.clear();
+            state.open_prs[0].assignees = vec!["gamma".into()];
+        });
+        assert!(matches!(
+            result.unwrap(),
+            CycleOutcome::PeerReviewDiscardedStale { .. }
+        ));
+        assert_eq!(review.calls.load(Ordering::SeqCst), 1);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.open_prs[0].assignees, ["gamma"]);
+        assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_rechecks_live_review_after_each_transient_backoff() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Transfer,
+        Head,
+        Draft,
+        ReadError,
+        Unchanged,
+    }
+
+    for owner in ["alpha", "alpha[bot]"] {
+        // Backoffs end at 2s, 6s and 14s. Change the PR while the runner sleeps.
+        for (change, seconds, expected_calls) in [
+            (Change::Transfer, 1, 1),
+            (Change::Head, 4, 2),
+            (Change::Draft, 10, 3),
+            (Change::ReadError, 1, 1),
+            (Change::Unchanged, 10, 4),
+        ] {
+            let (github, runner, _) = long_review(owner, false);
+            let mut runner = runner.with_transient_retry_base_delay(Duration::from_secs(2));
+            let mut attempts: Vec<StageCallback> = (0..3)
+                .map(|_| -> StageCallback {
+                    Box::new(|_, _, _| {
+                        Ok(StageRunResult {
+                            outcome: StageOutcome::TransientError,
+                            parsed_output: None,
+                            ..approval()
+                        })
+                    })
+                })
+                .collect();
+            attempts.push(Box::new(|_, _, _| Ok(approval())));
+            let stages = FakeStageRunner::new(attempts);
+            runner.ports.stage_runner = stages.clone();
+            let (result, ()) = tokio::join!(runner.run_once(), async {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                let mut state = github.0.lock().unwrap();
+                match change {
+                    Change::Transfer if owner == "alpha" => {
+                        state.open_prs[0].assignees = vec!["gamma".into()];
+                    }
+                    Change::Transfer => state.pr_conversation_comments.clear(),
+                    Change::Head => state.open_prs[0].head_sha = "b".repeat(40),
+                    Change::Draft => state.open_prs[0].is_draft = true,
+                    Change::ReadError => state.pr_get_error = Some("PR unavailable".into()),
+                    Change::Unchanged => {}
+                }
+            });
+            let calls = stages.invoked_stages.lock().unwrap().len();
+            assert_eq!(calls, expected_calls, "{owner}: {change:?}");
+            match change {
+                Change::Unchanged => assert!(matches!(
+                    result.unwrap(),
+                    CycleOutcome::PeerReviewSubmitted { .. }
+                )),
+                Change::ReadError => assert!(matches!(
+                    result,
+                    Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "PR unavailable"
+                )),
+                _ => assert!(matches!(
+                    result.unwrap(),
+                    CycleOutcome::PeerReviewDiscardedStale { .. }
+                )),
+            }
+            let state = github.0.lock().unwrap();
+            if !matches!(change, Change::Unchanged) {
+                assert_eq!(state.submitted_reviews.len(), 0);
+                assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn stage4_claim_loss_discards_review_without_touching_successor() {
     for owner in ["alpha", "alpha[bot]"] {
