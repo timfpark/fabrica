@@ -2,6 +2,7 @@
 
 use super::IssueAgentRunner;
 use fabrica_core::agent::{AgentPortError, AgentPullRequest, LABEL_PENDING, has_any_label_ci};
+use fabrica_core::attempt::is_valid_sha40;
 use fabrica_core::marker::delivery::{
     DeliveryCheckpoint, DeliveryPhase, DeliveryRecord, DeliveryTarget, evaluate_delivery,
 };
@@ -21,6 +22,13 @@ pub enum DeliveryWrite {
     Observe(DeliveryRecord),
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotUse {
+    Read,
+    Record(DeliveryPhase),
+    ReconcileIndex,
+}
+
 fn stopped(reason: &str) -> AgentPortError {
     AgentPortError::GitHub(format!("delivery checkpoint: {reason}"))
 }
@@ -32,7 +40,7 @@ impl IssueAgentRunner {
         &self,
         target: &DeliveryTarget,
     ) -> Result<DeliverySnapshot, AgentPortError> {
-        self.delivery_snapshot(target)
+        self.delivery_snapshot(target, SnapshotUse::Read)
             .await
             .map(|(_, snapshot)| snapshot)
     }
@@ -40,6 +48,7 @@ impl IssueAgentRunner {
     async fn delivery_snapshot(
         &self,
         target: &DeliveryTarget,
+        purpose: SnapshotUse,
     ) -> Result<(AgentPullRequest, DeliverySnapshot), AgentPortError> {
         let repo = &self.ctx.repo;
         if target.repo != *repo || target.pr == 0 {
@@ -60,13 +69,28 @@ impl IssueAgentRunner {
             || pr.is_fork
             || pr.number != target.pr
             || pr.base_ref != self.ctx.default_branch
-            || pr.head_sha != target.head_sha
+            || !is_valid_sha40(&pr.head_sha)
             || trace.is_none_or(|anchor| anchor.issue != target.issue)
         {
             return Err(stopped("PR ownership, linkage or lineage mismatch"));
         }
         if eval.conflict {
             return Err(stopped("unresolved or conflicting delivery history"));
+        }
+        if pr.head_sha != target.head_sha {
+            let allowed = match purpose {
+                SnapshotUse::Read | SnapshotUse::Record(DeliveryPhase::Retired) => {
+                    eval.record.is_some()
+                }
+                SnapshotUse::Record(_) => false,
+                SnapshotUse::ReconcileIndex => eval
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.checkpoint.phase == DeliveryPhase::Retired),
+            };
+            if !allowed {
+                return Err(stopped("PR head changed"));
+            }
         }
         let indexed = has_any_label_ci(&pr.labels, &[LABEL_PENDING]);
         Ok((
@@ -112,7 +136,9 @@ impl IssueAgentRunner {
                 .remove_issue_label(&self.ctx.repo, target.pr, LABEL_PENDING)
                 .await?;
         }
-        let (pr, after) = self.delivery_snapshot(target).await?;
+        let (pr, after) = self
+            .delivery_snapshot(target, SnapshotUse::ReconcileIndex)
+            .await?;
         if after.indexed != present || after.record != prior.record {
             return Err(stopped(
                 "pending label or checkpoint changed during read-back",
@@ -127,7 +153,9 @@ impl IssueAgentRunner {
         &mut self,
         target: &DeliveryTarget,
     ) -> Result<DeliverySnapshot, AgentPortError> {
-        let mut snapshot = self.read_delivery(target).await?;
+        let (_, mut snapshot) = self
+            .delivery_snapshot(target, SnapshotUse::ReconcileIndex)
+            .await?;
         let record = snapshot
             .record
             .as_ref()
@@ -142,6 +170,8 @@ impl IssueAgentRunner {
 
     /// Append once under the author singleton. A failed or ambiguous write is never
     /// retried here. Only a newly recorded intent can precede a first dispatch.
+    /// Before retiring a prior head, verify the update outcome or merge request
+    /// inactivity independently. A head change alone proves neither.
     pub async fn record_delivery(
         &mut self,
         checkpoint: &DeliveryCheckpoint,
@@ -153,8 +183,9 @@ impl IssueAgentRunner {
         if self.redact(&body) != body {
             return Err(stopped("redaction would change checkpoint"));
         }
-        let (pr, before) = self.delivery_snapshot(target).await?;
         let phase = checkpoint.phase;
+        let purpose = SnapshotUse::Record(phase);
+        let (pr, before) = self.delivery_snapshot(target, purpose).await?;
         if let Some(record) = &before.record
             && (phase == DeliveryPhase::Intent || phase == record.checkpoint.phase)
         {
@@ -171,7 +202,8 @@ impl IssueAgentRunner {
             self.check_new_intent(&pr, target)?;
             let indexed = self.set_delivery_index(target, true, &before).await?;
             self.check_new_intent(&indexed, target)?;
-        } else if !before.indexed {
+        } else if !before.indexed && pr.head_sha == target.head_sha {
+            // A moved head permits only retirement, never re-indexing stale work.
             return Err(stopped("repair pending index before advancing"));
         }
         let id = self
@@ -180,10 +212,15 @@ impl IssueAgentRunner {
             .comment_issue_with_id(&self.ctx.repo, target.pr, &body)
             .await?
             .ok_or_else(|| stopped("unconfirmed comment ID; observe before proceeding"))?;
-        let (pr, after) = self.delivery_snapshot(target).await?;
+        let (pr, after) = self.delivery_snapshot(target, purpose).await?;
+        let expected_index = before.indexed || phase == DeliveryPhase::Intent;
         let record = after
             .record
-            .filter(|r| after.indexed && r.comment_id == id.get() && r.checkpoint == *checkpoint)
+            .filter(|r| {
+                after.indexed == expected_index
+                    && r.comment_id == id.get()
+                    && r.checkpoint == *checkpoint
+            })
             .ok_or_else(|| stopped("unverified checkpoint read-back"))?;
         if phase == DeliveryPhase::Intent {
             self.check_new_intent(&pr, target)?;

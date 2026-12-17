@@ -31,8 +31,16 @@ fn github() -> Arc<FakeGitHub> {
 }
 
 fn runner(gh: &Arc<FakeGitHub>, telemetry: Arc<RecordingTelemetry>) -> IssueAgentRunner {
+    runner_at(gh, telemetry, target().target_sha)
+}
+
+fn runner_at(
+    gh: &Arc<FakeGitHub>,
+    telemetry: Arc<RecordingTelemetry>,
+    base: String,
+) -> IssueAgentRunner {
     let git = FakeGitWorkspace::new();
-    *git.remote_branch.lock().unwrap() = Ok(Some(target().target_sha));
+    *git.remote_branch.lock().unwrap() = Ok(Some(base));
     make_runner(
         FabricaConfig::default(),
         gh.clone(),
@@ -43,6 +51,136 @@ fn runner(gh: &Arc<FakeGitHub>, telemetry: Arc<RecordingTelemetry>) -> IssueAgen
         FakeRuntime::new(),
         telemetry,
     )
+}
+
+async fn record(runner: &mut IssueAgentRunner, target: &DeliveryTarget, phase: DeliveryPhase) {
+    let checkpoint = target.checkpoint(phase);
+    assert!(matches!(
+        runner.record_delivery(&checkpoint).await.unwrap(),
+        DeliveryWrite::Recorded(r) if r.checkpoint == checkpoint
+    ));
+}
+
+async fn retire_and_clean_up(runner: &mut IssueAgentRunner, target: &DeliveryTarget) {
+    record(runner, target, DeliveryPhase::Retired).await;
+    let snapshot = runner.reconcile_delivery_index(target).await.unwrap();
+    assert!(!snapshot.indexed);
+}
+
+#[tokio::test]
+async fn moved_head_requires_retirement_before_another_delivery() {
+    for operation in [
+        DeliveryOperation::Update,
+        DeliveryOperation::AutoMerge,
+        DeliveryOperation::MergeQueue,
+    ] {
+        let gh = github();
+        let mut runner = runner(&gh, RecordingTelemetry::new());
+        let old = DeliveryTarget {
+            operation,
+            ..target()
+        };
+        record(&mut runner, &old, DeliveryPhase::Intent).await;
+        if operation == DeliveryOperation::Update {
+            record(&mut runner, &old, DeliveryPhase::Accepted).await;
+        }
+        let next = DeliveryTarget {
+            head_sha: "d".repeat(40),
+            ..target()
+        };
+        gh.0.lock().unwrap().open_prs[0]
+            .head_sha
+            .clone_from(&next.head_sha);
+        let prior = runner.read_delivery(&old).await.unwrap();
+        assert_eq!(prior.record.unwrap().checkpoint.target, old);
+        for phase in [
+            DeliveryPhase::Intent,
+            DeliveryPhase::Accepted,
+            DeliveryPhase::Followup,
+        ] {
+            assert!(
+                runner
+                    .record_delivery(&old.checkpoint(phase))
+                    .await
+                    .is_err()
+            );
+        }
+        let intent = next.checkpoint(DeliveryPhase::Intent);
+        assert!(runner.record_delivery(&intent).await.is_err());
+        retire_and_clean_up(&mut runner, &old).await;
+        record(&mut runner, &next, DeliveryPhase::Intent).await;
+        assert!(runner.reconcile_delivery_index(&old).await.is_err());
+        assert!(runner.read_delivery(&next).await.unwrap().indexed);
+    }
+}
+
+#[tokio::test]
+async fn moved_head_with_lost_index_can_retire_but_not_repair_or_advance() {
+    let gh = github();
+    let mut runner = runner(&gh, RecordingTelemetry::new());
+    let t = target();
+    gh.0.lock().unwrap().pr_head_sha_on_get.insert(
+        t.pr,
+        VecDeque::from([t.head_sha.clone(), t.head_sha.clone(), "d".repeat(40)]),
+    );
+    assert!(
+        runner
+            .record_delivery(&t.checkpoint(DeliveryPhase::Intent))
+            .await
+            .is_err()
+    );
+    gh.0.lock().unwrap().open_prs[0].labels.clear();
+    assert!(runner.reconcile_delivery_index(&t).await.is_err());
+    retire_and_clean_up(&mut runner, &t).await;
+    assert_eq!(gh.0.lock().unwrap().added_labels.len(), 1);
+}
+
+#[tokio::test]
+async fn retired_update_allows_distinct_work_but_not_merge_reentry_on_same_head() {
+    for operation in [
+        DeliveryOperation::AutoMerge,
+        DeliveryOperation::MergeQueue,
+        DeliveryOperation::Update,
+    ] {
+        let gh = github();
+        let mut first = runner(&gh, RecordingTelemetry::new());
+        let update = DeliveryTarget {
+            operation: DeliveryOperation::Update,
+            ..target()
+        };
+        record(&mut first, &update, DeliveryPhase::Intent).await;
+        retire_and_clean_up(&mut first, &update).await;
+        assert!(matches!(
+            first
+                .record_delivery(&update.checkpoint(DeliveryPhase::Intent))
+                .await
+                .unwrap(),
+            DeliveryWrite::Observe(_)
+        ));
+        let mut next = DeliveryTarget {
+            operation,
+            ..target()
+        };
+        if operation == DeliveryOperation::Update {
+            next.target_sha = "c".repeat(40);
+        }
+        let mut resumed = runner_at(&gh, RecordingTelemetry::new(), next.target_sha.clone());
+        record(&mut resumed, &next, DeliveryPhase::Intent).await;
+        if operation != DeliveryOperation::Update {
+            retire_and_clean_up(&mut resumed, &next).await;
+            next.operation = if operation == DeliveryOperation::AutoMerge {
+                DeliveryOperation::MergeQueue
+            } else {
+                DeliveryOperation::AutoMerge
+            };
+            assert!(
+                resumed
+                    .record_delivery(&next.checkpoint(DeliveryPhase::Intent))
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -231,15 +369,9 @@ async fn duplicates_preserve_first_server_deadline_and_numeric_order() {
         vec![intent.clone(), comment("11", 2, DeliveryPhase::Done)],
     );
     assert!(runner.read_delivery(&t).await.is_err());
-    gh.0.lock().unwrap().pr_conversation_comments.insert(
-        t.pr,
-        vec![intent.clone(), comment("9", 1, DeliveryPhase::Retired)],
-    );
-    assert!(runner.read_delivery(&t).await.is_err());
     gh.0.lock()
         .unwrap()
         .pr_conversation_comments
-        .insert(t.pr, vec![intent]);
-    gh.0.lock().unwrap().open_prs[0].head_sha = "d".repeat(40);
+        .insert(t.pr, vec![intent, comment("9", 1, DeliveryPhase::Retired)]);
     assert!(runner.read_delivery(&t).await.is_err());
 }

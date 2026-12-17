@@ -256,10 +256,12 @@ pub fn evaluate_delivery(
     let mut ordered = Vec::new();
     for comment in comments {
         let actor = comment.to_marker_actor();
+        // History is pinned to the independently verified operation head. The runner
+        // checks the live head separately before advancing or repairing the index.
         let mut ctx = MarkerVerificationContext::for_pr_comment(
             &actor,
             pr.author.as_deref().unwrap_or_default(),
-            &pr.head_sha,
+            &expected.head_sha,
         )
         .with_repo(repo)
         .with_entity_number(pr.number);
@@ -361,9 +363,12 @@ fn fold_history(
         }
     }
     let current = records.remove(expected);
-    result.conflict |= current.is_some() && pr.head_sha != expected.head_sha;
+    // A no-op update can retire without changing the head. Only merge requests
+    // consume that head for re-entry; the exact update key remains deduplicated.
     result.conflict |= records.values().any(|r| {
-        !r.checkpoint.phase.terminal() || r.checkpoint.target.head_sha == expected.head_sha
+        !r.checkpoint.phase.terminal()
+            || (r.checkpoint.target.head_sha == expected.head_sha
+                && r.checkpoint.target.operation != DeliveryOperation::Update)
     });
     if !result.conflict {
         result.record = current;
