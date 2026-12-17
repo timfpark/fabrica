@@ -841,6 +841,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
 
+        // The timeline join still uses the previous lifecycle's PR until step 7.
+        if existing.and_then(|lc| lc.pr_number) != pr_number {
+            github_events.retain(|ev| ev.entity_type != "pr");
+            if let Some(pr_num) = pr_number {
+                let mut pr_events = self.store.list_github_work_events(repo, &[pr_num]).await?;
+                pr_events.retain(|ev| ev.entity_type == "pr" && ev.entity_number == pr_num);
+                pr_events.sort_by(|a, b| {
+                    (a.occurred_at, &a.github_event_id).cmp(&(b.occurred_at, &b.github_event_id))
+                });
+                github_events.extend(pr_events);
+            }
+        }
+
         // 5. Materialize lifecycle using fabrica-core's phase-decomposition calculator
         let lifecycle = materialize_issue_lifecycle(
             repo,
@@ -2983,8 +2996,23 @@ mod tests {
             );
         }
 
-        // Pre-seed #158 with a previously poisoned lifecycle row and stale synthesized merge row
-        // to verify re-reconciliation heals existing poisoned fields.
+        // The stale link on #158 must not carry over PR #223's merge or human wait.
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: "octo/demo".to_string(),
+                entity_type: "pr".to_string(),
+                entity_number: 223,
+                github_event_id: "label-223".to_string(),
+                event_type: "labeled".to_string(),
+                actor: None,
+                label_name: Some("needs-human".to_string()),
+                pr_number: Some(223),
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: dt("2026-12-11T10:30:00Z"),
+            }])
+            .await
+            .unwrap();
         store
             .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
                 repo: "octo/demo".to_string(),
@@ -3077,6 +3105,7 @@ mod tests {
         assert_eq!(out_158.lifecycle.pr_opened_at, None);
         assert_eq!(out_158.lifecycle.merged_at, None);
         assert_eq!(out_158.lifecycle.merged_by, None);
+        assert_eq!(out_158.lifecycle.human_wait_ms, 0);
     }
 
     #[tokio::test]

@@ -740,10 +740,13 @@ async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     );
 
     store.ingest_events(&[trigger(Some(7), 17)]).await.unwrap();
-    append(7, "labeled", 1);
+    append(7, "labeled", 2);
     append(17, "labeled", 1);
     append(17, "closed", 3);
     assert_eq!(poll().await.unwrap().failed_issues, 0);
+    // Only the PR was blocked during the first minute of the wait.
+    let first = store.get_issue_lifecycle(repo, 7).await.unwrap().unwrap();
+    assert_eq!(first.human_wait_ms, 9 * 60_000);
     append(7, "unlabeled", 4);
     poll().await.unwrap();
     assert_eq!(
