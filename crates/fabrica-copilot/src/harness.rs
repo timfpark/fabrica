@@ -1897,12 +1897,19 @@ exec sleep 30
     }
 
     #[cfg(unix)]
+    async fn wait_for_stalling_copilot(script: &Path) {
+        let ready = script.with_extension("ready");
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn harness_completes_primary_invocation_on_shutdown_during_execution_or_repair() {
         for during_repair in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let script = stalling_copilot(tmp.path(), during_repair);
-            let ready = script.with_extension("ready");
             let telemetry = Arc::new(CapturingTelemetry::default());
             let harness = interruption_harness(&script, telemetry.clone());
             let req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
@@ -1910,12 +1917,7 @@ exec sleep 30
             let cfg = FabricaConfig::default();
             let (tx, mut rx) = tokio::sync::watch::channel(false);
             let shutdown = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    if ready.exists() {
-                        break;
-                    }
-                }
+                wait_for_stalling_copilot(&script).await;
                 tx.send(true).unwrap();
             };
             let (result, sent) = tokio::join!(
@@ -1935,17 +1937,20 @@ exec sleep 30
         let script = stalling_copilot(tmp.path(), true);
         let telemetry = Arc::new(CapturingTelemetry::default());
         let harness = interruption_harness(&script, telemetry.clone());
-        let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
-        req.timeout_override = Some(Duration::from_secs(2));
+        let req = base_request(tmp.path().to_path_buf(), tmp.path().join("home"));
+        let cfg = FabricaConfig::default();
         let mut budget = IssueCreditBudget::new(None, 0.0);
-        let result = harness
-            .execute_stage(&FabricaConfig::default(), &req, &mut budget)
-            .await
-            .unwrap();
-        assert!(
-            script.with_extension("ready").exists(),
-            "repair never started"
-        );
+        let mut stage = std::pin::pin!(harness.execute_stage(&cfg, &req, &mut budget));
+        tokio::select! {
+            _ = &mut stage => panic!("stage finished before repair started"),
+            () = wait_for_stalling_copilot(&script) => {}
+        }
+
+        // Keep real time for subprocess startup and teardown; expire only the repair deadline.
+        tokio::time::pause();
+        tokio::time::advance(req.timeout_override.unwrap()).await;
+        tokio::time::resume();
+        let result = stage.await.unwrap();
         assert_eq!(result.outcome, StageOutcome::SchemaError);
         assert_eq!(
             assert_interrupted(&telemetry, "timeout"),
