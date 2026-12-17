@@ -28,11 +28,11 @@ use fabrica_core::telemetry::WorkflowId;
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, CiBaselinesResponse,
     CommandBaselinesResponse, FleetAgentsResponse, GitHubTimelineClient, HealthResponse,
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueTimelineResponse,
-    IssuesListResponse, IssuesQuery, KpisSummaryResponse, LocksHealthResponse, PaginationQuery,
-    RepoSyncStatus, ReviewsEffectivenessResponse, TelemetryStore, TelemetryStoreError,
-    ThroughputBucketUnit, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
-    parse_issue_lifecycle_statuses,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueEscalationFilter,
+    IssueTimelineResponse, IssuesListResponse, IssuesQuery, KpisSummaryResponse,
+    LocksHealthResponse, PaginationQuery, RepoSyncStatus, ReviewsEffectivenessResponse,
+    TelemetryStore, TelemetryStoreError, ThroughputBucketUnit, ThroughputQuery,
+    ThroughputSeriesResponse, TimeRangeQuery, parse_issue_lifecycle_statuses,
 };
 use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -351,6 +351,10 @@ pub struct ListIssuesQuery {
     /// `in_progress,awaiting_review`). Empty or unknown status tokens return `400 Bad Request`.
     #[param(example = "in_progress,awaiting_review", nullable = false)]
     pub status: Option<String>,
+    /// Restrict to issues with a confirmed outstanding escalation before pagination.
+    /// Independent of lifecycle status and agent liveness. Other values return 400.
+    #[param(nullable = false)]
+    pub escalation: Option<IssueEscalationFilter>,
     /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
     #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
     pub agent: Option<String>,
@@ -1203,7 +1207,7 @@ pub(crate) async fn stream_events_handler(
 }
 
 /// Lists tracked issue lifecycles across one or all repositories with optional status,
-/// agent/role, time-range, and cursor pagination filters.
+/// escalation, agent/role, time-range, and cursor pagination filters.
 #[utoipa::path(
     get,
     path = "/v1/issues",
@@ -1256,7 +1260,11 @@ pub(crate) async fn list_issues_handler(
         cursor: non_empty_trimmed(query.cursor.as_deref()).map(ToString::to_string),
     };
 
-    match state.issues.list_issues(&issues_query, &pagination).await {
+    match state
+        .issues
+        .list_issues_with_escalation(&issues_query, &pagination, query.escalation)
+        .await
+    {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => store_error_response(&state.redactor, &err),
     }

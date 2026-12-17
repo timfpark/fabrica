@@ -22,7 +22,7 @@ use crate::topology::{
 };
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -553,6 +553,14 @@ pub enum AgentRoleFilter {
     Any,
     Author,
     Reviewer,
+}
+
+/// Work-level filter independent of lifecycle status and current fleet assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IssueEscalationFilter {
+    Outstanding,
 }
 
 /// Query parameters for `GET /v1/issues`.
@@ -3254,6 +3262,17 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        self.list_issue_lifecycles_scoped(query, pagination, None)
+    }
+
+    /// Intersect the usual filters with the supplied issue keys before cursor pagination.
+    /// `None` permits all keys; an empty set matches no issues.
+    fn list_issue_lifecycles_scoped<'a>(
+        &'a self,
+        query: &'a IssuesQuery,
+        pagination: &'a PaginationQuery,
+        keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
 
     /// Lists merged issue lifecycle records whose effective merge timestamp
@@ -3795,6 +3814,25 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded list_issue_lifecycles_scoped [$($except)*] {
+            fn list_issue_lifecycles_scoped<'a>(
+                &'a $self,
+                query: &'a $crate::telemetry_api::IssuesQuery,
+                pagination: &'a $crate::telemetry_api::PaginationQuery,
+                keys: Option<&'a ::std::collections::BTreeSet<$crate::telemetry_api::IssueLifecycleKey>>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::IssuesListResponse,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_issue_lifecycles_scoped(query, pagination, keys)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_merged_issue_throughput_records [$($except)*] {
             fn list_merged_issue_throughput_records<'a>(
                 &'a $self,
@@ -3999,6 +4037,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_lifecycles $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except list_issue_lifecycles_scoped $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_merged_issue_throughput_records $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4048,6 +4089,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_lifecycle [get_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_issue_lifecycles_scoped [list_issue_lifecycles_scoped $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_known_repos [list_known_repos $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_issue_lifecycle [upsert_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8154,10 +8196,11 @@ mod tests {
                 Box::pin(ready(Ok(IssueLifecycleMap::new())))
             }
 
-            fn list_issue_lifecycles<'a>(
+            fn list_issue_lifecycles_scoped<'a>(
                 &'a self,
                 _query: &'a IssuesQuery,
                 _pagination: &'a PaginationQuery,
+                _keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
             ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
                 Box::pin(ready(Ok(IssuesListResponse {
                     issues: Vec::new(),

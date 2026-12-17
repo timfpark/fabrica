@@ -98,6 +98,7 @@ npm run test:e2e:a11y
 
 ## Architecture and conventions
 
+* On Issues, **Escalation > Outstanding** sets `?escalation=outstanding`. It defaults to all statuses, respects explicit status, repository, participant, role and time filters, and requests matching pages from the server. **Clear filters** restores the usual Merged default without changing global filters. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations).
 * See [webapp/AGENTS.md](./AGENTS.md) for CSP/XSS invariants, CSS Modules theming (`src/styles/tokens.css`), and SVG visualization rules.
 * See [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) for SSE/polling and security headers. [ADR 0018](../docs/adrs/0018-factory-metrics-view-and-backlog-retirement.md) retired the Backlog view: [the router](./src/App.tsx) redirects `/backlog` to Factory Metrics (`/kpis`) with valid global filters.
 * See [ADR 0009](../docs/adrs/0009-webapp-implementation-architecture.md) for the frontend stack, OpenAPI client generation roadmap, and `rust-embed` hosting architecture.

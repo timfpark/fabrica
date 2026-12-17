@@ -70,11 +70,13 @@ function extractRouteAgent(pathname: string): string | null {
  * Resolves the `agent` query parameter passed to `/v1/stream/events`.
  * `/kpis` Band 1 (Live Floor Capacity) is repository-wide even when an
  * analytical `?agent=` filter is active for Bands 2–3, so `/kpis` omits
- * `agent` from the SSE subscription while all other views preserve it.
+ * `agent` from SSE. Outstanding issues can also change through events from
+ * another agent or the reconciler, regardless of the participant filter.
  */
 function resolveEffectiveStreamAgent(
   pathname: string,
   filterAgent: string | null,
+  outstanding: boolean,
 ): string | null {
   const routeAgent = extractRouteAgent(pathname);
   if (routeAgent !== null) {
@@ -84,7 +86,10 @@ function resolveEffectiveStreamAgent(
     pathname.length > 1 && pathname.endsWith("/")
       ? pathname.slice(0, -1)
       : pathname;
-  if (normalizedPath === "/kpis") {
+  if (
+    normalizedPath === "/kpis" ||
+    (normalizedPath === "/issues" && outstanding)
+  ) {
     return null;
   }
   return filterAgent;
@@ -125,6 +130,7 @@ export function ShellProvider({
   const effectiveStreamAgent = resolveEffectiveStreamAgent(
     pathname,
     filterController.filters.agent,
+    filterController.searchParams.get("escalation") === "outstanding",
   );
   const initialRepoRef = useRef(filterController.filters.repo);
   const initialAgentRef = useRef(effectiveStreamAgent);

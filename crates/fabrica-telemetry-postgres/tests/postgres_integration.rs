@@ -1098,7 +1098,7 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
 
     for case in cases {
         let mut qb = QueryBuilder::<Postgres>::new("EXPLAIN ");
-        push_list_issue_lifecycles_query(&mut qb, &case.query, case.cursor, 51);
+        push_list_issue_lifecycles_query(&mut qb, &case.query, case.cursor, 51, None);
         let rows = qb
             .build()
             .fetch_all(&mut *tx)
