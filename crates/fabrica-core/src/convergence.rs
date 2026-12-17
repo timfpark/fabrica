@@ -7,6 +7,9 @@ use crate::attempt::{
     comment_has_verified_author_feedback_marker, is_valid_marker_value, is_valid_sha40,
     latest_author_feedback_marker_at,
 };
+use crate::config::{
+    BranchUpdatePolicy, FabricaConfig, GitHubCheckRunsMode, MergeMode, TestValidityMode,
+};
 use crate::diagnostics::is_bot_login;
 use crate::marker::{
     KnownMarkerKind, MarkerFormatError, MarkerRejection, MarkerRejectionReason, MarkerSurface,
@@ -195,6 +198,7 @@ pub enum MergeOriginMainResult {
     AlreadyUpToDate,
     MergedCleanly { new_head_sha: String },
     Conflicts { conflict_files: Vec<String> },
+    NonTextualConflicts,
 }
 
 // ---------- CI Check Summarization & Failure Attribution ----------
@@ -1683,12 +1687,14 @@ pub fn is_pr_behind_or_conflicted(
 
 /// GitHub may still be computing either field. An explicit sync requirement takes precedence.
 pub fn is_pr_mergeability_unknown(detail: &AgentPullRequestDetail) -> bool {
-    (detail.mergeable.is_none()
-        || detail
-            .mergeable_state
-            .as_deref()
-            .is_some_and(|state| state.trim().eq_ignore_ascii_case("unknown")))
-        && !is_pr_github_behind_or_conflicted(detail)
+    !is_pr_github_behind_or_conflicted(detail)
+        && (detail.mergeable.is_none()
+            || !detail.mergeable_state.as_deref().is_some_and(|state| {
+                matches!(
+                    state.trim().to_ascii_lowercase().as_str(),
+                    "clean" | "unstable" | "blocked" | "draft" | "has_hooks"
+                )
+            }))
 }
 
 /// Returns whether the branch is behind by ancestry alone and Stage 5c can skip the sync.
@@ -1718,6 +1724,75 @@ pub fn needs_stage5c_sync(
         return false;
     }
     stage6_base_sync_required || is_pr_mergeability_unknown(detail)
+}
+
+/// Default-branch tip and its ancestry relative to the exact PR head, not a checkout's HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage5cTarget {
+    pub sha: String,
+    pub is_ancestor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage5cRequirement {
+    Normal,
+    DirectBaseRejected,
+    BeforeQueueAdmission,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage5cSync {
+    Skip,
+    Local,
+    ServerFirst,
+    Exhausted,
+}
+
+/// Plan only after polling mergeability on the same head and verifying CI and review quorum.
+pub fn plan_stage5c_sync(
+    detail: &AgentPullRequestDetail,
+    target: &Stage5cTarget,
+    requirement: Stage5cRequirement,
+    config: &FabricaConfig,
+    sync_attempts: u32,
+) -> Stage5cSync {
+    let confirmed_behind = detail.mergeable == Some(true)
+        && detail
+            .mergeable_state
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("behind"));
+    let queue_can_combine = config.merge.mode == MergeMode::MergeQueue
+        && requirement == Stage5cRequirement::Normal
+        && confirmed_behind;
+    if queue_can_combine
+        || !needs_stage5c_sync(
+            detail,
+            target.is_ancestor,
+            requirement != Stage5cRequirement::Normal,
+        )
+    {
+        return Stage5cSync::Skip;
+    }
+    if sync_attempts >= config.limits.max_sync_attempts {
+        return Stage5cSync::Exhausted;
+    }
+    let clean = detail.mergeable == Some(true)
+        && !is_pr_github_behind_or_conflicted(detail)
+        && !is_pr_mergeability_unknown(detail);
+    if config.merge.update_branch == BranchUpdatePolicy::ServerFirst
+        && (confirmed_behind || clean)
+        && !target.is_ancestor
+        && is_valid_sha40(&target.sha)
+        && is_valid_sha40(&detail.pr.head_sha)
+        && !detail.pr.is_fork
+        && config.checks.local_command.is_none()
+        && config.checks.github_check_runs.mode != GitHubCheckRunsMode::Enforce
+        && config.checks.test_validity.mode == TestValidityMode::Off
+    {
+        Stage5cSync::ServerFirst
+    } else {
+        Stage5cSync::Local
+    }
 }
 
 // ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
@@ -2234,6 +2309,7 @@ pub fn format_ci_inherited_from_main_comment(failing_checks: &[String], main_ref
 pub fn format_sync_comment(
     conflict_resolution: Option<&ConflictResolutionOutput>,
     default_branch: &str,
+    verified_local_checks: bool,
     marker_line: &str,
 ) -> String {
     let branch = if default_branch.trim().is_empty() {
@@ -2258,10 +2334,12 @@ pub fn format_sync_comment(
             let _ = writeln!(out);
         }
     } else {
-        let _ = writeln!(
-            out,
-            "Merged `origin/{branch}` cleanly with no conflicts and verified local checks before pushing.\n"
-        );
+        let _ = writeln!(out, "Merged `origin/{branch}` cleanly with no conflicts.\n");
+    }
+    if verified_local_checks {
+        out.push_str("Verified local checks before pushing.\n\n");
+    } else {
+        out.push_str("Skipped local checks (`checks.local_command: null`).\n\n");
     }
     let _ = writeln!(out, "{marker_line}");
     out
@@ -4272,11 +4350,12 @@ index 1111111..2222222 100644
     #[test]
     fn format_sync_comment_uses_configured_default_branch() {
         let marker = "<!-- fabrica:attempt:test -->";
-        let clean = format_sync_comment(None, "master", marker);
+        let clean = format_sync_comment(None, "master", true, marker);
         assert!(clean.contains("`origin/master`"));
         assert!(!clean.contains("`origin/main`"));
 
-        let fallback = format_sync_comment(None, "   ", marker);
+        let fallback = format_sync_comment(None, "   ", false, marker);
+        assert!(fallback.contains("Skipped local checks"));
         assert!(fallback.contains("`origin/main`"));
 
         let resolved = ConflictResolutionOutput {
@@ -4293,7 +4372,7 @@ index 1111111..2222222 100644
             pr_summary_bullets: Some(vec!["Keep both dependencies".to_string()]),
             blocking_reason: None,
         };
-        let conflict_comment = format_sync_comment(Some(&resolved), "trunk", marker);
+        let conflict_comment = format_sync_comment(Some(&resolved), "trunk", true, marker);
         assert!(conflict_comment.contains("`origin/trunk`"));
         assert!(conflict_comment.contains("### Resolved Conflicts"));
         assert!(conflict_comment.contains("- **PR metadata updated:** summary\n"));
@@ -4916,7 +4995,7 @@ index 1111111..2222222 100644
 
     #[test]
     fn needs_stage5c_sync_skips_ancestry_only_sync_unless_stage6b_rejected_the_head() {
-        for state in [Some("clean"), Some("unstable"), None] {
+        for state in [Some("clean"), Some("unstable")] {
             let clean = detail_with_mergeability(Some(true), state);
             assert!(!is_pr_github_behind_or_conflicted(&clean));
             assert!(is_ancestry_only_stage5c_sync(&clean, false, false));
@@ -4935,6 +5014,9 @@ index 1111111..2222222 100644
             (None, None),
             (None, Some("clean")),
             (None, Some("unknown")),
+            (Some(true), None),
+            (Some(true), Some(" ")),
+            (Some(true), Some("unrecognized")),
             (Some(true), Some(" UNKNOWN ")),
         ] {
             let detail = detail_with_mergeability(mergeable, state);
@@ -4943,6 +5025,74 @@ index 1111111..2222222 100644
             assert!(!needs_stage5c_sync(&detail, true, false));
             assert!(!needs_stage5c_sync(&detail, true, true));
         }
+    }
+
+    #[test]
+    fn stage5c_selects_only_required_updates_and_respects_queue_admission() {
+        use Stage5cRequirement::{BeforeQueueAdmission, DirectBaseRejected, Normal};
+        use Stage5cSync::{Exhausted, Local, ServerFirst, Skip};
+
+        let mut cfg = FabricaConfig::default();
+        cfg.merge.update_branch = BranchUpdatePolicy::ServerFirst;
+        cfg.checks.local_command = None;
+        let mut pr = detail_with_mergeability(Some(true), Some("clean"));
+        pr.pr.base_ref = "trunk".into();
+        let plan =
+            |pr: &AgentPullRequestDetail, cfg: &FabricaConfig, required, ancestor, attempts| {
+                let target = Stage5cTarget {
+                    sha: SHA_2.into(),
+                    is_ancestor: ancestor,
+                };
+                plan_stage5c_sync(pr, &target, required, cfg, attempts)
+            };
+        let limit = cfg.limits.max_sync_attempts;
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Skip);
+        assert_eq!(plan(&pr, &cfg, DirectBaseRejected, false, 0), ServerFirst);
+        assert_eq!(plan(&pr, &cfg, DirectBaseRejected, true, 0), Skip);
+        pr.mergeable_state = Some("behind".into());
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), ServerFirst);
+        assert_eq!(plan(&pr, &cfg, Normal, true, 0), Local);
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Exhausted);
+        cfg.merge.mode = MergeMode::MergeQueue;
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Skip);
+        assert_eq!(plan(&pr, &cfg, BeforeQueueAdmission, false, 0), ServerFirst);
+        pr.mergeable = None;
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        pr.mergeable = Some(false);
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Exhausted);
+        pr.mergeable = Some(true);
+        for state in [Some("dirty"), Some("conflicting"), Some("unknown"), None] {
+            pr.mergeable_state = state.map(str::to_owned);
+            assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        }
+    }
+
+    #[test]
+    fn stage5c_server_first_never_bypasses_pre_push_obligations() {
+        let pr = detail_with_mergeability(Some(true), Some("behind"));
+        let target = Stage5cTarget {
+            sha: SHA_2.into(),
+            is_ancestor: false,
+        };
+        let plan = |cfg: &FabricaConfig| {
+            plan_stage5c_sync(&pr, &target, Stage5cRequirement::Normal, cfg, 0)
+        };
+        let mut cfg = FabricaConfig::default();
+        cfg.merge.update_branch = BranchUpdatePolicy::ServerFirst;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
+        cfg.checks.local_command = None;
+        cfg.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
+        cfg.checks.github_check_runs.mode = GitHubCheckRunsMode::Auto;
+        for mode in [TestValidityMode::Advisory, TestValidityMode::Enforce] {
+            cfg.checks.test_validity.mode = mode;
+            assert_eq!(plan(&cfg), Stage5cSync::Local);
+        }
+        cfg.checks.test_validity.mode = TestValidityMode::Off;
+        assert_eq!(plan(&cfg), Stage5cSync::ServerFirst);
+        cfg.merge.update_branch = BranchUpdatePolicy::Local;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
     }
 
     #[test]

@@ -206,8 +206,7 @@ async fn stage5b_records_ci_fix_before_escalating() {
     assert_push_escalated(state, rework_git(), stages, AttemptType::CiFix, 0.5).await;
 }
 
-#[tokio::test]
-async fn stage5c_records_sync_before_escalating() {
+fn sync_fixture() -> (FakeGitHubState, Arc<FakeGitWorkspace>) {
     let mut state = rework_state();
     state.pr_mergeable.insert(
         70,
@@ -237,6 +236,12 @@ async fn stage5c_records_sync_before_escalating() {
         .push_back(MergeOriginMainResult::MergedCleanly {
             new_head_sha: "c".repeat(40),
         });
+    (state, git)
+}
+
+#[tokio::test]
+async fn stage5c_records_sync_before_escalating() {
+    let (state, git) = sync_fixture();
     assert_push_escalated(
         state,
         git,
@@ -245,4 +250,180 @@ async fn stage5c_records_sync_before_escalating() {
         0.0,
     )
     .await;
+}
+
+// Exercise the dispatch boundary directly: run_once still rejects delegated policies.
+async fn plan_on_trunk(
+    mut cfg: FabricaConfig,
+    github: &Arc<FakeGitHub>,
+    git: &Arc<FakeGitWorkspace>,
+    checks: &Arc<FakeLocalChecks>,
+    runtime: Arc<FakeRuntime>,
+) -> Result<CycleOutcome, AgentError> {
+    cfg.merge.update_branch = fabrica_core::config::BranchUpdatePolicy::ServerFirst;
+    github.0.lock().unwrap().open_prs[0].base_ref = "trunk".into();
+    let runner = make_runner_with_default_branch(
+        cfg,
+        "trunk",
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        checks.clone(),
+        runtime,
+        RecordingTelemetry::new(),
+    );
+    let detail = github.get_pr_uncached(&runner.ctx.repo, 70).await?;
+    let result = Box::pin(runner.execute_stage5_convergence(
+        base_issue(12, &["agent-alpha"], &[]),
+        detail,
+        None,
+    ))
+    .await;
+    assert_eq!(git.live_worktree_count(), 0);
+    assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    result
+}
+
+#[tokio::test]
+async fn stage5c_server_candidate_and_exhausted_budget_need_no_checkout() {
+    for exhausted in [false, true] {
+        let (state, git) = sync_fixture();
+        let github = FakeGitHub::new(state);
+        let checks = FakeLocalChecks::new(vec![]);
+        let mut cfg = FabricaConfig::default();
+        cfg.checks.local_command = None;
+        if exhausted {
+            cfg.limits.max_sync_attempts = 0;
+        }
+        let result = plan_on_trunk(cfg, &github, &git, &checks, FakeRuntime::new()).await;
+        assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 0);
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
+        assert!(git.pushed_branches.lock().unwrap().is_empty());
+        assert!(checks.calls.lock().unwrap().is_empty());
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, []);
+        if exhausted {
+            assert_eq!(
+                result.unwrap(),
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "max_sync_attempts_exceeded".into(),
+                }
+            );
+        } else {
+            assert!(matches!(result, Err(AgentError::UnsupportedCapability(_))));
+            assert_eq!(state.posted_comments, []);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage5c_requires_local_verification_before_publishing() {
+    for passed in [false, true] {
+        let (state, git) = sync_fixture();
+        let github = FakeGitHub::new(state);
+        let checks = FakeLocalChecks::new(vec![gate_result(passed, i32::from(!passed), "test")]);
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_local_fix_attempts = 0;
+        let outcome = plan_on_trunk(cfg, &github, &git, &checks, FakeRuntime::new())
+            .await
+            .unwrap();
+        assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *checks.calls.lock().unwrap(),
+            [("./tools/check".into(), CacheState::Cold)]
+        );
+        let state = github.0.lock().unwrap();
+        if passed {
+            assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
+            assert_eq!(state.draft_transitions, [(70, true)]);
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 70,
+                    head_sha: "c".repeat(40)
+                }
+            );
+            assert!(
+                state
+                    .posted_comments
+                    .iter()
+                    .any(|(_, body)| body.contains("origin/trunk") && body.contains("type=sync"))
+            );
+        } else {
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert_eq!(state.draft_transitions, []);
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "local_check_failed".into()
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage5c_non_textual_conflict_aborts_without_resolution_or_publication() {
+    let (mut state, git) = sync_fixture();
+    state
+        .pr_mergeable
+        .insert(70, (Some(false), Some("dirty".into()), None));
+    *git.merge_results.lock().unwrap() =
+        VecDeque::from([MergeOriginMainResult::NonTextualConflicts]);
+    let github = FakeGitHub::new(state);
+    let checks = FakeLocalChecks::new(vec![]);
+    let outcome = plan_on_trunk(
+        FabricaConfig::default(),
+        &github,
+        &git,
+        &checks,
+        FakeRuntime::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "conflict_unresolvable".into(),
+        }
+    );
+    assert_eq!(git.merge_aborted_count.load(Ordering::SeqCst), 1);
+    assert!(git.pushed_branches.lock().unwrap().is_empty());
+    assert!(checks.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stage5c_missing_state_polls_then_syncs_locally_without_claiming_a_pass() {
+    let (mut state, git) = sync_fixture();
+    state.pr_mergeable.insert(70, (Some(true), None, None));
+    state.open_prs[0]
+        .body
+        .push_str("\n\n## Validation\n\n- **Runner local gate (`runner_gate`):** passed\n");
+    let github = FakeGitHub::new(state);
+    let checks = FakeLocalChecks::new(vec![]);
+    let mut cfg = FabricaConfig::default();
+    cfg.checks.local_command = None;
+    let runtime = FakeRuntime::new();
+    let outcome = plan_on_trunk(cfg, &github, &git, &checks, runtime.clone())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CycleOutcome::PrAwaitingReview { .. }));
+    assert_eq!(*runtime.sleeps.lock().unwrap(), [Duration::from_secs(2); 3]);
+    assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
+    assert!(checks.calls.lock().unwrap().is_empty());
+    let state = github.0.lock().unwrap();
+    assert!(
+        state
+            .posted_comments
+            .iter()
+            .any(|(_, body)| body.contains("Skipped local checks") && body.contains("type=sync"))
+    );
+    assert!(state.open_prs[0].body.contains("Skipped"));
+    assert!(!state.open_prs[0].body.contains("passed"));
 }

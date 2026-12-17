@@ -25,6 +25,7 @@ estimated_reading_time: 1
 * Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions. The existing porcelain status read supplies a bounded, redacted summary with both status columns intact.
 * `GitWorkspacePort::is_working_tree_clean` checks porcelain status for staged, unstaged and untracked changes, propagating Git errors.
 * `GitWorkspacePort::remote_branch_sha` uses authenticated `git ls-remote` to check the exact `refs/heads/<branch>` on origin without fetching or changing refs. It ignores stale local tracking refs and reports lookup errors separately from missing branches.
+* `GitWorkspacePort::stage5c_target` fetches the target repository's default tip and checks ancestry against the PR SHA without a checkout. Local sync merges and verifies that pinned tip, even if the tracking ref advances. Only unmerged paths with combined text hunks qualify for automated conflict resolution.
 * `GitWorkspacePort::commit_tracked_paths` commits just the named tracked files for Stage 5a, using literal Git pathspecs and leaving publication to the runner.
 * Detached read-only worktrees at `origin/main` (Stages 2 and 7) and exact PR `headRefOid` (Stage 4).
 * `compute_pr_diff` pins a unique merge base for the full head SHA. It reads all paths separately from the prompt diff with NUL separators and rename detection disabled so both rename endpoints reach the human gate. Missing or ambiguous bases and undecodable paths fail the read.

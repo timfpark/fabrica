@@ -1,13 +1,13 @@
 use crate::origin_main::OriginMainPromptLoader;
 use crate::worktree::{
     GitTokenProvider, WorktreeGuard, WorktreeManager, abort_merge, compute_pr_diff,
-    current_head_sha, is_origin_branch_ancestor_with_token, is_working_tree_clean,
-    merge_origin_branch_with_token, normalize_default_branch, paths_equivalent,
-    push_branch_with_token, read_file_from_origin_branch, refresh_origin_branch_with_token,
-    remote_branch_sha_with_token, resolve_local_default_branch,
+    current_head_sha, ensure_pr_commit, is_ancestor, is_working_tree_clean, merge_sync_target,
+    normalize_default_branch, paths_equivalent, push_branch_with_token,
+    read_file_from_origin_branch, refresh_origin_branch_with_token, remote_branch_sha_with_token,
+    resolve_local_default_branch,
 };
 use fabrica_core::agent::{AgentPortError, GitWorkspacePort, WorktreeLease};
-use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
+use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot, Stage5cTarget};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
 use fabrica_core::secret::SecretString;
@@ -309,16 +309,43 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
-    fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError> {
+    fn stage5c_target(
+        &self,
+        pr_number: u64,
+        head_sha: &str,
+        head_ref: &str,
+    ) -> Result<Stage5cTarget, AgentPortError> {
         let token = self.resolve_token()?;
-        is_origin_branch_ancestor_with_token(workdir, &self.default_branch, token.as_ref())
-            .map_err(|e| AgentPortError::Git(e.to_string()))
+        let sha =
+            refresh_origin_branch_with_token(&self.repo_root, &self.default_branch, token.as_ref())
+                .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        ensure_pr_commit(
+            &self.repo_root,
+            pr_number,
+            head_sha,
+            head_ref,
+            token.as_ref(),
+        )
+        .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        let is_ancestor = is_ancestor(&self.repo_root, &sha, head_sha)
+            .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        Ok(Stage5cTarget { sha, is_ancestor })
     }
 
-    fn merge_origin_main(&self, workdir: &Path) -> Result<MergeOriginMainResult, AgentPortError> {
-        let token = self.resolve_token()?;
-        merge_origin_branch_with_token(workdir, &self.default_branch, token.as_ref())
-            .map_err(|e| AgentPortError::Git(e.to_string()))
+    fn is_sync_target_ancestor(
+        &self,
+        workdir: &Path,
+        target_sha: &str,
+    ) -> Result<bool, AgentPortError> {
+        is_ancestor(workdir, target_sha, "HEAD").map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
+    fn merge_sync_target(
+        &self,
+        workdir: &Path,
+        target_sha: &str,
+    ) -> Result<MergeOriginMainResult, AgentPortError> {
+        merge_sync_target(workdir, target_sha).map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn abort_merge(&self, workdir: &Path) -> Result<(), AgentPortError> {
@@ -488,6 +515,41 @@ mod tests {
     }
 
     #[test]
+    fn stage5c_pins_trunk_against_the_pr_not_the_host_checkout() {
+        let tmp = tempdir().unwrap();
+        let (origin, repo) = init_repo_with_branch(tmp.path(), "target", "trunk");
+        let branch = "issue/11-work";
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&origin, &["--git-dir=.", "branch", branch]);
+        let advance = || {
+            git(&repo, &["commit", "--allow-empty", "-m", "chore: advance"]);
+            git(&repo, &["push", "origin", "trunk"]);
+            git(&repo, &["rev-parse", "HEAD"])
+        };
+        let pinned = advance();
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager).with_default_branch("trunk");
+        let target = adapter.stage5c_target(11, &head, branch).unwrap();
+        assert_eq!(target.sha, pinned);
+        assert!(!target.is_ancestor);
+        assert!(adapter.stage5c_target(11, "", branch).is_err());
+        let next = advance();
+        let wt = adapter.reconstruct_remote_pr_worktree(branch).unwrap();
+        assert_eq!(
+            adapter.merge_sync_target(wt.path(), &target.sha).unwrap(),
+            MergeOriginMainResult::MergedCleanly {
+                new_head_sha: pinned
+            }
+        );
+        assert!(
+            adapter
+                .is_sync_target_ancestor(wt.path(), &target.sha)
+                .unwrap()
+        );
+        assert!(!adapter.is_sync_target_ancestor(wt.path(), &next).unwrap());
+    }
+
+    #[test]
     fn adapter_tracks_target_master_and_independent_update_repo_trunk() {
         let tmp = tempdir().unwrap();
         let (_target_origin, target_clone) = init_repo_with_branch(tmp.path(), "target", "master");
@@ -513,13 +575,24 @@ mod tests {
         let fetched_sha = adapter.fetch_origin_main_sha().unwrap();
         assert_eq!(fetched_sha, Some(expected_trunk_sha));
 
+        let target = adapter
+            .stage5c_target(108, &expected_master_sha, "topic")
+            .unwrap();
+        assert_eq!(target.sha, expected_master_sha);
+        assert!(target.is_ancestor);
         // Worktree created from adapter uses target's `master` as base and merges origin/master.
         let lease = adapter
             .create_feature_worktree(108, "non-main-adapter")
             .unwrap();
-        assert!(adapter.is_origin_main_ancestor(lease.path()).unwrap());
+        assert!(
+            adapter
+                .is_sync_target_ancestor(lease.path(), &target.sha)
+                .unwrap()
+        );
         assert!(matches!(
-            adapter.merge_origin_main(lease.path()).unwrap(),
+            adapter
+                .merge_sync_target(lease.path(), &target.sha)
+                .unwrap(),
             MergeOriginMainResult::AlreadyUpToDate
         ));
     }
@@ -554,7 +627,13 @@ mod tests {
         assert!(cfg.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        assert!(adapter.is_origin_main_ancestor(&target_clone).unwrap());
+        let head = git(&target_clone, &["rev-parse", "HEAD"]);
+        assert!(
+            adapter
+                .stage5c_target(12, &head, "topic")
+                .unwrap()
+                .is_ancestor
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // When update_repo_root is unset or equals repo_root, fetch_origin_main_sha uses the token.

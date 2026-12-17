@@ -4424,7 +4424,7 @@ mod tests {
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
         PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
-        ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -6148,7 +6148,29 @@ mod tests {
             Ok(())
         }
 
-        fn is_origin_main_ancestor(&self, _workdir: &Path) -> Result<bool, AgentPortError> {
+        fn stage5c_target(
+            &self,
+            _pr_number: u64,
+            _head_sha: &str,
+            _head_ref: &str,
+        ) -> Result<Stage5cTarget, AgentPortError> {
+            Ok(Stage5cTarget {
+                sha: "a".repeat(40),
+                is_ancestor: self
+                    .origin_main_ancestors
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(true),
+            })
+        }
+
+        fn is_sync_target_ancestor(
+            &self,
+            _workdir: &Path,
+            target_sha: &str,
+        ) -> Result<bool, AgentPortError> {
+            assert_eq!(target_sha, "a".repeat(40));
             Ok(self
                 .origin_main_ancestors
                 .lock()
@@ -6157,10 +6179,12 @@ mod tests {
                 .unwrap_or(true))
         }
 
-        fn merge_origin_main(
+        fn merge_sync_target(
             &self,
             _workdir: &Path,
+            target_sha: &str,
         ) -> Result<MergeOriginMainResult, AgentPortError> {
+            assert_eq!(target_sha, "a".repeat(40));
             self.merge_origin_main_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self
                 .merge_results
@@ -19697,6 +19721,10 @@ mod tests {
             assert_eq!(git.live_worktree_count(), 0);
             let g = github.0.lock().unwrap();
             assert_eq!(g.draft_transitions, [(90, true), (90, false)]);
+            assert!(
+                g.check_runs_calls.contains(&sha_2),
+                "sync requires fresh CI"
+            );
             assert_eq!(
                 g.updated_prs,
                 vec![(
@@ -19745,7 +19773,7 @@ mod tests {
                 }],
             );
             gh_state.check_runs.insert(
-                sha_1,
+                sha_1.clone(),
                 vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
             );
             let github = FakeGitHub::new(gh_state);
@@ -19760,6 +19788,7 @@ mod tests {
                 vec![],
             );
             let git = FakeGitWorkspace::new();
+            git.head_shas.lock().unwrap().push_back(sha_1);
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false]);
             *git.merge_results.lock().unwrap() =
                 VecDeque::from([MergeOriginMainResult::Conflicts {
@@ -22112,13 +22141,13 @@ mod tests {
         assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             git.reconstructed_worktree_count.load(Ordering::SeqCst),
-            2,
-            "worktree must be reconstructed when PR head changes during mergeability polling"
+            1,
+            "only the replacement head needs a worktree for the Stage 6 diff"
         );
         assert_eq!(
             git.live_worktrees.load(Ordering::SeqCst),
             0,
-            "stale and reconstructed worktrees must both be cleaned up"
+            "the replacement worktree must be cleaned up"
         );
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");

@@ -62,7 +62,6 @@ fn recovery_runner(github: Arc<FakeGitHub>, git: Arc<FakeGitWorkspace>) -> Issue
 }
 
 async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &[u64]) {
-    let head_changed = state.open_prs[0].head_sha != expected_head;
     let github = FakeGitHub::new(state);
     let git = FakeGitWorkspace::new();
     let mut runner = recovery_runner(github.clone(), git.clone());
@@ -78,9 +77,7 @@ async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &
     assert_eq!(state.rerun_workflows, reruns);
     assert_eq!(state.removed_labels, []);
     assert_eq!(state.added_labels, []);
-    if head_changed {
-        assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 2);
-    }
+    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 0);
     assert_eq!(git.live_worktrees.load(Ordering::SeqCst), 0);
     assert!(
         state
