@@ -770,6 +770,7 @@ impl IssueAgentRunner {
     pub(crate) fn can_advance_owned_pr(&self, pr: &AgentPullRequest) -> bool {
         self.is_own_pr(pr)
             && pr.state.eq_ignore_ascii_case("open")
+            && pr.base_ref == self.ctx.default_branch
             && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
     }
 
@@ -1136,19 +1137,18 @@ impl IssueAgentRunner {
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
         let mut draft_checks = BTreeMap::new();
-        for pr in open_prs.iter().filter(|pr| self.is_own_pr(pr)) {
+        for pr in open_prs.iter().filter(|pr| self.can_advance_owned_pr(pr)) {
             let issue = self.resolve_pr_issue_number(pr, None).await;
             if let Some(issue_num) = issue
                 && !authored_candidates.contains(&issue_num)
             {
                 authored_candidates.push(issue_num);
             }
-            // Promotion needs no issue or worktree. Recheck the live head and pause label
+            // Promotion needs no issue or worktree. Recheck the live head, base and pause label
             // after reading CI; GitHub's Ready mutation only accepts a node ID.
             if pr.is_draft
                 && self.draft_lifecycle_enabled()
                 && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-                && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
             {
                 let checks = self.get_ci_checks(&pr.head_sha).await?;
                 let summary = summarize_check_runs(&checks);
@@ -1160,6 +1160,7 @@ impl IssueAgentRunner {
                         .await?
                         .pr;
                     if live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
+                        && live.base_ref == pr.base_ref
                         && should_promote_draft_pr_in_tier1c(
                             &live,
                             &self.ctx.agent_login,
@@ -1231,7 +1232,6 @@ impl IssueAgentRunner {
                     .get_pr_uncached(&self.ctx.repo, linked_pr.number)
                     .await?;
                 if !self.can_advance_owned_pr(&live_detail.pr)
-                    || live_detail.pr.base_ref != self.ctx.default_branch
                     || !self
                         .pr_links_issue_verified(&live_detail.pr, issue_number, None)
                         .await
@@ -12002,9 +12002,10 @@ mod tests {
             assert_eq!(beatriz.run_once().await.unwrap(), CycleOutcome::Idle);
         }
 
-        // Case E: Author type=feedback marker past timeout escalates cleanly.
+        // Case E: An expired feedback wait can escalate only while targeting the default branch.
         {
-            let gh_state = make_base_state(true);
+            let mut gh_state = make_base_state(true);
+            gh_state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
             let github = FakeGitHub::new(gh_state);
             let mut beatriz = make_runner(
                 FabricaConfig::default(),
@@ -12029,6 +12030,8 @@ mod tests {
                 RecordingTelemetry::new(),
             );
             beatriz.ctx.agent_login = "agent-beatriz[bot]".to_string();
+            assert_eq!(beatriz.run_once().await.unwrap(), CycleOutcome::Idle);
+            github.0.lock().unwrap().open_prs[0].base_ref = "main".into();
             assert_eq!(
                 beatriz.run_once().await.unwrap(),
                 CycleOutcome::Escalated {

@@ -294,7 +294,6 @@ impl IssueAgentRunner {
             || pr.head_sha.is_empty()
             || !pr.head_sha.eq_ignore_ascii_case(&expected.head_sha)
             || pr.head_ref != expected.head_ref
-            || pr.base_ref != self.ctx.default_branch
             || pr.base_ref != expected.base_ref
             || (pr.is_draft && (previous.is_some() || !expected.is_draft))
             || !self.pr_links_issue_verified(pr, issue_number, None).await

@@ -89,6 +89,32 @@ async fn tier1c_skips_link_to_another_pull_request() {
 }
 
 #[tokio::test]
+async fn tier1c_skips_retargeted_review_queue_pr_before_same_issue_work() {
+    for is_draft in [false, true] {
+        let mut queued = manually_linked_pr(100, "agent-alpha", &"a".repeat(40));
+        queued.base_ref = "release".into();
+        queued.labels.push(LABEL_NEEDS_REVIEW.into());
+        queued.is_draft = is_draft;
+        let sha = "b".repeat(40);
+        let state = FakeGitHubState {
+            open_prs: vec![queued, manually_linked_pr(101, "agent-alpha", &sha)],
+            on_first_check: Some(|state| {
+                assert_eq!(state.check_runs_calls[0], state.open_prs[1].head_sha);
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_owned_issue(state).await,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 42,
+                pr_number: 101,
+                head_sha: sha,
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn tier1c_skips_retargeted_pr_then_resumes_on_default_base() {
     // The second PR links to the same issue as the retargeted one.
     assert_tier1c_skips_then_resumes(42, |state| {
