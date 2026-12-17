@@ -133,6 +133,11 @@ async fn inspect(
         Err(GitHubAppError::InstallationNotFound(_)) => return Access::Install,
         Err(_) => return Access::Blocked("cannot verify installation; check GitHub access"),
     };
+    if installation.is_suspended() {
+        return Access::Blocked(
+            "App installation is suspended; an administrator must restore the existing installation, not register a replacement",
+        );
+    }
     if read_only {
         if installation.verify_read_only().is_err() {
             return Access::Blocked("context App must have strictly read-only permissions");

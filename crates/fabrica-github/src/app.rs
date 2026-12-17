@@ -28,11 +28,16 @@ struct AppJwtClaims {
 #[derive(Debug, Deserialize)]
 pub struct InstallationResponse {
     id: u64,
+    suspended_at: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     permissions: BTreeMap<String, String>,
 }
 
 impl InstallationResponse {
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended_at.is_some()
+    }
+
     pub fn administration_warning(&self) -> Option<&'static str> {
         let can_administer = self.permissions.iter().any(|(scope, level)| {
             scope.eq_ignore_ascii_case("administration")
