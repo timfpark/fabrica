@@ -2,7 +2,7 @@
 title: fabrica-github
 description: Implementation crate providing the deterministic gh CLI wrapper, GitHub App read-only verification, and GitHub-backed routing
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-17
 ms.topic: reference
 keywords:
   - rust
@@ -30,6 +30,7 @@ estimated_reading_time: 1
   * `create_pull_request` retries a Draft request once as Ready when GitHub rejects Draft support with HTTP `422` or explicitly requests a plan upgrade with HTTP `403`. Permission denials remain errors. REST responses supply the PR node ID and Draft state. `mark_pr_ready_for_review` and `convert_pr_to_draft` use GraphQL and distinguish changes, already-satisfied transitions, and unsupported plans or missing node IDs from API failures.
   * `request_pr_reviewers` posts the resolved human login to the PR's `requested_reviewers` endpoint. HTTP `403`, `404`, and `422` return a rejection with the status code. If a `403` signals rate limiting, both `request_pr_reviewers` and `user_has_write_permission` return a `429` error after retries are exhausted.
   * `get_pr_review_threads` loads optional line ranges, diff sides and each comment's commit OID in the existing paginated GraphQL request.
+  * `dismiss_pr_review` reads all review pages and the PR head uncached before and after a single audited `PUT` to one review's `dismissals` endpoint. Even after a lost response, only a matching `DISMISSED` review with the pinned approval and head verifies the result. It never replays the write or resolves threads. See [access and recovery](../../docs/operations.md#review-dismissal-access).
   * ADR 0021: `GhClient::get_branch_rules` and `list_repo_rulesets` paginate effective rules and summaries. `get_repo_ruleset` includes inherited policies and preserves omitted `bypass_actors` as `None`. `GhError::ruleset_forbidden` distinguishes GitHub Free private-repository plan restrictions from permission failures. Operator-only `upsert_repo_ruleset` rejects agent App clients, supports dry runs, and creates or updates only the exact repository-level `fabrica-default-branch` Ruleset using `administration: write`.
 * `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, per-agent write App token minting with proactive auto-refresh (`AgentAppTokenProvider`), short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`. `AgentAppTokenProvider::capabilities` exposes the optional `checks: write` and `statuses: read` grants from the latest installation verification without another request.
   * `inspect_agent_app_installation` exposes `administration: write` warnings for `doctor` and `pool status` independently of required write-grant validation. `GhClient::get_app_id` resolves trusted App slugs for visible Ruleset bypass lists.

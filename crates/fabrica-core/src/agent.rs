@@ -10,7 +10,8 @@ use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiReadMode, MergeOriginMainResult, PrDiffSnapshot,
-    PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    PrReview, PrReviewThread, ReviewDismissalOutcome, ReviewDismissalRequest,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
@@ -1548,6 +1549,17 @@ pub trait GitHubAgentPort: Send + Sync {
         pr_number: u64,
         request: &'a ReviewSubmissionRequest,
     ) -> BoxFuture<'a, Result<ReviewSubmissionOutcome, AgentPortError>>;
+
+    /// Attempt at most one targeted dismissal, reconciling against fresh reviews before returning.
+    fn dismiss_pr_review<'a>(
+        &'a self,
+        _repo: &'a str,
+        _pr_number: u64,
+        _request: &'a ReviewDismissalRequest,
+        _policy: &'a TrustedActorPolicy,
+    ) -> BoxFuture<'a, Result<ReviewDismissalOutcome, AgentPortError>> {
+        Box::pin(async { Ok(ReviewDismissalOutcome::DeniedOrUnsupported { status_code: None }) })
+    }
 
     fn reply_to_review_thread<'a>(
         &'a self,
