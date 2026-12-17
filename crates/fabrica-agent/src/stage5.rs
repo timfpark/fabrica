@@ -10,16 +10,17 @@ use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
-    LocalGateCommandResult, StageRunRequest, clean_pr_title, extract_subsystems_from_issue_body,
-    format_escalation_comment, has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
+    LocalGateCommandResult, StageRunRequest, WorktreeLease, clean_pr_title,
+    extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
+    refresh_pr_body_summary, refresh_pr_validation,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType, PrAttemptCounts};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::PrMergeFailureKind;
-use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
+use fabrica_core::config::{GitHubCheckRunsMode, LogLevel, MergeMode};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
-    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline,
+    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline, Stage5cRequirement, Stage5cSync,
     actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
     active_changes_requested_reviews, are_changes_requested_already_addressed,
     are_required_approvals_met, build_stage5a_feedback_entries, build_stage5a_prior_review_history,
@@ -29,7 +30,7 @@ use fabrica_core::convergence::{
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
     is_check_failing_conclusion, is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted,
-    is_pr_mergeability_unknown, latest_check_runs_by_name, needs_stage5c_sync,
+    is_pr_mergeability_unknown, latest_check_runs_by_name, plan_stage5c_sync,
     select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
@@ -208,32 +209,6 @@ impl IssueAgentRunner {
                 .await;
         }
 
-        // Reconstruct local feature worktree directly from the remote PR branch (resilient to restarts).
-        let mut worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-            Ok(wt) => {
-                let recon_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
-                self.emit_reaped_worktrees(
-                    &recon_corr,
-                    "reconstruct_remote_pr_worktree",
-                    wt.reaped_worktrees(),
-                );
-                wt
-            }
-            Err(err) => {
-                drop(initial_setup);
-                return self
-                    .escalate_pr_to_human(
-                        issue.number,
-                        &initial_pr_detail.pr,
-                        Stage::Feedback,
-                        "worktree_reconstruct_failed",
-                        &err.to_string(),
-                        &issue_budget,
-                    )
-                    .await;
-            }
-        };
-
         let issue_comments_raw = self
             .ports
             .github
@@ -258,13 +233,13 @@ impl IssueAgentRunner {
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut replacement_after_watch = None;
         let mut prev_stage: Option<Stage> = None;
+        let mut retained: Option<(String, Box<dyn WorktreeLease>)> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
             let mut setup = initial_setup
                 .take()
                 .unwrap_or_else(|| self.stage_phase(&setup_corr, "setup"));
             if self.ports.runtime.is_shutdown() {
-                let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Shutdown);
             }
 
@@ -274,10 +249,27 @@ impl IssueAgentRunner {
                 None => self.linked_stage5_pr(pr_number, issue.number).await?,
             };
             let Some(mut live_detail) = snapshot else {
-                let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Idle);
             };
             let current_head_sha = live_detail.pr.head_sha.clone();
+            if retained
+                .as_ref()
+                .is_some_and(|(sha, _)| sha != &current_head_sha)
+            {
+                retained = None;
+            }
+            let mut checkout = |corr: &CorrelationContext| -> Result<_, AgentPortError> {
+                if let Some((_, wt)) = retained.take() {
+                    return Ok(wt);
+                }
+                let wt = self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)?;
+                self.emit_reaped_worktrees(
+                    corr,
+                    "reconstruct_remote_pr_worktree",
+                    wt.reaped_worktrees(),
+                );
+                Ok(wt)
+            };
             let mut rerun_request = pending_rerun.take();
             if head_changed_during_watch
                 || rerun_request
@@ -288,30 +280,6 @@ impl IssueAgentRunner {
                     .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
             {
                 rerun_request = None;
-                let _ = worktree.cleanup();
-                worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                    Ok(wt) => {
-                        self.emit_reaped_worktrees(
-                            &setup_corr,
-                            "reconstruct_remote_pr_worktree",
-                            wt.reaped_worktrees(),
-                        );
-                        wt
-                    }
-                    Err(err) => {
-                        drop(setup);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                &live_detail.pr,
-                                Stage::CiFix,
-                                "worktree_reconstruct_failed",
-                                &err.to_string(),
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
             }
             let pr_author = live_detail
                 .pr
@@ -353,7 +321,6 @@ impl IssueAgentRunner {
                 )
                 .await;
             if pr_author.is_empty() {
-                let _ = worktree.cleanup();
                 drop(setup);
                 return self
                     .escalate_pr_to_human(
@@ -413,7 +380,6 @@ impl IssueAgentRunner {
                     if has_active_bot_cr {
                         self.requeue_after_feedback(&mut live_detail.pr, &iter_corr)
                             .await?;
-                        let _ = worktree.cleanup();
                         return Ok(CycleOutcome::PrAwaitingReview {
                             issue_number: issue.number,
                             pr_number,
@@ -425,7 +391,6 @@ impl IssueAgentRunner {
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -459,7 +424,6 @@ impl IssueAgentRunner {
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -489,7 +453,6 @@ impl IssueAgentRunner {
                     exceeded,
                 );
                 if exceeded {
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -505,6 +468,22 @@ impl IssueAgentRunner {
                         .await;
                 }
 
+                let mut worktree = match checkout(&fb_corr) {
+                    Ok(wt) => wt,
+                    Err(err) => {
+                        drop(setup);
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                &live_detail.pr,
+                                Stage::Feedback,
+                                "worktree_reconstruct_failed",
+                                &err.to_string(),
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                };
                 let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
@@ -1131,7 +1110,6 @@ impl IssueAgentRunner {
             {
                 CiWatchOutcome::Completed(summary) => summary,
                 CiWatchOutcome::Cancelled => {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
                 CiWatchOutcome::TimedOut {
@@ -1142,7 +1120,6 @@ impl IssueAgentRunner {
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
                     let Some(refreshed) = refresh_after_ci().await? else {
-                        let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Idle);
                     };
                     if head_changed(&refreshed) {
@@ -1167,7 +1144,6 @@ impl IssueAgentRunner {
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
                     };
-                    let _ = worktree.cleanup();
                     drop(timeout);
                     return self
                         .escalate_pr_with_checks(
@@ -1212,7 +1188,6 @@ impl IssueAgentRunner {
                         .await?
                     {
                         CiRerunOutcome::Unlinked => {
-                            let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Idle);
                         }
                         CiRerunOutcome::Watch(expectation) => {
@@ -1224,14 +1199,12 @@ impl IssueAgentRunner {
                             detail,
                         } => {
                             let Some(refreshed) = refresh_after_ci().await? else {
-                                let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Idle);
                             };
                             if head_changed(&refreshed) {
                                 replacement_after_watch = Some(refreshed);
                                 continue;
                             }
-                            let _ = worktree.cleanup();
                             drop(rerun);
                             return self
                                 .escalate_pr_with_checks(
@@ -1282,7 +1255,6 @@ impl IssueAgentRunner {
                         baseline_error,
                     } => (checks, baseline_error),
                     MainBaselineWatchOutcome::Cancelled => {
-                        let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Shutdown);
                     }
                 };
@@ -1290,7 +1262,6 @@ impl IssueAgentRunner {
                 let setup = self.stage_phase(&ci_corr, "setup");
                 // Both the PR watch and the default-branch baseline can wait for CI.
                 let Some(refreshed) = refresh_after_ci().await? else {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Idle);
                 };
                 if head_changed(&refreshed) {
@@ -1342,7 +1313,6 @@ impl IssueAgentRunner {
                             exceeded,
                         );
                         if exceeded {
-                            let _ = worktree.cleanup();
                             drop(setup);
                             return self
                                 .escalate_pr_with_checks(
@@ -1360,61 +1330,42 @@ impl IssueAgentRunner {
                                 .await;
                         }
 
-                        // Ensure the local worktree HEAD matches the exact failing PR HEAD before
-                        // invoking `Stage::CiFix` (ADR 0003 unchanged failing-head invariant). If
-                        // the remote PR advanced externally since worktree setup, reconstruct once.
-                        let mut from_sha = self.ports.git.current_head_sha(worktree.path())?;
-                        if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
-                            let _ = worktree.cleanup();
-                            worktree =
-                                match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                                    Ok(wt) => {
-                                        let recon_corr = self.pr_corr(
-                                            Some(issue.number),
-                                            pr_number,
-                                            Some(Stage::CiFix),
-                                        );
-                                        self.emit_reaped_worktrees(
-                                            &recon_corr,
-                                            "reconstruct_remote_pr_worktree",
-                                            wt.reaped_worktrees(),
-                                        );
-                                        wt
-                                    }
-                                    Err(err) => {
-                                        drop(setup);
-                                        return self
-                                            .escalate_pr_with_checks(
-                                                issue.number,
-                                                &live_detail.pr,
-                                                Stage::CiFix,
-                                                "worktree_reconstruct_failed",
-                                                &err.to_string(),
-                                                &issue_budget,
-                                                &failed_checks,
-                                            )
-                                            .await;
-                                    }
-                                };
-                            from_sha = self.ports.git.current_head_sha(worktree.path())?;
-                            if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
-                                let _ = worktree.cleanup();
-                                drop(setup);
-                                return self
-                                    .escalate_pr_with_checks(
-                                        issue.number,
-                                        &live_detail.pr,
-                                        Stage::CiFix,
-                                        "worktree_head_mismatch",
-                                        &format!(
-                                            "Local worktree HEAD `{from_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."
-                                        ),
-                                        &issue_budget,
-                                        &failed_checks,
-                                    )
-                                    .await;
+                        // Retry a drifted checkout once before invoking ci_fix on the failing head.
+                        let mut retried = false;
+                        let (worktree, from_sha) = loop {
+                            let wt = match checkout(&ci_corr) {
+                                Ok(wt) => wt,
+                                Err(err) => {
+                                    drop(setup);
+                                    return self
+                                        .escalate_pr_with_checks(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            Stage::CiFix,
+                                            "worktree_reconstruct_failed",
+                                            &err.to_string(),
+                                            &issue_budget,
+                                            &failed_checks,
+                                        )
+                                        .await;
+                                }
+                            };
+                            let sha = self.ports.git.current_head_sha(wt.path())?;
+                            if sha.eq_ignore_ascii_case(&current_head_sha) {
+                                break (wt, sha);
                             }
-                        }
+                            let _ = wt.cleanup();
+                            if retried {
+                                drop(setup);
+                                return self.escalate_pr_with_checks(
+                                    issue.number, &live_detail.pr, Stage::CiFix,
+                                    "worktree_head_mismatch",
+                                    &format!("Local worktree HEAD `{sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."),
+                                    &issue_budget, &failed_checks,
+                                ).await;
+                            }
+                            retried = true;
+                        };
 
                         self.emit_stage_transition(&ci_corr, prev_stage, Stage::CiFix);
                         prev_stage = Some(Stage::CiFix);
@@ -1813,7 +1764,6 @@ impl IssueAgentRunner {
                                 break;
                             }
                             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
-                                let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             slept = true;
@@ -1866,7 +1816,6 @@ impl IssueAgentRunner {
 
                         let recovery = self.stage_phase(&ci_corr, "convergence");
                         let Some(refreshed) = refresh_after_ci().await? else {
-                            let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Idle);
                         };
                         if head_changed(&refreshed) {
@@ -1885,7 +1834,6 @@ impl IssueAgentRunner {
                                 self.ctx.default_branch
                             ),
                         };
-                        let _ = worktree.cleanup();
                         drop(recovery);
                         return self
                             .escalate_pr_with_checks(
@@ -1928,7 +1876,6 @@ impl IssueAgentRunner {
                                 failing_names.join(", ")
                             ),
                         };
-                        let _ = worktree.cleanup();
                         drop(setup);
                         return self
                             .escalate_pr_with_checks(
@@ -1945,7 +1892,7 @@ impl IssueAgentRunner {
                 }
             }
 
-            // ---------- Sub-phase 5c: Sync with `main` and Check Mergeability ----------
+            // ---------- Sub-phase 5c: Check mergeability and sync the default branch ----------
             let mut conv_corr = self.pr_corr(Some(issue.number), pr_number, None);
             conv_corr.head_sha = Some(current_head_sha.clone());
             let mut convergence = self.stage_phase(&conv_corr, "convergence");
@@ -1957,7 +1904,6 @@ impl IssueAgentRunner {
                 || stage6_base_sync_required
             {
                 let Some(refreshed) = refresh_after_ci().await? else {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Idle);
                 };
                 if head_changed(&refreshed) {
@@ -1980,7 +1926,6 @@ impl IssueAgentRunner {
                         )
                         .await?;
                 }
-                let _ = worktree.cleanup();
                 return Ok(CycleOutcome::PrAwaitingReview {
                     issue_number: issue.number,
                     pr_number,
@@ -1995,11 +1940,9 @@ impl IssueAgentRunner {
                     break;
                 }
                 if convergence.sleep_or_shutdown(Duration::from_secs(2)).await {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
-                let Some(refreshed) = self.linked_stage5_pr(pr_number, issue.number).await? else {
-                    let _ = worktree.cleanup();
+                let Some(refreshed) = refresh_after_ci().await? else {
                     return Ok(CycleOutcome::Idle);
                 };
                 merge_detail = refreshed;
@@ -2008,39 +1951,8 @@ impl IssueAgentRunner {
                 }
             }
 
-            // If the PR head changed during mergeability polling, discard the stale worktree and
-            // restart convergence so reviews, CI, ancestry, and human-approval checks evaluate
-            // against the new head SHA.
             if head_changed(&merge_detail) {
-                let _ = worktree.cleanup();
-                worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                    Ok(wt) => {
-                        let recon_corr = self.pr_corr(
-                            Some(issue.number),
-                            pr_number,
-                            Some(Stage::ConflictResolution),
-                        );
-                        self.emit_reaped_worktrees(
-                            &recon_corr,
-                            "reconstruct_remote_pr_worktree",
-                            wt.reaped_worktrees(),
-                        );
-                        wt
-                    }
-                    Err(err) => {
-                        drop(convergence);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                &merge_detail.pr,
-                                Stage::ConflictResolution,
-                                "worktree_reconstruct_failed",
-                                &err.to_string(),
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
+                replacement_after_watch = Some(merge_detail);
                 continue;
             }
 
@@ -2051,7 +1963,6 @@ impl IssueAgentRunner {
                 .map_or("", str::trim)
                 .to_string();
             if pr_author.is_empty() {
-                let _ = worktree.cleanup();
                 drop(convergence);
                 return self
                     .escalate_pr_to_human(
@@ -2067,14 +1978,92 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            let origin_main_is_ancestor =
-                self.ports.git.is_origin_main_ancestor(worktree.path())?;
-
-            if !needs_stage5c_sync(
+            if !self.can_advance_owned_pr(&merge_detail.pr) || merge_detail.pr.head_ref != pr_branch
+            {
+                return Ok(CycleOutcome::Idle);
+            }
+            let target = self
+                .ports
+                .git
+                .stage5c_target(pr_number, &current_head_sha, &pr_branch)?;
+            let requirement = if stage6_base_sync_required {
+                Stage5cRequirement::DirectBaseRejected
+            } else {
+                Stage5cRequirement::Normal
+            };
+            let plan = plan_stage5c_sync(
                 &merge_detail,
-                origin_main_is_ancestor,
-                stage6_base_sync_required,
-            ) {
+                &target,
+                requirement,
+                &self.config,
+                counts.sync_attempts,
+            );
+            let mut sync_corr = self.pr_corr(
+                Some(issue.number),
+                pr_number,
+                Some(Stage::ConflictResolution),
+            );
+            sync_corr.head_sha = Some(current_head_sha.clone());
+            sync_corr.base_sha = Some(target.sha.clone());
+            let max_syncs = self.config.limits.max_sync_attempts;
+            if plan != Stage5cSync::Skip {
+                self.emit_retry_checked(
+                    &sync_corr,
+                    "sync_attempts",
+                    counts.sync_attempts,
+                    max_syncs,
+                    plan == Stage5cSync::Exhausted,
+                );
+            }
+            match plan {
+                Stage5cSync::Exhausted => {
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "max_sync_attempts_exceeded",
+                            &format!(
+                                "PR #{pr_number} reached limits.max_sync_attempts ({}/{max_syncs}).",
+                                counts.sync_attempts
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+                Stage5cSync::ServerFirst => {
+                    return Err(AgentError::UnsupportedCapability(
+                        "Stage 5c server-first branch updates are not supported by this runner"
+                            .into(),
+                    ));
+                }
+                Stage5cSync::Skip if self.config.merge.mode != MergeMode::Direct => {
+                    return Err(AgentError::UnsupportedCapability(
+                        "Delegated merges are not supported by this runner".into(),
+                    ));
+                }
+                Stage5cSync::Local | Stage5cSync::Skip => {}
+            }
+
+            // Local sync and Stage 6's complete changed-path evidence both need a checkout.
+            let worktree = match checkout(&sync_corr) {
+                Ok(wt) => wt,
+                Err(err) => {
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "worktree_reconstruct_failed",
+                            &err.to_string(),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            };
+            if plan == Stage5cSync::Skip {
                 let merge_race_retries = merge_race_retries_by_head
                     .get(&current_head_sha)
                     .copied()
@@ -2106,7 +2095,7 @@ impl IssueAgentRunner {
                             merge_race_retries.saturating_add(1),
                         );
                         if retry.failure_kind == PrMergeFailureKind::BaseConflictOrOutOfDate {
-                            base_sync_required_heads.insert(current_head_sha);
+                            base_sync_required_heads.insert(current_head_sha.clone());
                         }
                         issue = retry.issue;
                         issue_comment_entries = retry.issue_comment_entries;
@@ -2120,84 +2109,27 @@ impl IssueAgentRunner {
                             return Ok(CycleOutcome::Shutdown);
                         }
 
-                        worktree = match retry.feature_worktree {
-                            Some(wt) => wt,
-                            None => match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)
-                            {
-                                Ok(wt) => {
-                                    let recon_corr = self.pr_corr(
-                                        Some(issue.number),
-                                        pr_number,
-                                        Some(Stage::ConflictResolution),
-                                    );
-                                    self.emit_reaped_worktrees(
-                                        &recon_corr,
-                                        "reconstruct_remote_pr_worktree",
-                                        wt.reaped_worktrees(),
-                                    );
-                                    wt
-                                }
-                                Err(err) => {
-                                    drop(retry_phase);
-                                    return self
-                                        .escalate_pr_to_human(
-                                            issue.number,
-                                            &initial_pr_detail.pr,
-                                            Stage::ConflictResolution,
-                                            "worktree_reconstruct_failed",
-                                            &err.to_string(),
-                                            &issue_budget,
-                                        )
-                                        .await;
-                                }
-                            },
-                        };
+                        retained = retry.feature_worktree.map(|wt| (current_head_sha, wt));
                         continue;
                     }
                 }
             }
 
             drop(convergence);
-            let mut sync_corr = self.pr_corr(
-                Some(issue.number),
-                pr_number,
-                Some(Stage::ConflictResolution),
-            );
-            sync_corr.head_sha = Some(current_head_sha.clone());
             let mut sync = self.stage_phase(&sync_corr, "setup");
-
-            let max_syncs = self.config.limits.max_sync_attempts;
-            let exceeded = counts.sync_attempts >= max_syncs;
-            self.emit_retry_checked(
-                &sync_corr,
-                "sync_attempts",
-                counts.sync_attempts,
-                max_syncs,
-                exceeded,
-            );
-            if exceeded {
-                let _ = worktree.cleanup();
-                drop(sync);
-                return self
-                    .escalate_pr_to_human(
-                        issue.number,
-                        &merge_detail.pr,
-                        Stage::ConflictResolution,
-                        "max_sync_attempts_exceeded",
-                        &format!(
-                            "PR #{pr_number} reached limits.max_sync_attempts ({}/{}).",
-                            counts.sync_attempts, max_syncs
-                        ),
-                        &issue_budget,
-                    )
-                    .await;
-            }
-
             let next_sync = counts.sync_attempts.saturating_add(1);
             let from_sha = self.ports.git.current_head_sha(worktree.path())?;
+            if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
+                let _ = worktree.cleanup();
+                continue;
+            }
             let credits_before = issue_budget.spent();
 
-            let conflict_output = match self.ports.git.merge_origin_main(worktree.path())? {
+            let conflict_output = match self
+                .ports
+                .git
+                .merge_sync_target(worktree.path(), &target.sha)?
+            {
                 MergeOriginMainResult::AlreadyUpToDate
                     if stage6_base_sync_required
                         && !is_pr_github_behind_or_conflicted(&merge_detail) =>
@@ -2227,6 +2159,21 @@ impl IssueAgentRunner {
                         .await;
                 }
                 MergeOriginMainResult::MergedCleanly { .. } => None,
+                MergeOriginMainResult::NonTextualConflicts => {
+                    let _ = self.ports.git.abort_merge(worktree.path());
+                    let _ = worktree.cleanup();
+                    drop(sync);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "conflict_unresolvable",
+                            "The default-branch merge has non-textual conflicts requiring manual resolution.",
+                            &issue_budget,
+                        )
+                        .await;
+                }
                 MergeOriginMainResult::Conflicts { conflict_files } => {
                     self.emit_stage_transition(&sync_corr, prev_stage, Stage::ConflictResolution);
                     prev_stage = Some(Stage::ConflictResolution);
@@ -2362,7 +2309,11 @@ impl IssueAgentRunner {
             };
 
             // Verify `origin/<default_branch>` is an ancestor of HEAD before running local checks and pushing.
-            if !self.ports.git.is_origin_main_ancestor(worktree.path())? {
+            if !self
+                .ports
+                .git
+                .is_sync_target_ancestor(worktree.path(), &target.sha)?
+            {
                 let _ = worktree.cleanup();
                 drop(sync);
                 return self
@@ -2504,6 +2455,7 @@ impl IssueAgentRunner {
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
+                local.is_some(),
                 &marker_line,
             ));
             self.ports
@@ -2547,6 +2499,7 @@ impl IssueAgentRunner {
                 return Ok(outcome);
             }
             // Otherwise loop back to Stage 5b to verify CI passes on the newly synced head!
+            retained = Some((new_head_sha, worktree));
         }
 
         let corr = self.pr_corr(
@@ -2555,7 +2508,9 @@ impl IssueAgentRunner {
             Some(Stage::ConflictResolution),
         );
         let cleanup = self.stage_phase(&corr, "cleanup");
-        let _ = worktree.cleanup();
+        if let Some((_, wt)) = retained {
+            let _ = wt.cleanup();
+        }
         drop(cleanup);
         let Some(latest) = self.linked_stage5_pr(pr_number, issue.number).await? else {
             return Ok(CycleOutcome::Idle);

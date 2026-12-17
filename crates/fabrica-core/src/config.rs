@@ -774,6 +774,21 @@ impl GitHubCheckRunsConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestValidityMode {
+    #[default]
+    Off,
+    Advisory,
+    Enforce,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestValidityConfig {
+    #[serde(default)]
+    pub mode: TestValidityMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksConfig {
     pub local_command: Option<String>,
@@ -782,6 +797,8 @@ pub struct ChecksConfig {
     pub include_commit_statuses: bool,
     #[serde(default)]
     pub github_check_runs: GitHubCheckRunsConfig,
+    #[serde(default)]
+    pub test_validity: TestValidityConfig,
 }
 
 impl Default for ChecksConfig {
@@ -791,6 +808,7 @@ impl Default for ChecksConfig {
             local_timeout_seconds: 300,
             include_commit_statuses: true,
             github_check_runs: GitHubCheckRunsConfig::default(),
+            test_validity: TestValidityConfig::default(),
         }
     }
 }
@@ -1345,6 +1363,7 @@ struct RawChecksConfig {
     local_timeout_seconds: Option<u64>,
     include_commit_statuses: Option<bool>,
     github_check_runs: Option<GitHubCheckRunsConfig>,
+    test_validity: Option<TestValidityConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1894,6 +1913,9 @@ impl FabricaConfig {
             if let Some(v) = checks.github_check_runs {
                 self.checks.github_check_runs = v;
             }
+            if let Some(v) = checks.test_validity {
+                self.checks.test_validity = v;
+            }
         }
 
         if let Some(review) = raw.review {
@@ -2376,6 +2398,12 @@ impl FabricaConfig {
             self.checks.local_timeout_seconds,
         )?;
         self.checks.github_check_runs.validate()?;
+        if self.checks.test_validity.mode != TestValidityMode::Off {
+            return Err(ConfigError::InvalidValue {
+                field: "checks.test_validity.mode".into(),
+                message: "this runner cannot perform pre-push test validity verification".into(),
+            });
+        }
 
         if !(1..=2).contains(&self.review.required_approvals) {
             return Err(ConfigError::InvalidValue {
@@ -2841,6 +2869,23 @@ mod tests {
         assert!(load("version: 1\ndecomposition: {}").unwrap());
         assert!(!load("version: 1\ndecomposition:\n  native_sub_issues: false").unwrap());
         assert!(load("version: 1\ndecomposition:\n  native_sub_issues: invalid").is_err());
+    }
+
+    #[test]
+    fn stage5c_unsupported_verification_cannot_be_silently_disabled() {
+        let load = |mode| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!(
+                    "version: 1\nchecks:\n  local_command: null\n  test_validity: {{mode: {mode}}}"
+                )),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        assert!(load("off").is_ok());
+        for mode in ["advisory", "enforce", "invalid"] {
+            assert!(load(mode).is_err());
+        }
     }
 
     #[test]

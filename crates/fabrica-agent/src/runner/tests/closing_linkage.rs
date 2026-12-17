@@ -161,7 +161,7 @@ async fn assert_tier1c_skips_then_resumes(next_issue: u64, change: fn(&mut FakeG
             head_sha: "b".repeat(40),
         }
     );
-    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 0);
 
     {
         let mut state = github.0.lock().unwrap();
@@ -352,7 +352,10 @@ async fn check_stage5_relink(
     let state = github.0.lock().unwrap();
     assert!(state.closing_issues_on_check.is_empty());
     assert_eq!(outcome, expected);
-    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        git.reconstructed_worktree_count.load(Ordering::SeqCst),
+        usize::from(expected != CycleOutcome::Idle)
+    );
     assert_eq!(git.live_worktree_count(), 0);
     assert!(git.pushed_branches.lock().unwrap().is_empty());
     assert!(backlog.recorded_mutations.lock().unwrap().is_empty());

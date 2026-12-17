@@ -11,7 +11,7 @@ use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiReadMode, MergeOriginMainResult, PrDiffSnapshot,
     PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
-    ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
@@ -1840,9 +1840,25 @@ pub trait GitWorkspacePort: Send + Sync {
         message: &str,
     ) -> Result<(), AgentPortError>;
 
-    fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError>;
+    /// Pin the target repository's default tip and check ancestry without a feature checkout.
+    fn stage5c_target(
+        &self,
+        pr_number: u64,
+        head_sha: &str,
+        head_ref: &str,
+    ) -> Result<Stage5cTarget, AgentPortError>;
 
-    fn merge_origin_main(&self, workdir: &Path) -> Result<MergeOriginMainResult, AgentPortError>;
+    fn is_sync_target_ancestor(
+        &self,
+        workdir: &Path,
+        target_sha: &str,
+    ) -> Result<bool, AgentPortError>;
+
+    fn merge_sync_target(
+        &self,
+        workdir: &Path,
+        target_sha: &str,
+    ) -> Result<MergeOriginMainResult, AgentPortError>;
 
     fn abort_merge(&self, workdir: &Path) -> Result<(), AgentPortError>;
 

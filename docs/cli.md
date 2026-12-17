@@ -56,11 +56,15 @@ merge:
 
 * `mode` selects who completes the merge. `direct` means the runner requests an immediate merge. `auto_merge` delegates the wait to GitHub and `merge_queue` requests queue admission.
 * `strategy` selects the commit history: `squash`, `merge` or `rebase`. It does not select a delivery mode.
-* `update_branch` controls how Stage 5c refreshes a PR that needs a base update. `local` uses the runner's worktree. `server_first` requests a GitHub update only when eligible under [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md#2-stage-5c-update-only-when-necessary).
+* `update_branch` controls how Stage 5c refreshes a PR that needs a base update. `local` uses the runner's worktree. `server_first` identifies candidates for GitHub updates under [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md#2-stage-5c-update-only-when-necessary).
 
 For example, `merge: {strategy: rebase}` changes only the commit history. When editing an existing `merge` block, keep `delete_branch` and `require_human_paths` intact.
 
 **This runner supports only `direct` and `local`.** It recognizes `auto_merge`, `merge_queue` and `server_first`, but `doctor` and `run` reject those opt-ins with exit `1` rather than substituting defaults. GitHub settings never opt you in. Check the `merge_policy` result with `fabrica doctor --refresh-remote` or preview an explicit file with `fabrica doctor --offline --config <path>`. The runner rechecks policy before each work cycle after refreshing `origin/<default>`; `--config` pins the startup configuration instead.
+
+Stage 5c compares the reviewed head with the resolved default-branch tip before creating a sync checkout. A clean PR does not need an update just because the target advanced. A required update consumes the normal `limits.max_sync_attempts` budget. The runner verifies the merged tip and runs `checks.local_command` before pushing. A failed gate blocks publication; `null` reports a skip. Each published head needs fresh CI and approvals.
+
+The server-first policy excludes conflicts, incomplete mergeability, required local-check evidence and any configured pre-push verification. This repository's `./tools/check` keeps updates local. Until the runner can execute [test validity verification](./adrs/0010-deterministic-test-validity-and-suite-integrity.md), it rejects `checks.test_validity.mode: advisory` and `enforce` rather than ignoring them. Omitted or `off` leaves this gate disabled.
 
 ## Shared override flags
 

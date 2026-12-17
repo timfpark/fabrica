@@ -162,9 +162,9 @@ impl IssueAgentRunner {
                 "Skipped (`checks.local_command: null`)".into(),
             ),
         };
-        // Never carry a previous head's Check Run link forward after falling back.
+        // Never carry a previous head's Check Run link or a skipped gate's old pass forward.
         let fallback = pr
-            .filter(|p| p.body.contains("[fabrica/local-check]"))
+            .filter(|p| p.body.contains("[fabrica/local-check]") || local.is_none())
             .map(|_| summary.clone());
         if !self.check_runs_enabled() {
             return Ok(fallback);
