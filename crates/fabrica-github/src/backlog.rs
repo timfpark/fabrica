@@ -2288,6 +2288,143 @@ mod tests {
         assert!(gh.executor_for_test().calls().is_empty());
     }
 
+    const RESCOPE_PARENT: &str = "| 9 | #9 Parent | | @agent-alpha | Open | #8 |\n";
+
+    fn patched_bodies(calls: &[RecordedCall]) -> Vec<serde_json::Value> {
+        calls
+            .iter()
+            .filter(|c| c.method == "PATCH")
+            .map(|c| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(c.body.as_deref().unwrap()).unwrap();
+                payload["body"].clone()
+            })
+            .collect()
+    }
+
+    fn rescope(blockers: &[u64], first_child_refs: &[u64]) -> BacklogMutation {
+        use fabrica_core::backlog::{NewBacklogRow, ParentDisposition};
+        let child = |issue_number, prerequisites| NewBacklogRow {
+            issue_number,
+            title: "Child".into(),
+            subsystems: vec![],
+            outcome: "Open".into(),
+            prerequisites,
+        };
+        BacklogMutation::Decompose {
+            issue_number: 9,
+            agent: "agent-alpha".into(),
+            children: vec![child(11, first_child_refs.to_vec()), child(12, vec![])],
+            disposition: ParentDisposition::RescopeParent {
+                outcome: "Narrowed".into(),
+                child_prerequisites: blockers.to_vec(),
+            },
+            downstream: [(10, vec![9, 12])].into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rescope_rejects_invalid_children_and_table_or_merged_cycles_before_writing() {
+        let initial = format!("{EDIT_BODY}{RESCOPE_PARENT}");
+        let mut targets_parent = rescope(&[], &[]);
+        if let BacklogMutation::Decompose { downstream, .. } = &mut targets_parent {
+            downstream.insert(9, vec![11]);
+        }
+        for (mutation, hybrid) in [
+            (targets_parent, false),
+            (rescope(&[8], &[]), false),
+            (rescope(&[11], &[9]), false),
+            (rescope(&[11], &[10]), false),
+            // Native #11 -> #10 closes #10 -> #9 -> #11.
+            (rescope(&[11], &[]), true),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.push(issue_resp(1, &initial));
+            if hybrid {
+                responses.push(edit_graph("example-org/example-repo"));
+            }
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &mutation, responses).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(BacklogCoordinatorError::Patch(
+                        BacklogPatchError::InvariantViolation(_)
+                    ))
+                ),
+                "{mutation:?}: {result:?}"
+            );
+            assert!(!calls.iter().any(|c| c.method == "PATCH"));
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+        }
+    }
+
+    #[tokio::test]
+    async fn rescope_writes_one_patch_and_retries_only_unchanged_parent_preconditions() {
+        let initial = format!("{EDIT_BODY}{RESCOPE_PARENT}");
+        let applied = EDIT_BODY.replace("Waiting | #9", "Waiting | #9, #12")
+            + "| 9 | #9 Parent | | @agent-alpha | Narrowed | #8, #11 |\n\
+               | 11 | #11 Child | | | Open | None |\n\
+               | 12 | #12 Child | | | Open | None |\n";
+        let mutation = rescope(&[11], &[]);
+        let fence = || http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#);
+        for (fresh, retries) in [
+            (applied.clone(), Some(0)),
+            (initial.replace("Waiting", "Human"), Some(1)),
+            (applied.replace("#8, #11", "#8"), None),
+            (initial.replace("#8", "#7"), None),
+            (initial.replace("Open", "Human"), None),
+            (initial.replace("@agent-alpha", ""), None),
+            (initial.clone(), None),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([
+                issue_resp(1, &initial),
+                edit_graph("other-org/example-repo"),
+                fence(),
+                http_resp(200, "OK", EDIT_DATE, "{}"),
+                issue_resp(1, &fresh),
+            ]);
+            let retried = applied.replace("Waiting", "Human");
+            if retries == Some(1) {
+                responses.extend([
+                    edit_graph("other-org/example-repo"),
+                    fence(),
+                    http_resp(200, "OK", EDIT_DATE, "{}"),
+                    issue_resp(1, &retried),
+                ]);
+            } else if fresh == initial {
+                // The table reverted, but a new native edge would close a cycle on retry.
+                responses.push(edit_graph("example-org/example-repo"));
+            }
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &mutation, responses).await;
+            let patches = patched_bodies(&calls);
+            if let Some(verify_retries) = retries {
+                assert_eq!(
+                    result.unwrap(),
+                    BacklogMutationOutcome::Updated {
+                        verify_retries,
+                        no_op: false,
+                    }
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded { .. })
+                ));
+            }
+            if retries == Some(1) {
+                assert_eq!(patches, [json!(applied), json!(retried)]);
+            } else {
+                assert_eq!(patches, [json!(applied)]);
+            }
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+        }
+    }
+
     #[tokio::test]
     async fn decompose_retries_the_entire_edit_or_aborts_if_superseded() {
         use fabrica_core::backlog::{NewBacklogRow, ParentDisposition};
@@ -2374,15 +2511,7 @@ mod tests {
                     .contains("purpose: decompose")
             );
             assert_eq!(calls.last().unwrap().method, "DELETE");
-            let patches: Vec<_> = calls
-                .iter()
-                .filter(|c| c.method == "PATCH")
-                .map(|c| {
-                    serde_json::from_str::<serde_json::Value>(c.body.as_deref().unwrap())
-                            .unwrap()["body"]
-                            .clone()
-                })
-                .collect();
+            let patches = patched_bodies(&calls);
             if retry {
                 assert_eq!(
                     outcome,
