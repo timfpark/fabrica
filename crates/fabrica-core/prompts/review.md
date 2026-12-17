@@ -78,3 +78,13 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 ### Prior review threads
 
 {{review_threads}}
+
+### Required prior finding verification
+
+{{review_targets}}
+
+If there are no targets, omit `verification` or set it to `null`. Otherwise:
+
+* Verify **every** listed `(review_id, finding_id)` exactly once against the current repository, PR and full head SHA. Read the original objection, including folded findings and review-body lines, and all replies. Resolved or outdated threads, applied suggestions and author assertions are not proof.
+* Inspect the actual changes and surrounding code. Cite a current PR diff `path`, `line` and `side` (`RIGHT` or `LEFT`). Give a distinct `explanation` of how the change satisfies the objection and a `regression_check` describing the related behavior you inspected and the result (at least five words each). A summary, generic approval or empty `findings` list is insufficient.
+* Use `addressed` with `blocking_finding_index: null` only for verified fixes. For anything unfixed, uncertain or regressed, use `unresolved`, return `request_changes` and point `blocking_finding_index` to the corresponding zero-based `blocking` entry in `findings` covering the cited path, side and line. Report new regressions as blocking findings too.

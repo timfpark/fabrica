@@ -60,6 +60,7 @@ impl StageRunnerPort for LongReview {
 fn approval() -> StageRunResult {
     ok_stage_result(
         StageOutput::Review(ReviewOutput {
+            verification: None,
             schema_version: 1,
             stage: Stage::Review,
             summary: "LGTM".into(),
