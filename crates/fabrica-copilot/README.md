@@ -21,7 +21,7 @@ estimated_reading_time: 1
 
 * `ephemeral`: RAII mode-`0700` ephemeral stage directories, mode-`0600` `prompt.md`, isolated `GH_CONFIG_DIR` provisioning and unconditional cleanup, and redacted `copilot-logs/` failure retention.
 * `settings`: `COPILOT_HOME/settings.json` sandbox auth verification (`sandbox.auth.gh: false`, `sandbox.auth.git: false`).
-* `harness`: POSIX session/process-group (`setsid`) subprocess launcher, streaming `--output-format json` tool-event telemetry, tool-thrashing early termination, wall-clock timeouts (`SIGTERM` -> 15s -> `SIGKILL`), graceful shutdown cancellation, Git post-condition verification, cumulative per-issue credit accounting, and single non-mutating output repair pass.
+* `harness`: POSIX session/process-group (`setsid`) subprocess launcher, streaming `--output-format json` tool-event telemetry, tool-thrashing early termination, wall-clock timeouts (`SIGTERM` -> 15s -> `SIGKILL`), graceful shutdown cancellation, Git post-condition verification with redacted violation details, cumulative per-issue credit accounting, and single non-mutating output repair pass.
 * `agent_adapter`: Concrete `StageRunnerPort` implementation bridging `CopilotStageHarness` and shutdown cancellation to `fabrica-core` contracts.
 
 For readiness, implementation, and Stage 3 local `ci_fix`, `harness` records `stage.completed` with `phase: harness_setup` through `copilot.invoked`, including ephemeral directory creation, credential acquisition, and `gh` provisioning. This time is separate from the child process duration.
