@@ -2466,10 +2466,20 @@ impl<E: GhExecutor> GhClient<E> {
         tree_sha: &str,
         message: &str,
     ) -> Result<GitCommitInfo, GhError> {
+        self.create_git_commit(repo, tree_sha, message, &[]).await
+    }
+
+    pub(crate) async fn create_git_commit(
+        &self,
+        repo: &str,
+        tree_sha: &str,
+        message: &str,
+        parents: &[&str],
+    ) -> Result<GitCommitInfo, GhError> {
         let endpoint = format!("/repos/{repo}/git/commits");
         let body = serde_json::json!({
             "tree": tree_sha,
-            "parents": [],
+            "parents": parents,
             "message": message,
         });
         let resp = self
@@ -2483,6 +2493,26 @@ impl<E: GhExecutor> GhClient<E> {
             committer_date: parsed.committer.date,
             server_date: resp.server_date,
         })
+    }
+
+    /// Never replay a ref mutation after an ambiguous response: its fence may have changed.
+    pub(crate) async fn write_git_ref_once(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<u16, GhError> {
+        match self
+            .request(method, endpoint, body, false, RequestPolicy::SingleAttempt)
+            .await
+        {
+            Ok(response) => Ok(response.status_code),
+            Err(GhError::ApiStatus {
+                status_code: code @ (404 | 422),
+                ..
+            }) => Ok(code),
+            Err(error) => Err(error),
+        }
     }
 
     /// Atomically attempts to create a Git ref via `POST /repos/{owner}/{repo}/git/refs`,
@@ -4330,6 +4360,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 #[cfg(test)]
 mod tests {
     mod dismissal;
+    mod runner_lease;
 
     use super::*;
     use std::collections::VecDeque;

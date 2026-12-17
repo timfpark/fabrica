@@ -19,6 +19,7 @@ pub mod output;
 pub mod pool;
 pub mod prompt;
 pub mod routing;
+pub mod runner_lease;
 pub mod secret;
 pub mod stage;
 pub mod telemetry;

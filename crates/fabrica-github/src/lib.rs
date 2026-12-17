@@ -7,4 +7,5 @@ pub mod init;
 pub mod pool;
 pub mod prerequisites;
 pub mod routing;
+pub mod runner_lease;
 pub mod timeline;
