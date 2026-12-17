@@ -657,7 +657,7 @@ impl IssueAgentRunner {
         let trace_ctx = TraceVerificationContext {
             repo: &self.ctx.repo,
             backlog_issue: self.ctx.backlog_target.issue_number(),
-            closing_issues: None,
+            closing_issues: pr.closing_issues.as_deref(),
             is_fork: pr.is_fork,
             pr_author: &pr_author_actor,
         };
@@ -685,7 +685,7 @@ impl IssueAgentRunner {
         if let Some(anchor) = self.verify_pr_trace_anchor(pr, stage).await {
             return Some(anchor.issue);
         }
-        extract_pr_linked_issues_without_trace(pr)
+        extract_pr_linked_issues_without_trace(pr, &self.ctx.repo)
             .into_iter()
             .next()
     }
@@ -697,7 +697,7 @@ impl IssueAgentRunner {
         stage: Option<Stage>,
     ) -> bool {
         let verified_trace = self.verify_pr_trace_anchor(pr, stage).await;
-        extract_pr_linked_issues_with_verified_trace(pr, verified_trace.as_ref())
+        extract_pr_linked_issues_with_verified_trace(pr, &self.ctx.repo, verified_trace.as_ref())
             .contains(&issue_number)
     }
 
@@ -4233,6 +4233,7 @@ mod tests {
 
     mod backlog_reconciliation;
     mod ci_run_intervals;
+    mod closing_linkage;
     mod escalation_telemetry;
     mod human_owner;
     mod stage3_remote_branch;
@@ -6737,6 +6738,7 @@ mod tests {
             .insert(11, base_issue(11, &["agent-alpha"], &[]));
         gh_state.open_prs.push(AgentPullRequest {
             number: 50,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "PR #50".to_string(),
@@ -8373,6 +8375,7 @@ mod tests {
         gh_state.issues.insert(70, base_issue(70, &[], &[]));
         gh_state.open_prs.push(AgentPullRequest {
             number: 170,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "PR #170".to_string(),
@@ -8480,6 +8483,7 @@ mod tests {
         };
         gh_state.open_prs.push(AgentPullRequest {
             number: 180,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "PR #180".to_string(),
@@ -8586,6 +8590,7 @@ mod tests {
     ) -> AgentPullRequest {
         AgentPullRequest {
             number,
+            closing_issues: None,
             node_id: Some(format!("PR_{number}")),
             is_draft: false,
             title: format!("feat: resolve #{issue_number}"),
@@ -23472,6 +23477,7 @@ mod tests {
             // Linked via branch name `issue/328-...` with `needs-human` label and sibling bot author.
             AgentPullRequest {
                 number: 402,
+                closing_issues: None,
                 node_id: None,
                 is_draft: false,
                 title: "feat: fix 328".to_string(),
@@ -23489,6 +23495,7 @@ mod tests {
             // Linked via `Fixes #329`, opened by a human contributor.
             AgentPullRequest {
                 number: 403,
+                closing_issues: None,
                 node_id: None,
                 is_draft: false,
                 title: "fix: human contribution".to_string(),
@@ -23506,6 +23513,7 @@ mod tests {
             // Linked via canonical `fabrica:trace` anchor.
             AgentPullRequest {
                 number: 404,
+                closing_issues: None,
                 node_id: None,
                 is_draft: false,
                 title: "feat: traced work".to_string(),
@@ -27390,6 +27398,7 @@ mod tests {
 
         let mut forged_pr = AgentPullRequest {
             number: 501,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "Forged trace PR".to_string(),
@@ -27406,6 +27415,7 @@ mod tests {
         };
         let fork_pr = AgentPullRequest {
             number: 502,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "Untrusted fork trace PR".to_string(),
@@ -27635,6 +27645,7 @@ mod tests {
 
         let pr = AgentPullRequest {
             number: 199,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: "PR #199".to_string(),

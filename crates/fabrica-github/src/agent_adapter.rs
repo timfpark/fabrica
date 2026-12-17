@@ -66,6 +66,7 @@ pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
     };
     AgentPullRequest {
         number: raw.number,
+        closing_issues: raw.closing_issues,
         node_id: raw.node_id,
         is_draft: raw.draft,
         title: raw.title,
@@ -1349,6 +1350,7 @@ mod tests {
                 mergeable: None,
                 mergeable_state: None,
                 review_decision: None,
+                closing_issues: None,
                 created_at: None,
             };
 
