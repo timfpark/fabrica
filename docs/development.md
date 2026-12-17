@@ -2,7 +2,7 @@
 title: Fabrica Development Guide
 description: Contributor setup, Dev Container environment, Cargo workspace crate architecture, and validation workflow for developing Fabrica
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-17
 ms.topic: how-to
 keywords:
   - development
@@ -140,7 +140,7 @@ Changes to `**/AGENTS.md`, `.github/instructions/**`, `.fabrica/**` or built-in 
 
 ## Validating and submitting changes
 
-For interactive contributions, work on a dedicated feature branch and run `./tools/check` before committing. It validates the branch, Conventional Commits, Markdown, ADRs, webapp and locked Rust workspace. The [local Rust checks](../tools/README.md#toolscheck) also type-check `fabrica-core` and its tests in isolation to catch accidental reliance on features enabled by other crates. Then create a Conventional Commit and pull request, or use `./tools/pr` to automate those steps. [Managed stages](../AGENTS.md#execution-mode) leave publishing to the runner.
+For interactive contributions, work on a dedicated feature branch and run `./tools/check` before committing. It validates the branch, Conventional Commits, Markdown, ADRs, webapp and locked Rust workspace. Both the [local Rust checks](../tools/README.md#toolscheck) and CI's `rust-clippy` job run `cargo check --locked -p fabrica-core --all-targets` separately so other crates cannot mask missing features in core or its tests. Then create a Conventional Commit and pull request, or use `./tools/pr` to automate those steps. [Managed stages](../AGENTS.md#execution-mode) leave publishing to the runner.
 
 ```bash
 git checkout -b feat/short-description
