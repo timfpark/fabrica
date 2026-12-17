@@ -824,11 +824,43 @@ function cycleKey(loopId: string, cycle: number): string {
   return `cycle-${loopId}-${cycle}`;
 }
 
+function fitCycleTrack(
+  track: PhaseGanttCycle[],
+  viewBoxWidth: number,
+  requestedMinSpanWidth: number,
+): PhaseGanttCycle[] {
+  if (track.length === 0) return [];
+  const minWidth = Math.min(
+    Math.max(1, requestedMinSpanWidth),
+    viewBoxWidth / track.length,
+  );
+  let cursor = 0;
+  return track
+    .sort((a, b) => a.x - b.x)
+    .map((cycle, index) => {
+      // Center short controls on their projection, reserving room for later
+      // controls even when several retries land at the very end of the chart.
+      const limit = viewBoxWidth - (track.length - index - 1) * minWidth;
+      const preferredX = cycle.x - Math.max(0, minWidth - cycle.width) / 2;
+      const x = Math.max(cursor, Math.min(preferredX, limit - minWidth));
+      const width = Math.min(
+        limit - x,
+        Math.max(minWidth, cycle.x + cycle.width - x),
+      );
+      cursor = x + width;
+      return { ...cycle, x, width };
+    });
+}
+
 function layoutCycles(
   bars: readonly PhaseGanttBar[],
   records: ReadonlyMap<string, LoopCycle>,
   entries: readonly ParsedEntry[],
   project: (ms: number) => number,
+  domainStartMs: number,
+  domainEndMs: number,
+  viewBoxWidth: number,
+  requestedMinSpanWidth: number,
 ): PhaseGanttCycle[] {
   const groups = new Map<
     string,
@@ -878,7 +910,10 @@ function layoutCycles(
     }
   }
 
-  const cycles: PhaseGanttCycle[] = [];
+  const tracks: Record<PhaseGanttCycle["passKind"], PhaseGanttCycle[]> = {
+    backward_loop: [],
+    intra_phase_loop: [],
+  };
   for (const [id, group] of groups) {
     const { members, loopId, loopCycle, passKind } = group;
     const record = records.get(id);
@@ -888,10 +923,17 @@ function layoutCycles(
     const endAt = last?.endAt ?? group.endAt;
     const startMs = Date.parse(startAt);
     const endMs = Date.parse(endAt);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    if (
+      !Number.isFinite(startMs) ||
+      !Number.isFinite(endMs) ||
+      endMs < startMs ||
+      endMs < domainStartMs ||
+      startMs > domainEndMs
+    ) {
+      continue;
+    }
     const x = first?.x ?? project(startMs);
     const right = last ? last.x + last.width : project(endMs);
-    if (right <= x) continue;
 
     const stages = new Set<string>();
     const agents = new Set<string>();
@@ -908,7 +950,7 @@ function layoutCycles(
       }
       if (record?.agent) agents.add(record.agent);
     }
-    cycles.push({
+    tracks[passKind].push({
       kind: "cycle",
       id,
       passKind,
@@ -923,7 +965,11 @@ function layoutCycles(
       agents: [...agents],
     });
   }
-  return cycles.sort((a, b) => a.x - b.x);
+  return Object.values(tracks)
+    .flatMap((track) =>
+      fitCycleTrack(track, viewBoxWidth, requestedMinSpanWidth),
+    )
+    .sort((a, b) => a.x - b.x);
 }
 
 /**
@@ -1004,6 +1050,14 @@ export function computePhaseGanttLayout(
     requestedMinSpanWidth,
     hideMinorUnattributedGaps,
   );
+  const project = (ms: number) =>
+    projectTimestampToX(
+      ms,
+      domainStartMs,
+      domainEndMs,
+      laidOutSlots,
+      viewBoxWidth,
+    );
 
   // Detect multi-agent handoffs between consecutive runner agents.
   const rawHandoffs: PhaseGanttHandoff[] = [];
@@ -1031,13 +1085,7 @@ export function computePhaseGanttLayout(
         label = "Peer Reviewer → Author";
       }
 
-      const x = projectTimestampToX(
-        parsed.tsMs,
-        domainStartMs,
-        domainEndMs,
-        laidOutSlots,
-        viewBoxWidth,
-      );
+      const x = project(parsed.tsMs);
       const spanIndex = findContainingSpanIndex(parsed.tsMs, normalizedSpans);
 
       rawHandoffs.push({
@@ -1214,17 +1262,7 @@ export function computePhaseGanttLayout(
     const ratio = i / (effectiveTickCount - 1);
     const tsMs = domainStartMs + Math.round(totalWallClockMs * ratio);
     const x =
-      i === 0
-        ? 0
-        : i === effectiveTickCount - 1
-          ? viewBoxWidth
-          : projectTimestampToX(
-              tsMs,
-              domainStartMs,
-              domainEndMs,
-              laidOutSlots,
-              viewBoxWidth,
-            );
+      i === 0 ? 0 : i === effectiveTickCount - 1 ? viewBoxWidth : project(tsMs);
     ticks.push({
       index: i,
       tsMs,
@@ -1257,14 +1295,15 @@ export function computePhaseGanttLayout(
     hasDynamicRangeCompression,
     presentBuckets,
     bars,
-    cycles: layoutCycles(bars, records, sortedEntries, (ms) =>
-      projectTimestampToX(
-        ms,
-        domainStartMs,
-        domainEndMs,
-        laidOutSlots,
-        viewBoxWidth,
-      ),
+    cycles: layoutCycles(
+      bars,
+      records,
+      sortedEntries,
+      project,
+      domainStartMs,
+      domainEndMs,
+      viewBoxWidth,
+      requestedMinSpanWidth,
     ),
     handoffs,
     ticks,

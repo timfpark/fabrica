@@ -10,6 +10,7 @@ import {
   summarizePhaseSpans,
 } from "./phaseGanttGeometry";
 import type {
+  LoopCycle,
   PhaseGanttSelection,
   PhaseSpan,
   TimelineEntry,
@@ -126,6 +127,21 @@ function makeLoopSpans(): PhaseSpan[] {
   ];
 }
 
+function makeRetry(cycle: number, start: string, end = start): LoopCycle {
+  const duration = Date.parse(end) - Date.parse(start);
+  return {
+    loop_id: "local_check_retry",
+    loop_kind: "intra_phase",
+    cycle_number: cycle,
+    trigger_node: "feedback",
+    return_node: "feedback",
+    started_at: start,
+    ended_at: end,
+    wall_clock_ms: duration,
+    active_duration_ms: duration,
+  };
+}
+
 describe("computePhaseGanttLayout", () => {
   it("groups split spans by both loop ID and cycle on the compressed time scale", () => {
     const spans = makeLoopSpans();
@@ -155,6 +171,61 @@ describe("computePhaseGanttLayout", () => {
     expect(totalSpanDurationMs).toBe(
       spans.reduce((sum, span) => sum + span.duration_ms, 0),
     );
+  });
+
+  it("keeps nested retries clickable on a compressed feedback span without moving its bracket", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "feedback",
+        pass_kind: "backward_loop",
+        loop_id: "review_feedback",
+        loop_cycle: 1,
+        start_at: "2026-12-10T09:30:05Z",
+        end_at: "2026-12-10T09:35:05Z",
+        duration_ms: 300_000,
+      },
+      makeFullLifecycleSpans()[4]!,
+    ];
+    const { bars, cycles } = computePhaseGanttLayout(spans, [], {
+      minSpanWidth: 14,
+      loopCycles: [
+        makeRetry(2, "2026-12-10T09:30:06Z"),
+        makeRetry(1, "2026-12-10T09:30:05Z", "2026-12-10T09:30:05.250Z"),
+      ],
+    });
+    expect(bars[0]!.compressed).toBe(true);
+    expect(
+      cycles.find((cycle) => cycle.passKind === "backward_loop"),
+    ).toMatchObject({
+      x: bars[0]!.x,
+      width: bars[0]!.width,
+    });
+    const retries = cycles.filter(
+      (cycle) => cycle.passKind === "intra_phase_loop",
+    );
+    expect(retries).toMatchObject([
+      { loopCycle: 1, durationMs: 250, x: 0, width: 14 },
+      { loopCycle: 2, durationMs: 0, x: 14, width: 14 },
+    ]);
+  });
+
+  it("fits dense retries at the domain end alongside span-backed controls and excludes outside records", () => {
+    const span = makeLoopSpans().at(-1)!;
+    const { cycles } = computePhaseGanttLayout([span], [], {
+      viewBoxWidth: 30,
+      loopCycles: [
+        makeRetry(2, "2026-12-10T09:39:04.999Z"),
+        makeRetry(3, span.end_at),
+        makeRetry(4, "2026-12-10T09:39:05.001Z"),
+        makeRetry(5, "2026-12-10T09:38:04Z"),
+      ],
+    });
+    expect(cycles).toMatchObject([
+      { loopCycle: 1, x: 0, width: 10 },
+      { loopCycle: 2, x: 10, width: 10 },
+      { loopCycle: 3, x: 20, width: 10 },
+    ]);
   });
 
   it("returns an empty layout for 0 spans or invalid timestamps", () => {
