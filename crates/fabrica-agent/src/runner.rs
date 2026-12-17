@@ -1455,7 +1455,11 @@ impl IssueAgentRunner {
                     OwnershipVerification::NotAssigned => continue,
                 }
 
-                if !is_interrupted_peer_review(live_pr, &self.ctx.agent_login) {
+                if !is_interrupted_peer_review(live_pr, &self.ctx.agent_login)
+                    || !live_pr
+                        .head_sha
+                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
+                {
                     self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
@@ -4408,7 +4412,8 @@ mod tests {
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
-        PrReviewThread, ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
+        ReviewSubmissionOutcome, ReviewSubmissionRequest,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -4634,6 +4639,10 @@ mod tests {
         review_requests: Vec<(u64, String)>,
         review_request_result: Option<Result<ReviewRequestOutcome, AgentPortError>>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
+        approval_on_submit: Option<PrReview>,
+        reassigned_on_submit: Option<String>,
+        dismissals: Vec<ReviewDismissalRequest>,
+        dismissal_outcome: Option<ReviewDismissalOutcome>,
         labels_during_review_submit: Option<Vec<String>>,
         review_submit_error: Option<String>,
         thread_replies: Vec<(u64, String, String)>,
@@ -5256,7 +5265,46 @@ mod tests {
                 if let Some(error) = &guard.review_submit_error {
                     return Err(AgentPortError::GitHub(error.clone()));
                 }
+                if let Some(login) = guard.reassigned_on_submit.take() {
+                    guard.open_prs[0].assignees = vec![login];
+                }
+                if let Some(mut approval) = guard.approval_on_submit.take() {
+                    approval.body.clone_from(&request.body);
+                    guard
+                        .pr_reviews
+                        .entry(pr_number)
+                        .or_default()
+                        .push(approval);
+                }
                 Ok(ReviewSubmissionOutcome::Submitted { review_id: 1 })
+            })
+        }
+
+        fn dismiss_pr_review<'a>(
+            &'a self,
+            _: &'a str,
+            pr: u64,
+            request: &'a ReviewDismissalRequest,
+            policy: &'a TrustedActorPolicy,
+        ) -> BoxFuture<'a, Result<ReviewDismissalOutcome, AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                assert_eq!(policy.self_login(), request.substitute_reviewer);
+                request.audit_message(policy).unwrap();
+                state.dismissals.push(request.clone());
+                let outcome = state
+                    .dismissal_outcome
+                    .unwrap_or(ReviewDismissalOutcome::Verified);
+                if outcome == ReviewDismissalOutcome::Verified {
+                    let reviews = state.pr_reviews.get_mut(&pr).unwrap();
+                    let target = reviews
+                        .iter_mut()
+                        .find(|r| r.id == request.review_id)
+                        .unwrap();
+                    assert_eq!(target.state, "CHANGES_REQUESTED");
+                    target.state = "DISMISSED".into();
+                }
+                Ok(outcome)
             })
         }
 
