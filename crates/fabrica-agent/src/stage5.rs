@@ -4,7 +4,7 @@ use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalCheckError, LocalGateOutcome, StageAttemptOutcome,
+    LocalCheckError, LocalGateOutcome, PrReclaim, StageAttemptOutcome,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -13,7 +13,7 @@ use fabrica_core::agent::{
     LocalGateCommandResult, StageRunRequest, clean_pr_title, extract_subsystems_from_issue_body,
     format_escalation_comment, has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
 };
-use fabrica_core::attempt::{AttemptMarker, AttemptType};
+use fabrica_core::attempt::{AttemptMarker, AttemptType, PrAttemptCounts};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::PrMergeFailureKind;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
@@ -76,6 +76,33 @@ enum CiRerunOutcome {
 }
 
 impl IssueAgentRunner {
+    async fn initial_pr_attempt_counts(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+    ) -> Result<PrAttemptCounts, AgentPortError> {
+        let comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+            .await?;
+        let unlabels = self
+            .ports
+            .github
+            .get_needs_human_unlabel_events(&self.ctx.repo, pr.number)
+            .await?;
+        Ok(self
+            .evaluate_pr_attempt_counts_verified(
+                pr.number,
+                pr.author.as_deref().map_or("", str::trim),
+                &pr.head_sha,
+                &comments,
+                &unlabels,
+                corr,
+            )
+            .await)
+    }
+
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
     /// and Human Escalation) per ADRs 0002 & 0003.
     #[allow(clippy::too_many_lines)]
@@ -83,6 +110,7 @@ impl IssueAgentRunner {
         &self,
         mut issue: AgentIssue,
         initial_pr_detail: AgentPullRequestDetail,
+        claim: Option<PrReclaim>,
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
         let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
@@ -96,27 +124,18 @@ impl IssueAgentRunner {
         let initial_pr_author = initial_pr_detail.pr.author.as_deref().map_or("", str::trim);
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
 
-        // Load initial GitHub-backed counters & cumulative issue credits.
-        let init_comments = self
-            .ports
-            .github
-            .get_pr_conversation_comments(&self.ctx.repo, pr_number)
-            .await?;
-        let init_unlabels = self
-            .ports
-            .github
-            .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
-            .await?;
+        // The PR was already claimed even if loading the initial retry window fails.
         let init_counts = self
-            .evaluate_pr_attempt_counts_verified(
-                pr_number,
-                initial_pr_author,
-                &initial_pr_detail.pr.head_sha,
-                &init_comments,
-                &init_unlabels,
-                &init_corr,
-            )
+            .initial_pr_attempt_counts(&initial_pr_detail.pr, &init_corr)
             .await;
+        if let Some(claim) = claim {
+            let reset = init_counts
+                .as_ref()
+                .ok()
+                .and_then(|counts| counts.current_head_reset_at);
+            self.emit_pr_reclaim(&setup_corr, pr_number, &claim, reset);
+        }
+        let init_counts = init_counts?;
         let mut issue_budget = IssueCreditBudget::new(
             self.config.limits.max_credits_per_issue,
             init_counts.cumulative_credits,

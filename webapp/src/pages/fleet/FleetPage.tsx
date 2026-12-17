@@ -36,6 +36,22 @@ interface FleetSnapshotState {
 
 const EMPTY_AGENTS: ReadonlyArray<FleetAgentView> = [];
 
+function overlayFleetUpdates(
+  agents: ReadonlyArray<FleetAgentView>,
+  updates: ReadonlyMap<string, FleetAgentView> | null,
+): ReadonlyArray<FleetAgentView> {
+  if (updates === null || updates.size === 0) {
+    return agents;
+  }
+  const byKey = new Map(
+    agents.map((entry) => [fleetAgentKey(entry.repo, entry.agent), entry]),
+  );
+  for (const [key, updated] of updates) {
+    byKey.set(key, updated);
+  }
+  return [...byKey.values()];
+}
+
 async function fetchFleetSnapshot(
   repo: string | null,
   agent: string | null,
@@ -102,6 +118,7 @@ export function FleetPage() {
 
   if (trackedScope.repo !== scope.repo || trackedScope.agent !== scope.agent) {
     setTrackedScope(scope);
+    setSnapshotState(null);
     setTailEvents((previous) => filterLiveTailEventsByScope(previous, scope));
   }
 
@@ -114,6 +131,7 @@ export function FleetPage() {
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const pendingUpdatesRef = useRef<Map<string, FleetAgentView> | null>(null);
 
   const applySnapshot = useCallback(
     (
@@ -124,11 +142,13 @@ export function FleetPage() {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
+      const updates = pendingUpdatesRef.current;
+      pendingUpdatesRef.current = null;
       setSnapshotState((prev) => {
         if (snapshot.agents !== null) {
           return {
             key: targetKey,
-            agents: snapshot.agents,
+            agents: overlayFleetUpdates(snapshot.agents, updates),
             errorMessage: null,
           };
         }
@@ -147,6 +167,7 @@ export function FleetPage() {
   const loadFleet = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    pendingUpdatesRef.current = new Map();
     const targetKey = currentScopeKey;
     return fetchFleetSnapshot(filters.repo, filters.agent).then((snapshot) => {
       applySnapshot(requestSeq, targetKey, snapshot);
@@ -159,6 +180,7 @@ export function FleetPage() {
     return () => {
       activeRef.current = false;
       requestSeqRef.current += 1;
+      pendingUpdatesRef.current = null;
     };
   }, [loadFleet]);
 
@@ -177,6 +199,10 @@ export function FleetPage() {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
         if (matchesFleetScope(updated, scope)) {
+          pendingUpdatesRef.current?.set(
+            fleetAgentKey(updated.repo, updated.agent),
+            updated,
+          );
           setSnapshotState((prev) => {
             if (prev === null || prev.key !== targetKey) {
               return prev;

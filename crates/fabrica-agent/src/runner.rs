@@ -24,7 +24,7 @@ use fabrica_core::config::{
 };
 use fabrica_core::convergence::{
     ActiveReviewClaim, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary, CiReadMode,
-    PeerReviewRoutingDecision, ReviewClaimMarker, ReviewClaimState,
+    PeerReviewRoutingDecision, PrReview, ReviewClaimMarker, ReviewClaimState,
     active_bot_changes_requested_reviews, evaluate_active_review_claims,
     evaluate_peer_review_routing, filter_external_ci_checks, find_timed_out_pr_assignees,
     is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
@@ -77,6 +77,36 @@ pub(crate) const REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT: &str =
     "review_claim_marker.format_failed";
 pub(crate) const TRACE_ANCHOR_FORMAT_FAILED_EVENT: &str = "trace_anchor.format_failed";
 pub(crate) const TRACE_ANCHOR_FORMAT_FAILED_REASON: &str = "trace_anchor_format_failed";
+
+pub(crate) struct PrReclaim {
+    claimed_at: DateTime<Utc>,
+    review_submitted: Option<DateTime<Utc>>,
+    ci_completed: Option<DateTime<Utc>>,
+}
+
+impl PrReclaim {
+    fn wait(&self, human_unblocked: Option<DateTime<Utc>>) -> Option<(&'static str, i64)> {
+        // max_by_key prefers the last equal timestamp. Mergeability has no divergence time.
+        [
+            ("human_unblocked", human_unblocked),
+            ("ci_completed", self.ci_completed),
+            ("review_submitted", self.review_submitted),
+        ]
+        .into_iter()
+        .filter_map(|(name, time)| Some((name, time?)))
+        .filter(|(_, time)| *time <= self.claimed_at)
+        .max_by_key(|(_, time)| *time)
+        .map(|(name, time)| (name, (self.claimed_at - time).num_milliseconds()))
+    }
+}
+
+fn pr_claim_fields(tier: u8, pr_number: u64) -> Map<String, serde_json::Value> {
+    let mut fields = Map::new();
+    fields.insert("tier".to_string(), json!(tier));
+    fields.insert("target_type".to_string(), json!("pr"));
+    fields.insert("target_number".to_string(), json!(pr_number));
+    fields
+}
 
 enum ClosedBacklogReconcileOutcome {
     Shutdown,
@@ -984,21 +1014,18 @@ impl IssueAgentRunner {
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
-                    if self
+                    let Some(reviews) = self
                         .reconcile_or_skip_satisfied_peer_review(
                             &live_detail.pr,
                             PeerReviewReconcileMode::Tier1aLiveClaimed,
                         )
                         .await?
-                    {
+                    else {
                         tier1a_skipped_prs.insert(live_detail.pr.number);
                         continue;
-                    }
-                    let issue_num = self
-                        .resolve_pr_issue_number(&live_detail.pr, Some(Stage::Review))
+                    };
+                    self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
-                    let corr = self.pr_corr(issue_num, live_detail.pr.number, Some(Stage::Review));
-                    self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 }
             }
@@ -1024,21 +1051,18 @@ impl IssueAgentRunner {
                     .get_pr_uncached(&self.ctx.repo, interrupted_pr.number)
                     .await?;
                 if is_interrupted_peer_review(&live_detail.pr, &self.ctx.agent_login) {
-                    if self
+                    let Some(reviews) = self
                         .reconcile_or_skip_satisfied_peer_review(
                             &live_detail.pr,
                             PeerReviewReconcileMode::Tier1aLiveClaimed,
                         )
                         .await?
-                    {
+                    else {
                         tier1a_skipped_prs.insert(live_detail.pr.number);
                         continue;
-                    }
-                    let issue_num = self
-                        .resolve_pr_issue_number(&live_detail.pr, Some(Stage::Review))
+                    };
+                    self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
-                    let corr = self.pr_corr(issue_num, live_detail.pr.number, Some(Stage::Review));
-                    self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                     if assigned_draft(&live_detail.pr) {
@@ -1207,9 +1231,36 @@ impl IssueAgentRunner {
                 continue;
             }
 
-            let corr = self.pr_corr(Some(live_issue.number), live_detail.pr.number, None);
-            self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
-            return Box::pin(self.execute_stage5_convergence(live_issue, live_detail)).await;
+            let claimed_at = self.ports.runtime.now_utc();
+            let mut claim = PrReclaim {
+                claimed_at,
+                ci_completed: None,
+                review_submitted: None,
+            };
+            let pending_claim = if !linked_pr.head_sha.is_empty()
+                && linked_pr
+                    .head_sha
+                    .eq_ignore_ascii_case(&live_detail.pr.head_sha)
+            {
+                claim.ci_completed = latest_check_runs_by_name(&checks)
+                    .into_iter()
+                    .filter(|check| is_check_completed(check))
+                    .filter_map(|check| check.completed_at)
+                    .filter(|time| *time <= claimed_at)
+                    .max();
+                Some(claim)
+            } else {
+                // A head change also makes an otherwise corroborated unlabel ambiguous.
+                let corr = self.pr_corr(Some(live_issue.number), live_detail.pr.number, None);
+                self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
+                None
+            };
+            return Box::pin(self.execute_stage5_convergence(
+                live_issue,
+                live_detail,
+                pending_claim,
+            ))
+            .await;
         }
 
         if self.ports.runtime.is_shutdown() {
@@ -1286,6 +1337,7 @@ impl IssueAgentRunner {
                     PeerReviewReconcileMode::Tier2Snapshot,
                 )
                 .await?
+                .is_none()
             {
                 continue;
             }
@@ -1421,7 +1473,7 @@ impl IssueAgentRunner {
                 .resolve_pr_issue_number(live_pr, Some(Stage::Review))
                 .await;
             let corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
-            self.emit_work_claimed_pr(&corr, 2, live_pr.number, queue_wait_ms);
+            self.emit_tier2_review_claim(&corr, live_pr.number, queue_wait_ms);
             self.emit_tier2_ci_run_completed(
                 &corr,
                 &candidate_pr.head_sha,
@@ -1799,8 +1851,8 @@ impl IssueAgentRunner {
     /// Evaluates existing peer approvals and active automated `CHANGES_REQUESTED` reviews on
     /// `pr.head_sha` for Stage 1 Tier 1a and Tier 2.
     ///
-    /// Returns `Ok(true)` when Stage 4 should be skipped after performing best-effort cleanup:
-    /// - Active `CHANGES_REQUESTED` reviewer (`@me`): always returns `Ok(false)` so `@me`
+    /// Returns the routing reviews when proceeding, or `None` after best-effort cleanup:
+    /// - Active `CHANGES_REQUESTED` reviewer (`@me`): always proceeds so `@me`
     ///   can claim/resume Stage 4 and clear its own blocking review even if peers met quorum.
     /// - Quorum met with no remaining automated blockers (including when
     ///   only human `CHANGES_REQUESTED` reviews remain): in [`PeerReviewReconcileMode::Tier2Snapshot`],
@@ -1814,7 +1866,7 @@ impl IssueAgentRunner {
         &self,
         pr: &AgentPullRequest,
         mode: PeerReviewReconcileMode,
-    ) -> Result<bool, AgentError> {
+    ) -> Result<Option<Vec<PrReview>>, AgentError> {
         let required_approvals = self.config.review.required_approvals;
         let release_claim = mode == PeerReviewReconcileMode::Tier1aLiveClaimed;
         let pr_author = pr.author.as_deref().unwrap_or("");
@@ -1832,7 +1884,7 @@ impl IssueAgentRunner {
             &reviews,
         );
         match routing.decision {
-            PeerReviewRoutingDecision::Proceed => Ok(false),
+            PeerReviewRoutingDecision::Proceed => Ok(Some(reviews)),
             PeerReviewRoutingDecision::SkipAndRemoveNeedsReview => {
                 if mode == PeerReviewReconcileMode::Tier2Snapshot {
                     let live_detail = self
@@ -1843,7 +1895,7 @@ impl IssueAgentRunner {
                     if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login)
                         || !live_detail.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha)
                     {
-                        return Ok(true);
+                        return Ok(None);
                     }
                     let live_reviews = self
                         .ports
@@ -1872,7 +1924,10 @@ impl IssueAgentRunner {
                             )
                             .await;
                         }
-                        return Ok(live_routing.decision != PeerReviewRoutingDecision::Proceed);
+                        return Ok(
+                            (live_routing.decision == PeerReviewRoutingDecision::Proceed)
+                                .then_some(live_reviews),
+                        );
                     }
                 }
                 if let Err(err) = self
@@ -1903,7 +1958,7 @@ impl IssueAgentRunner {
                 if release_claim {
                     self.release_peer_review_claim(pr).await?;
                 }
-                Ok(true)
+                Ok(None)
             }
             PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
             | PeerReviewRoutingDecision::DeferToBlockingBotReviewers => {
@@ -1921,7 +1976,7 @@ impl IssueAgentRunner {
                 if release_claim {
                     self.release_peer_review_claim(pr).await?;
                 }
-                Ok(true)
+                Ok(None)
             }
         }
     }
@@ -3831,24 +3886,73 @@ impl IssueAgentRunner {
         });
     }
 
-    pub(crate) fn emit_work_claimed_pr(
+    async fn emit_interrupted_review_claim(&self, pr: &AgentPullRequest, reviews: &[PrReview]) {
+        let issue = self.resolve_pr_issue_number(pr, Some(Stage::Review)).await;
+        let corr = self.pr_corr(issue, pr.number, Some(Stage::Review));
+        let claimed_at = self.ports.runtime.now_utc();
+        let review_submitted = reviews
+            .iter()
+            .filter(|review| {
+                !review.author.trim().is_empty()
+                    && !review
+                        .author
+                        .eq_ignore_ascii_case(pr.author.as_deref().unwrap_or_default())
+                    && !pr.head_sha.is_empty()
+                    && review
+                        .commit_id
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&pr.head_sha))
+                    && matches!(
+                        review.state.to_ascii_uppercase().as_str(),
+                        "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"
+                    )
+            })
+            .filter_map(|review| review.submitted_at)
+            .filter(|time| *time <= claimed_at)
+            .max();
+        let claim = PrReclaim {
+            claimed_at,
+            review_submitted,
+            ci_completed: None,
+        };
+        self.emit_pr_reclaim(&corr, pr.number, &claim, None);
+    }
+
+    pub(crate) fn emit_pr_reclaim(
         &self,
         corr: &CorrelationContext,
-        tier: u8,
+        pr_number: u64,
+        claim: &PrReclaim,
+        human_unblocked: Option<DateTime<Utc>>,
+    ) {
+        let mut fields = pr_claim_fields(1, pr_number);
+        if let Some((trigger, wait_ms)) = claim.wait(human_unblocked) {
+            fields.insert("wait_trigger".into(), json!(trigger));
+            fields.insert(event_fields::QUEUE_WAIT_MS.into(), json!(wait_ms));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            corr,
+            claim.claimed_at,
+            fields,
+        ));
+    }
+
+    fn emit_tier2_review_claim(
+        &self,
+        corr: &CorrelationContext,
         pr_number: u64,
         queue_wait_ms: Option<u64>,
     ) {
         let now = self.ports.runtime.now_utc();
-        let mut fields = Map::new();
-        fields.insert("tier".to_string(), json!(tier));
-        fields.insert("target_type".to_string(), json!("pr"));
-        fields.insert("target_number".to_string(), json!(pr_number));
+        let mut fields = pr_claim_fields(2, pr_number);
         if let Some(wait_ms) = queue_wait_ms {
-            fields.insert("queue_wait_ms".to_string(), json!(wait_ms));
+            fields.insert(event_fields::QUEUE_WAIT_MS.into(), json!(wait_ms));
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), corr.repo.clone());
             labels.insert("agent".to_string(), corr.agent.clone());
-            labels.insert("tier".to_string(), tier.to_string());
+            labels.insert("tier".to_string(), "2".to_string());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(
                 METRIC_REVIEW_QUEUE_WAIT_MS,
@@ -4331,6 +4435,7 @@ mod tests {
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
+    mod tier1_reclaim;
 
     // ---------- Contract test doubles ----------
 
@@ -19101,6 +19206,7 @@ mod tests {
                 review_decision: None,
                 created_at: None,
             },
+            None,
         ))
         .await
         .unwrap();
@@ -19220,6 +19326,7 @@ mod tests {
                     review_decision: Some("APPROVED".to_string()),
                     created_at: None,
                 },
+                None,
             ))
             .await
             .unwrap();
@@ -28078,10 +28185,11 @@ mod tests {
             .get_pr_uncached(&runner_stage5.ctx.repo, 351)
             .await
             .unwrap();
-        let stage5_outcome = Box::pin(
-            runner_stage5
-                .execute_stage5_convergence(base_issue(350, &["agent-alpha"], &[]), detail),
-        )
+        let stage5_outcome = Box::pin(runner_stage5.execute_stage5_convergence(
+            base_issue(350, &["agent-alpha"], &[]),
+            detail,
+            None,
+        ))
         .await
         .unwrap();
         assert_eq!(
