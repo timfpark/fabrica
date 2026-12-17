@@ -56,6 +56,32 @@ fn doctor_fails_fast_on_unsupported_config_version_and_redacts_secrets() {
 }
 
 #[test]
+fn doctor_rejects_unavailable_merge_policies_in_explicit_config() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("merge.yml");
+    for (field, value) in [
+        ("mode", "auto_merge"),
+        ("mode", "merge_queue"),
+        ("update_branch", "server_first"),
+    ] {
+        std::fs::write(&config, format!("version: 1\nmerge: {{{field}: {value}}}")).unwrap();
+        let output = fabrica_bin()
+            .args(["doctor", "--offline", "--json", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["checks"].as_array().unwrap().iter().any(|check| {
+            check["status"] == "fail"
+                && check["detail"].as_str().is_some_and(|detail| {
+                    detail.contains(&format!("merge.{field}")) && detail.contains(value)
+                })
+        }));
+    }
+}
+
+#[test]
 fn doctor_rejects_disabled_heartbeat_when_telemetry_api_url_configured_and_redacts_ingest_token() {
     let dir = tempdir().unwrap();
     let cfg_path = dir.path().join("bad-telemetry.yml");
