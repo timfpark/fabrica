@@ -1,5 +1,5 @@
 use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
-use crate::gh::{GraphqlResponse, read_closing_issues};
+use crate::gh::{GraphqlResponse, is_rate_limit_message, read_closing_issues};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::agent::pr_body_links_issue_authoritatively;
 use fabrica_core::config::parse_trusted_agent_logins_csv;
@@ -393,10 +393,9 @@ impl HttpGitHubTimelineClient {
                     return Err(GitHubTimelineClientError::RateLimited(detail));
                 }
                 if status == StatusCode::FORBIDDEN {
-                    let lower = redacted_body.to_ascii_lowercase();
                     if rate_limit_remaining.as_deref() == Some("0")
                         || retry_after.is_some()
-                        || lower.contains("rate limit")
+                        || is_rate_limit_message(&body)
                     {
                         return Err(GitHubTimelineClientError::RateLimited(detail));
                     }
@@ -1603,6 +1602,66 @@ mod tests {
 
         let auth = client.fetch_issue_snapshot("octo/demo", 2, None).await;
         assert!(matches!(auth, Err(GitHubTimelineClientError::Auth(_))));
+    }
+
+    async fn forbidden_snapshot_error(
+        headers: &'static str,
+        body: &'static str,
+    ) -> GitHubTimelineClientError {
+        let base_url = spawn_mock_server(move |_| {
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_test_789"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        client
+            .fetch_issue_snapshot("octo/demo", 1, None)
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn forbidden_recognizes_rate_limits_from_messages_or_headers() {
+        for body in [
+            r#"{"message":"API rate limit exceeded for this installation"}"#,
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            r#"{"message":"You have triggered an Abuse Detection mechanism."}"#,
+        ] {
+            let err = forbidden_snapshot_error("X-RateLimit-Remaining: 42\r\n", body).await;
+            assert!(
+                matches!(err, GitHubTimelineClientError::RateLimited(_)),
+                "{body}"
+            );
+        }
+
+        for headers in ["X-RateLimit-Remaining: 0\r\n", "Retry-After: 60\r\n"] {
+            let err = forbidden_snapshot_error(headers, "{}").await;
+            assert!(
+                matches!(err, GitHubTimelineClientError::RateLimited(_)),
+                "{headers}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forbidden_preserves_auth_for_malformed_nested_or_unrelated_messages() {
+        for body in [
+            r#"{"message":"API rate limit exceeded""#,
+            r#"{"message":"Forbidden","error":{"message":"secondary rate limit"}}"#,
+            r#"{"message":"API rate limit information is unavailable"}"#,
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ] {
+            let err = forbidden_snapshot_error("X-RateLimit-Remaining: 42\r\n", body).await;
+            assert!(matches!(err, GitHubTimelineClientError::Auth(_)), "{body}");
+        }
     }
 
     #[tokio::test]

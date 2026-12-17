@@ -984,7 +984,7 @@ fn is_github_plan_upgrade_message(lowercase: &str) -> bool {
         || (lowercase.contains("upgrade") && lowercase.contains("make this repository public"))
 }
 
-fn is_rate_limit_message(body: &str) -> bool {
+pub(crate) fn is_rate_limit_message(body: &str) -> bool {
     api_error_message(body).is_some_and(|message| {
         message.contains("api rate limit exceeded")
             || message.contains("secondary rate limit")
