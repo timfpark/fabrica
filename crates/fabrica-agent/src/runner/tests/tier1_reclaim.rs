@@ -155,6 +155,83 @@ async fn reclaim_authored(state: FakeGitHubState, expected: Option<(&str, u64)>)
 }
 
 #[tokio::test]
+async fn tier1c_reuses_draft_checks_and_rechecks_a_new_human_hold_before_promotion() {
+    let mut state = authored_state();
+    state
+        .open_prs
+        .push(make_pr(96, 13, "agent-alpha", &"b".repeat(40), &[], &[]));
+    for pr in &mut state.open_prs {
+        pr.is_draft = true;
+        pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    }
+    state.labels_during_ci = Some((
+        96,
+        vec![LABEL_NEEDS_REVIEW.into(), LABEL_NEEDS_HUMAN.into()],
+    ));
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.check_runs_calls, ["a".repeat(40), "b".repeat(40)]);
+    assert_eq!(state.draft_transitions, [(95, false)]);
+    assert_eq!(state.pr_reviews_calls, 0);
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::WORK_CLAIMED)
+    );
+}
+
+#[tokio::test]
+async fn tier1c_does_not_promote_a_draft_retargeted_during_ci() {
+    let mut state = authored_state();
+    state.open_prs[0].is_draft = true;
+    state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+    state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.check_runs_calls, ["a".repeat(40)]);
+    assert_eq!(state.draft_transitions, []);
+}
+
+#[tokio::test]
+async fn tier1c_resumes_an_authored_pr_only_after_the_issue_hold_is_lifted() {
+    let mut state = authored_state();
+    state
+        .issues
+        .insert(12, base_issue(12, &[], &[LABEL_NEEDS_HUMAN]));
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().pr_reviews_calls, 0);
+
+    github
+        .0
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&12)
+        .unwrap()
+        .labels
+        .clear();
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 12,
+            pr_number: 95,
+            ..
+        }
+    ));
+    assert_reclaim(&telemetry, None);
+}
+
+#[tokio::test]
 async fn failed_initial_lookup_keeps_the_claim_and_propagates_the_error() {
     let mut state = authored_state();
     state.pr_conversation_error_on_call = Some((1, "comments unavailable".into()));

@@ -1,4 +1,3 @@
-use crate::draft::DraftChange;
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
@@ -23,14 +22,13 @@ use fabrica_core::config::{
     CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
-    ActiveReviewClaim, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary, CiReadMode,
+    ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiChecksSummary, CiReadMode,
     PeerReviewRoutingDecision, PrReview, ReviewClaimMarker, ReviewClaimState,
-    active_bot_changes_requested_reviews, evaluate_active_review_claims,
-    evaluate_peer_review_routing, filter_external_ci_checks, find_timed_out_pr_assignees,
-    is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
-    is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
-    offline_blocking_bot_review_wait_since, should_promote_draft_pr_in_tier1c,
-    summarize_check_runs,
+    active_bot_changes_requested_reviews, authored_pr_hold, evaluate_active_review_claims,
+    evaluate_authored_pr, evaluate_peer_review_routing, filter_external_ci_checks,
+    find_timed_out_pr_assignees, is_check_completed, is_current_peer_pr_candidate,
+    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
+    offline_blocking_bot_review_wait_since, review_ci_ready, summarize_check_runs,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -761,17 +759,25 @@ impl IssueAgentRunner {
         None
     }
 
-    fn is_own_pr(&self, pr: &AgentPullRequest) -> bool {
-        pr.author
-            .as_deref()
-            .is_some_and(|author| author.eq_ignore_ascii_case(&self.ctx.agent_login))
+    pub(crate) fn can_advance_owned_pr(&self, pr: &AgentPullRequest) -> bool {
+        authored_pr_hold(pr, &self.ctx.agent_login, &self.ctx.default_branch).is_none()
     }
 
-    pub(crate) fn can_advance_owned_pr(&self, pr: &AgentPullRequest) -> bool {
-        self.is_own_pr(pr)
-            && pr.state.eq_ignore_ascii_case("open")
-            && pr.base_ref == self.ctx.default_branch
-            && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+    pub(crate) fn authored_pr_decision(
+        &self,
+        pr: &AgentPullRequest,
+        checked_head: &str,
+        ci: &CiChecksSummary,
+    ) -> AuthoredPrDecision {
+        evaluate_authored_pr(
+            pr,
+            &self.ctx.agent_login,
+            &self.ctx.default_branch,
+            checked_head,
+            ci,
+            pr.is_draft && self.draft_lifecycle_enabled(),
+            self.config.review.wait_for_ci,
+        )
     }
 
     pub(crate) fn can_advance_linked_issue(issue: &AgentIssue, issue_number: u64) -> bool {
@@ -1148,36 +1154,7 @@ impl IssueAgentRunner {
             {
                 authored_candidates.push(issue_num);
             }
-            // Promotion needs no issue or worktree. Recheck the live head, base and pause label
-            // after reading CI; GitHub's Ready mutation only accepts a node ID.
-            if pr.is_draft
-                && self.draft_lifecycle_enabled()
-                && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-            {
-                let checks = self.get_ci_checks(&pr.head_sha).await?;
-                let summary = summarize_check_runs(&checks);
-                if summary.status == CiCheckStatus::Passed {
-                    let mut live = self
-                        .ports
-                        .github
-                        .get_pr_uncached(&self.ctx.repo, pr.number)
-                        .await?
-                        .pr;
-                    if live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
-                        && live.base_ref == pr.base_ref
-                        && should_promote_draft_pr_in_tier1c(
-                            &live,
-                            &self.ctx.agent_login,
-                            &summary,
-                            self.config.review.draft_pr_lifecycle,
-                        )
-                    {
-                        let mut corr = self.pr_corr(issue, pr.number, None);
-                        corr.head_sha = Some(live.head_sha.clone());
-                        self.change_draft_state(&mut live, DraftChange::CiPassed, &corr)
-                            .await?;
-                    }
-                }
+            if let Some(checks) = self.reconcile_draft(pr, issue).await? {
                 draft_checks.insert(pr.number, checks);
             }
         }
@@ -1194,32 +1171,35 @@ impl IssueAgentRunner {
                     continue;
                 }
 
-                let checks = if let Some(checks) = draft_checks.remove(&linked_pr.number) {
-                    checks
-                } else {
-                    self.get_ci_checks(&linked_pr.head_sha).await?
-                };
-                let ci_summary = summarize_check_runs(&checks);
+                let (checks, ci_summary) =
+                    if let Some(checks) = draft_checks.remove(&linked_pr.number) {
+                        checks
+                    } else {
+                        let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
+                        let summary = summarize_check_runs(&checks);
+                        (checks, summary)
+                    };
 
-                // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2,
-                // unless an automated blocker has exceeded the blocking reviewer timeout.
-                if !is_authored_pr_actionable(linked_pr, &ci_summary) {
-                    if linked_pr.is_draft {
+                match self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &ci_summary) {
+                    AuthoredPrDecision::Foreground(_) => {}
+                    AuthoredPrDecision::WaitForPeer => {
+                        if let Some(outcome) = self
+                            .try_escalate_offline_blocking_bot_reviewer(
+                                issue_number,
+                                linked_pr,
+                                &checks,
+                                &ci_summary,
+                                claim_timeout,
+                            )
+                            .await?
+                        {
+                            return Ok(outcome);
+                        }
                         break;
                     }
-                    if let Some(outcome) = self
-                        .try_escalate_offline_blocking_bot_reviewer(
-                            issue_number,
-                            linked_pr,
-                            &checks,
-                            &ci_summary,
-                            claim_timeout,
-                        )
-                        .await?
-                    {
-                        return Ok(outcome);
-                    }
-                    break;
+                    AuthoredPrDecision::Hold(_)
+                    | AuthoredPrDecision::WaitForCi
+                    | AuthoredPrDecision::EligibleForPromotion => break,
                 }
 
                 let live_issue = self
@@ -1330,16 +1310,8 @@ impl IssueAgentRunner {
                 }
             };
 
-            // Enforce `review.wait_for_ci` (default true; zero checks treated as passing).
-            let pr_checks = if self.config.review.wait_for_ci {
-                let checks = self.get_ci_checks(&candidate_pr.head_sha).await?;
-                let summary = summarize_check_runs(&checks);
-                if summary.status != CiCheckStatus::Passed {
-                    continue;
-                }
-                checks
-            } else {
-                Vec::new()
+            let Some(pr_checks) = self.peer_review_checks(&candidate_pr.head_sha).await? else {
+                continue;
             };
 
             // Skip PRs already at approval quorum or already approved by `@me` on `headRefOid`
@@ -1415,11 +1387,11 @@ impl IssueAgentRunner {
                 .await?;
             let live_pr = &verified_detail.pr;
             if is_bot {
-                if !is_peer_pr_candidate_for_tier2(live_pr, &self.ctx.agent_login)
-                    || !live_pr
-                        .head_sha
-                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
-                {
+                if !is_current_peer_pr_candidate(
+                    live_pr,
+                    &self.ctx.agent_login,
+                    &candidate_pr.head_sha,
+                ) {
                     self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
@@ -1916,9 +1888,11 @@ impl IssueAgentRunner {
                         .github
                         .get_pr_uncached(&self.ctx.repo, pr.number)
                         .await?;
-                    if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login)
-                        || !live_detail.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha)
-                    {
+                    if !is_current_peer_pr_candidate(
+                        &live_detail.pr,
+                        &self.ctx.agent_login,
+                        &pr.head_sha,
+                    ) {
                         return Ok(None);
                     }
                     let live_reviews = self
@@ -2062,7 +2036,7 @@ impl IssueAgentRunner {
         claim_timeout: Duration,
     ) -> Result<Option<CycleOutcome>, AgentError> {
         if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
-            || (self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed)
+            || !review_ci_ready(ci_summary, self.config.review.wait_for_ci)
         {
             return Ok(None);
         }
@@ -2173,7 +2147,7 @@ impl IssueAgentRunner {
         let live_checks = self.get_ci_checks(&live_detail.pr.head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         if live_ci_summary.has_any_failure
-            || (self.config.review.wait_for_ci && live_ci_summary.status != CiCheckStatus::Passed)
+            || !review_ci_ready(&live_ci_summary, self.config.review.wait_for_ci)
         {
             return Ok(None);
         }
@@ -2388,6 +2362,20 @@ impl IssueAgentRunner {
                 )
                 .await;
         }
+    }
+
+    /// Return the same evidence for queue timing, or `None` if CI blocks review.
+    pub(crate) async fn peer_review_checks(
+        &self,
+        head: &str,
+    ) -> Result<Option<Vec<CheckRunInfo>>, AgentPortError> {
+        let wait = self.config.review.wait_for_ci;
+        let checks = if wait {
+            self.get_ci_checks(head).await?
+        } else {
+            Vec::new()
+        };
+        Ok(review_ci_ready(&summarize_check_runs(&checks), wait).then_some(checks))
     }
 
     pub(crate) async fn get_ci_checks(
