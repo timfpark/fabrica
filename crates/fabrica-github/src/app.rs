@@ -585,6 +585,7 @@ struct CachedAgentToken {
     token: SecretString,
     expires_at: DateTime<Utc>,
     capabilities: AgentAppCapabilities,
+    generation: u64,
 }
 
 /// Auto-refreshing per-agent GitHub App installation token provider (ADR 0006).
@@ -663,6 +664,15 @@ impl AgentAppTokenProvider {
             .map(|cached| cached.capabilities)
     }
 
+    /// Capabilities are replaced with the token, even when the grants haven't changed.
+    pub(crate) async fn token_generation(&self) -> u64 {
+        self.cached_token
+            .lock()
+            .await
+            .as_ref()
+            .map_or(0, |cached| cached.generation)
+    }
+
     /// Returns a valid installation token, minting or refreshing proactively before expiry.
     pub async fn current_token(&self) -> Result<SecretString, GitHubAppError> {
         let mut guard = self.cached_token.lock().await;
@@ -684,20 +694,43 @@ impl AgentAppTokenProvider {
         )
         .await?;
 
-        if let Ok(mut w) = self.redactor.write() {
-            w.register(&minted.token);
-        }
-
         let expires_at = minted
             .expires_at
             .unwrap_or_else(|| now + chrono::Duration::minutes(55));
-        let token = minted.token.clone();
-        *guard = Some(CachedAgentToken {
-            token: minted.token,
+        Ok(self.install_token(&mut guard, minted.token, expires_at, minted.capabilities))
+    }
+
+    fn install_token(
+        &self,
+        cache: &mut Option<CachedAgentToken>,
+        token: SecretString,
+        expires_at: DateTime<Utc>,
+        capabilities: AgentAppCapabilities,
+    ) -> SecretString {
+        if let Ok(mut w) = self.redactor.write() {
+            w.register(&token);
+        }
+        *cache = Some(CachedAgentToken {
+            token: token.clone(),
             expires_at,
-            capabilities: minted.capabilities,
+            capabilities,
+            generation: cache.as_ref().map_or(1, |cached| cached.generation + 1),
         });
-        Ok(token)
+        token
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn install_test_token(&self, statuses_read: bool) {
+        let mut cache = self.cached_token.lock().await;
+        self.install_token(
+            &mut cache,
+            SecretString::new("synthetic-installation-token"),
+            Utc::now() + chrono::Duration::hours(1),
+            AgentAppCapabilities {
+                statuses_read,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -970,6 +1003,7 @@ mod tests {
 
         assert_eq!(provider.capabilities().await, None);
         let tok1 = provider.current_token().await.unwrap();
+        let first_generation = provider.token_generation().await;
         assert_eq!(tok1.expose(), "ghs_agent_mint_1");
         assert_eq!(
             provider.capabilities().await,
@@ -978,6 +1012,8 @@ mod tests {
 
         // Near-expiry token triggers proactive refresh
         let tok2 = provider.current_token().await.unwrap();
+        let refreshed_generation = provider.token_generation().await;
+        assert_ne!(refreshed_generation, first_generation);
         assert_eq!(tok2.expose(), "ghs_agent_mint_2");
         assert_eq!(
             provider.capabilities().await,
@@ -989,6 +1025,7 @@ mod tests {
 
         // Fresh 1-hour token is served from cache (no extra HTTP requests)
         let tok3 = provider.current_token().await.unwrap();
+        assert_eq!(provider.token_generation().await, refreshed_generation);
         assert_eq!(tok3.expose(), "ghs_agent_mint_2");
 
         // Minted tokens are registered in shared redactor
