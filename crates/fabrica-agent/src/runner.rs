@@ -19406,13 +19406,16 @@ mod tests {
             let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
             let mut gh = FakeGitHubState::default();
             gh.open_prs.push(pr.clone());
-            gh.pr_head_sha_on_get
-                .insert(90, VecDeque::from([old.clone(), synced.clone()]));
+            gh.pr_head_sha_on_get.insert(
+                90,
+                VecDeque::from([old.clone(), old.clone(), synced.clone()]),
+            );
             let state_meta =
                 |state: &str, decision| (Some(true), Some(state.to_string()), decision);
             gh.pr_mergeable_on_get.insert(
                 90,
                 VecDeque::from([
+                    state_meta("behind", Some("APPROVED".to_string())),
                     state_meta("behind", Some("APPROVED".to_string())),
                     state_meta("clean", decision.map(str::to_string)),
                 ]),

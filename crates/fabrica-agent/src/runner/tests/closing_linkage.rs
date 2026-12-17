@@ -214,32 +214,33 @@ async fn closing_linkage_checks_live_trace_against_manual_links_and_falls_back_b
     assert!(runner.pr_links_issue_verified(&pr, 42, None).await);
 }
 
+fn review_on_head(head: &str, state: &str) -> PrReview {
+    PrReview {
+        id: 1,
+        author: "agent-beta".into(),
+        author_association: AuthorAssociation::Member,
+        state: state.into(),
+        commit_id: Some(head.into()),
+        body: state.into(),
+        submitted_at: None,
+    }
+}
+
 async fn run_with_changed_manual_link(check_call: usize, links: Vec<u64>) -> (CycleOutcome, usize) {
     let head = "a".repeat(40);
-    let mut pr = make_pr(100, 42, "agent-alpha", &head, &[], &[]);
-    pr.head_ref = "topic".into();
-    pr.body.clear();
-    pr.closing_issues = Some(vec![42]);
     let mut state = FakeGitHubState::default();
-    state.open_prs.push(pr);
+    state
+        .open_prs
+        .push(manually_linked_pr(100, "agent-alpha", &head));
     state
         .issues
         .insert(42, base_issue(42, &["agent-alpha"], &[]));
     state
         .closing_issues_on_check
         .insert(check_call, (100, links));
-    state.pr_reviews.insert(
-        100,
-        vec![PrReview {
-            id: 1,
-            author: "agent-beta".into(),
-            author_association: AuthorAssociation::Member,
-            state: "APPROVED".into(),
-            commit_id: Some(head.clone()),
-            body: "Approved".into(),
-            submitted_at: None,
-        }],
-    );
+    state
+        .pr_reviews
+        .insert(100, vec![review_on_head(&head, "APPROVED")]);
     state.check_runs.insert(
         head,
         vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
@@ -300,4 +301,170 @@ async fn stage6_skips_merge_when_manual_link_is_replaced_during_ci() {
             head_sha: "a".repeat(40),
         }
     );
+}
+
+fn failing_pr() -> FakeGitHubState {
+    let head = "b".repeat(40);
+    let mut state = FakeGitHubState::default();
+    state
+        .open_prs
+        .push(manually_linked_pr(100, "agent-alpha", &head));
+    state
+        .issues
+        .insert(42, base_issue(42, &["agent-alpha"], &[]));
+    state.check_runs.insert(
+        head,
+        vec![make_check(1, "CI", "completed", Some("failure"), Some(1))],
+    );
+    state.check_runs.insert(
+        "main".into(),
+        vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+    );
+    state
+}
+
+async fn check_stage5_relink(
+    mut state: FakeGitHubState,
+    check_call: usize,
+    expected: CycleOutcome,
+) {
+    state
+        .closing_issues_on_check
+        .insert(check_call, (100, vec![7]));
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+    let stages = FakeStageRunner::new(vec![super::stage5_flake_ci::transient_flake()]);
+    let mut config = FabricaConfig::default();
+    config.polling.ci_timeout_seconds = 60;
+    config.polling.ci_poll_interval_seconds = 30;
+    let mut runner = make_runner(
+        config,
+        github.clone(),
+        backlog.clone(),
+        git.clone(),
+        stages.clone(),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+    let outcome = runner.run_once().await.unwrap();
+    let state = github.0.lock().unwrap();
+    assert!(state.closing_issues_on_check.is_empty());
+    assert_eq!(outcome, expected);
+    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+    assert_eq!(git.live_worktree_count(), 0);
+    assert!(git.pushed_branches.lock().unwrap().is_empty());
+    assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+    assert!(
+        state
+            .posted_comments
+            .iter()
+            .all(|(number, _)| *number != 42)
+    );
+    assert_eq!(state.issues[&42].labels, Vec::<String>::new());
+    assert_eq!(state.issues[&42].assignees, ["agent-alpha"]);
+    assert_eq!(state.rerun_workflows, Vec::<u64>::new());
+    assert_eq!(state.merge_pr_attempts, 0);
+    if expected == CycleOutcome::Idle {
+        assert!(stages.invoked_stages.lock().unwrap().is_empty());
+        assert_eq!(state.added_labels, []);
+        assert_eq!(state.draft_transitions, []);
+        assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 0);
+    } else {
+        assert!(stages.queue.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stage5_rechecks_linkage_after_failing_watch_and_baseline_wait() {
+    let head = "b".repeat(40);
+    let pending = vec![make_check(1, "CI", "in_progress", None, Some(1))];
+    let mut pr_wait = failing_pr();
+    pr_wait.check_runs_sequence.insert(
+        head.clone(),
+        VecDeque::from([pr_wait.check_runs[&head].clone(), pending.clone()]),
+    );
+    check_stage5_relink(pr_wait, 3, CycleOutcome::Idle).await;
+
+    let mut baseline_wait = failing_pr();
+    baseline_wait
+        .check_runs_sequence
+        .insert("main".into(), VecDeque::from([pending]));
+    check_stage5_relink(baseline_wait, 4, CycleOutcome::Idle).await;
+}
+
+#[tokio::test]
+async fn stage5_stops_before_feedback_when_relinked_between_iterations() {
+    let mut state = failing_pr();
+    // Recovery of an inherited failure starts another iteration on the same head.
+    state.check_runs_sequence.insert(
+        "main".into(),
+        VecDeque::from([state.check_runs[&"b".repeat(40)].clone()]),
+    );
+    state.pr_reviews_on_get.insert(
+        100,
+        VecDeque::from([
+            vec![],
+            vec![review_on_head(&"b".repeat(40), "CHANGES_REQUESTED")],
+        ]),
+    );
+    check_stage5_relink(state, 4, CycleOutcome::Idle).await;
+}
+
+#[tokio::test]
+async fn stage5_skips_timeout_escalation_when_relinked_during_ci() {
+    let mut pr_timeout = failing_pr();
+    pr_timeout.check_runs.insert(
+        "b".repeat(40),
+        vec![make_check(1, "CI", "queued", None, Some(1))],
+    );
+    check_stage5_relink(pr_timeout, 4, CycleOutcome::Idle).await;
+
+    let mut recovery_timeout = failing_pr();
+    recovery_timeout.check_runs.insert(
+        "main".into(),
+        recovery_timeout.check_runs[&"b".repeat(40)].clone(),
+    );
+    check_stage5_relink(recovery_timeout, 4, CycleOutcome::Idle).await;
+}
+
+#[tokio::test]
+async fn stage5_stops_before_sync_when_relinked_during_green_ci() {
+    let head = "b".repeat(40);
+    for mergeable in ["behind", "unknown"] {
+        let mut state = failing_pr();
+        state
+            .pr_reviews
+            .insert(100, vec![review_on_head(&head, "APPROVED")]);
+        state
+            .pr_mergeable
+            .insert(100, (None, Some(mergeable.into()), None));
+        state
+            .check_runs
+            .insert(head.clone(), state.check_runs["main"].clone());
+        check_stage5_relink(state, 2, CycleOutcome::Idle).await;
+    }
+}
+
+#[tokio::test]
+async fn stage5_keeps_independent_branch_link_after_manual_relink() {
+    let mut state = failing_pr();
+    state.open_prs[0].head_ref = "issue/42-work".into();
+    let head = "b".repeat(40);
+    let failed = state.check_runs[&head].clone();
+    state.check_runs_sequence.insert(
+        head.clone(),
+        VecDeque::from([failed.clone(), failed, state.check_runs["main"].clone()]),
+    );
+    check_stage5_relink(
+        state,
+        2,
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 42,
+            pr_number: 100,
+            head_sha: head,
+        },
+    )
+    .await;
 }

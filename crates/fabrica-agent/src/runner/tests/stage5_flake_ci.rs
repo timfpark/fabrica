@@ -40,7 +40,7 @@ fn flake_state(conclusion: &str) -> FakeGitHubState {
     state
 }
 
-fn transient_flake() -> StageCallback {
+pub(super) fn transient_flake() -> StageCallback {
     Box::new(|_, req, _| {
         assert_eq!(req.stage, Stage::CiFix);
         Ok(ok_stage_result(
@@ -223,9 +223,10 @@ async fn stage5b_flake_restarts_on_push_during_ci_fix() {
     let old = "a".repeat(40);
     let new = "b".repeat(40);
     let mut state = flake_state("failure");
-    state
-        .pr_head_sha_on_get
-        .insert(91, VecDeque::from([old.clone(), old, new.clone()]));
+    state.pr_head_sha_on_get.insert(
+        91,
+        VecDeque::from([old.clone(), old.clone(), old, new.clone()]),
+    );
     state.check_runs.insert(
         new.clone(),
         vec![make_check(
