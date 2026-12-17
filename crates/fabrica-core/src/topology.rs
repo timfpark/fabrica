@@ -3938,13 +3938,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
         let triage_ceiling = pre_claim_limit_ms.unwrap_or(window_end_ms);
         github_events
             .iter()
-            .find(|ev| {
-                ev.event_type.eq_ignore_ascii_case("unlabeled")
-                    && ev
-                        .label_name
-                        .as_deref()
-                        .is_some_and(|l| l.eq_ignore_ascii_case("needs-triage"))
-            })
+            .find(|ev| ev.is_issue_triage_removal())
             .map_or(i64::MIN, |ev| {
                 ev.occurred_at.timestamp_millis().min(triage_ceiling)
             })

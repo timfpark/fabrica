@@ -601,6 +601,176 @@ async fn reconciler_respects_explicit_allowlist_vs_dynamic_sqlite_discovery() {
     assert_eq!(allowed, vec!["octo/two"]);
 }
 
+#[tokio::test]
+async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::{Json, Router, extract::Path, routing::get};
+    use fabrica_core::escalations::EscalationStatus::{Outstanding, Resolved, Unknown};
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::telemetry::DiagnosticTarget::{Issue, Pr};
+    use fabrica_github::timeline::HttpGitHubTimelineClient;
+    use fabrica_telemetry::query_escalations;
+    use serde_json::json;
+
+    let repo = "octo/demo";
+    let at = |minute: i64| DateTime::from_timestamp(1_800_000_000 + minute * 60, 0).unwrap();
+    let trigger = |issue_number: Option<u64>, pr_number| {
+        let mut record = LogRecord::new(
+            LogLevel::Info,
+            events::ESCALATION_TRIGGERED,
+            &CorrelationContext {
+                agent: "original".into(),
+                repo: repo.into(),
+                issue_number,
+                issue_trace_id: issue_number.map(|n| compute_issue_trace_id(repo, n)),
+                pr_number: Some(pr_number),
+                ..Default::default()
+            },
+            at(2),
+            serde_json::Map::new(),
+        );
+        record.event_id = format!("trigger-{pr_number}");
+        record.fields.insert("label".into(), json!("needs-human"));
+        record
+    };
+    let timelines = Arc::new(Mutex::new(BTreeMap::<u64, Vec<serde_json::Value>>::new()));
+    let append = |number, event: &str, minute| {
+        let mut row = json!({"id": minute, "event": event, "created_at": at(minute)});
+        if matches!(event, "labeled" | "unlabeled") {
+            row["label"] = json!({"name": "needs-human"});
+        }
+        timelines
+            .lock()
+            .unwrap()
+            .entry(number)
+            .or_default()
+            .push(row);
+    };
+    let data = Arc::clone(&timelines);
+    let snapshot = move |number| {
+        json!({
+            "number": number, "state": "open", "created_at": at(0), "updated_at": at(1)
+        })
+    };
+    let app = Router::new()
+        .route(
+            "/repos/octo/demo/issues/{number}/timeline",
+            get(
+                move |Path(number): Path<u64>, headers: HeaderMap| async move {
+                    let events = data
+                        .lock()
+                        .unwrap()
+                        .get(&number)
+                        .cloned()
+                        .unwrap_or_default();
+                    let etag = format!("\"{number}-{}\"", events.len());
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .is_some_and(|tag| tag == &etag)
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    ([(header::ETAG, etag)], Json(events)).into_response()
+                },
+            ),
+        )
+        .route(
+            "/repos/octo/demo/issues/7",
+            get(move |headers: HeaderMap| async move {
+                if headers.contains_key(header::IF_NONE_MATCH) {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                ([(header::ETAG, "\"open\"")], Json(snapshot(7))).into_response()
+            }),
+        )
+        .route(
+            "/repos/octo/demo/pulls/17",
+            get(move || async move { Json(snapshot(17)) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpGitHubTimelineClient::from_read_only_token(
+        SecretString::new("github_pat_readonly_test_123"),
+        SecretRedactor::new(),
+    )
+    .unwrap()
+    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let store = Arc::new(SqliteTelemetryStore::open_in_memory().unwrap());
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::new(client),
+        ReconcilerConfig::default(),
+    );
+    let poll = || reconciler.reconcile_active_issues(repo, at(10));
+    let query = || query_escalations(store.as_ref(), repo, None);
+
+    // No heartbeat, participant or issue lifecycle exists for PR-only work.
+    store.ingest_events(&[trigger(None, 11)]).await.unwrap();
+    assert_eq!(reconciler.discover_target_repos().await.unwrap(), [repo]);
+    poll().await.unwrap();
+    assert_eq!(query().await.unwrap().items[&Pr(11)].latest.status, Unknown);
+    append(11, "labeled", 1);
+    assert_eq!(poll().await.unwrap().issues_reconciled, 0);
+    assert_eq!(
+        query().await.unwrap().items[&Pr(11)].latest.status,
+        Outstanding
+    );
+    assert_eq!(poll().await.unwrap().inserted_github_events, 0);
+    append(11, "closed", 3);
+    poll().await.unwrap();
+    assert_eq!(
+        query().await.unwrap().items[&Pr(11)].latest.status,
+        Resolved { at: at(3) }
+    );
+    append(11, "reopened", 4);
+    poll().await.unwrap();
+    assert_eq!(query().await.unwrap().items[&Pr(11)].latest.status, Unknown);
+    append(11, "merged", 5);
+    poll().await.unwrap();
+    assert_eq!(
+        query().await.unwrap().items[&Pr(11)].latest.status,
+        Resolved { at: at(5) }
+    );
+    let rows = store.list_github_work_events(repo, &[11]).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter()
+            .all(|row| row.entity_type == "pr" && row.entity_number == 11)
+    );
+
+    store.ingest_events(&[trigger(Some(7), 17)]).await.unwrap();
+    append(7, "labeled", 2);
+    append(17, "labeled", 1);
+    append(17, "closed", 3);
+    assert_eq!(poll().await.unwrap().failed_issues, 0);
+    // Only the PR was blocked during the first minute of the wait.
+    let first = store.get_issue_lifecycle(repo, 7).await.unwrap().unwrap();
+    assert_eq!(first.human_wait_ms, 9 * 60_000);
+    append(7, "unlabeled", 4);
+    poll().await.unwrap();
+    assert_eq!(
+        query().await.unwrap().items[&Issue(7)].latest.status,
+        Outstanding
+    );
+    append(17, "unlabeled", 6);
+    poll().await.unwrap();
+    server.abort();
+    let snapshot = query().await.unwrap();
+    assert_eq!(snapshot.items.len(), 2);
+    assert_eq!(
+        snapshot.items[&Issue(7)].latest.status,
+        Resolved { at: at(6) }
+    );
+    let key = (repo.to_owned(), 7);
+    let issues = store
+        .get_issue_lifecycles_batch(std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    assert_eq!(issues[&key].closed_at, None);
+    assert_eq!(issues[&key].human_wait_ms, 5 * 60_000);
+}
+
 #[derive(Debug, Clone)]
 struct SseFrame {
     event: Option<String>,
