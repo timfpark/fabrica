@@ -378,7 +378,7 @@ fn resumed_review_one_failure_from_limit(
         pr.assignees.push(owner.into());
     }
     let head = &pr.head_sha;
-    // Resume in the renewal window, one failure short of escalation.
+    // Resume with a 60s-old claim, one failure short of escalation.
     let prior = PrConversationComment {
         id: "1".into(),
         author_login: owner.into(),
@@ -406,18 +406,128 @@ fn resumed_review_one_failure_from_limit(
     (github, runner, pr)
 }
 
-fn assert_no_failure_bookkeeping(state: &FakeGitHubState, owner: &str) {
+#[tokio::test]
+async fn stage4_rechecks_live_review_before_first_invocation() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Head,
+        Draft,
+        Transfer,
+        ReadError,
+    }
+
+    for owner in ["alpha", "alpha[bot]"] {
+        for change in [
+            Change::Head,
+            Change::Draft,
+            Change::Transfer,
+            Change::ReadError,
+        ] {
+            let (github, mut runner, pr) = resumed_review_one_failure_from_limit(owner);
+            // The claim is 60s old, well before its first renewal at 100s.
+            runner.config.polling.review_claim_timeout_seconds = 200;
+            runner
+                .config
+                .agents
+                .trusted_logins
+                .push("gamma[bot]".into());
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| Ok(approval()))]);
+            runner.ports.stage_runner = stages.clone();
+            // Change GitHub just after the runner snapshots comments for the prompt.
+            github.0.lock().unwrap().after_pr_conversation_read = Some(match change {
+                Change::Head => |s| s.open_prs[0].head_sha = "b".repeat(40),
+                Change::Draft => |s| s.open_prs[0].is_draft = true,
+                Change::Transfer if owner == "alpha" => {
+                    |s| s.open_prs[0].assignees = vec!["gamma".into()]
+                }
+                Change::Transfer => |s| {
+                    let claim = s
+                        .pr_conversation_comments
+                        .get_mut(&60)
+                        .unwrap()
+                        .last_mut()
+                        .unwrap();
+                    claim.author_login = "gamma[bot]".into();
+                    claim.body = claim.body.replace("alpha[bot]", "gamma[bot]");
+                },
+                Change::ReadError if owner == "alpha" => {
+                    |s| s.pr_get_error = Some("verification failed".into())
+                }
+                Change::ReadError => |s| {
+                    s.pr_conversation_error_on_call = Some((2, "verification failed".into()));
+                },
+            });
+            let result = runner.execute_stage4_peer_review(pr.clone()).await;
+            assert_eq!(
+                stages.invoked_stages.lock().unwrap().len(),
+                0,
+                "{owner}: {change:?}"
+            );
+            let state = github.0.lock().unwrap();
+            let live = &state.open_prs[0];
+            if matches!(change, Change::ReadError) {
+                assert!(matches!(
+                    result,
+                    Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "verification failed"
+                ));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    CycleOutcome::PeerReviewDiscardedStale {
+                        pr_number: pr.number,
+                        reviewed_head_sha: pr.head_sha,
+                        live_head_sha: live.head_sha.clone(),
+                    }
+                );
+            }
+            assert_no_failure_bookkeeping(&state, owner, false);
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(live.labels, [LABEL_NEEDS_REVIEW]);
+            if matches!(change, Change::Transfer) && owner == "alpha" {
+                assert_eq!(live.assignees, ["gamma"]);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_first_invocation_keeps_the_remaining_renewal_delay() {
+    let (github, mut runner, pr) = resumed_review_one_failure_from_limit("alpha[bot]");
+    runner.config.polling.review_claim_timeout_seconds = 200;
+    runner.config.review.wait_for_ci = false;
+    let clock = Arc::new(ReviewClock(tokio::time::Instant::now()));
+    github.0.lock().unwrap().comment_clock = Some(clock.clone());
+    let start = clock.now_utc();
+    runner.ports.runtime = clock;
+    runner.ports.stage_runner = Arc::new(LongReview {
+        calls: AtomicUsize::new(0),
+        repair: true,
+    });
+    assert!(matches!(
+        runner.execute_stage4_peer_review(pr.clone()).await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted { .. }
+    ));
+    // At launch the marker is 65s old, leaving 35s until half-time.
+    let state = github.0.lock().unwrap();
+    let renewal = &state.pr_conversation_comments[&pr.number][2];
+    assert!(renewal.body.contains("state=claimed"));
+    assert_eq!(renewal.created_at - start, chrono::Duration::seconds(35));
+}
+
+fn assert_no_failure_bookkeeping(state: &FakeGitHubState, owner: &str, renewed: bool) {
     assert_eq!(state.published[1]["conclusion"], "cancelled");
     assert_eq!(state.published[1]["head_sha"], "a".repeat(40));
-    assert_eq!(state.posted_comments.len(), 2);
-    assert!(state.posted_comments[0].1.contains("state=claimed"));
+    assert_eq!(state.posted_comments.len(), 1 + usize::from(renewed));
+    if renewed {
+        assert!(state.posted_comments[0].1.contains("state=claimed"));
+    }
     let release = ReviewClaimMarker {
         agent: owner.into(),
         sha: "a".repeat(40),
         state: ReviewClaimState::Released,
     };
     assert_eq!(
-        state.posted_comments[1].1,
+        state.posted_comments.last().unwrap().1,
         release.format_comment_line().unwrap()
     );
     assert!(!state.open_prs[0].assignees.iter().any(|a| a == owner));
@@ -497,7 +607,7 @@ async fn stage4_terminal_failure_rechecks_claim_head_and_queue_after_renewal() {
                 },
                 "{owner}: {change:?}"
             );
-            assert_no_failure_bookkeeping(&state, owner);
+            assert_no_failure_bookkeeping(&state, owner, true);
             assert_eq!(state.submitted_reviews.len(), 0);
             if matches!(change, Change::Transfer) {
                 if owner == "alpha" {
@@ -543,7 +653,7 @@ async fn stage4_terminal_failure_propagates_freshness_error_without_charging_ret
             runner.execute_stage4_peer_review(pr).await,
             Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
         ));
-        assert_no_failure_bookkeeping(&github.0.lock().unwrap(), owner);
+        assert_no_failure_bookkeeping(&github.0.lock().unwrap(), owner, true);
     }
 }
 
@@ -577,7 +687,7 @@ async fn stage4_terminal_failure_rechecks_head_after_folded_submission_rejected(
     ));
     let state = github.0.lock().unwrap();
     assert_eq!(state.submitted_reviews.len(), 2);
-    assert_no_failure_bookkeeping(&state, owner);
+    assert_no_failure_bookkeeping(&state, owner, true);
 }
 
 #[tokio::test]

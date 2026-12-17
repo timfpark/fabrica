@@ -341,9 +341,11 @@ async fn stage4_verification_requires_live_approval_claim_and_head_through_dismi
             "wrong_sha" => submitted.commit_id = Some("c".repeat(40)),
             "pause" => state.labels_during_review_submit = Some(vec![LABEL_NEEDS_HUMAN.into()]),
             "push" => {
+                // Keep the head through setup, launch, submission and dismissal, then push.
                 state.pr_head_sha_on_get.insert(
                     60,
                     VecDeque::from([
+                        "a".repeat(40),
                         "a".repeat(40),
                         "a".repeat(40),
                         "a".repeat(40),
