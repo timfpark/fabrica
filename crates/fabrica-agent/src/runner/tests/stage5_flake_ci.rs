@@ -104,6 +104,93 @@ fn awaiting(head_sha: String) -> CycleOutcome {
     }
 }
 
+async fn assert_retry_regression(mut state: FakeGitHubState, reruns: &[u64]) {
+    state
+        .failed_run_logs
+        .insert(100, "assertion failed: expected 42".into());
+    let regression: StageCallback = Box::new(|_, req, _| {
+        assert_eq!(req.stage, Stage::CiFix);
+        assert!(
+            req.rendered_prompt
+                .contains("assertion failed: expected 42")
+        );
+        Ok(ok_stage_result(
+            StageOutput::CiFix(CiFixOutput {
+                schema_version: 1,
+                stage: Stage::CiFix,
+                summary: "Deterministic assertion failure".into(),
+                status: CiFixStatus::Unfixable,
+                root_cause: Some("Changed result".into()),
+                failing_checks: vec!["Rust CI".into()],
+                changes_summary: None,
+                tests_run: vec![],
+                blocking_reason: Some("Expected result needs clarification".into()),
+            }),
+            0.3,
+        ))
+    });
+    let github = Box::pin(run_flake(
+        state,
+        vec![regression],
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "ci_fix_unfixable".into(),
+        },
+    ))
+    .await;
+    assert_eq!(github.0.lock().unwrap().rerun_workflows, reruns);
+}
+
+#[tokio::test]
+async fn stage5b_flake_reclassifies_manual_retry_before_dispatch_or_budget_check() {
+    let sha = "a".repeat(40);
+    for (id, attempt) in [(11, 1), (10, 2)] {
+        let mut state = flake_state("startup_failure");
+        let lint = make_check(20, "Lint", "completed", Some("startup_failure"), Some(100));
+        let mut initial = state.check_runs[&sha].clone();
+        initial.push(lint.clone());
+        state
+            .check_runs_sequence
+            .insert(sha.clone(), VecDeque::from([initial.clone(), initial]));
+        // GitHub can omit run_attempt on a new check or reuse the ID on a later attempt.
+        let mut retry = make_check(id, " rust CI ", "completed", Some("failure"), Some(100));
+        retry.run_attempt = attempt;
+        state.check_runs.insert(sha.clone(), vec![retry, lint]);
+        assert_retry_regression(state, &[]).await;
+    }
+}
+
+#[tokio::test]
+async fn stage5b_flake_reclassifies_manual_retry_on_rejection_refresh() {
+    let sha = "a".repeat(40);
+    for rejected in [50, 100] {
+        let mut state = flake_state("startup_failure");
+        let mut initial = state.check_runs[&sha].clone();
+        let mut other = make_check(
+            20,
+            "Web",
+            "completed",
+            Some("startup_failure"),
+            Some(rejected),
+        );
+        initial.push(other.clone());
+        let mut polls = VecDeque::from(vec![initial; 3]);
+        state
+            .rerun_workflow_error
+            .insert(rejected, "concurrent retry".into());
+        if rejected == 50 {
+            other.id = 21;
+            other.conclusion = Some("success".into());
+        }
+        // The new failure can be in a remaining workflow or beside an unchanged rejected job.
+        let retry = make_check(11, "Rust CI", "completed", Some("failure"), Some(100));
+        polls.push_back(vec![other, retry]);
+        // Only the rejection refresh shows the retry; a subsequent poll could be stale.
+        state.check_runs_sequence.insert(sha.clone(), polls);
+        assert_retry_regression(state, &[rejected]).await;
+    }
+}
+
 #[tokio::test]
 async fn stage5b_flake_skips_manual_retry_during_ci_fix() {
     let sha = "a".repeat(40);
