@@ -1065,7 +1065,24 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         1
     );
     let gh_rows = store.get_issue_github_timeline(repo_a, 10).await.unwrap();
-    assert_eq!(gh_rows, vec![gh_ev]);
+    assert_eq!(gh_rows, std::slice::from_ref(&gh_ev));
+
+    let pr_ev = StoredGitHubTimelineEvent {
+        entity_type: "pr".into(),
+        entity_number: 110,
+        pr_number: Some(110),
+        label_name: Some("needs-human".into()),
+        occurred_at: t2,
+        ..gh_ev.clone()
+    };
+    store
+        .upsert_github_timeline_events(std::slice::from_ref(&pr_ev))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_issue_github_timeline(repo_a, 10).await.unwrap(),
+        vec![gh_ev, pr_ev]
+    );
 
     // -------------------------------------------------------------------------
     // 4. list_events_by_names, get_issue_lifecycle, and list_known_repos

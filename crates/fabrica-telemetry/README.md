@@ -51,6 +51,8 @@ Migration `0008` seeds the indexed `fleet_escalations` projection. Ingestion and
 
 The key is the repository and original issue, or the original PR when no issue was recorded. A dual post contributes one item with both numbers. Triggers with neither number cannot identify work. Keep the original agent, stage, time, reason, label and optional assignee. Only use recorded check identifiers and a diagnostic comment whose target matches an original number and kind. Never infer a link from current work.
 
+The active reconciler discovers PRs directly from persisted triggers, even without a heartbeat or tracked issue. It conditionally polls each original PR timeline until a merge is recorded, storing labels, removals, closures, reopenings and merges under the PR number. A PR closure does not close a linked issue. Human wait spans cover the union of blocking intervals on both threads.
+
 Replay by occurrence time, breaking ties by stable event ID, not ingest sequence. Count each runner ID once and each GitHub ID once per entity. Retain earlier triggers and their state before the next trigger. A later escalation starts a new episode; an earlier removal or completion cannot resolve it. `outstanding_count()` counts only the latest **outstanding** episode of each item, not historical events.
 
 * **Outstanding:** A timeline `labeled` event confirms an active `needs-human` or `needs-clarification` blocker on either original thread. The runner can apply the label before emitting the trigger.

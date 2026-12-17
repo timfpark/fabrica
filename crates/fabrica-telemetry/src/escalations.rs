@@ -1,9 +1,24 @@
 use fabrica_core::escalations::{EscalationSnapshot, derive_escalations};
 use fabrica_core::telemetry::events;
 use fabrica_core::telemetry_api::{
-    EventWorkItemFilter, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    EventWorkItemFilter, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use std::collections::BTreeSet;
+
+pub(crate) async fn list_triggers<S: TelemetryStore + ?Sized>(
+    store: &S,
+    repo: Option<&str>,
+) -> Result<Vec<StoredTelemetryEvent>, TelemetryStoreError> {
+    store
+        .list_events_by_names(
+            &[events::ESCALATION_TRIGGERED],
+            &TimeRangeQuery {
+                repo: repo.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
+}
 
 /// Reconstruct one repository without a time cutoff or a dependency on the live fleet.
 pub async fn query_escalations<S: TelemetryStore + ?Sized>(
@@ -17,15 +32,7 @@ pub async fn query_escalations<S: TelemetryStore + ?Sized>(
             "`repo` must not be blank".into(),
         ));
     }
-    let triggers = store
-        .list_events_by_names(
-            &[events::ESCALATION_TRIGGERED],
-            &TimeRangeQuery {
-                repo: Some(repo.to_owned()),
-                ..Default::default()
-            },
-        )
-        .await?;
+    let triggers = list_triggers(store, Some(repo)).await?;
     let mut issues = BTreeSet::new();
     let mut prs = BTreeSet::new();
     for event in &triggers {
