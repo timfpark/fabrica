@@ -46,6 +46,7 @@ use std::time::Duration;
 // ---------- Standard ADR 0002 label constants ----------
 
 pub const LABEL_NEEDS_REVIEW: &str = "needs-review";
+pub const LABEL_PENDING: &str = "fabrica:pending";
 pub const LABEL_NEEDS_CLARIFICATION: &str = "needs-clarification";
 pub const LABEL_NEEDS_HUMAN: &str = "needs-human";
 pub const LABEL_NEEDS_TRIAGE: &str = "needs-triage";

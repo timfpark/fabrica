@@ -23,6 +23,11 @@ pub const ADR_0002_LABELS: &[LabelSpec] = &[
         description: "Identifies the open central Backlog Issue",
     },
     LabelSpec {
+        name: crate::agent::LABEL_PENDING,
+        color: "0e8a16",
+        description: "Indexes pull requests awaiting delivery reconciliation",
+    },
+    LabelSpec {
         name: "needs-review",
         color: "fbca04",
         description: "Pull request awaits Stage 4 peer review",
@@ -246,12 +251,20 @@ mod tests {
     }
 
     #[test]
-    fn adr_0002_labels_contain_all_seven_coordination_labels() {
+    fn coordination_labels_match_shell_setup() {
+        let setup = include_str!("../../../tools/setup");
+        for label in ADR_0002_LABELS {
+            assert!(setup.contains(&format!(
+                "\"{}|{}|{}\"",
+                label.name, label.color, label.description
+            )));
+        }
         let names: Vec<&str> = ADR_0002_LABELS.iter().map(|l| l.name).collect();
         assert_eq!(
             names,
             vec![
                 "fabrica:backlog",
+                "fabrica:pending",
                 "needs-review",
                 "needs-clarification",
                 "needs-human",

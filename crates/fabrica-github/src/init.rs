@@ -471,7 +471,7 @@ mod tests {
         let (ok, items) =
             provision_github_repository(&gh, "acme/demo", true, &BacklogConfig::default()).await;
         assert!(ok);
-        assert_eq!(gh.executor_calls_len_for_test(&items), 8);
+        assert_eq!(gh.executor_calls_len_for_test(&items), 9);
         assert_eq!(
             items
                 .iter()
@@ -484,7 +484,7 @@ mod tests {
                 .iter()
                 .filter(|i| i.category == "label" && i.status == InitActionStatus::WouldCreate)
                 .count(),
-            5
+            6
         );
         assert!(items.iter().any(|i| {
             i.category == "backlog_issue" && i.status == InitActionStatus::WouldCreate
@@ -506,12 +506,11 @@ mod tests {
         let mock = QueueGhExecutor::new(vec![
             // verify_repo_issues_enabled
             http_ok(r#"{"default_branch":"main","has_issues":true}"#),
-            // list_labels (6 already exist; only `blocked` missing)
+            // list_labels (only the new pending index is missing)
             http_ok(
-                r#"[{"name":"fabrica:backlog"},{"name":"needs-review"},{"name":"needs-clarification"},{"name":"needs-human"},{"name":"needs-triage"},{"name":"require-human-merge"}]"#,
+                r#"[{"name":"fabrica:backlog"},{"name":"needs-review"},{"name":"needs-clarification"},{"name":"needs-human"},{"name":"needs-triage"},{"name":"require-human-merge"},{"name":"blocked"}]"#,
             ),
-            // create_label("blocked")
-            http_ok(r#"{"name":"blocked"}"#),
+            http_ok(r#"{"name":"fabrica:pending"}"#),
             // list_open_issues_by_label("fabrica:backlog") -> empty
             http_ok("[]"),
             // create_issue("Backlog")
@@ -529,7 +528,9 @@ mod tests {
             provision_github_repository(&gh, "acme/demo", false, &BacklogConfig::default()).await;
         assert!(ok);
         assert!(items.iter().any(|i| {
-            i.category == "label" && i.target == "blocked" && i.status == InitActionStatus::Created
+            i.category == "label"
+                && i.target == "fabrica:pending"
+                && i.status == InitActionStatus::Created
         }));
         assert!(items.iter().any(|i| {
             i.category == "backlog_issue"

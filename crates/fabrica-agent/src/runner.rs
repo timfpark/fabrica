@@ -67,6 +67,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 mod decomposition;
+pub mod delivery;
 
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
@@ -4446,6 +4447,7 @@ mod tests {
     mod ci_run_intervals;
     mod closing_linkage;
     mod decomposition;
+    mod delivery;
     mod escalation_telemetry;
     mod human_owner;
     mod stage3_remote_branch;
