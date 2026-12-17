@@ -37,7 +37,7 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 
 ### Activate default-branch protection before upgrading runners
 
-**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then check identities and run `fabrica doctor` separately.
+**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then select the [repository identities](#per-agent-repository-identity).
 
 For the noninteractive `init` path instead, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
 
@@ -100,6 +100,8 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
   In token mode without `COPILOT_HOME`, Fabrica automatically provisions an ephemeral per-stage `COPILOT_HOME` with sandbox auth forwarding disabled.
 
 ### Per-agent repository identity
+
+After governance verification, `fabrica onboard` lists both default pools. Choose one and enter exact names, such as `Alejandro,Carlos,Fernanda` for an author and two reviewers. Review target access for the selected write Apps and shared read-only App before confirming any browser steps. Add only the target without removing other repositories. If interrupted, rerun with the same names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first. Set up Copilot separately and run `fabrica doctor` for each selected agent before launch.
 
 * **Automated centralized GitHub App pool (recommended):** `fabrica pool provision` creates one reusable shared pool in `~/.config/fabrica/pools/shared/` (App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent Apps plus one shared strictly read-only context App, stores mode-`0400` private keys outside Git, and auto-refreshes 1-hour repo-scoped installation tokens (`<slug>[bot]`). Open each printed URL in a browser signed into the GitHub account with **admin access to your target repository**:
 
@@ -336,6 +338,7 @@ fabrica.example.com {
 
 ## 8. Stage 6 human merge gate and human recovery
 
+* **Finding an escalation:** Use the `repo` and `diagnostic_comment` on the original `escalation.triggered` event, not the agent's current assignment. Open `https://github.com/<repo>/issues/<target_number>#issuecomment-<comment_id>` for `target_kind: issue` or use `/pull/` instead of `/issues/` for `pr`. For older events or missing comment IDs, use the event's `pr_number` or `issue_number` and timestamp to locate the discussion.
 * **Stage 3 branch recovery:** `remote_branch_exists` stops implementation before local checks. `check_run_publish_failed` and `pr_create_failed` leave the pushed branch intact. Before clearing `needs-human`, inspect the branch at the reported SHA and check for an existing PR. A PR creation request may have succeeded despite an error. If no PR exists, open one linking the issue when appropriate, or remove the branch only after confirming it is disposable. For `remote_branch_lookup_failed`, restore access to origin and verify the branch state before retrying.
 * **Reserved-path human merge gate:** Stage 6 evaluates changed files against `merge.require_human_paths` (default `.fabrica/**` and `.github/workflows/**`) and checks both PR and linked issue for the `require-human-merge` label. When triggered, the runner stops before merge, posts a merge-readiness summary listing matched paths and verification results, applies `needs-human` on both PR and issue, assigns the resolved human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the local worktree.
 * **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).

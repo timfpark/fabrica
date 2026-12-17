@@ -29,6 +29,7 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
@@ -353,11 +354,31 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>> {
         Box::pin(async move {
-            self.gh
+            self.comment_issue_with_id(repo, issue_number, body).await?;
+            Ok(())
+        })
+    }
+
+    fn comment_issue_with_id<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Option<NonZeroU64>, AgentPortError>> {
+        #[derive(serde::Deserialize)]
+        struct CreatedComment {
+            id: NonZeroU64,
+        }
+        Box::pin(async move {
+            let response = self
+                .gh
                 .comment_issue(repo, issue_number, body)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            Ok(())
+            // The POST succeeded even if the response lacks usable metadata.
+            Ok(serde_json::from_str::<CreatedComment>(&response.body)
+                .ok()
+                .map(|c| c.id))
         })
     }
 

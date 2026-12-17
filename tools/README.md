@@ -31,7 +31,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [run-agent](./run-agent)       | Runs a local agent and rebuilds between phases when the default branch advances    |
 | Development      | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials |
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
-| Development      | [check](./check)               | Runs deterministic validation checks across the repository                         |
+| Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
 | Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  |
 | Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
@@ -237,27 +237,28 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
 
 1. Verifies the repository is on a non-default feature branch rather than `main`, `master`, or a detached `HEAD` (skipped when `--allow-default-branch` is passed or `GITHUB_ACTIONS=true`).
 2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
-3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
-4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
-5. Checks the working tree on full-repository runs, including `--skip-rust --skip-webapp`, without invoking Cargo:
+3. Enforces [ADR 0012](../docs/adrs/0012-rust-workspace-crate-architecture-and-testing.md) using `cargo metadata --no-deps --format-version 1` when `Cargo.toml` is present. Checks `package.metadata.fabrica.kind`, library and binary targets, and workspace dependencies across all dependency tables, including target-specific ones. Runs even with `--skip-rust` unless explicit Markdown paths are passed.
+4. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
+5. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
+6. Checks the working tree on full-repository runs, including `--skip-rust --skip-webapp`:
    * Every Git-tracked `AGENTS.md` must have **fewer than 300 lines**. Frontmatter, blank lines and an unterminated final line all count.
    * Each member listed in the root `Cargo.toml` `[workspace]` `members` array must have a `README.md` in its directory.
-6. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
+7. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
    * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
    * **Filename-to-frontmatter title parity:** each ADR's YAML `title` starts with `ADR NNNN:` matching its filename prefix.
    * **Decision summary:** each ADR has a `## Decision summary` section with content before the next top-level or second-level heading or the end of the file.
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-7. Runs executable tool self-test scripts in `tools/tests/*.sh` (including `tools/tests/check-adr.sh` covering guides, workspace READMEs and ADR integrity; skipped when explicit Markdown path arguments are passed).
-8. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
-9. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
+8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, workspace READMEs, ADR integrity and crate architecture (skipped when explicit Markdown path arguments are passed).
+9. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
+10. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 
 * `bash` and `git`
-* Node.js matching `webapp/package.json` (`engines.node`) with `npm` and `npx` (or a matching local `markdownlint-cli2` binary when `--skip-webapp` is passed)
-* Rust toolchain (`cargo`, `rustfmt`, `clippy`) matching `rust-toolchain.toml` (unless `--skip-rust` is passed)
+* Node.js matching `webapp/package.json` (`engines.node`) with `npm` and `npx` (Node.js is required for crate architecture even with `--skip-webapp`)
+* Rust toolchain matching `rust-toolchain.toml` (`cargo` for crate architecture, plus `rustfmt` and `clippy` unless `--skip-rust` is passed)
 
 ### Check usage
 
@@ -268,7 +269,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
 # Validate specific Markdown files or directories
 ./tools/check README.md docs/
 
-# Run the metadata-only lane (no Rust or webapp build)
+# Run the metadata-only lane, including crate architecture, without Rust or webapp builds
 ./tools/check --skip-rust --skip-webapp
 
 # Allow running checks on the default branch (for example, after pulling main)

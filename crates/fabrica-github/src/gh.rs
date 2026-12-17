@@ -3811,6 +3811,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn diagnostic_comment_id_comes_only_from_the_successful_post() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        for (body, expected) in [
+            (r#"{"id":9876543210,"user":{"id":42}}"#, Some(9_876_543_210)),
+            (r#"{"user":{"id":42}}"#, None),
+            (r#"{"id":0}"#, None),
+            (r#"{"id":"invalid"}"#, None),
+            ("", None),
+        ] {
+            let mock = MockGhExecutor::new(vec![GhCommandOutput {
+                status_code: 0,
+                stdout: format!("HTTP/2.0 201 Created\r\n\r\n{body}"),
+                stderr: String::new(),
+            }]);
+            let mut redactor = SecretRedactor::new();
+            redactor.register_str("synthetic-private-value");
+            let client = Arc::new(GhClient::with_executor(mock, None, redactor));
+            let adapter = GitHubAgentAdapter::new(client.clone());
+            let id = adapter
+                .comment_issue_with_id("example/repo", 45, "detail: synthetic-private-value")
+                .await
+                .unwrap();
+            assert_eq!(id.map(std::num::NonZeroU64::get), expected);
+            let calls = client.executor_for_test().calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].args.iter().any(|a| a == "POST"));
+            assert!(
+                calls[0]
+                    .args
+                    .iter()
+                    .any(|a| a == "/repos/example/repo/issues/45/comments")
+            );
+            assert!(
+                calls[0]
+                    .input_body
+                    .as_ref()
+                    .unwrap()
+                    .contains("detail: [REDACTED]")
+            );
+        }
+    }
+
     #[test]
     fn gh_env_strips_copilot_credentials_and_sets_gh_token() {
         let inherited = vec![

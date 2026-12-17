@@ -8,12 +8,12 @@ use chrono::Utc;
 use fabrica_core::config::{ChecksConfig, GitHubCheckRunsMode};
 use fabrica_core::pool::{
     DEFAULT_GITHUB_WEB_BASE_URL, GitHubAppManifest, PoolAppRecord, PoolAppStatus, PoolError,
-    PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionPlan, ProvisionPlanRequest,
-    READ_ONLY_APP_SLUG_KEY, SPANISH_ROSTER, app_installation_url, build_agent_app_manifest,
-    build_provision_plan, build_read_only_app_manifest, format_provision_dry_run,
-    manifest_creation_action_url, pool_json_path, render_manifest_error_html,
-    render_manifest_start_html, sanitize_slug_segment, validate_github_api_base_url,
-    validate_repo_slug,
+    PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionAppPlan, ProvisionPlan,
+    ProvisionPlanRequest, READ_ONLY_APP_SLUG_KEY, SPANISH_ROSTER, app_installation_url,
+    build_agent_app_manifest, build_provision_plan, build_read_only_app_manifest,
+    format_provision_dry_run, manifest_creation_action_url, pool_json_path,
+    render_manifest_error_html, render_manifest_start_html, sanitize_slug_segment,
+    validate_github_api_base_url, validate_repo_slug,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use rand::RngCore;
@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+pub mod onboard;
 
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_INSTALL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -440,6 +442,24 @@ pub struct ManifestConversionResult {
     pub name: String,
     pub pem: SecretString,
     pub html_url: String,
+}
+
+impl ManifestConversionResult {
+    fn into_record(self, plan: &ProvisionAppPlan, key_path: &Path) -> PoolAppRecord {
+        PoolAppRecord {
+            letter: plan.letter.clone(),
+            display_name: plan.display_name.clone(),
+            slug_key: plan.slug_key.clone(),
+            gender: plan.gender.clone(),
+            app_id: self.id.to_string(),
+            bot_login: format!("{}[bot]", self.slug),
+            app_slug: self.slug,
+            app_name: self.name,
+            key_file: key_path.display().to_string(),
+            html_url: self.html_url,
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
 }
 
 /// Summary returned after [`provision_pool`] completes.
@@ -920,13 +940,16 @@ fn write_file_atomically(
     bytes: &[u8],
     unix_mode: u32,
 ) -> Result<PathBuf, PoolServiceError> {
-    write_file_atomically_with(dir, file_name, unix_mode, |file| file.write_all(bytes))
+    write_file_atomically_with(dir, file_name, unix_mode, true, |file| {
+        file.write_all(bytes)
+    })
 }
 
 fn write_file_atomically_with<F>(
     dir: &Path,
     file_name: &str,
     unix_mode: u32,
+    replace: bool,
     writer: F,
 ) -> Result<PathBuf, PoolServiceError>
 where
@@ -960,9 +983,12 @@ where
             .map_err(io_err)?;
     }
 
-    temp_file
-        .persist(&target_path)
-        .map_err(|e| io_err(e.error))?;
+    if replace {
+        temp_file.persist(&target_path)
+    } else {
+        temp_file.persist_noclobber(&target_path)
+    }
+    .map_err(|e| io_err(e.error))?;
 
     #[cfg(unix)]
     if let Ok(dir_handle) = std::fs::File::open(dir) {
@@ -986,6 +1012,13 @@ pub fn write_private_key_file(
 /// Persists `pool.json` inside `pool_dir` with Unix mode `0600`, preserving `tools/agent-pool`
 /// JSON compatibility.
 pub fn save_pool_file(pool_dir: &Path, pool: &PoolFile) -> Result<PathBuf, PoolServiceError> {
+    save_pool_json(pool_dir, pool)
+}
+
+fn save_pool_json(
+    pool_dir: &Path,
+    pool: &impl serde::Serialize,
+) -> Result<PathBuf, PoolServiceError> {
     ensure_pool_dir_secure(pool_dir)?;
     let file_path = pool_json_path(pool_dir);
     let mut rendered =
@@ -1291,19 +1324,7 @@ where
             let key_path =
                 write_private_key_file(&opts.pool_dir, &agent_plan.slug_key, &converted.pem)?;
 
-            let rec = PoolAppRecord {
-                letter: agent_plan.letter.clone(),
-                display_name: agent_plan.display_name.clone(),
-                slug_key: agent_plan.slug_key.clone(),
-                gender: agent_plan.gender.clone(),
-                app_id: converted.id.to_string(),
-                app_slug: converted.slug.clone(),
-                app_name: converted.name,
-                bot_login: format!("{}[bot]", converted.slug),
-                key_file: key_path.display().to_string(),
-                html_url: converted.html_url,
-                created_at: Utc::now().to_rfc3339(),
-            };
+            let rec = converted.into_record(agent_plan, &key_path);
             pool.repo.clone_from(&opts.repo);
             pool.agents.insert(agent_plan.slug_key.clone(), rec.clone());
             save_pool_file(&opts.pool_dir, &pool)?;
@@ -1391,19 +1412,7 @@ where
             let key_path =
                 write_private_key_file(&opts.pool_dir, READ_ONLY_APP_SLUG_KEY, &converted.pem)?;
 
-            let rec = PoolAppRecord {
-                letter: None,
-                display_name: "Read-only".to_string(),
-                slug_key: READ_ONLY_APP_SLUG_KEY.to_string(),
-                gender: None,
-                app_id: converted.id.to_string(),
-                app_slug: converted.slug.clone(),
-                app_name: converted.name,
-                bot_login: format!("{}[bot]", converted.slug),
-                key_file: key_path.display().to_string(),
-                html_url: converted.html_url,
-                created_at: Utc::now().to_rfc3339(),
-            };
+            let rec = converted.into_record(ro_plan, &key_path);
             pool.repo.clone_from(&opts.repo);
             pool.read_only_app = Some(rec.clone());
             save_pool_file(&opts.pool_dir, &pool)?;
@@ -1507,11 +1516,12 @@ mod tests {
         std::fs::write(pool_dir.join("pool.json"), pool_json).unwrap();
     }
 
-    async fn serve_requests(
+    async fn serve_requests<T: AsRef<str>>(
         listener: TcpListener,
-        responses: Vec<(&'static str, u16, &'static str)>,
+        responses: Vec<(&'static str, u16, T)>,
     ) {
         for (expected_prefix, status_code, body) in responses {
+            let body = body.as_ref();
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 8192];
             let n = socket.read(&mut buf).await.unwrap();
@@ -1534,6 +1544,179 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn onboard_registers_only_missing_apps_and_resumes_pending_installations() {
+        use super::onboard::IdentityPlan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts = ProvisionOptions::new("octo/demo", dir.path());
+        opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+        opts.callback_timeout = Duration::from_secs(5);
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let names = "Alejandro,Carlos";
+        let plan = IdentityPlan::preview(opts.clone(), names, &cfg, &redactor)
+            .await
+            .unwrap();
+        assert!(plan.needs_changes().unwrap());
+        assert!(!pool_json_path(dir.path()).exists());
+
+        let pem = generate_test_rsa_pem_string();
+        let mut registrations = vec![];
+        let mut installed = vec![];
+        for (i, name) in ["alejandro", "carlos", "readonly"].iter().enumerate() {
+            let app = serde_json::json!({"id":i+1, "slug":format!("octo-agent-{name}")});
+            let mut conversion = app.clone();
+            conversion["pem"] = serde_json::json!(pem);
+            registrations.push((
+                "POST /app-manifests/code/conversions ",
+                201,
+                conversion.to_string(),
+            ));
+            installed.push(("GET /app ", 200, app.to_string()));
+            let manifest = if *name == "readonly" {
+                build_read_only_app_manifest
+            } else {
+                build_agent_app_manifest
+            };
+            installed.push((
+                "GET /repos/octo/demo/installation ",
+                200,
+                serde_json::json!({
+                    "id":i+10, "permissions":manifest(name, "octo/demo", "").default_permissions
+                })
+                .to_string(),
+            ));
+        }
+        let mut pending = installed.clone();
+        pending[3] = ("GET /repos/octo/demo/installation ", 404, "{}".into());
+        registrations.extend(pending);
+        registrations.extend(installed);
+        let server = tokio::spawn(serve_requests(listener, registrations));
+        let mut messages = String::new();
+        let result = plan
+            .apply(&cfg, &redactor, |message| {
+                messages.push_str(message);
+                if let Some(url) = message
+                    .split_whitespace()
+                    .find(|s| s.starts_with("http://127."))
+                {
+                    tokio::spawn(drive_loopback_callback(url.to_owned(), "code"));
+                }
+            })
+            .await;
+        assert!(result.unwrap_err().contains("pending"));
+        assert!(messages.contains("/apps/octo-agent-carlos/installations/new"));
+        assert!(!messages.contains("PRIVATE KEY") && !messages.contains("All repositories"));
+        let before = std::fs::read(pool_json_path(dir.path())).unwrap();
+        let plan = IdentityPlan::preview(opts, names, &cfg, &redactor)
+            .await
+            .unwrap();
+        assert!(!plan.needs_changes().unwrap());
+        server.await.unwrap();
+        assert_eq!(before, std::fs::read(pool_json_path(dir.path())).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("alejandro.pem")).unwrap(),
+            pem
+        );
+        assert!(!dir.path().join("beatriz.pem").exists());
+    }
+
+    #[tokio::test]
+    async fn onboard_reuses_named_subset_and_rejects_write_access_for_context() {
+        use super::onboard::IdentityPlan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.pem");
+        generate_test_rsa_pem(&key);
+        write_test_pool(dir.path(), &key, &key);
+        let mut pool = load_pool_file(dir.path(), "octo/demo").unwrap();
+        for (i, name) in ["Beatriz", "Carlos", "Daniela"].iter().enumerate() {
+            let mut record = pool.agents["alejandro"].clone();
+            record.display_name = name.to_string();
+            record.slug_key = name.to_ascii_lowercase();
+            record.app_id = (i + 2).to_string();
+            record.app_slug.clone_from(&record.slug_key);
+            record.bot_login = format!("{}[bot]", record.app_slug);
+            pool.agents.insert(record.slug_key.clone(), record);
+        }
+        pool.repo = "octo/other".into();
+        save_pool_file(dir.path(), &pool).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts = ProvisionOptions::new("octo/demo", dir.path());
+        opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let write = r#"{"id":5,"permissions":{"contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#;
+        let server = tokio::spawn(serve_requests(
+            listener,
+            vec![
+                (
+                    "GET /app ",
+                    200,
+                    r#"{"id":20001,"slug":"octo-agent-alejandro"}"#,
+                ),
+                ("GET /repos/octo/demo/installation ", 200, write),
+                ("GET /app ", 200, r#"{"id":2,"slug":"beatriz"}"#),
+                ("GET /repos/octo/demo/installation ", 200, write),
+                ("GET /app ", 200, r#"{"id":3,"slug":"carlos"}"#),
+                ("GET /repos/octo/demo/installation ", 200, write),
+                (
+                    "GET /app ",
+                    200,
+                    r#"{"id":10001,"slug":"octo-agent-readonly"}"#,
+                ),
+                ("GET /repos/octo/demo/installation ", 200, write),
+            ],
+        ));
+        let plan = IdentityPlan::preview(opts, "Alejandro, BEATRIZ, Carlos", &cfg, &redactor)
+            .await
+            .unwrap();
+        assert!(plan.needs_changes().unwrap_err().contains("read-only"));
+        server.await.unwrap();
+        assert_eq!(load_pool_file(dir.path(), "octo/demo").unwrap(), pool);
+    }
+
+    #[tokio::test]
+    async fn onboard_never_replaces_ambiguous_or_incomplete_identities() {
+        use super::onboard::IdentityPlan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("lost.pem");
+        write_test_pool(dir.path(), &missing, &missing);
+        let opts = ProvisionOptions::new("octo/demo", dir.path());
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let names = "Alejandro,Carlos";
+        let plan = IdentityPlan::preview(opts.clone(), names, &cfg, &redactor)
+            .await
+            .unwrap();
+        assert!(
+            plan.apply(&cfg, &redactor, |_| panic!("no browser steps"))
+                .await
+                .unwrap_err()
+                .contains("recover")
+        );
+        let mut pool = load_pool_file(dir.path(), "octo/demo").unwrap();
+        let mut alias = pool.agents["alejandro"].clone();
+        alias.slug_key = "alias".into();
+        pool.agents.insert("alias".into(), alias);
+        save_pool_file(dir.path(), &pool).unwrap();
+        assert!(matches!(
+            IdentityPlan::preview(opts.clone(), names, &cfg, &redactor).await,
+            Err(message) if message.contains("ambiguous")
+        ));
+        pool.agents.get_mut("alias").unwrap().display_name = "Another".into();
+        save_pool_file(dir.path(), &pool).unwrap();
+        assert!(matches!(
+            IdentityPlan::preview(opts, "Alejandro,Another", &cfg, &redactor).await,
+            Err(message) if message.contains("duplicate")
+        ));
+        assert_eq!(load_pool_file(dir.path(), "octo/demo").unwrap(), pool);
+        assert!(!dir.path().join("carlos.pem").exists());
     }
 
     #[tokio::test]
@@ -2287,7 +2470,7 @@ mod tests {
             std::fs::metadata(&target).unwrap().ino()
         };
 
-        let err = write_file_atomically_with(&pool_dir, "pool.json", 0o600, |file| {
+        let err = write_file_atomically_with(&pool_dir, "pool.json", 0o600, true, |file| {
             file.write_all(b"{\"version\":1,\"repo\":\"acme/corrupt")?;
             Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,

@@ -37,6 +37,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -1444,6 +1445,20 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    /// Post once, returning the REST comment ID when available from that write.
+    /// A successful write without metadata must not be retried or looked up.
+    fn comment_issue_with_id<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Option<NonZeroU64>, AgentPortError>> {
+        Box::pin(async move {
+            self.comment_issue(repo, issue_number, body).await?;
+            Ok(None)
+        })
+    }
 
     fn create_pull_request<'a>(
         &'a self,

@@ -1,6 +1,6 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
-use crate::convergence::{CiCheckStatus, CiChecksSummary};
+use crate::convergence::{CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary};
 use crate::marker::{MarkerRejectedEvent, MarkerRejectionDedupKey};
 use crate::secret::SecretRedactor;
 use crate::stage::StageId;
@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -677,6 +678,44 @@ impl CopilotUsage {
 }
 
 // ---------- Structured NDJSON log records ----------
+
+/// GitHub conversation containing the diagnostic, independent of the agent's current work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "target_kind",
+    content = "target_number",
+    rename_all = "snake_case"
+)]
+pub enum DiagnosticTarget {
+    Issue(u64),
+    Pr(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticComment {
+    #[serde(flatten)]
+    pub target: DiagnosticTarget,
+    pub comment_id: NonZeroU64,
+}
+
+/// Only identifiers belong in `escalation.triggered`, not provider URLs, logs or descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationCheck {
+    pub check_kind: CiCheckKind,
+    pub check_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<u64>,
+}
+
+impl From<&CheckRunInfo> for EscalationCheck {
+    fn from(check: &CheckRunInfo) -> Self {
+        Self {
+            check_kind: check.kind,
+            check_id: check.id,
+            workflow_run_id: check.run_id,
+        }
+    }
+}
 
 /// Shared correlation & commit-lineage context attached to log records.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

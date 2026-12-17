@@ -277,18 +277,33 @@ async fn stage4_final_check_failure_keeps_pr_escalation_when_issue_label_fails_o
             }
         );
         assert_eq!(reviewer.run_once().await.unwrap(), CycleOutcome::Idle);
+        github
+            .comment_issue(&reviewer.ctx.repo, 60, "later reply")
+            .await
+            .unwrap();
         let state = github.0.lock().unwrap();
         assert_eq!(state.submitted_reviews.len(), 1);
         assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_HUMAN]);
         assert_eq!(state.issues[&12].labels, Vec::<String>::new());
         assert_eq!(state.added_labels.len(), 1 + usize::from(linked));
+        assert_eq!(state.posted_comments.len(), 4);
         assert!(
-            state
-                .posted_comments
-                .last()
-                .unwrap()
+            state.posted_comments[2]
                 .1
                 .contains("check_run_publish_failed")
+        );
+        let escalation = super::escalation_telemetry::only_escalation(&telemetry);
+        assert_eq!(escalation.issue_number, linked.then_some(12));
+        assert_eq!(escalation.issue_trace_id.is_some(), linked);
+        assert_eq!(escalation.pr_number, Some(60));
+        assert_eq!(escalation.stage, Some(Stage::Review.into()));
+        assert_eq!(
+            escalation.fields["diagnostic_comment"],
+            json!({"target_kind": "pr", "target_number": 60, "comment_id": 1003})
+        );
+        assert_eq!(
+            escalation.fields["checks"],
+            json!([{"check_kind": "check_run", "check_id": 123}])
         );
         let events = telemetry.events();
         let warning = events

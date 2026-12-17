@@ -1095,7 +1095,13 @@ where
     })
 }
 
-fn format_permissions(permissions: &BTreeMap<String, String>) -> String {
+/// Render the grants a new pool App would request, using the live manifest defaults.
+pub fn format_manifest_permissions(read_only: bool) -> String {
+    let permissions = if read_only {
+        read_only_app_permissions()
+    } else {
+        agent_app_permissions()
+    };
     permissions
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
@@ -1160,7 +1166,7 @@ pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
         let _ = writeln!(
             out,
             "\n[dry-run] Agent write permissions:     {}",
-            format_permissions(&agent_app_permissions())
+            format_manifest_permissions(false)
         );
     }
     if plan.read_only_app.is_some() {
@@ -1170,7 +1176,7 @@ pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
         let _ = writeln!(
             out,
             "[dry-run] Read-only App permissions:   {}",
-            format_permissions(&read_only_app_permissions())
+            format_manifest_permissions(true)
         );
     }
     out

@@ -47,6 +47,13 @@ impl InstallationResponse {
         validate_agent_app_permissions(&self.permissions)?;
         Ok((self.id, self.permissions))
     }
+
+    pub(crate) fn verify_read_only(
+        self,
+    ) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
+        validate_read_only_app_permissions(&self.permissions)?;
+        Ok((self.id, self.permissions))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +93,9 @@ pub enum GitHubAppError {
 
     #[error("GitHub App API request failed: {0}")]
     Http(String),
+
+    #[error("GitHub App API request failed: {0}")]
+    InstallationNotFound(String),
 
     #[error("invalid repository identifier '{0}' (expected <owner>/<name>)")]
     InvalidRepo(String),
@@ -234,39 +244,9 @@ pub async fn verify_read_only_app_installation_with_base_url(
     repo: &str,
     redactor: &SecretRedactor,
 ) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
-    let jwt = build_app_jwt(app_id, key_file)?;
-    let client = build_http_client(redactor)?;
-
-    let url = format!(
-        "{}/repos/{repo}/installation",
-        api_base_url.trim_end_matches('/')
-    );
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("Authorization", format!("Bearer {jwt}"))
-        .send()
-        .await
-        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
-
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
-
-    if !status.is_success() {
-        return Err(GitHubAppError::Http(format!(
-            "GET {url} returned HTTP {status}: {}",
-            redactor.redact(text.trim())
-        )));
-    }
-
-    let installation: InstallationResponse = serde_json::from_str(&text)
-        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
-
-    validate_read_only_app_permissions(&installation.permissions)?;
-    Ok((installation.id, installation.permissions))
+    inspect_agent_app_installation(api_base_url, app_id, key_file, repo, redactor)
+        .await?
+        .verify_read_only()
 }
 
 /// Mints a short-lived, repository-scoped, strictly read-only GitHub App installation token
@@ -507,10 +487,15 @@ pub async fn inspect_agent_app_installation(
         .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
 
     if !status.is_success() {
-        return Err(GitHubAppError::Http(format!(
+        let message = format!(
             "GET {url} returned HTTP {status}: {}",
             redactor.redact(text.trim())
-        )));
+        );
+        return Err(if status == reqwest::StatusCode::NOT_FOUND {
+            GitHubAppError::InstallationNotFound(message)
+        } else {
+            GitHubAppError::Http(message)
+        });
     }
 
     serde_json::from_str(&text).map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))

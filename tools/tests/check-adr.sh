@@ -488,6 +488,7 @@ EOF
   cp "${TEST_REPO_ROOT}/tools/check" "${repo}/tools/check"
   chmod +x "${repo}/tools/check"
   cp "${TEST_REPO_ROOT}/.markdownlint.json" "${repo}/.markdownlint.json"
+  cp "${TEST_REPO_ROOT}/rust-toolchain.toml" "$repo/"
 
   cat > "${repo}/README.md" <<'EOF'
 ---
@@ -504,7 +505,7 @@ EOF
   create_valid_fixture "${repo}/docs/adrs"
 
   git -C "$repo" init -q
-  mkdir -p "${repo}/nested guide" "${repo}/packages/member" "${repo}/crates/nonmember"
+  mkdir -p "${repo}/nested guide" "${repo}/packages/member/src" "${repo}/crates/nonmember"
   local guide="${repo}/nested guide/AGENTS.md"
   awk '1; END { for (i = NR; i < 299; i++) print "Guide line" }' "${repo}/README.md" > "$guide"
   git -C "$repo" add -- "nested guide/AGENTS.md"
@@ -513,6 +514,17 @@ EOF
   cat > "${repo}/Cargo.toml" <<'EOF'
 [workspace]
 members = ["packages/member"] # not crates/nonmember
+resolver = "2"
+EOF
+  touch "${repo}/packages/member/src/lib.rs"
+  cat > "${repo}/packages/member/Cargo.toml" <<'EOF'
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.fabrica]
+kind = "kit"
 EOF
   cp "${repo}/README.md" "${repo}/packages/member/README.md"
 
