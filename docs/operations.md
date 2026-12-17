@@ -101,7 +101,17 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
 
 ### Per-agent repository identity
 
-After governance verification, `fabrica onboard` lists both default pools. Choose one and enter exact names, such as `Alejandro,Carlos,Fernanda` for an author and two reviewers. Review target access for the selected write Apps and shared read-only App before confirming any browser steps. Add only the target without removing other repositories. If interrupted, rerun with the same names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first. Set up Copilot separately and run `fabrica doctor` for each selected agent before launch.
+After governance verification, `fabrica onboard` lists both default pools. For a new pool, enter `Alejandro,Beatriz,Carlos` and confirm the registrations, including the shared read-only App. To reuse a subset, choose the existing pool and enter just those names, such as `Alejandro,Carlos,Fernanda`. Review target access before confirming any browser steps. Add only the target without removing other repositories. If interrupted, finish pending installations and rerun with the same pool and names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first.
+
+With [isolated Copilot authentication](#decoupled-copilot-cli-authentication) configured, onboarding rechecks the merged configuration, owner eligibility, effective protection and Backlog pin, then runs online doctor for each selected identity. If any required check fails, no launch blocks are printed. Correct the named App's access, local tools or Copilot settings as reported. Have an administrator reconcile any policy drift. Rerun `fabrica onboard` from the original checkout, not from a shared agent checkout.
+
+### Launch and queue the first issue
+
+Wait for **Launch ready**. In separate clean terminals on the same host, run one printed block per selected identity. Install `fabrica` on `PATH` and configure Git for HTTPS clone access to private repositories first. Each block creates a new, unique directory under `$HOME`, even on repeat execution. Never point two agents at one checkout. The blocks carry the verified App IDs, absolute key paths and selected peers only. They export the dedicated `COPILOT_HOME` or require a separately supplied `COPILOT_GITHUB_TOKEN`. Do not reload the full pool environment over the selection.
+
+Onboarding does not start agents or enqueue issues. Open a work item, review its acceptance criteria and remove `needs-triage` when ready. Follow the [Backlog lock protocol](../tools/README.md#toolsbacklog-lock) to insert a row in priority order in the linked pinned Backlog. For example, for unblocked issue 42 add `| 42 | #42 Update CLI help | cli | | Ready for implementation | None |`. Leave `Owner` blank and list real prerequisite issue references instead of `None` when applicable.
+
+### Manual identity setup
 
 * **Automated centralized GitHub App pool (recommended):** `fabrica pool provision` creates one reusable shared pool in `~/.config/fabrica/pools/shared/` (App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent Apps plus one shared strictly read-only context App, stores mode-`0400` private keys outside Git, and auto-refreshes 1-hour repo-scoped installation tokens (`<slug>[bot]`). Open each printed URL in a browser signed into the GitHub account with **admin access to your target repository**:
 

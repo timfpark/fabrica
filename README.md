@@ -54,11 +54,11 @@ fabrica init --repo <owner>/<repo> --dry-run
 fabrica init --repo <owner>/<repo>
 ```
 
-Commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your `AGENTS.md` on the default branch. Queue work by removing `needs-triage` from an issue and adding a row to the central Backlog Issue table.
+If using `init`, commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your `AGENTS.md` on the default branch and [activate default-branch protection](./docs/operations.md#activate-default-branch-protection-before-upgrading-runners).
 
 ### 3. Provision agent identities and configure Copilot auth
 
-After governance verification, `fabrica onboard` lets you choose a pool and name individual agents, for example `Alejandro,Carlos,Fernanda`. Review their access and the shared read-only App, confirm missing setup separately and rerun after any pending browser steps. Configure Copilot CLI sign-in separately (`COPILOT_HOME` or `COPILOT_GITHUB_TOKEN`).
+[Set up isolated Copilot sign-in](./docs/operations.md#decoupled-copilot-cli-authentication) before the final `fabrica onboard` pass. Choose a shared or repository pool. Start with `Alejandro,Beatriz,Carlos` or reuse just the names you need, such as `Alejandro,Carlos,Fernanda`. Confirm missing registrations and installations separately, including the shared read-only App. After any interruption, finish pending browser steps and rerun with the same pool and names.
 
 Alternatively, provision a pool directly and load one agent's credentials:
 
@@ -72,6 +72,10 @@ eval "$(fabrica pool env --name alejandro)"
 See the [Operations and Multi-Agent Pool Runbook](./docs/operations.md) for one-time `COPILOT_HOME/settings.json` bootstrap, `COPILOT_GITHUB_TOKEN`, manual PAT fallback, multi-agent Compose deployment, and container egress sandboxing, and the [Fabrica CLI Reference](./docs/cli.md) for all `fabrica pool` flags and environment overrides.
 
 ### 4. Verify and run
+
+`fabrica onboard` rechecks protection and runs online doctor for every selection. If one fails, correct the reported problem and rerun. Only **Launch ready** includes the pinned Backlog link and one command block per agent. Run each in a separate terminal for a fresh clone with just the selected peers. Onboarding never starts agents or queues work. To queue your first triaged issue, [add it to the Backlog](./docs/operations.md#launch-and-queue-the-first-issue).
+
+For manual setup, run these commands in each agent's own checkout with its environment loaded:
 
 ```bash
 # Run non-mutating startup preflight checks

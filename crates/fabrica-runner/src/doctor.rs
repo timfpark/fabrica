@@ -17,8 +17,8 @@ use fabrica_git::worktree::{
 };
 use fabrica_github::app::{
     AgentAppCapabilities, AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL, InstallationResponse,
-    build_app_jwt, fetch_authenticated_app_info, inspect_agent_app_installation,
-    verify_read_only_app_installation,
+    build_app_jwt, fetch_authenticated_app_info_with_base_url, inspect_agent_app_installation,
+    verify_read_only_app_installation_with_base_url,
 };
 use fabrica_github::gh::{GhClient, GhError, GhExecutor, RulesetForbidden, SystemGhExecutor};
 use semver::Version;
@@ -179,6 +179,27 @@ where
     E: GhExecutor + Clone,
     F: Fn(&str) -> Option<String>,
 {
+    run_doctor_with_inputs(
+        opts,
+        gh_executor,
+        env_lookup,
+        None,
+        DEFAULT_GITHUB_API_BASE_URL,
+    )
+    .await
+}
+
+pub(crate) async fn run_doctor_with_inputs<E, F>(
+    opts: &DoctorOptions,
+    gh_executor: E,
+    env_lookup: F,
+    pinned_config: Option<LoadedConfig>,
+    api_base_url: &str,
+) -> DoctorOutcome
+where
+    E: GhExecutor + Clone,
+    F: Fn(&str) -> Option<String>,
+{
     let mut redactor = SecretRedactor::new();
     redactor.register_from_env(&[], &env_lookup);
     let shared_redactor = Arc::new(RwLock::new(redactor.clone()));
@@ -242,16 +263,22 @@ where
     let mut diversity_warning: Option<ModelDiversityWarning> = None;
 
     // 1. Load and validate .fabrica/config.yml with strict precedence
-    match load_config_with_env(
-        repo_root.as_deref(),
-        opts.explicit_config.as_deref(),
-        Some(&initial_default_branch),
-        opts.prefer_origin_main,
-        refresh_remote,
-        &opts.cli_overrides,
-        git_token_provider.as_ref(),
-        &env_lookup,
-    ) {
+    let loaded = pinned_config.map_or_else(
+        || {
+            load_config_with_env(
+                repo_root.as_deref(),
+                opts.explicit_config.as_deref(),
+                Some(&initial_default_branch),
+                opts.prefer_origin_main,
+                refresh_remote,
+                &opts.cli_overrides,
+                git_token_provider.as_ref(),
+                &env_lookup,
+            )
+        },
+        Ok,
+    );
+    match loaded {
         Ok(loaded) => {
             if let Ok(mut guard) = shared_redactor.write() {
                 guard.register_from_env(
@@ -359,13 +386,20 @@ where
             });
         }
         AgentAppEnvConfig::Configured { app_id, key_file } => {
-            match fetch_authenticated_app_info(app_id, key_file, &redactor).await {
+            match fetch_authenticated_app_info_with_base_url(
+                api_base_url,
+                app_id,
+                key_file,
+                &redactor,
+            )
+            .await
+            {
                 Ok(app_info) => {
                     agent_app_id = Some(app_info.id);
                     let bot_login = app_info.bot_login();
                     if let Some(repo) = resolved_repo.as_deref() {
                         let installation = inspect_agent_app_installation(
-                            DEFAULT_GITHUB_API_BASE_URL,
+                            api_base_url,
                             app_id,
                             key_file,
                             repo,
@@ -390,12 +424,15 @@ where
                                     {
                                         prov.clone()
                                     }
-                                    _ => Arc::new(AgentAppTokenProvider::new(
-                                        app_id.clone(),
-                                        key_file.clone(),
-                                        repo.to_string(),
-                                        shared_redactor.clone(),
-                                    )),
+                                    _ => Arc::new(
+                                        AgentAppTokenProvider::new(
+                                            app_id.clone(),
+                                            key_file.clone(),
+                                            repo.to_string(),
+                                            shared_redactor.clone(),
+                                        )
+                                        .with_api_base_url(api_base_url),
+                                    ),
                                 };
                                 git_token_provider =
                                     Some(build_app_git_token_provider(provider.clone()));
@@ -580,6 +617,8 @@ where
             resolved_repo.as_deref(),
             loaded_config.as_ref(),
             &redactor,
+            &env_lookup,
+            api_base_url,
         )
         .await,
     );
@@ -1369,17 +1408,15 @@ async fn check_read_only_github_credential(
     target_repo: Option<&str>,
     config: Option<&FabricaConfig>,
     redactor: &SecretRedactor,
+    env_lookup: impl Fn(&str) -> Option<String>,
+    api_base_url: &str,
 ) -> CheckResult {
     let name = "read_only_github_credential".to_string();
 
-    let app_id = std::env::var("FABRICA_GITHUB_READ_APP_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let app_key_file = std::env::var("FABRICA_GITHUB_READ_APP_KEY_FILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let read_token = std::env::var("FABRICA_GITHUB_READ_TOKEN")
-        .ok()
+    let app_id = env_lookup("FABRICA_GITHUB_READ_APP_ID").filter(|s| !s.trim().is_empty());
+    let app_key_file =
+        env_lookup("FABRICA_GITHUB_READ_APP_KEY_FILE").filter(|s| !s.trim().is_empty());
+    let read_token = env_lookup("FABRICA_GITHUB_READ_TOKEN")
         .filter(|s| !s.trim().is_empty())
         .map(SecretString::new);
 
@@ -1394,17 +1431,30 @@ async fn check_read_only_github_credential(
 
         let key_path = Path::new(&key_path_str);
         if let Some(repo) = target_repo {
-            match verify_read_only_app_installation(&id, key_path, repo, redactor).await {
+            match verify_read_only_app_installation_with_base_url(
+                api_base_url,
+                &id,
+                key_path,
+                repo,
+                redactor,
+            )
+            .await
+            {
                 Ok((install_id, perms)) => {
                     return evaluate_read_only_app_installation(
                         config,
                         install_id,
                         &perms,
                         async {
-                            fetch_authenticated_app_info(&id, key_path, redactor)
-                                .await
-                                .map(|info| info.slug)
-                                .map_err(|err| redactor.redact(&err.to_string()))
+                            fetch_authenticated_app_info_with_base_url(
+                                api_base_url,
+                                &id,
+                                key_path,
+                                redactor,
+                            )
+                            .await
+                            .map(|info| info.slug)
+                            .map_err(|err| redactor.redact(&err.to_string()))
                         },
                     )
                     .await;

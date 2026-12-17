@@ -20,7 +20,7 @@ pub enum Command {
     /// Start the deterministic seven-stage Issue Agent loop against the resolved target repository.
     Run(RunArgs),
 
-    /// Prepare a setup PR, verify default-branch governance and select GitHub App identities.
+    /// Prepare a setup PR, verify governance and selected Apps, and print isolated launch commands.
     Onboard {
         /// Read explicit answers from redirected stdin instead of requiring a terminal.
         #[arg(long)]

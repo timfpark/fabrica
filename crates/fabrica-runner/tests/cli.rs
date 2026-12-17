@@ -264,6 +264,7 @@ elif [[ "$ARGS" == *"/codeowners/errors?ref="* ]]; then
   hdr "200 OK"
   if [[ -f "$HOME/owner-errors" ]]; then cat "$HOME/owner-errors"; else echo '{{"errors":[]}}'; fi
 elif [[ "$ARGS" == *"/rules/branches/trunk?"* ]]; then
+  if [[ "${{GH_TOKEN:-}}" == "fixture-denied" ]]; then hdr "403 Forbidden"; echo '{{}}'; exit 1; fi
   if [[ -f "$HOME/active" ]]; then hdr "200 OK"; cat "$HOME/active"; exit 0; fi
   case "${{TEST_RULES:-}}" in
     plan) hdr "403 Forbidden"; echo '{{"message":"Upgrade to GitHub Pro"}}'; exit 1 ;;
@@ -342,7 +343,9 @@ mod onboard {
     use fabrica_core::init::{ADR_0002_LABELS, starter_repository_files};
     use serde_json::json;
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
 
@@ -456,6 +459,222 @@ mod onboard {
         )
         .unwrap();
         (cmd, plan.as_json().clone())
+    }
+
+    const APPS: [&str; 5] = ["alejandro", "beatriz", "carlos", "fernanda", "readonly"];
+
+    fn provisioned(dir: &Path, cmd: &mut Command) {
+        let pool = dir.join("fabrica/pools/shared");
+        fs::create_dir_all(&pool).unwrap();
+        let pem = pool.join("fixture.pem");
+        assert!(
+            Command::new("openssl")
+                .args(["genrsa", "-out"])
+                .arg(&pem)
+                .arg("2048")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut data = json!({"version":1, "repo":"acme/other", "agents":{},
+            "telemetry":{"ingest_token":"fixture-telemetry"}});
+        for (i, name) in APPS.iter().enumerate() {
+            let key = pool.join(format!("agent's ${name}.pem"));
+            fs::copy(&pem, &key).unwrap();
+            let record = json!({"slug_key":name,"display_name":name,"app_id":i+1,
+                "app_slug":format!("team-{name}"),"app_name":name,
+                "bot_login":format!("team-{name}[bot]"),"key_file":key});
+            if *name == "readonly" {
+                data["read_only_app"] = record;
+            } else {
+                data["agents"][name] = record;
+            }
+        }
+        fs::write(pool.join("pool.json"), data.to_string()).unwrap();
+        let home = dir.join("operator's $copilot");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("settings.json"),
+            r#"{"sandbox":{"auth":{"gh":false,"git":false}}}"#,
+        )
+        .unwrap();
+        cmd.env("COPILOT_HOME", home)
+            .env("FABRICA_TRUSTED_AGENT_LOGINS", "unselected[bot]")
+            .env("FABRICA_GITHUB_READ_APP_ID", "wrong");
+    }
+
+    fn handoff(dir: &Path, cmd: &mut Command, ids: [usize; 3], failure: Option<&str>) -> String {
+        use fabrica_core::pool::{build_agent_app_manifest, build_read_only_app_manifest};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        cmd.env("FABRICA_GITHUB_API_BASE_URL", format!("http://{addr}"));
+        let mut requests = Vec::new();
+        let read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
+        let write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
+        let app = |id: usize| json!({"id":id,"slug":format!("team-{}", APPS[id-1])});
+        let install = "GET /repos/acme/demo/installation ";
+        for id in ids.into_iter().chain([5]) {
+            requests.push(("GET /app ", app(id)));
+            requests.push((
+                install,
+                json!({"id":id,"permissions":if id==5 { &read } else { &write }}),
+            ));
+        }
+        if failure != Some("protection") {
+            for id in ids {
+                let token = if failure == Some(APPS[id - 1]) {
+                    "fixture-denied"
+                } else {
+                    "fixture-agent"
+                };
+                requests.push(("GET /app ", app(id)));
+                let grants = json!({"id":id,"permissions":write});
+                requests.push((install, grants.clone()));
+                requests.push((install, grants));
+                requests.push((
+                    "POST /app/installations/",
+                    json!({"token":token,"permissions":write}),
+                ));
+                requests.push((install, json!({"id":5,"permissions":read})));
+            }
+        }
+        let active = dir.join("active");
+        let drift = failure == Some("protection");
+        let server = std::thread::spawn(move || {
+            for (prefix, body) in requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                assert!(buf[..n].starts_with(prefix.as_bytes()), "expected {prefix}");
+                if drift && active.exists() {
+                    fs::remove_file(&active).unwrap();
+                }
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let names = ids.map(|id| APPS[id - 1]).join(",");
+        let text = run(cmd, &format!("y\nshared\n{names}\n"), failure.is_none());
+        assert!(!text.contains("PRIVATE KEY") && !text.contains("fixture-"));
+        if failure.is_none() {
+            assert!(
+                text.contains("https://github.com/acme/demo/issues/7")
+                    && text.contains("needs-triage"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                !text.contains("Launch ready")
+                    && !text.contains("```sh")
+                    && !text.contains("fabrica run")
+            );
+            assert!(text.contains("rerun `fabrica onboard`"));
+        }
+        // Wake an outstanding accept if a regression skips a doctor's requests.
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+        text
+    }
+
+    fn execute_blocks(dir: &Path, text: &str, ids: [usize; 3], headless: bool) {
+        let bin = dir.join("stubs");
+        fs::create_dir_all(&bin).unwrap();
+        for (tool, script) in [
+            (
+                "git",
+                r#"test "$1" = clone
+test "$3" = https://github.com/acme/demo.git
+touch "$4/cloned""#,
+            ),
+            (
+                "fabrica",
+                r#"test "$*" = 'run --repo acme/demo'
+test -f cloned
+test "$FABRICA_REPO" = acme/demo
+test "$FABRICA_GITHUB_READ_APP_ID" = 5
+test -f "$FABRICA_GITHUB_READ_APP_KEY_FILE"
+if test -n "${COPILOT_GITHUB_TOKEN:-}"; then
+  test -z "${COPILOT_HOME:-}"
+else
+  test -f "$COPILOT_HOME/settings.json"
+fi
+printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FABRICA_TRUSTED_AGENT_LOGINS""#,
+            ),
+        ] {
+            let path = bin.join(tool);
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let blocks: Vec<_> = text
+            .split("```sh\n")
+            .skip(1)
+            .map(|s| s.split_once("```").unwrap().0)
+            .collect();
+        assert_eq!(blocks.len(), 3, "{text}");
+        let mut checkouts = std::collections::BTreeSet::new();
+        for (id, block) in ids.into_iter().zip(blocks) {
+            let mut shell = Command::new("sh");
+            shell
+                .env_clear()
+                .current_dir(dir)
+                .env("HOME", dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .args(["-c", block]);
+            if headless {
+                assert!(!shell.output().unwrap().status.success());
+                shell.env("COPILOT_GITHUB_TOKEN", "fixture-headless");
+            }
+            let out = shell.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let output = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<_> = output.lines().collect();
+            assert_eq!(lines.len(), 4);
+            assert!(checkouts.insert(lines[0].to_string()));
+            assert_eq!(lines[1], id.to_string());
+            assert_eq!(
+                Path::new(lines[2]),
+                dir.join(format!(
+                    "fabrica/pools/shared/agent's ${}.pem",
+                    APPS[id - 1]
+                ))
+            );
+            let peers = ids
+                .into_iter()
+                .filter(|i| *i != id)
+                .map(|i| format!("team-{}[bot]", APPS[i - 1]))
+                .collect::<Vec<_>>();
+            assert_eq!(lines[3], peers.join(","));
+        }
+    }
+
+    #[test]
+    fn resumed_handoff_rechecks_protection_and_all_doctors_before_printing_selected_blocks() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        provisioned(dir, &mut cmd);
+        let ids = [1, 3, 4];
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("protection"));
+        assert!(text.contains("protection"), "{text}");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("carlos"));
+        assert!(
+            text.contains("doctor failed for carlos (rulesets_audit)"),
+            "{text}"
+        );
+        let text = handoff(dir, &mut cmd, ids, None);
+        execute_blocks(dir, &text, ids, false);
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("POST /repos/")
+        );
     }
 
     #[test]
@@ -785,6 +1004,13 @@ mod onboard {
         assert!(
             !calls.contains("/merge ") && !calls.contains("/rulesets") && !calls.contains("notes")
         );
+        provisioned(dir, &mut cmd);
+        cmd.env_remove("COPILOT_HOME")
+            .env("COPILOT_GITHUB_TOKEN", "fixture-copilot");
+        let ids = [1, 2, 3];
+        let text = handoff(dir, &mut cmd, ids, None);
+        execute_blocks(dir, &text, ids, true);
+        assert_eq!(before, git(&root, &["status", "--porcelain"]));
     }
 
     #[test]

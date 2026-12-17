@@ -300,14 +300,28 @@ impl IdentityPlan {
         Ok(self.identities.iter().any(|i| i.access != Access::Verified))
     }
 
+    /// Return only the verified selection, never unrelated pool identities or telemetry.
+    fn verified_pool(self) -> Result<PoolFile, &'static str> {
+        if snapshot(&self.opts)? != self.snapshot {
+            return Err(CHANGED);
+        }
+        let mut pool: PoolFile = serde_json::from_value(self.snapshot).map_err(|_| INVALID)?;
+        pool.agents.retain(|key, _| {
+            key != READ_ONLY_APP_SLUG_KEY && self.identities.iter().any(|i| i.key == *key)
+        });
+        pool.telemetry = None;
+        pool.repo = self.opts.repo;
+        Ok(pool)
+    }
+
     pub async fn apply(
         mut self,
         cfg: &FabricaConfig,
         redactor: &SecretRedactor,
         mut show: impl FnMut(&str),
-    ) -> Result<(), &'static str> {
+    ) -> Result<PoolFile, &'static str> {
         if !self.needs_changes()? {
-            return Ok(());
+            return self.verified_pool();
         }
         let opts = &self.opts;
         if snapshot(opts)? != self.snapshot {
@@ -380,7 +394,7 @@ impl IdentityPlan {
                 "browser installation pending; finish the listed steps and select the same names",
             );
         }
-        Ok(())
+        self.verified_pool()
     }
 }
 
