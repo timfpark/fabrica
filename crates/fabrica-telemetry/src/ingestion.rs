@@ -12,6 +12,7 @@ use fabrica_core::telemetry_api::{
     IngestResponse, IssueParticipantRecord, StoredTelemetryEvent, TelemetryStore,
     TelemetryStoreError, derive_issue_participant,
 };
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex as AsyncMutex;
@@ -31,6 +32,44 @@ pub const MAX_PENDING_PROJECTION_IDS: usize = 10_000;
 /// while rejecting pathologically huge lines before invoking `serde_json`. Exact payload
 /// enforcement happens on the serialized [`LogRecord`] inside `validate_and_scrub_event`.
 const NDJSON_PREPARSE_LIMIT_MULTIPLIER: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RejectionReason {
+    Deserialization,
+    UnsupportedSchemaVersion,
+    EmptyRequiredField,
+    NonFiniteValue,
+    PayloadTooLarge,
+    StoreRejected,
+}
+
+/// Only fixed reason codes and counts cross the boundary into server diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct RejectionCounts(BTreeMap<RejectionReason, usize>);
+
+impl RejectionCounts {
+    pub(crate) fn add(&mut self, reason: RejectionReason, count: usize) {
+        if count != 0 {
+            let total = self.0.entry(reason).or_default();
+            *total = total.saturating_add(count);
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (reason, count) in other.0 {
+            self.add(reason, count);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn total(&self) -> usize {
+        self.0.values().copied().fold(0, usize::saturating_add)
+    }
+}
 
 type AgentKey = (String, String);
 type AgentLockMap = StdMutex<HashMap<AgentKey, Arc<AsyncMutex<()>>>>;
@@ -207,15 +246,26 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         &self,
         request: IngestEventsRequest,
     ) -> Result<IngestResponse, TelemetryStoreError> {
+        self.ingest_events_counted(request, &mut RejectionCounts::default())
+            .await
+    }
+
+    pub(crate) async fn ingest_events_counted(
+        &self,
+        request: IngestEventsRequest,
+        rejected: &mut RejectionCounts,
+    ) -> Result<IngestResponse, TelemetryStoreError> {
         let mut valid: Vec<LogRecord> = Vec::with_capacity(request.events.len());
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(request.events.len());
         let mut in_batch_duplicates: usize = 0;
-        let mut rejected: usize = 0;
 
         for record in request.events {
-            let Some(scrubbed) = self.validate_and_scrub_event(&record) else {
-                rejected += 1;
-                continue;
+            let scrubbed = match self.validate_and_scrub_event(&record) {
+                Ok(record) => record,
+                Err(reason) => {
+                    rejected.add(reason, 1);
+                    continue;
+                }
             };
             if !seen_ids.insert(scrubbed.event_id.clone()) {
                 in_batch_duplicates += 1;
@@ -228,7 +278,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             return Ok(IngestResponse {
                 accepted: 0,
                 duplicates: in_batch_duplicates,
-                rejected,
+                rejected: rejected.total(),
             });
         }
 
@@ -239,6 +289,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             }
         }
         let stored = self.store.ingest_events(&valid).await?;
+        rejected.add(RejectionReason::StoreRejected, stored.response.rejected);
 
         if let Some(ref hub) = self.event_hub
             && !stored.accepted_event_seqs.is_empty()
@@ -300,7 +351,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 .response
                 .duplicates
                 .saturating_add(in_batch_duplicates),
-            rejected: stored.response.rejected.saturating_add(rejected),
+            rejected: rejected.total(),
         })
     }
 
@@ -470,15 +521,26 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         &self,
         request: IngestMetricsRequest,
     ) -> Result<IngestResponse, TelemetryStoreError> {
+        self.ingest_metrics_counted(request, &mut RejectionCounts::default())
+            .await
+    }
+
+    pub(crate) async fn ingest_metrics_counted(
+        &self,
+        request: IngestMetricsRequest,
+        rejected: &mut RejectionCounts,
+    ) -> Result<IngestResponse, TelemetryStoreError> {
         let mut valid: Vec<MetricRecord> = Vec::with_capacity(request.metrics.len());
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(request.metrics.len());
         let mut in_batch_duplicates: usize = 0;
-        let mut rejected: usize = 0;
 
         for metric in request.metrics {
-            let Some(scrubbed) = self.validate_and_scrub_metric(&metric) else {
-                rejected += 1;
-                continue;
+            let scrubbed = match self.validate_and_scrub_metric(&metric) {
+                Ok(metric) => metric,
+                Err(reason) => {
+                    rejected.add(reason, 1);
+                    continue;
+                }
             };
             if !seen_ids.insert(scrubbed.event_id.clone()) {
                 in_batch_duplicates += 1;
@@ -491,15 +553,16 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             return Ok(IngestResponse {
                 accepted: 0,
                 duplicates: in_batch_duplicates,
-                rejected,
+                rejected: rejected.total(),
             });
         }
 
         let stored = self.store.ingest_metrics(&valid).await?;
+        rejected.add(RejectionReason::StoreRejected, stored.rejected);
         Ok(IngestResponse {
             accepted: stored.accepted,
             duplicates: stored.duplicates.saturating_add(in_batch_duplicates),
-            rejected: stored.rejected.saturating_add(rejected),
+            rejected: rejected.total(),
         })
     }
 
@@ -511,11 +574,19 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     /// insignificant whitespace or escaping can still be normalized and validated against the
     /// exact serialized `max_event_bytes` limit.
     pub async fn ingest_ndjson(&self, ndjson: &str) -> Result<IngestResponse, TelemetryStoreError> {
+        self.ingest_ndjson_counted(ndjson, &mut RejectionCounts::default())
+            .await
+    }
+
+    pub(crate) async fn ingest_ndjson_counted(
+        &self,
+        ndjson: &str,
+        rejected: &mut RejectionCounts,
+    ) -> Result<IngestResponse, TelemetryStoreError> {
         let max_raw_line_bytes = self
             .max_event_bytes
             .saturating_mul(NDJSON_PREPARSE_LIMIT_MULTIPLIER);
         let mut parsed = Vec::new();
-        let mut line_rejected: usize = 0;
 
         for line in ndjson.lines() {
             let trimmed = line.trim();
@@ -523,61 +594,57 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 continue;
             }
             if trimmed.len() > max_raw_line_bytes {
-                line_rejected += 1;
+                rejected.add(RejectionReason::PayloadTooLarge, 1);
                 continue;
             }
             match serde_json::from_str::<LogRecord>(trimmed) {
                 Ok(record) => parsed.push(record),
-                Err(_) => line_rejected += 1,
+                Err(_) => rejected.add(RejectionReason::Deserialization, 1),
             }
         }
 
-        let mut response = self
-            .ingest_events(IngestEventsRequest { events: parsed })
-            .await?;
-        response.rejected = response.rejected.saturating_add(line_rejected);
-        Ok(response)
+        self.ingest_events_counted(IngestEventsRequest { events: parsed }, rejected)
+            .await
     }
 
-    fn validate_and_scrub_event(&self, record: &LogRecord) -> Option<LogRecord> {
+    fn validate_payload_size(&self, record: &impl Serialize) -> Result<(), RejectionReason> {
+        let bytes = serde_json::to_vec(record).map_err(|_| RejectionReason::Deserialization)?;
+        if bytes.len() > self.max_event_bytes {
+            return Err(RejectionReason::PayloadTooLarge);
+        }
+        Ok(())
+    }
+
+    fn validate_and_scrub_event(&self, record: &LogRecord) -> Result<LogRecord, RejectionReason> {
         if record.telemetry_schema_version != TELEMETRY_SCHEMA_VERSION {
-            return None;
+            return Err(RejectionReason::UnsupportedSchemaVersion);
         }
         if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
-            return None;
+            return Err(RejectionReason::EmptyRequiredField);
         }
-        let raw_len = serde_json::to_vec(record).ok()?.len();
-        if raw_len > self.max_event_bytes {
-            return None;
-        }
+        self.validate_payload_size(record)?;
         let scrubbed = redact_log_record(record, &self.redactor);
-        let scrubbed_len = serde_json::to_vec(&scrubbed).ok()?.len();
-        if scrubbed_len > self.max_event_bytes {
-            return None;
-        }
-        Some(scrubbed)
+        self.validate_payload_size(&scrubbed)?;
+        Ok(scrubbed)
     }
 
-    fn validate_and_scrub_metric(&self, metric: &MetricRecord) -> Option<MetricRecord> {
+    fn validate_and_scrub_metric(
+        &self,
+        metric: &MetricRecord,
+    ) -> Result<MetricRecord, RejectionReason> {
         if metric.telemetry_schema_version != TELEMETRY_SCHEMA_VERSION {
-            return None;
+            return Err(RejectionReason::UnsupportedSchemaVersion);
         }
         if metric.event_id.trim().is_empty() || metric.name.trim().is_empty() {
-            return None;
+            return Err(RejectionReason::EmptyRequiredField);
         }
         if !metric.value.is_finite() {
-            return None;
+            return Err(RejectionReason::NonFiniteValue);
         }
-        let raw_len = serde_json::to_vec(metric).ok()?.len();
-        if raw_len > self.max_event_bytes {
-            return None;
-        }
+        self.validate_payload_size(metric)?;
         let scrubbed = redact_metric_record(metric, &self.redactor);
-        let scrubbed_len = serde_json::to_vec(&scrubbed).ok()?.len();
-        if scrubbed_len > self.max_event_bytes {
-            return None;
-        }
-        Some(scrubbed)
+        self.validate_payload_size(&scrubbed)?;
+        Ok(scrubbed)
     }
 }
 
@@ -725,6 +792,48 @@ mod tests {
         let stored_metrics = store.stored_metrics();
         assert!(!stored_metrics[0].labels["detail"].contains("github_pat_abcdefghijklm"));
         assert!(stored_metrics[0].labels["detail"].contains(REDACTED));
+    }
+
+    #[tokio::test]
+    async fn metric_rejections_distinguish_non_finite_values_from_storage_rejects() {
+        struct RejectingStore(InMemoryTelemetryStore);
+        impl TelemetryStore for RejectingStore {
+            fabrica_core::delegate_telemetry_store!(self => self.0, except: [ingest_metrics]);
+
+            fn ingest_metrics<'a>(
+                &'a self,
+                metrics: &'a [MetricRecord],
+            ) -> fabrica_core::telemetry_api::BoxFuture<
+                'a,
+                Result<IngestResponse, TelemetryStoreError>,
+            > {
+                Box::pin(async move {
+                    Ok(IngestResponse {
+                        rejected: metrics.len(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let service =
+            TelemetryIngestionService::new(Arc::new(RejectingStore(InMemoryTelemetryStore::new())));
+        let ts = dt("2026-12-11T12:00:00Z");
+        let metrics = vec![
+            sample_metric("nan", f64::NAN, BTreeMap::new(), ts),
+            sample_metric("inf", f64::INFINITY, BTreeMap::new(), ts),
+            sample_metric("valid", 1.0, BTreeMap::new(), ts),
+        ];
+        let mut reasons = RejectionCounts::default();
+        let response = service
+            .ingest_metrics_counted(IngestMetricsRequest { metrics }, &mut reasons)
+            .await
+            .unwrap();
+        assert_eq!(response.rejected, 3);
+        assert_eq!(
+            serde_json::to_value(reasons).unwrap(),
+            json!({"non_finite_value": 2, "store_rejected": 1})
+        );
     }
 
     #[tokio::test]

@@ -151,6 +151,9 @@ pub struct IssueAssignmentEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPullRequest {
     pub number: u64,
+    /// Complete repository-local GitHub closing references. Only `None` permits keyword fallback.
+    #[serde(default)]
+    pub closing_issues: Option<Vec<u64>>,
     pub node_id: Option<String>,
     #[serde(default)]
     pub is_draft: bool,
@@ -463,11 +466,13 @@ pub fn check_issue_eligible_for_in_lock_claim(
     Ok(())
 }
 
-/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`) and
-/// `Closes/Fixes/Resolves #<n>` keywords (excluding `fabrica:trace`, which callers with repo and
-/// trust context verify via [`crate::marker::verify_trace_anchor`]).
-pub fn extract_pr_linked_issues_without_trace(pr: &AgentPullRequest) -> BTreeSet<u64> {
-    let mut linked = extract_local_closing_issues(&pr.body, "");
+/// Combines the issue branch with GitHub closing references, falling back to local
+/// Markdown keywords only when the connection is unavailable.
+pub fn extract_pr_linked_issues_without_trace(pr: &AgentPullRequest, repo: &str) -> BTreeSet<u64> {
+    let mut linked = pr.closing_issues.as_deref().map_or_else(
+        || extract_local_closing_issues(&pr.body, repo),
+        |issues| issues.iter().copied().collect(),
+    );
 
     if let Some(caps) = ISSUE_BRANCH_PREFIX_RE.captures(pr.head_ref.trim())
         && let Ok(num) = caps[1].parse::<u64>()
@@ -478,21 +483,20 @@ pub fn extract_pr_linked_issues_without_trace(pr: &AgentPullRequest) -> BTreeSet
     linked
 }
 
-/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`),
-/// `Closes/Fixes/Resolves #<n>`, or a verified `fabrica:trace` anchor.
+/// Adds a verified `fabrica:trace` anchor to branch and closing-issue linkage.
 pub fn extract_pr_linked_issues_with_verified_trace(
     pr: &AgentPullRequest,
+    repo: &str,
     verified_trace: Option<&VerifiedTraceAnchor>,
 ) -> BTreeSet<u64> {
-    let mut linked = extract_pr_linked_issues_without_trace(pr);
+    let mut linked = extract_pr_linked_issues_without_trace(pr, repo);
     if let Some(anchor) = verified_trace {
         linked.insert(anchor.issue);
     }
     linked
 }
 
-/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
-/// or an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->` anchor.
+/// Extracts issue numbers from branch, closing issues and an ADR 0016 verified trace.
 pub fn extract_pr_linked_issues(
     pr: &AgentPullRequest,
     repo: &str,
@@ -503,12 +507,12 @@ pub fn extract_pr_linked_issues(
     let trace_ctx = TraceVerificationContext {
         repo,
         backlog_issue,
-        closing_issues: None,
+        closing_issues: pr.closing_issues.as_deref(),
         is_fork: pr.is_fork,
         pr_author: &pr_author,
     };
     let verified_trace = verify_trace_anchor(&pr.body, &trace_ctx, policy).anchor;
-    extract_pr_linked_issues_with_verified_trace(pr, verified_trace.as_ref())
+    extract_pr_linked_issues_with_verified_trace(pr, repo, verified_trace.as_ref())
 }
 
 pub fn pr_links_issue(
@@ -1850,6 +1854,7 @@ mod tests {
     fn make_pr(number: u64, head_ref: &str, body: &str) -> AgentPullRequest {
         AgentPullRequest {
             number,
+            closing_issues: None,
             node_id: None,
             is_draft: false,
             title: format!("PR #{number}"),
@@ -1987,7 +1992,7 @@ mod tests {
                     <!--\nFixes #42\n-->\n\n<pre>\nCloses #42\n</pre>\n\n\
                     | A |\n| --- |\n| live | Closes #42 |\n\nCloses #99";
         assert_eq!(
-            extract_pr_linked_issues_without_trace(&make_pr(1, "feat/example", body)),
+            extract_pr_linked_issues_without_trace(&make_pr(1, "feat/example", body), "octo/demo"),
             BTreeSet::from([99])
         );
         assert!(!pr_body_links_issue_authoritatively(
@@ -2002,6 +2007,33 @@ mod tests {
             99,
             None
         ));
+    }
+
+    #[test]
+    fn closing_linkage_distinguishes_legacy_empty_and_manual_links() {
+        let repo = "octo/demo";
+        let policy = TrustedActorPolicy::new("agent-alpha", Vec::<&str>::new());
+        let mut fixture = serde_json::json!({
+            "number": 10, "title": "Example", "state": "open",
+            "body": "Closes OCTO/DEMO#42\nFixes other/demo#43",
+            "head_ref": "issue/7-topic", "head_sha": "abc", "base_ref": "main",
+            "labels": [], "assignees": []
+        });
+        let linked = |value| {
+            let pr = serde_json::from_value(value).unwrap();
+            extract_pr_linked_issues(&pr, repo, None, &policy)
+        };
+        assert_eq!(linked(fixture.clone()), BTreeSet::from([7, 42]));
+        fixture["closing_issues"] = serde_json::json!([]);
+        assert_eq!(linked(fixture.clone()), BTreeSet::from([7]));
+        fixture["closing_issues"] = serde_json::json!([99]);
+        fixture["body"] = format!(
+            "Closes #42\n<!-- fabrica:trace v=1 issue=42 trace_id={} claimed_at=2026-12-10T18:30:00Z -->",
+            crate::telemetry::compute_issue_trace_id(repo, 42)
+        ).into();
+        assert_eq!(linked(fixture.clone()), BTreeSet::from([7, 99]));
+        fixture["closing_issues"] = serde_json::json!([98, 99]);
+        assert_eq!(linked(fixture), BTreeSet::from([7, 42, 98, 99]));
     }
 
     #[test]

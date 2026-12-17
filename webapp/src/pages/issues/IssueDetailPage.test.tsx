@@ -181,6 +181,8 @@ function makeTimeline(
       {
         stage: "implementation",
         model: "claude-sonnet-4",
+        reasoning_effort: "high",
+        context_tier: "long_context",
         invocations: 2,
         total_duration_ms: 1_800_000,
         total_ai_credits: 3.25,
@@ -344,6 +346,14 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     ).toBeInTheDocument();
     expect(within(stageTable).getByText("claude-sonnet-4")).toBeInTheDocument();
     expect(within(stageTable).getByText("gpt-5.3-codex")).toBeInTheDocument();
+    expect(
+      within(stageTable).getByRole("row", {
+        name: /claude-sonnet-4 high long_context/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(stageTable).getByRole("row", { name: /gpt-5\.3-codex — —/ }),
+    ).toBeInTheDocument();
 
     // Unified event trace renders both Runner and GitHub entries and filters by source.
     expect(screen.getByText("issue.created")).toBeInTheDocument();

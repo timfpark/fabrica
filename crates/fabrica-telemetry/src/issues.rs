@@ -1,7 +1,6 @@
 use crate::escalations::query_escalations;
 use chrono::{DateTime, Utc};
 use fabrica_core::escalations::EscalationStatus;
-use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
     IssueEscalationFilter, IssueLifecycleKey, IssueTimelineResponse, IssuesListResponse,
@@ -254,24 +253,24 @@ pub fn build_timeline_entries(
     keyed.into_iter().map(|(_, entry)| entry).collect()
 }
 
-/// Aggregates `copilot.completed` runner events into per-`(stage, model)` breakdown rows.
+/// Aggregates `copilot.completed` events by stage, model, reasoning effort and context tier.
 pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownItem> {
-    let mut by_key: BTreeMap<(StageId, Option<String>), StageBreakdownItem> = BTreeMap::new();
+    let mut by_key = BTreeMap::new();
 
     for rec in runner_events {
         if rec.event != events::COPILOT_COMPLETED {
             continue;
         }
-        let Some(stage) = rec.stage.clone() else {
+        let Some(stage) = &rec.stage else {
             continue;
         };
-        let model = rec
-            .fields
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let setting = |key: &str| normalize_opt_string(rec.fields.get(key).and_then(Value::as_str));
+        let key = (
+            stage,
+            setting("model"),
+            setting("reasoning_effort"),
+            setting("context_tier"),
+        );
         let duration_ms = rec
             .fields
             .get(event_fields::DURATION_MS)
@@ -295,17 +294,22 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
-        let entry = by_key
-            .entry((stage.clone(), model.clone()))
-            .or_insert_with(|| StageBreakdownItem {
-                stage,
-                model,
-                invocations: 0,
-                total_duration_ms: 0,
-                total_ai_credits: 0.0,
-                total_input_tokens: 0,
-                total_output_tokens: 0,
-            });
+        let entry =
+            by_key
+                .entry(key)
+                .or_insert_with_key(|(_, model, reasoning_effort, context_tier)| {
+                    StageBreakdownItem {
+                        stage: stage.clone(),
+                        model: model.clone(),
+                        reasoning_effort: reasoning_effort.clone(),
+                        context_tier: context_tier.clone(),
+                        invocations: 0,
+                        total_duration_ms: 0,
+                        total_ai_credits: 0.0,
+                        total_input_tokens: 0,
+                        total_output_tokens: 0,
+                    }
+                });
         entry.invocations = entry.invocations.saturating_add(1);
         entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
         entry.total_ai_credits += ai_credits;
@@ -322,7 +326,7 @@ mod tests {
     use crate::test_support::InMemoryTelemetryStore;
     use chrono::TimeZone;
     use fabrica_core::config::LogLevel;
-    use fabrica_core::stage::Stage;
+    use fabrica_core::stage::{Stage, StageId};
     use fabrica_core::telemetry::CorrelationContext;
     use fabrica_core::telemetry_api::{
         AgentIssueRole, AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary,
@@ -667,6 +671,52 @@ mod tests {
             .await
             .unwrap();
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn stage_breakdown_separates_model_settings_and_combines_legacy_completions() {
+        let completion = |id, settings: Value| {
+            let mut fields = settings.as_object().unwrap().clone();
+            fields.insert("model".into(), json!("test-model"));
+            fields.insert("ai_credits".into(), json!(1.5));
+            make_runner_event(
+                id,
+                "octo/demo",
+                42,
+                "trace-42",
+                "agent-a",
+                Some(Stage::Implementation),
+                events::COPILOT_COMPLETED,
+                dt(8, 30),
+                fields,
+            )
+        };
+        let rows = build_stage_breakdown(&[
+            completion("a", json!({})),
+            completion("b", json!({"reasoning_effort": null, "context_tier": null})),
+            completion(
+                "c",
+                json!({"reasoning_effort": "high", "context_tier": "default"}),
+            ),
+            completion(
+                "d",
+                json!({"reasoning_effort": "high", "context_tier": "long_context"}),
+            ),
+            completion(
+                "e",
+                json!({"reasoning_effort": "low", "context_tier": "long_context"}),
+            ),
+        ]);
+        assert_eq!(rows.len(), 4);
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["invocations"], 2);
+        assert_eq!(rows[0]["total_ai_credits"], 3.0);
+        assert!(rows[0].get("reasoning_effort").is_none());
+        assert!(rows[0].get("context_tier").is_none());
+        assert_eq!(rows[1]["context_tier"], "default");
+        assert_eq!(rows[2]["context_tier"], "long_context");
+        assert_eq!(rows[2]["reasoning_effort"], "high");
+        assert_eq!(rows[3]["reasoning_effort"], "low");
     }
 
     #[tokio::test]
