@@ -3648,7 +3648,7 @@ mutation($threadId: ID!) {
             Err(GhError::ApiStatus {
                 status_code: 403,
                 message,
-            }) if mode == CiReadMode::Poll && is_missing_statuses_access(&message) => {
+            }) if is_missing_statuses_access(&message) => {
                 // Never attribute an in-flight denial to a later token renewal.
                 *denied_generation = Some(generation);
                 self.warn_statuses_permission_missing(repo);
@@ -6555,6 +6555,57 @@ X-RateLimit-Remaining: 4990\r\n\
                 .iter()
                 .any(|arg| arg.starts_with("If-None-Match:"))
         }));
+    }
+
+    #[tokio::test]
+    async fn merge_reads_reprobe_commit_statuses_and_only_fall_back_on_missing_access() {
+        let runs = http_200_with_headers(
+            "",
+            r#"{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
+        );
+        let saml = r#"{"message":"Resource protected by organization SAML enforcement."}"#;
+        let telemetry = Arc::new(Recorder::default());
+        let client = check_client(vec![
+            runs.clone(),
+            forbidden_response(
+                "",
+                r#"{"message":"Resource not accessible by integration"}"#,
+            ),
+            runs.clone(),
+            runs.clone(),
+            forbidden_response("", saml),
+            runs,
+            http_200_with_headers(
+                "",
+                r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+            ),
+        ])
+        .with_telemetry(telemetry.clone(), CorrelationContext::default());
+        let read =
+            || client.get_check_runs_info_with_mode("octo/demo", "abc", true, CiReadMode::Uncached);
+
+        let checks = read().await.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "ci");
+        assert_eq!(
+            telemetry.0.lock().unwrap()[0].event,
+            events::CI_STATUSES_PERMISSION_MISSING
+        );
+        assert_eq!(
+            client
+                .get_check_runs_info("octo/demo", "abc", true)
+                .await
+                .unwrap(),
+            checks
+        );
+        assert_eq!(client.executor.status_requests(), 1);
+        assert!(matches!(
+            read().await,
+            Err(GhError::ApiStatus { status_code: 403, message }) if message == saml
+        ));
+        let restored = read().await.unwrap();
+        assert_eq!(restored[1].kind, CiCheckKind::CommitStatus);
+        assert_eq!(restored[1].conclusion.as_deref(), Some("failure"));
     }
 
     #[tokio::test]
