@@ -2499,7 +2499,7 @@ impl IssueAgentRunner {
         local: Option<&LocalGateCommandResult>,
     ) -> Result<PushChecks, AgentError> {
         match self
-            .publish_push_checks(corr, workdir, issue, Some(pr), local)
+            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut Vec::new())
             .await
         {
             Ok(line) => Ok(PushChecks::Complete(line)),
