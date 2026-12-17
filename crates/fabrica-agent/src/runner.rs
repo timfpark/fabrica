@@ -4408,7 +4408,7 @@ mod tests {
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
-        PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        PrReviewThread, ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -4439,6 +4439,7 @@ mod tests {
     mod stage3_remote_branch;
     mod stage4_check_runs;
     mod stage4_claims;
+    mod stage4_verification;
     mod stage5_check_runs;
     mod stage5_feedback_history;
     mod stage5_flake_ci;
@@ -4614,6 +4615,7 @@ mod tests {
         pr_mergeable: HashMap<u64, PrMergeableMeta>,
         pr_reviews: HashMap<u64, Vec<PrReview>>,
         pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
+        pr_review_comments: HashMap<u64, Vec<ReviewCommentSource>>,
         pr_conversation_comments: HashMap<u64, Vec<PrConversationComment>>,
         pr_conversation_error_on_call: Option<(u32, String)>,
         comment_clock: Option<Arc<dyn AgentRuntimePort>>,
@@ -5209,6 +5211,23 @@ mod tests {
                     .unwrap()
                     .pr_review_threads
                     .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn get_pr_review_comments<'a>(
+            &'a self,
+            _: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<ReviewCommentSource>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pr_review_comments
+                    .get(&n)
                     .cloned()
                     .unwrap_or_default())
             })
@@ -7762,6 +7781,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>> {
             self.inner.get_pr_review_threads(r, n)
         }
+        fn get_pr_review_comments<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<ReviewCommentSource>, AgentPortError>> {
+            self.inner.get_pr_review_comments(r, n)
+        }
         fn submit_pr_review<'a>(
             &'a self,
             r: &'a str,
@@ -8758,6 +8784,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Looks good.".to_string(),
@@ -9222,6 +9249,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Looks good with one minor note.".to_string(),
@@ -9366,6 +9394,7 @@ mod tests {
                 );
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Needs fix.".to_string(),
@@ -9521,6 +9550,7 @@ mod tests {
             let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "LGTM".to_string(),
@@ -9599,6 +9629,7 @@ mod tests {
             let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "LGTM".to_string(),
@@ -9821,6 +9852,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Looks good.".to_string(),
@@ -10516,6 +10548,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Looks good.".to_string(),
@@ -10813,6 +10846,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Looks good.".to_string(),
@@ -10921,6 +10955,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Looks good.".to_string(),
@@ -11019,6 +11054,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Metadata fixed, approving.".to_string(),
@@ -11156,6 +11192,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Feedback addressed.".to_string(),
@@ -11349,6 +11386,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Verified fix.".to_string(),
@@ -11440,6 +11478,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Looks good.".to_string(),
@@ -11531,6 +11570,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Race fixed.".to_string(),
@@ -11632,6 +11672,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "Looks good.".to_string(),
@@ -12143,6 +12184,7 @@ mod tests {
                 assert_eq!(req.stage, Stage::Review);
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "LGTM.".to_string(),
@@ -12330,6 +12372,7 @@ mod tests {
             );
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Found one blocking regression.".to_string(),
@@ -12525,6 +12568,7 @@ mod tests {
         let stages = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Defects".into(),
@@ -12588,6 +12632,7 @@ mod tests {
         let stages = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "One finding.".into(),
@@ -12801,6 +12846,7 @@ mod tests {
             FakeStageRunner::new(vec![Box::new(|_, _, _| {
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
+                        verification: None,
                         schema_version: 1,
                         stage: Stage::Review,
                         summary: "LGTM".into(),
@@ -12858,6 +12904,7 @@ mod tests {
         let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "LGTM".to_string(),
@@ -22993,6 +23040,7 @@ mod tests {
             assert_eq!(req.stage, Stage::Review);
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Approved".to_string(),
@@ -25537,6 +25585,7 @@ mod tests {
             );
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Prior folded finding is addressed; approving.".to_string(),
@@ -27655,6 +27704,7 @@ mod tests {
         let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Looks good.".to_string(),
@@ -27972,6 +28022,7 @@ mod tests {
             );
             Ok(ok_stage_result(
                 StageOutput::Review(ReviewOutput {
+                    verification: None,
                     schema_version: 1,
                     stage: Stage::Review,
                     summary: "Reviewed cleanly.".to_string(),

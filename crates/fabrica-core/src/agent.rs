@@ -10,7 +10,7 @@ use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiReadMode, MergeOriginMainResult, PrDiffSnapshot,
-    PrReview, PrReviewThread, ReviewDismissalOutcome, ReviewDismissalRequest,
+    PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
     ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use crate::copilot::{
@@ -1542,6 +1542,13 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>>;
+
+    /// Uncached, complete REST inventory, including replies and the owning review IDs.
+    fn get_pr_review_comments<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<ReviewCommentSource>, AgentPortError>>;
 
     fn submit_pr_review<'a>(
         &'a self,
