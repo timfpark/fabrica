@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub mod onboard;
+mod registration;
 
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_INSTALL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -50,6 +51,9 @@ pub enum PoolServiceError {
 
     #[error("private key missing at {path}")]
     MissingKeyFile { path: String },
+
+    #[error("{0}")]
+    Registration(&'static str),
 
     #[error("loopback manifest server error: {0}")]
     LoopbackServer(String),
@@ -445,8 +449,8 @@ pub struct ManifestConversionResult {
 }
 
 impl ManifestConversionResult {
-    fn into_record(self, plan: &ProvisionAppPlan, key_path: &Path) -> PoolAppRecord {
-        PoolAppRecord {
+    fn into_registration(self, plan: &ProvisionAppPlan) -> (PoolAppRecord, SecretString) {
+        let record = PoolAppRecord {
             letter: plan.letter.clone(),
             display_name: plan.display_name.clone(),
             slug_key: plan.slug_key.clone(),
@@ -455,10 +459,11 @@ impl ManifestConversionResult {
             bot_login: format!("{}[bot]", self.slug),
             app_slug: self.slug,
             app_name: self.name,
-            key_file: key_path.display().to_string(),
+            key_file: plan.key_path.display().to_string(),
             html_url: self.html_url,
             created_at: Utc::now().to_rfc3339(),
-        }
+        };
+        (record, self.pem)
     }
 }
 
@@ -934,6 +939,18 @@ fn ensure_pool_dir_secure(pool_dir: &Path) -> Result<(), PoolServiceError> {
     Ok(())
 }
 
+// Lock the stable directory, not pool.json: atomic replacement changes its inode.
+fn lock_pool(pool_dir: &Path) -> Result<std::fs::File, PoolServiceError> {
+    ensure_pool_dir_secure(pool_dir)?;
+    let io_err = |e: std::io::Error| PoolServiceError::Io {
+        path: pool_dir.display().to_string(),
+        message: e.to_string(),
+    };
+    let dir = std::fs::File::open(pool_dir).map_err(io_err)?;
+    dir.lock().map_err(io_err)?;
+    Ok(dir)
+}
+
 fn write_file_atomically(
     dir: &Path,
     file_name: &str,
@@ -1004,7 +1021,7 @@ pub fn write_private_key_file(
     slug_key: &str,
     pem: &SecretString,
 ) -> Result<PathBuf, PoolServiceError> {
-    ensure_pool_dir_secure(pool_dir)?;
+    let _lock = lock_pool(pool_dir)?;
     let file_name = format!("{slug_key}.pem");
     write_file_atomically(pool_dir, &file_name, pem.expose().as_bytes(), 0o400)
 }
@@ -1012,6 +1029,7 @@ pub fn write_private_key_file(
 /// Persists `pool.json` inside `pool_dir` with Unix mode `0600`, preserving `tools/agent-pool`
 /// JSON compatibility.
 pub fn save_pool_file(pool_dir: &Path, pool: &PoolFile) -> Result<PathBuf, PoolServiceError> {
+    let _lock = lock_pool(pool_dir)?;
     save_pool_json(pool_dir, pool)
 }
 
@@ -1210,7 +1228,7 @@ where
     F: FnMut(&str),
 {
     validate_github_api_base_url(&opts.api_base_url)?;
-    let mut pool = load_pool_file(&opts.pool_dir, &opts.repo)?;
+    let pool = load_pool_file(&opts.pool_dir, &opts.repo)?;
     let plan = build_provision_plan(
         &ProvisionPlanRequest {
             repo: &opts.repo,
@@ -1226,6 +1244,14 @@ where
         &pool,
         |key_file| Path::new(key_file).exists(),
     )?;
+    registration::check_recovery(
+        &opts.pool_dir,
+        plan.agents
+            .iter()
+            .chain(&plan.read_only_app)
+            .map(|app| app.slug_key.as_str()),
+    )
+    .map_err(PoolServiceError::Registration)?;
 
     if opts.dry_run {
         let _ = write!(output, "{}", format_provision_dry_run(&plan));
@@ -1280,6 +1306,8 @@ where
             skipped_agents.push(agent_plan.slug_key.clone());
             (rec, false)
         } else {
+            registration::check_available(opts, agent_plan)
+                .map_err(PoolServiceError::Registration)?;
             let _ = writeln!(
                 output,
                 "[{}] Registering GitHub App '{}'…",
@@ -1321,21 +1349,14 @@ where
             on_start_url(&start_url);
 
             let (converted, _) = session.wait_for_conversion(redactor).await?;
-            let key_path =
-                write_private_key_file(&opts.pool_dir, &agent_plan.slug_key, &converted.pem)?;
-
-            let rec = converted.into_record(agent_plan, &key_path);
-            pool.repo.clone_from(&opts.repo);
-            pool.agents.insert(agent_plan.slug_key.clone(), rec.clone());
-            save_pool_file(&opts.pool_dir, &pool)?;
+            let (_, rec) = registration::store_registration(opts, agent_plan, converted)
+                .map_err(PoolServiceError::Registration)?;
             registered_agents.push(agent_plan.slug_key.clone());
 
             let _ = writeln!(
                 output,
                 "  Registered @{} (app_id={}); saved private key (0400) to {}",
-                rec.bot_login,
-                rec.app_id,
-                key_path.display()
+                rec.bot_login, rec.app_id, rec.key_file
             );
             (rec, true)
         };
@@ -1368,6 +1389,7 @@ where
             skipped_read_only = true;
             (rec, false)
         } else {
+            registration::check_available(opts, ro_plan).map_err(PoolServiceError::Registration)?;
             let _ = writeln!(
                 output,
                 "[Read-only] Registering shared read-only GitHub App '{}' (live read-only gh inside Copilot stages)…",
@@ -1409,21 +1431,14 @@ where
             on_start_url(&start_url);
 
             let (converted, _) = session.wait_for_conversion(redactor).await?;
-            let key_path =
-                write_private_key_file(&opts.pool_dir, READ_ONLY_APP_SLUG_KEY, &converted.pem)?;
-
-            let rec = converted.into_record(ro_plan, &key_path);
-            pool.repo.clone_from(&opts.repo);
-            pool.read_only_app = Some(rec.clone());
-            save_pool_file(&opts.pool_dir, &pool)?;
+            let (_, rec) = registration::store_registration(opts, ro_plan, converted)
+                .map_err(PoolServiceError::Registration)?;
             registered_read_only = true;
 
             let _ = writeln!(
                 output,
                 "  Registered @{} (app_id={}); saved private key (0400) to {}",
-                rec.bot_login,
-                rec.app_id,
-                key_path.display()
+                rec.bot_login, rec.app_id, rec.key_file
             );
             (rec, true)
         };
@@ -1597,6 +1612,13 @@ mod tests {
         registrations.extend(installed);
         let server = tokio::spawn(serve_requests(listener, registrations));
         let mut messages = String::new();
+        let mut callbacks = 0;
+        let key = dir.path().join("readonly.pem");
+        let unrelated = serde_json::json!({
+            "display_name": "Beatriz", "slug_key": "beatriz", "app_id": 42,
+            "app_slug": "other-beatriz", "app_name": "other-beatriz",
+            "bot_login": "other-beatriz[bot]", "key_file": "other.pem", "legacy": true
+        });
         let result = plan
             .apply(&cfg, &redactor, |message| {
                 messages.push_str(message);
@@ -1604,6 +1626,28 @@ mod tests {
                     .split_whitespace()
                     .find(|s| s.starts_with("http://127."))
                 {
+                    callbacks += 1;
+                    if callbacks == 1 {
+                        let pool = serde_json::json!({
+                            "repo": "octo/other", "agents": {"beatriz": unrelated},
+                            "telemetry": {"ingest_token": "private-marker"}, "future": [1, 2]
+                        });
+                        save_pool_json(dir.path(), &pool).unwrap();
+                    } else if callbacks == 3 {
+                        // Another writer already saved this exact App and key.
+                        let mut pool: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(pool_json_path(dir.path())).unwrap(),
+                        )
+                        .unwrap();
+                        pool["read_only_app"] = serde_json::json!({
+                            "display_name": "Read-only", "slug_key": "readonly", "app_id": 3,
+                            "app_slug": "octo-agent-readonly", "app_name": "octo-agent-readonly",
+                            "bot_login": "octo-agent-readonly[bot]", "key_file": key, "legacy": true
+                        });
+                        write_private_key_file(dir.path(), "readonly", &SecretString::new(&pem))
+                            .unwrap();
+                        save_pool_json(dir.path(), &pool).unwrap();
+                    }
                     tokio::spawn(drive_loopback_callback(url.to_owned(), "code"));
                 }
             })
@@ -1611,7 +1655,14 @@ mod tests {
         assert!(result.unwrap_err().contains("pending"));
         assert!(messages.contains("/apps/octo-agent-carlos/installations/new"));
         assert!(!messages.contains("PRIVATE KEY") && !messages.contains("All repositories"));
+        assert!(!messages.contains("private-marker"));
         let before = std::fs::read(pool_json_path(dir.path())).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(saved["agents"]["beatriz"], unrelated);
+        assert_eq!(saved["repo"], "octo/other");
+        assert_eq!(saved["future"], serde_json::json!([1, 2]));
+        assert_eq!(saved["telemetry"]["ingest_token"], "private-marker");
+        assert_eq!(saved["read_only_app"]["legacy"], true);
         let plan = IdentityPlan::preview(opts, names, &cfg, &redactor)
             .await
             .unwrap();
@@ -1623,6 +1674,162 @@ mod tests {
             pem
         );
         assert!(!dir.path().join("beatriz.pem").exists());
+    }
+
+    #[tokio::test]
+    async fn onboard_stops_for_changed_selection_but_keeps_inflight_registration() {
+        use super::onboard::IdentityPlan;
+
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts = ProvisionOptions::new("octo/demo", dir.path());
+        opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+        opts.callback_timeout = Duration::from_secs(5);
+        let preview = || IdentityPlan::preview(opts.clone(), "Carlos,Alejandro", &cfg, &redactor);
+        let stale = preview().await.unwrap();
+        let plan = preview().await.unwrap();
+        let server = tokio::spawn(serve_requests(
+            listener,
+            vec![(
+                "POST /app-manifests/code/conversions ",
+                201,
+                r#"{"id":77,"slug":"octo-agent-carlos","pem":"converted-marker"}"#,
+            )],
+        ));
+        let result = plan
+            .apply(&cfg, &redactor, |message| {
+                let url = message
+                    .strip_prefix("Open ")
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                write_test_pool(
+                    dir.path(),
+                    &dir.path().join("other.pem"),
+                    &dir.path().join("readonly.pem"),
+                );
+                tokio::spawn(drive_loopback_callback(url.to_owned(), "code"));
+            })
+            .await;
+        server.await.unwrap();
+        assert!(result.unwrap_err().contains("changed since preview"));
+        let pool = load_pool_file(dir.path(), "").unwrap();
+        assert_eq!(pool.agents["carlos"].app_id, "77");
+        assert_eq!(pool.agents["alejandro"].app_id, "20001");
+        assert_eq!(pool.read_only_app.unwrap().app_id, "10001");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("carlos.pem")).unwrap(),
+            "converted-marker"
+        );
+        assert!(
+            stale
+                .apply(&cfg, &redactor, |_| panic!(
+                    "stale preview must not register"
+                ))
+                .await
+                .unwrap_err()
+                .contains("changed since preview")
+        );
+    }
+
+    #[tokio::test]
+    async fn onboard_retains_conversion_and_blocks_reregistration_on_slot_or_key_conflict() {
+        use super::onboard::IdentityPlan;
+
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let names = "Alejandro,Carlos";
+        for slot_taken in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut opts = ProvisionOptions::new("octo/demo", dir.path());
+            opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+            opts.callback_timeout = Duration::from_secs(5);
+            let plan = IdentityPlan::preview(opts.clone(), names, &cfg, &redactor)
+                .await
+                .unwrap();
+            let server = tokio::spawn(serve_requests(
+                listener,
+                vec![(
+                    "POST /app-manifests/code/conversions ",
+                    201,
+                    r#"{"id":77,"slug":"octo-agent-alejandro","pem":"converted-marker"}"#,
+                )],
+            ));
+            let key = dir.path().join("alejandro.pem");
+            let path = pool_json_path(dir.path());
+            let mut messages = String::new();
+            let err = plan
+                .apply(&cfg, &redactor, |message| {
+                    messages.push_str(message);
+                    let url = message
+                        .strip_prefix("Open ")
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    if slot_taken {
+                        write_test_pool(dir.path(), &key, &dir.path().join("readonly.pem"));
+                    } else {
+                        std::fs::write(&key, "original-marker").unwrap();
+                    }
+                    tokio::spawn(drive_loopback_callback(url.to_owned(), "code"));
+                })
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert!(err.contains("recovery"), "{err}");
+            messages.push_str(err);
+            assert!(
+                !messages.contains("converted-marker") && !messages.contains("original-marker")
+            );
+            if slot_taken {
+                assert_eq!(
+                    load_pool_file(dir.path(), "").unwrap().agents["alejandro"].app_id,
+                    "20001"
+                );
+                assert!(!key.exists());
+                std::fs::remove_file(path).unwrap();
+            } else {
+                assert_eq!(std::fs::read_to_string(&key).unwrap(), "original-marker");
+                assert!(!path.exists());
+                std::fs::remove_file(key).unwrap();
+            }
+            let recovery = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("recovery-alejandro-")
+                })
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    recovery.metadata().unwrap().permissions().mode() & 0o777,
+                    0o400
+                );
+            }
+            let data: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(recovery).unwrap()).unwrap();
+            assert_eq!(data["app"]["app_id"], "77");
+            assert_eq!(data["pem"], "converted-marker");
+            assert!(matches!(
+                IdentityPlan::preview(opts.clone(), names, &cfg, &redactor).await,
+                Err(reason) if reason.contains("recovery")
+            ));
+            opts.dry_run = true;
+            assert!(matches!(
+                provision_pool(&opts, &redactor, &mut Vec::new()).await,
+                Err(PoolServiceError::Registration(reason)) if reason.contains("recovery")
+            ));
+        }
     }
 
     #[tokio::test]
