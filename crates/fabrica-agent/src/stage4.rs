@@ -15,14 +15,14 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType, PrConversationComment};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, DiffLineMap, PeerReviewRoutingDecision, PrReview, PrReviewThread,
-    ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome, ReviewTarget,
-    ValidatedReviewSuggestion, active_changes_requested_reviews, active_pr_assignment_since,
+    DiffLineMap, PeerReviewRoutingDecision, PrReview, PrReviewThread, ReviewClaimMarker,
+    ReviewClaimState, ReviewSubmissionOutcome, ReviewTarget, ValidatedReviewSuggestion,
+    active_changes_requested_reviews, active_pr_assignment_since,
     build_review_submission_with_suggestions, build_review_targets,
     build_stage4_review_context_entries, evaluate_peer_review_routing,
     evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
-    format_review_escalation_comment, format_review_failure_comment,
-    is_peer_pr_candidate_for_tier2, parse_diff_commentable_lines, summarize_check_runs,
+    format_review_escalation_comment, format_review_failure_comment, is_current_peer_pr_candidate,
+    parse_diff_commentable_lines,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -278,15 +278,11 @@ impl IssueAgentRunner {
             .get_pr_uncached(&self.ctx.repo, pr.number)
             .await?;
         let live = detail.pr;
-        if is_peer_pr_candidate_for_tier2(&live, &self.ctx.agent_login)
+        if is_current_peer_pr_candidate(&live, &self.ctx.agent_login, &pr.head_sha)
             && live.number == pr.number
             && live.author == pr.author
             && live.base_ref == pr.base_ref
-            && live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
-            && (!check_ci
-                || !self.config.review.wait_for_ci
-                || summarize_check_runs(&self.get_ci_checks(&pr.head_sha).await?).status
-                    == CiCheckStatus::Passed)
+            && (!check_ci || self.peer_review_checks(&pr.head_sha).await?.is_some())
         {
             let comments = self
                 .ports
