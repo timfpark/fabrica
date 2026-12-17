@@ -3,8 +3,9 @@ set -euo pipefail
 
 repo="$(mktemp -d "${TMPDIR:-/tmp}/fabrica-check-crates.XXXXXX")"
 trap 'rm -rf "$repo"' EXIT
-mkdir -p "$repo/tools"
+mkdir -p "$repo/tools/tests"
 cp "$(dirname "${BASH_SOURCE[0]}")/../check" "$repo/tools/check"
+cp "$(dirname "${BASH_SOURCE[0]}")/links.markdownlint-cli2.cjs" "$repo/tools/tests/"
 cp "$(dirname "${BASH_SOURCE[0]}")/../../rust-toolchain.toml" "$repo/"
 cp "$(dirname "${BASH_SOURCE[0]}")/../../.markdownlint.json" "$repo/"
 cd "$repo"

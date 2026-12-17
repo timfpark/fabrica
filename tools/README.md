@@ -246,7 +246,9 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * Enforces [ADR 0012](../docs/adrs/0012-rust-workspace-crate-architecture-and-testing.md) by checking `package.metadata.fabrica.kind`, library and binary targets, and workspace dependencies across all dependency tables, including target-specific ones.
    * Requires a `README.md` beside each workspace member's manifest, including members Cargo resolves through globs and implicit in-tree path dependencies.
 4. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
-5. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
+5. Runs a pinned version of `markdownlint-cli2` with `.markdownlint.json` and the [relative-link rule](./tests/links.markdownlint-cli2.cjs).
+   * Checks that inline links to relative files and directories exist on disk, resolving paths from the linking file without query strings or fragments. Errors identify the source file, line and destination.
+   * The rule skips code, HTML comments, fragment-only links, absolute paths and external URLs. It does not check heading names or make network requests.
 6. Checks that every Git-tracked `AGENTS.md` in the working tree has **fewer than 300 lines** on full-repository runs, including `--skip-rust --skip-webapp`. Frontmatter, blank lines and an unterminated final line all count.
 7. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
    * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
@@ -255,7 +257,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, workspace READMEs, ADR integrity, crate architecture and Rust command selection (skipped when explicit Markdown path arguments are passed).
+8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture and Rust command selection (skipped when explicit Markdown path arguments are passed).
 9. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
 10. Runs Rust checks when `Cargo.toml` is present, unless `--skip-rust` or explicit Markdown paths are passed:
     * Checks formatting with `cargo fmt --all -- --check`.
