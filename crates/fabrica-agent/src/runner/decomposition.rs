@@ -5,6 +5,7 @@ use super::{
     ReasoningStage, StageAttemptOutcome, StageOutput, StageRunRequest,
 };
 use fabrica_core::agent::{AgentIssueComment, WorktreeLease};
+use fabrica_core::copilot::PlanningCreditError;
 use fabrica_core::decomposition::{
     CritiqueVerdict, DecompositionCritiqueOutput, DecompositionOutput, DecompositionRequest,
     DecompositionVerdict, DeliverySurface, TriggerSource,
@@ -61,17 +62,6 @@ fn issue_hash(issue: &AgentIssue) -> String {
     ))
 }
 
-fn planning_budget(issue: &IssueCreditBudget, credits: Option<f64>) -> IssueCreditBudget {
-    let limit = credits.map(|cap| issue.spent() + cap);
-    IssueCreditBudget::new(
-        match (issue.limit(), limit) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        },
-        issue.spent(),
-    )
-}
-
 impl IssueAgentRunner {
     fn emit_decomposition(&self, issue: u64, event: &Event<'_>) {
         let record = event.record(
@@ -88,7 +78,7 @@ impl IssueAgentRunner {
         issue: &AgentIssue,
         subsystems: &[String],
         seed: Option<&ReadinessOutput>,
-        issue_budget: &IssueCreditBudget,
+        issue_budget: &mut IssueCreditBudget,
     ) -> Result<CycleOutcome, AgentError> {
         let trigger = if seed.is_some() {
             TriggerSource::Stage2TooComplex
@@ -96,9 +86,9 @@ impl IssueAgentRunner {
             TriggerSource::ManualLabel
         };
         let start = self.ports.runtime.now_utc();
-        let mut budget = planning_budget(issue_budget, self.config.decomposition.max_credits);
+        issue_budget.start_decomposition();
         let result = self
-            .plan_split(issue, subsystems, trigger, seed, &mut budget)
+            .plan_split(issue, subsystems, trigger, seed, issue_budget)
             .await;
         self.finish_decomposition(issue.number, trigger, start, result)
             .await
@@ -541,15 +531,6 @@ impl IssueAgentRunner {
         worktree: &dyn WorktreeLease,
         budget: &mut IssueCreditBudget,
     ) -> Result<(StageOutput, u64), Stop> {
-        let exhausted = || {
-            Stop::Failure(
-                Failure::CreditExceeded,
-                "Decomposition credit budget exhausted.".into(),
-            )
-        };
-        if budget.limit().is_some_and(|limit| budget.spent() >= limit) {
-            return Err(exhausted());
-        }
         let mut correlation = self.issue_corr(prompt.issue_number, None);
         correlation.stage = Some(stage.into());
         correlation.base_sha = Some(worktree.base_sha().into());
@@ -567,17 +548,28 @@ impl IssueAgentRunner {
             copilot_home: self.ctx.copilot_home.clone(),
             timeout_override: None,
         };
-        match self.run_stage_with_retries(&req, budget).await {
+        let attempt = self.run_stage_with_retries(&req, budget).await;
+        let credits = budget.planning_credits(stage, self.config.decomposition.max_credits);
+        match attempt {
             StageAttemptOutcome::Cancelled => Err(Stop::Shutdown),
-            StageAttemptOutcome::BudgetExceeded { .. } => Err(exhausted()),
-            _ if budget.is_exceeded() => Err(exhausted()),
+            StageAttemptOutcome::BudgetExceeded { .. } => Err(Stop::Failure(
+                Failure::CreditExceeded,
+                "Issue credit budget exceeded.".into(),
+            )),
+            _ if credits == Err(PlanningCreditError::Exceeded) => Err(Stop::Failure(
+                Failure::CreditExceeded,
+                PlanningCreditError::Exceeded.to_string(),
+            )),
             StageAttemptOutcome::Failed {
                 reason_code,
                 detail,
             } => {
-                let failure = if budget.limit().is_some_and(|limit| budget.spent() >= limit) {
-                    Failure::CreditExceeded
-                } else if reason_code == "timeout" {
+                if credits.is_err()
+                    && (reason_code == "credit_exceeded" || detail.starts_with("credit_exceeded:"))
+                {
+                    return Err(Stop::Failure(Failure::CreditExceeded, detail));
+                }
+                let failure = if reason_code == "timeout" {
                     Failure::Timeout
                 } else if detail.contains("cycle detected") {
                     Failure::CycleDetected

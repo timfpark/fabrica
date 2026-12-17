@@ -23,6 +23,7 @@ estimated_reading_time: 1
 * `settings`: `COPILOT_HOME/settings.json` sandbox auth verification (`sandbox.auth.gh: false`, `sandbox.auth.git: false`).
 * `harness`: POSIX session/process-group (`setsid`) subprocess launcher, streaming `--output-format json` tool-event telemetry, tool-thrashing early termination, wall-clock timeouts (`SIGTERM` -> 15s -> `SIGKILL`), graceful shutdown cancellation, Git post-condition verification with redacted violation details, cumulative per-issue credit accounting, and single non-mutating output repair pass.
   * The auxiliary `decomposition` and `decomposition_critique` contracts use the same validation context on repair and always require sandboxed, read-only execution without custom instructions.
+  * Each planning invocation, including repair, uses the lowest of the global invocation cap and the remaining issue and decomposition allowances. With `decomposition.max_credits` set, missing or invalid credit usage blocks the next call, not an otherwise valid final result.
 * `agent_adapter`: Concrete `StageRunnerPort` implementation bridging `CopilotStageHarness` and shutdown cancellation to `fabrica-core` contracts.
 
 For readiness, implementation, and Stage 3 local `ci_fix`, `harness` records `stage.completed` with `phase: harness_setup` through `copilot.invoked`, including ephemeral directory creation, credential acquisition, and `gh` provisioning. This time is separate from the child process duration.

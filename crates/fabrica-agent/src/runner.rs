@@ -2393,7 +2393,7 @@ impl IssueAgentRunner {
             && issue.has_any_label(&[decomposition::LABEL])
         {
             return self
-                .decompose_issue(&issue, &subsystems, None, &issue_budget)
+                .decompose_issue(&issue, &subsystems, None, &mut issue_budget)
                 .await;
         }
 
@@ -2588,7 +2588,7 @@ impl IssueAgentRunner {
                             &issue,
                             &subsystems,
                             Some(&readiness_output),
-                            &issue_budget,
+                            &mut issue_budget,
                         )
                         .await;
                 }
@@ -3405,6 +3405,14 @@ impl IssueAgentRunner {
     ) -> ControlFlow<StageAttemptOutcome> {
         if self.ports.runtime.is_shutdown() {
             return Break(StageAttemptOutcome::Cancelled);
+        }
+        if let Err(error) =
+            issue_budget.planning_credits(req.stage, self.config.decomposition.max_credits)
+        {
+            return Break(StageAttemptOutcome::Failed {
+                reason_code: "credit_exceeded".into(),
+                detail: error.to_string(),
+            });
         }
         let is_readonly = matches!(
             req.stage.workspace_mode(),
