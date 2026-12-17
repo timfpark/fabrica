@@ -206,6 +206,7 @@ impl IssueAgentRunner {
         let mut base_sync_required_heads: HashSet<String> = HashSet::new();
         let mut pending_rerun: Option<PendingCiRerun> = None;
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
+        let mut replacement_after_timeout = None;
         let mut prev_stage: Option<Stage> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
@@ -217,16 +218,22 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
 
-            let mut live_detail = self
-                .ports
-                .github
-                .get_pr_uncached(&self.ctx.repo, pr_number)
-                .await?;
+            let head_changed_during_watch = replacement_after_timeout.is_some();
+            let mut live_detail = match replacement_after_timeout.take() {
+                Some(replacement) => replacement,
+                None => {
+                    self.ports
+                        .github
+                        .get_pr_uncached(&self.ctx.repo, pr_number)
+                        .await?
+                }
+            };
             let current_head_sha = live_detail.pr.head_sha.clone();
             let mut rerun_request = pending_rerun.take();
-            if rerun_request
-                .as_ref()
-                .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
+            if head_changed_during_watch
+                || rerun_request
+                    .as_ref()
+                    .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
                 || pending_post_rerun
                     .as_ref()
                     .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
@@ -1073,6 +1080,24 @@ impl IssueAgentRunner {
                     checks,
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
+                    // The watch polls only the captured SHA, even after a remote push.
+                    let refreshed = self
+                        .ports
+                        .github
+                        .get_pr_uncached(&self.ctx.repo, pr_number)
+                        .await?;
+                    if !self.can_advance_owned_pr(&refreshed.pr) {
+                        let _ = worktree.cleanup();
+                        return Ok(CycleOutcome::Idle);
+                    }
+                    if !refreshed
+                        .pr
+                        .head_sha
+                        .eq_ignore_ascii_case(&current_head_sha)
+                    {
+                        replacement_after_timeout = Some(refreshed);
+                        continue;
+                    }
                     let detail = match last_poll_error {
                         Some(err) => format!(
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s; last check-runs API error: {err}).",
@@ -1092,7 +1117,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_with_checks(
                             issue.number,
-                            &live_detail.pr,
+                            &refreshed.pr,
                             Stage::CiFix,
                             "ci_timeout",
                             &detail,

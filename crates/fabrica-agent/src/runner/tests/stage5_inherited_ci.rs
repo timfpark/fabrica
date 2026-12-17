@@ -38,12 +38,13 @@ fn inherited_state(failures: &[CheckRunInfo]) -> FakeGitHubState {
     state
 }
 
-async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &[u64]) {
-    let github = FakeGitHub::new(state);
-    let git = FakeGitWorkspace::new();
-    let mut runner = make_runner(
-        FabricaConfig::default(),
-        github.clone(),
+fn recovery_runner(github: Arc<FakeGitHub>, git: Arc<FakeGitWorkspace>) -> IssueAgentRunner {
+    let mut cfg = FabricaConfig::default();
+    cfg.polling.ci_timeout_seconds = 60;
+    cfg.polling.ci_poll_interval_seconds = 30;
+    make_runner(
+        cfg,
+        github,
         FakeBacklog::new(
             BacklogScanSnapshot {
                 active_owner_count: 1,
@@ -52,12 +53,19 @@ async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &
             },
             vec![],
         ),
-        git.clone(),
+        git,
         FakeStageRunner::new(vec![]),
         FakeLocalChecks::new(vec![]),
         FakeRuntime::new(),
         RecordingTelemetry::new(),
-    );
+    )
+}
+
+async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &[u64]) {
+    let head_changed = state.open_prs[0].head_sha != expected_head;
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = recovery_runner(github.clone(), git.clone());
     assert_eq!(
         runner.run_once().await.unwrap(),
         CycleOutcome::PrAwaitingReview {
@@ -68,6 +76,12 @@ async fn assert_recovered(state: FakeGitHubState, expected_head: &str, reruns: &
     );
     let state = github.0.lock().unwrap();
     assert_eq!(state.rerun_workflows, reruns);
+    assert_eq!(state.removed_labels, []);
+    assert_eq!(state.added_labels, []);
+    if head_changed {
+        assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(git.live_worktrees.load(Ordering::SeqCst), 0);
     assert!(
         state
             .check_runs_calls
@@ -118,6 +132,84 @@ async fn stage5b_inherited_restarts_on_a_push_during_recovery() {
     state.check_runs.insert(old, vec![failed()]);
     state.check_runs.insert(new.clone(), vec![passed()]);
     assert_recovered(state, &new, &[]).await;
+}
+
+#[tokio::test]
+async fn stage5b_watch_timeout_restarts_on_push_before_or_after_rerun() {
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    for dispatched in [false, true] {
+        let mut state = inherited_state(&[failed()]);
+        // Tier 1, initial watch and pre-rerun watch; dispatch and post-rerun watch if accepted.
+        let mut heads = VecDeque::from(vec![old.clone(); if dispatched { 5 } else { 3 }]);
+        heads.push_back(new.clone());
+        state.pr_head_sha_on_get.insert(91, heads);
+        if dispatched {
+            state
+                .check_runs_sequence
+                .get_mut(&old)
+                .unwrap()
+                .push_back(vec![failed()]);
+        }
+        let mut pending = make_check(11, "Rust CI", "in_progress", None, Some(100));
+        pending.run_attempt = 2;
+        state.check_runs.insert(old.clone(), vec![pending]);
+        // The replacement never reports the old workflow, even after going green.
+        state.check_runs.insert(
+            new.clone(),
+            vec![make_check(
+                20,
+                "Web",
+                "completed",
+                Some("success"),
+                Some(200),
+            )],
+        );
+        assert_recovered(state, &new, if dispatched { &[100] } else { &[] }).await;
+    }
+}
+
+#[tokio::test]
+async fn stage5b_watch_timeout_propagates_failed_head_read_without_labeling() {
+    let mut state = inherited_state(&[failed()]);
+    state.check_runs.insert(
+        "a".repeat(40),
+        vec![make_check(11, "Rust CI", "queued", None, Some(100))],
+    );
+    state.get_pr_errors = VecDeque::from([None, None, None, Some("PR unavailable".into())]);
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = recovery_runner(github.clone(), git.clone());
+    assert!(matches!(
+        runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(err))) if err == "PR unavailable"
+    ));
+    assert_eq!(git.live_worktrees.load(Ordering::SeqCst), 0);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.removed_labels, []);
+    assert_eq!(state.added_labels, []);
+    assert_eq!(state.rerun_workflows, [] as [u64; 0]);
+}
+
+#[tokio::test]
+async fn stage5b_watch_timeout_respects_human_handoff_during_watch() {
+    let mut state = inherited_state(&[failed()]);
+    let sha = "a".repeat(40);
+    state.check_runs_sequence.get_mut(&sha).unwrap().pop_back();
+    state.check_runs.insert(
+        sha,
+        vec![make_check(11, "Rust CI", "queued", None, Some(100))],
+    );
+    state.labels_during_ci = Some((91, vec![LABEL_NEEDS_HUMAN.into()]));
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = recovery_runner(github.clone(), git.clone());
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(git.live_worktrees.load(Ordering::SeqCst), 0);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.removed_labels, []);
+    assert_eq!(state.added_labels, []);
+    assert_eq!(state.posted_comments, []);
 }
 
 #[tokio::test]
