@@ -255,9 +255,14 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, workspace READMEs, ADR integrity and crate architecture (skipped when explicit Markdown path arguments are passed).
+8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, workspace READMEs, ADR integrity, crate architecture and Rust command selection (skipped when explicit Markdown path arguments are passed).
 9. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
-10. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
+10. Runs Rust checks when `Cargo.toml` is present, unless `--skip-rust` or explicit Markdown paths are passed:
+    * Checks formatting with `cargo fmt --all -- --check`.
+    * Runs `cargo check --locked -p fabrica-core --all-targets` once in both full and headless modes. This separate invocation type-checks core and its tests without features enabled by other workspace members. On macOS arm64 with Cargo 1.100.0, it took 9.20 s on the first run and 0.15 s on an unchanged incremental run (wall time).
+    * Runs `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`. Only these workspace commands add `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent.
+
+If the standalone check fails but the workspace passes, look for features Cargo unified across crates. For example, `E0599` on `Utc::now()` means core lacks Chrono's `clock` feature. Use a fixed timestamp in tests. For unresolved `utoipa` references, guard schema code with the `openapi` feature.
 
 ### Check prerequisites
 
