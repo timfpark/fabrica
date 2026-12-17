@@ -949,15 +949,13 @@ impl IssueAgentRunner {
                         .await?;
                     if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                         if draft_peer(&live_detail.pr) {
-                            self.release_peer_review_claim(pr_number, &pr_head_sha)
-                                .await;
+                            self.release_peer_review_claim(&candidate).await?;
                         }
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
                     if !live_detail.pr.head_sha.eq_ignore_ascii_case(&pr_head_sha) {
-                        self.release_peer_review_claim(pr_number, &pr_head_sha)
-                            .await;
+                        self.release_peer_review_claim(&candidate).await?;
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
@@ -1019,11 +1017,7 @@ impl IssueAgentRunner {
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                     if assigned_draft(&live_detail.pr) {
-                        self.release_peer_review_claim(
-                            interrupted_pr.number,
-                            &interrupted_pr.head_sha,
-                        )
-                        .await;
+                        self.release_peer_review_claim(&live_detail.pr).await?;
                     }
                     tier1a_skipped_prs.insert(live_detail.pr.number);
                 }
@@ -1295,8 +1289,7 @@ impl IssueAgentRunner {
 
                 let jitter = self.ports.runtime.claim_jitter_duration();
                 if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     return Ok(CycleOutcome::Shutdown);
                 }
 
@@ -1311,8 +1304,7 @@ impl IssueAgentRunner {
                         .head_sha
                         .eq_ignore_ascii_case(&candidate_pr.head_sha)
                 {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 let comments = self
@@ -1331,8 +1323,7 @@ impl IssueAgentRunner {
                     )
                     .await
                 {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 detail
@@ -1360,8 +1351,7 @@ impl IssueAgentRunner {
 
                 let jitter = self.ports.runtime.claim_jitter_duration();
                 if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     return Ok(CycleOutcome::Shutdown);
                 }
 
@@ -1394,8 +1384,7 @@ impl IssueAgentRunner {
                 }
 
                 if !is_interrupted_peer_review(&detail.pr, &self.ctx.agent_login) {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 detail
@@ -1895,8 +1884,7 @@ impl IssueAgentRunner {
                     ));
                 }
                 if release_claim {
-                    self.release_peer_review_claim(pr.number, &pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(pr).await?;
                 }
                 Ok(true)
             }
@@ -1914,8 +1902,7 @@ impl IssueAgentRunner {
                     .await;
                 }
                 if release_claim {
-                    self.release_peer_review_claim(pr.number, &pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(pr).await?;
                 }
                 Ok(true)
             }
@@ -2223,35 +2210,59 @@ impl IssueAgentRunner {
         Ok(Some(outcome))
     }
 
-    pub(crate) async fn release_peer_review_claim(&self, pr_number: u64, head_sha: &str) {
-        if self.is_bot_actor() {
-            self.release_review_marker(pr_number, head_sha).await;
+    pub(crate) async fn release_peer_review_claim(
+        &self,
+        pr: &AgentPullRequest,
+    ) -> Result<(), AgentError> {
+        // A resumed native assignment may already have a renewal from a previous run.
+        let has_marker = if self.is_bot_actor() {
+            true
         } else {
-            let _ = self
+            let comments = match self
                 .ports
                 .github
-                .remove_issue_assignees(
-                    &self.ctx.repo,
-                    pr_number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await;
-        }
+                .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+                .await
+            {
+                Ok(comments) => comments,
+                Err(err) => {
+                    // A release is scoped to our own login and the reviewed head.
+                    self.release_known_review_claim(pr, true).await;
+                    return Err(err.into());
+                }
+            };
+            self.active_review_claims_verified(
+                pr,
+                &comments,
+                self.ports.runtime.now_utc(),
+                Duration::from_secs(self.config.polling.review_claim_timeout_seconds),
+                Some(Stage::Review),
+            )
+            .await
+            .iter()
+            .any(|claim| claim.agent.eq_ignore_ascii_case(&self.ctx.agent_login))
+        };
+        self.release_known_review_claim(pr, has_marker).await;
+        Ok(())
     }
 
-    pub(crate) async fn release_review_marker(&self, pr_number: u64, head_sha: &str) {
+    pub(crate) async fn release_known_review_claim(&self, pr: &AgentPullRequest, has_marker: bool) {
+        self.unassign_self_from_issue_if_user(pr.number).await;
+        if !has_marker {
+            return;
+        }
         let marker = ReviewClaimMarker {
             agent: self.ctx.agent_login.clone(),
-            sha: head_sha.to_string(),
+            sha: pr.head_sha.clone(),
             state: ReviewClaimState::Released,
         };
-        let mut corr = self.pr_corr(None, pr_number, Some(Stage::Review));
-        corr.head_sha = Some(self.redact(head_sha));
+        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(self.redact(&pr.head_sha));
         if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr) {
             let _ = self
                 .ports
                 .github
-                .comment_issue(&self.ctx.repo, pr_number, &comment)
+                .comment_issue(&self.ctx.repo, pr.number, &comment)
                 .await;
         }
     }
@@ -24709,7 +24720,8 @@ mod tests {
             },
         );
 
-        runner.release_peer_review_claim(55, &invalid_sha).await;
+        let pr = make_pr(55, 12, "author", &invalid_sha, &[LABEL_NEEDS_REVIEW], &[]);
+        runner.release_peer_review_claim(&pr).await.unwrap();
 
         assert!(
             github.0.lock().unwrap().posted_comments.is_empty(),

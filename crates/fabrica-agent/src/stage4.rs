@@ -13,10 +13,11 @@ use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
     CiCheckStatus, DiffLineMap, ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome,
-    ValidatedReviewSuggestion, build_review_submission_with_suggestions,
-    build_stage4_review_context_entries, evaluate_post_approval_needs_review,
-    find_timed_out_pr_assignees, format_review_escalation_comment, format_review_failure_comment,
-    parse_diff_commentable_lines, summarize_check_runs,
+    ValidatedReviewSuggestion, active_pr_assignment_since,
+    build_review_submission_with_suggestions, build_stage4_review_context_entries,
+    evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
+    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -37,7 +38,7 @@ use std::time::Duration;
 #[derive(Default)]
 struct ReviewProgress {
     submitted: bool,
-    native_marker: bool,
+    has_marker: Option<bool>,
 }
 
 enum ReviewRun {
@@ -109,33 +110,38 @@ impl IssueAgentRunner {
         corr.head_sha = Some(pr.head_sha.clone());
         self.emit_stage_transition(&corr, None, Stage::Review);
         let mut progress = ReviewProgress::default();
-        let outcome = match self
+        let (outcome, release) = match self
             .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
             .await
         {
             Ok(check) => {
-                self.review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
-                    .await
+                let outcome = self
+                    .review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
+                    .await;
+                let release = if progress.submitted {
+                    Ok(())
+                } else {
+                    self.release_stage4_claim(&pr, &progress).await
+                };
+                (outcome, release)
             }
             Err(err) => {
-                self.release_peer_review_claim(pr.number, &pr.head_sha)
+                let release = self.release_peer_review_claim(&pr).await;
+                let outcome = self
+                    .handle_peer_check_failure(
+                        &pr,
+                        &corr,
+                        err,
+                        &format!("Peer review did not start on `{}`.", pr.head_sha),
+                        0.0,
+                        &[],
+                    )
                     .await;
-                self.handle_peer_check_failure(
-                    &pr,
-                    &corr,
-                    err,
-                    &format!("Peer review did not start on `{}`.", pr.head_sha),
-                    0.0,
-                    &[],
-                )
-                .await
+                (outcome, release)
             }
         };
-        if progress.native_marker {
-            self.release_review_marker(pr.number, &pr.head_sha).await;
-        }
-        // Even a failed start may have created the run before the response was lost.
         if !progress.submitted {
+            // Even a failed start may have created the run before the response was lost.
             self.publish_peer_review(
                 &corr,
                 &pr,
@@ -144,7 +150,21 @@ impl IssueAgentRunner {
             )
             .await?;
         }
+        release?;
         outcome
+    }
+
+    async fn release_stage4_claim(
+        &self,
+        pr: &AgentPullRequest,
+        progress: &ReviewProgress,
+    ) -> Result<(), AgentError> {
+        if let Some(has_marker) = progress.has_marker {
+            self.release_known_review_claim(pr, has_marker).await;
+            Ok(())
+        } else {
+            self.release_peer_review_claim(pr).await
+        }
     }
 
     async fn review_claim_age(
@@ -167,6 +187,13 @@ impl IssueAgentRunner {
             .active_review_claims_verified(pr, comments, now, timeout, Some(Stage::Review))
             .await;
         let me = &self.ctx.agent_login;
+        progress.has_marker = Some(
+            self.is_bot_actor()
+                || progress.has_marker == Some(true)
+                || claims
+                    .iter()
+                    .any(|claim| claim.agent.eq_ignore_ascii_case(me)),
+        );
         let winner = claims.first();
         if winner.is_some_and(|claim| !claim.agent.eq_ignore_ascii_case(me)) {
             return Ok(None);
@@ -175,24 +202,18 @@ impl IssueAgentRunner {
             if find_timed_out_pr_assignees(&pr.assignees, &timeline, now, timeout).is_none() {
                 return Ok(None);
             }
-            winner.map(|claim| claim.claimed_at)
+            winner.map(|claim| claim.renewed_at)
         } else {
             if verify_sole_ownership(me, &pr.assignees, &timeline)
                 != OwnershipVerification::SoleOwner
             {
                 return Ok(None);
             }
-            progress.native_marker |= winner.is_some();
-            if progress.native_marker {
-                winner.map(|claim| claim.claimed_at)
+            if progress.has_marker == Some(true) {
+                winner.map(|claim| claim.renewed_at)
             } else {
                 // As in Tier 2, a missing assignment timestamp does not prove expiry.
-                let assigned_at = timeline
-                    .iter()
-                    .rev()
-                    .find(|event| event.assignee.eq_ignore_ascii_case(me))
-                    .and_then(|event| event.created_at);
-                Some(assigned_at.unwrap_or(now))
+                Some(active_pr_assignment_since(me, &timeline).unwrap_or(now))
             }
         };
         Ok(since
@@ -256,7 +277,7 @@ impl IssueAgentRunner {
         let body = self
             .format_review_claim_marker_or_log(&marker, corr)
             .map_err(AgentPortError::GitHub)?;
-        progress.native_marker = !self.is_bot_actor();
+        progress.has_marker = Some(true);
         self.ports
             .github
             .comment_issue(&self.ctx.repo, pr.number, &body)
@@ -537,21 +558,13 @@ impl IssueAgentRunner {
         let _ = review_wt.cleanup();
         let stage_attempt = match stage_attempt? {
             ReviewRun::Attempt(attempt) => attempt,
-            ReviewRun::Stale(outcome) => {
-                self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-                    .await;
-                return Ok(outcome);
-            }
+            ReviewRun::Stale(outcome) => return Ok(outcome),
         };
 
         let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
 
         let review_output: ReviewOutput = match stage_attempt {
-            StageAttemptOutcome::Cancelled => {
-                self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-                    .await;
-                return Ok(CycleOutcome::Shutdown);
-            }
+            StageAttemptOutcome::Cancelled => return Ok(CycleOutcome::Shutdown),
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 self.emit_budget_exceeded(corr, "issue", spent, limit);
                 return self
@@ -614,8 +627,6 @@ impl IssueAgentRunner {
                 comment.body = self.redact(&comment.body);
             }
             if let Some(stale) = self.stale_review(pr, true, progress).await? {
-                self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-                    .await;
                 return Ok(stale);
             }
             match self
@@ -670,8 +681,7 @@ impl IssueAgentRunner {
         );
 
         // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
-        self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-            .await;
+        self.release_stage4_claim(pr, progress).await?;
         // The review is already on GitHub. Finish its bookkeeping before escalating a failed check.
         let publication = self
             .publish_peer_review(corr, pr, Some(conclusion), &summary)
@@ -922,7 +932,6 @@ impl IssueAgentRunner {
                         .await;
                     self.label_peer_review_issue(corr).await;
                 }
-                self.release_peer_review_claim(pr.number, head_sha).await;
                 label_res?;
 
                 let esc_detail = if detail.trim().is_empty() {
@@ -970,9 +979,6 @@ impl IssueAgentRunner {
             .github
             .comment_issue(&self.ctx.repo, pr.number, &failure_comment)
             .await?;
-
-        // Always release our temporary PR review claim.
-        self.release_peer_review_claim(pr.number, head_sha).await;
 
         let exceeded = next_failures >= limit;
         self.emit_retry_checked(corr, "review_failures", next_failures, limit, exceeded);

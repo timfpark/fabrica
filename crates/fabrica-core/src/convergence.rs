@@ -11,7 +11,7 @@ use crate::diagnostics::is_bot_login;
 use crate::marker::{
     KnownMarkerKind, MarkerFormatError, MarkerRejection, MarkerRejectionReason, MarkerSurface,
     MarkerVerificationContext, ParsedMarker, TrustedActorPolicy, extract_markers, format_kv_marker,
-    verify_review_claim_marker,
+    review_claim_expired, verify_review_claim_freshness, verify_review_claim_scope,
 };
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
@@ -1326,13 +1326,14 @@ impl ReviewClaimMarker {
     }
 }
 
-/// Active (unreleased and non-expired) bot review claim for a PR head SHA.
+/// Active (unreleased and non-expired) review claim for a PR head SHA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveReviewClaim {
     pub agent: String,
     pub sha: String,
     pub claimed_at: DateTime<Utc>,
     pub comment_id: String,
+    pub renewed_at: DateTime<Utc>,
 }
 
 /// Result of evaluating active bot review claims alongside ADR 0016 fail-closed marker rejections.
@@ -1443,7 +1444,7 @@ pub fn evaluate_active_review_claims(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut by_agent: BTreeMap<String, Option<ActiveReviewClaim>> = BTreeMap::new();
+    let mut by_agent: BTreeMap<String, ActiveReviewClaim> = BTreeMap::new();
     let mut rejections = Vec::new();
 
     for comment in ordered {
@@ -1467,7 +1468,7 @@ pub fn evaluate_active_review_claims(
                 continue;
             }
 
-            if let Err(rejection) = verify_review_claim_marker(parsed, &claim_ctx, policy) {
+            if let Err(rejection) = verify_review_claim_scope(parsed, &claim_ctx, policy) {
                 rejections.push(CommentMarkerRejection {
                     comment_id: comment.id.clone(),
                     actor_login: comment.author_login.clone(),
@@ -1483,24 +1484,43 @@ pub fn evaluate_active_review_claims(
             let key = marker.agent.to_ascii_lowercase();
             match marker.state {
                 ReviewClaimState::Claimed => {
+                    // An old marker can establish priority only through an unbroken
+                    // chain of renewals. Only the latest marker must still be fresh.
+                    if let Err(rejection) = verify_review_claim_freshness(parsed, &claim_ctx) {
+                        rejections.push(CommentMarkerRejection {
+                            comment_id: comment.id.clone(),
+                            actor_login: comment.author_login.clone(),
+                            rejection,
+                        });
+                    }
+                    if let Some(claim) = by_agent.get_mut(&key)
+                        && !review_claim_expired(claim.renewed_at, comment.created_at, timeout_secs)
+                    {
+                        claim.renewed_at = comment.created_at;
+                        continue;
+                    }
                     by_agent.insert(
                         key,
-                        Some(ActiveReviewClaim {
+                        ActiveReviewClaim {
                             agent: marker.agent,
                             sha: marker.sha,
                             claimed_at: comment.created_at,
                             comment_id: comment.id.clone(),
-                        }),
+                            renewed_at: comment.created_at,
+                        },
                     );
                 }
                 ReviewClaimState::Released => {
-                    by_agent.insert(key, None);
+                    by_agent.remove(&key);
                 }
             }
         }
     }
 
-    let mut active: Vec<ActiveReviewClaim> = by_agent.into_values().flatten().collect();
+    let mut active: Vec<_> = by_agent
+        .into_values()
+        .filter(|claim| !review_claim_expired(claim.renewed_at, now, timeout_secs))
+        .collect();
     active.sort_by(|a, b| {
         a.claimed_at
             .cmp(&b.claimed_at)
@@ -1543,6 +1563,22 @@ pub fn verify_bot_review_claim_winner(
         .is_some_and(|winner| winner.agent.eq_ignore_ascii_case(agent_login))
 }
 
+/// Returns the current assignment timestamp, if the timeline has caught up.
+pub fn active_pr_assignment_since(
+    assignee: &str,
+    timeline: &[IssueAssignmentEvent],
+) -> Option<DateTime<Utc>> {
+    let assignee = assignee.trim();
+    if assignee.is_empty() {
+        return None;
+    }
+    timeline
+        .iter()
+        .rfind(|event| event.assignee.trim().eq_ignore_ascii_case(assignee))
+        .filter(|event| event.event_type == AssignmentEventType::Assigned)
+        .and_then(|event| event.created_at)
+}
+
 /// Evaluates whether a Tier 2 candidate PR is unassigned or all existing assignees have
 /// timed out beyond `timeout`.
 ///
@@ -1560,29 +1596,10 @@ pub fn find_timed_out_pr_assignees(
         return Some(Vec::new());
     }
 
-    let mut active_since: BTreeMap<String, Option<DateTime<Utc>>> = BTreeMap::new();
-    for ev in timeline {
-        let lower = ev.assignee.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            continue;
-        }
-        match ev.event_type {
-            AssignmentEventType::Assigned => {
-                active_since.insert(lower, ev.created_at);
-            }
-            AssignmentEventType::Unassigned => {
-                active_since.remove(&lower);
-            }
-        }
-    }
-
     let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
     for assignee in current_assignees {
-        let lower = assignee.trim().to_ascii_lowercase();
-        let Some(Some(assigned_at)) = active_since.get(&lower) else {
-            return None;
-        };
-        let elapsed_ms = now.signed_duration_since(*assigned_at).num_milliseconds();
+        let assigned_at = active_pr_assignment_since(assignee, timeline)?;
+        let elapsed_ms = now.signed_duration_since(assigned_at).num_milliseconds();
         if elapsed_ms < timeout_ms {
             return None;
         }
@@ -3778,6 +3795,54 @@ index 1111111..2222222 100644
             active_review_claims(pr_author, &with_release, SHA_1, t_expired, timeout, &policy),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn review_claim_renewal_preserves_priority_until_release_or_timeout() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap();
+        let owner = "alpha[bot]";
+        let peer = "beta[bot]";
+        let policy = TrustedActorPolicy::new(peer, [owner]);
+        let comment = |id: &str, agent: &str, seconds, state| PrConversationComment {
+            id: id.into(),
+            author_login: agent.into(),
+            author_user_type: None,
+            author_association: AuthorAssociation::None,
+            created_at: start + chrono::Duration::seconds(seconds),
+            body: ReviewClaimMarker {
+                agent: agent.into(),
+                sha: SHA_1.into(),
+                state,
+            }
+            .format_comment_line()
+            .unwrap(),
+        };
+        let claims = |comments: &[PrConversationComment], seconds| {
+            active_review_claims(
+                "author",
+                comments,
+                SHA_1,
+                start + chrono::Duration::seconds(seconds),
+                Duration::from_secs(100),
+                &policy,
+            )
+        };
+        let mut comments = vec![
+            comment("1", owner, 0, ReviewClaimState::Claimed),
+            comment("2", peer, 10, ReviewClaimState::Claimed),
+            comment("3", owner, 50, ReviewClaimState::Claimed),
+        ];
+        for seconds in [60, 105] {
+            let active = claims(&comments, seconds);
+            assert_eq!(active[0].comment_id, "1");
+            assert_eq!(active[1].agent, peer);
+        }
+        comments.push(comment("4", peer, 90, ReviewClaimState::Claimed));
+        comments.push(comment("5", owner, 150, ReviewClaimState::Claimed));
+        assert_eq!(claims(&comments, 155)[0].agent, peer);
+        comments.push(comment("6", peer, 160, ReviewClaimState::Released));
+        comments.push(comment("7", peer, 170, ReviewClaimState::Claimed));
+        assert_eq!(claims(&comments, 175)[0].comment_id, "5");
     }
 
     #[test]

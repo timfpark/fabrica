@@ -196,6 +196,97 @@ async fn stage4_abandoned_renewals_expire_after_the_configured_timeout() {
     }
 }
 
+async fn restart_after_native_renewal() -> (Arc<FakeGitHub>, IssueAgentRunner) {
+    let (github, mut runner, _) = long_review("alpha", false);
+    runner.config.polling.review_claim_timeout_seconds = 100;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(75), runner.run_once())
+            .await
+            .is_err()
+    );
+    assert!(
+        github.0.lock().unwrap().posted_comments[0]
+            .1
+            .contains("state=claimed")
+    );
+    let mut restarted = reviewer(&github, "alpha");
+    restarted.ports.runtime = runner.ports.runtime;
+    restarted.config.polling.review_claim_timeout_seconds = 100;
+    (github, restarted)
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_restarted_native_reviewer_releases_renewal_when_pr_becomes_draft() {
+    let (github, mut restarted) = restart_after_native_renewal().await;
+    github.0.lock().unwrap().open_prs[0].is_draft = true;
+    assert_eq!(restarted.run_once().await.unwrap(), CycleOutcome::Idle);
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.open_prs[0].assignees, Vec::<String>::new());
+        state.open_prs[0].is_draft = false;
+        state.comment_author = Some("gamma[bot]".into());
+    }
+    let mut peer = reviewer(&github, "gamma[bot]");
+    peer.ports.runtime = restarted.ports.runtime;
+    assert!(matches!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_restarted_native_reviewer_releases_renewal_before_start_failure_escalation() {
+    let (github, restarted) = restart_after_native_renewal().await;
+    github.0.lock().unwrap().publish_error = Some(503);
+    let mut restarted = restarted.with_checks_write(true);
+    restarted.config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+    assert!(matches!(
+        restarted.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewFailed {
+            escalated: true,
+            ..
+        }
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].assignees, Vec::<String>::new());
+    assert!(state.posted_comments[1].1.contains("state=released"));
+    assert!(
+        state.posted_comments[2]
+            .1
+            .contains("check_run_publish_failed")
+    );
+}
+
+#[tokio::test]
+async fn stage4_native_claim_ignores_previous_unassignment_while_timeline_lags() {
+    let mut state = stage4_final_check_state();
+    let pr = &mut state.open_prs[0];
+    pr.assignees.push("alpha".into());
+    let old = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    state.timelines.insert(
+        pr.number,
+        vec![
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Assigned,
+                assignee: "alpha".into(),
+                created_at: Some(old),
+            },
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Unassigned,
+                assignee: "ALPHA".into(),
+                created_at: Some(old + chrono::Duration::minutes(10)),
+            },
+        ],
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = reviewer(&github, "alpha");
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted { .. }
+    ));
+    assert_eq!(github.0.lock().unwrap().posted_comments.len(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn stage4_lost_claim_is_not_renewed_or_retried() {
     let (github, mut runner, review) = long_review("alpha[bot]", false);
