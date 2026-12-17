@@ -83,6 +83,10 @@ pub fn validate_worktree_base_dir(
 /// Derives a per-agent worktree base directory under `root` so multiple agents sharing a host
 /// do not collide on worktree paths.
 pub fn agent_worktree_base_dir(root: &Path, agent_login: &str) -> PathBuf {
+    root.join(agent_segment(agent_login))
+}
+
+pub(crate) fn agent_segment(agent_login: &str) -> String {
     let mut segment = String::new();
     let mut prev_dash = false;
 
@@ -103,7 +107,7 @@ pub fn agent_worktree_base_dir(root: &Path, agent_login: &str) -> PathBuf {
         trimmed
     };
     let final_segment = if bounded.is_empty() { "agent" } else { bounded };
-    root.join(final_segment)
+    final_segment.to_owned()
 }
 
 /// Case-insensitive GitHub login comparison ignoring optional leading `@`.

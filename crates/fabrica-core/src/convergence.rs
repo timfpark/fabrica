@@ -1269,6 +1269,102 @@ pub fn build_stage7_followup_review_entries(
 
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
 
+/// Discovery hints only. Re-evaluate on live state before promotion; foreground
+/// work also requires the live issue and verified linkage. Not a merge gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoredPrDecision {
+    Hold(AuthoredPrHold),
+    WaitForCi,
+    WaitForPeer,
+    EligibleForPromotion,
+    Foreground(ForegroundReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoredPrHold {
+    NotAuthor,
+    NotOpen,
+    WrongBaseBranch,
+    NeedsHuman,
+    StaleHead,
+    DraftLifecycleDisabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundReason {
+    OffReviewQueue,
+    CiFailure,
+}
+
+fn pr_hold(pr: &AgentPullRequest) -> Option<AuthoredPrHold> {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        Some(AuthoredPrHold::NotOpen)
+    } else if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN]) {
+        Some(AuthoredPrHold::NeedsHuman)
+    } else {
+        None
+    }
+}
+
+pub fn authored_pr_hold(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> Option<AuthoredPrHold> {
+    if !pr.is_authored_by(agent_login) {
+        return Some(AuthoredPrHold::NotAuthor);
+    }
+    if pr.base_ref != default_branch {
+        return Some(AuthoredPrHold::WrongBaseBranch);
+    }
+    pr_hold(pr)
+}
+
+/// Review discovery currently accepts an empty external check set.
+pub fn review_ci_ready(ci: &CiChecksSummary, wait_for_ci: bool) -> bool {
+    !wait_for_ci || ci.status == CiCheckStatus::Passed
+}
+
+pub fn evaluate_authored_pr(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+    checked_head: &str,
+    ci: &CiChecksSummary,
+    draft_lifecycle_enabled: bool,
+    wait_for_ci: bool,
+) -> AuthoredPrDecision {
+    if let Some(reason) = authored_pr_hold(pr, agent_login, default_branch) {
+        return AuthoredPrDecision::Hold(reason);
+    }
+    if !pr.head_sha.eq_ignore_ascii_case(checked_head) {
+        return AuthoredPrDecision::Hold(AuthoredPrHold::StaleHead);
+    }
+    if is_authored_pr_actionable(pr, ci) {
+        return AuthoredPrDecision::Foreground(if ci.has_any_failure {
+            ForegroundReason::CiFailure
+        } else {
+            ForegroundReason::OffReviewQueue
+        });
+    }
+    if pr.is_draft && !draft_lifecycle_enabled {
+        return AuthoredPrDecision::Hold(AuthoredPrHold::DraftLifecycleDisabled);
+    }
+    if should_promote_draft_pr_in_tier1c(
+        pr,
+        agent_login,
+        default_branch,
+        ci,
+        draft_lifecycle_enabled,
+    ) {
+        AuthoredPrDecision::EligibleForPromotion
+    } else if pr.is_draft || !review_ci_ready(ci, wait_for_ci) {
+        AuthoredPrDecision::WaitForCi
+    } else {
+        AuthoredPrDecision::WaitForPeer
+    }
+}
+
 /// Tier 1 priority 1: Resume only a still-eligible peer PR assigned to this agent.
 pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> bool {
     is_peer_pr_candidate_for_tier2(pr, agent_login)
@@ -1281,33 +1377,35 @@ pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> b
 /// Tier 1 priority 3: Authored PR is actionable when `needs-review` is absent OR CI has failed
 /// on the current head SHA (skipping PRs waiting on CI or peer review so the author can service Tier 2).
 pub fn is_authored_pr_actionable(pr: &AgentPullRequest, ci_summary: &CiChecksSummary) -> bool {
-    if !pr.state.eq_ignore_ascii_case("open") || has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
-    {
-        return false;
-    }
-    !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure
+    pr_hold(pr).is_none()
+        && (!has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure)
 }
 
 fn is_in_review_queue(pr: &AgentPullRequest) -> bool {
-    pr.state.eq_ignore_ascii_case("open")
+    pr_hold(pr).is_none() && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+}
+
+/// Screen the PR before consulting Draft support or fetching CI.
+pub fn is_draft_promotion_candidate(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> bool {
+    pr.is_draft
+        && authored_pr_hold(pr, agent_login, default_branch).is_none()
         && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-        && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
 }
 
 /// Tier 1c: Only the author may promote a queued Draft after CI passes on `pr.head_sha`.
 pub fn should_promote_draft_pr_in_tier1c(
     pr: &AgentPullRequest,
     agent_login: &str,
+    default_branch: &str,
     ci_summary: &CiChecksSummary,
     draft_pr_lifecycle: bool,
 ) -> bool {
     draft_pr_lifecycle
-        && pr.is_draft
-        && is_in_review_queue(pr)
-        && pr
-            .author
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(agent_login))
+        && is_draft_promotion_candidate(pr, agent_login, default_branch)
         && ci_summary.status == CiCheckStatus::Passed
 }
 
@@ -1319,6 +1417,16 @@ pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) 
             .author
             .as_deref()
             .is_some_and(|a| !a.eq_ignore_ascii_case(agent_login))
+}
+
+/// A claim or review for a particular head cannot follow the PR across a push.
+pub fn is_current_peer_pr_candidate(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    expected_head: &str,
+) -> bool {
+    is_peer_pr_candidate_for_tier2(pr, agent_login)
+        && pr.head_sha.eq_ignore_ascii_case(expected_head)
 }
 
 // ---------- Bot-safe PR review claim markers (ADR 0006) ----------
@@ -4947,12 +5055,105 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn authored_discovery_requires_the_resolved_default_branch() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        let ci = summarize_check_runs(&[]);
+        let decide = |pr: &AgentPullRequest| {
+            evaluate_authored_pr(pr, "agent-alpha", "trunk", SHA_1, &ci, true, true)
+        };
+        let held = AuthoredPrDecision::Hold(AuthoredPrHold::WrongBaseBranch);
+        assert_eq!(decide(&pr), held);
+        pr.is_draft = true;
+        pr.labels.push("needs-review".into());
+        assert!(!is_draft_promotion_candidate(&pr, "agent-alpha", "trunk"));
+        assert_eq!(decide(&pr), held);
+        pr.base_ref = "trunk".into();
+        assert_eq!(decide(&pr), AuthoredPrDecision::EligibleForPromotion);
+    }
+
+    #[test]
+    fn authored_discovery_distinguishes_waits_from_foreground_rework() {
+        use AuthoredPrDecision::{Foreground, WaitForCi, WaitForPeer};
+
+        let mut pr = detail_with_mergeability(None, None).pr;
+        let build = check("build", "in_progress", None, 1);
+        let pending = summarize_check_runs(std::slice::from_ref(&build));
+        let mixed = summarize_check_runs(&[build, check("lint", "completed", Some("failure"), 2)]);
+        let decide = |pr: &AgentPullRequest, ci: &CiChecksSummary, wait| {
+            evaluate_authored_pr(pr, "agent-alpha", "main", SHA_1, ci, false, wait)
+        };
+        assert_eq!(
+            decide(&pr, &pending, true),
+            Foreground(ForegroundReason::OffReviewQueue)
+        );
+        pr.labels.push("needs-review".into());
+        assert_eq!(decide(&pr, &summarize_check_runs(&[]), true), WaitForPeer);
+        assert_eq!(decide(&pr, &pending, true), WaitForCi);
+        assert_eq!(decide(&pr, &pending, false), WaitForPeer);
+        pr.is_draft = true;
+        assert_eq!(
+            decide(&pr, &mixed, true),
+            Foreground(ForegroundReason::CiFailure)
+        );
+    }
+
+    #[test]
+    fn authored_discovery_rechecks_draft_eligibility_on_the_checked_head() {
+        use AuthoredPrDecision::{EligibleForPromotion, Hold, WaitForCi, WaitForPeer};
+
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.is_draft = true;
+        pr.labels.push("Needs-Review".into());
+        let empty = summarize_check_runs(&[]);
+        let decide = |pr: &AgentPullRequest, enabled| {
+            evaluate_authored_pr(pr, "AGENT-ALPHA", "main", SHA_1, &empty, enabled, false)
+        };
+        assert_eq!(decide(&pr, true), EligibleForPromotion);
+        assert_eq!(
+            decide(&pr, false),
+            Hold(AuthoredPrHold::DraftLifecycleDisabled)
+        );
+        let pending = summarize_check_runs(&[check("ci", "in_progress", None, 1)]);
+        assert_eq!(
+            evaluate_authored_pr(&pr, "agent-alpha", "main", SHA_1, &pending, true, false),
+            WaitForCi
+        );
+        pr.is_draft = false;
+        assert_eq!(decide(&pr, true), WaitForPeer);
+        pr.is_draft = true;
+        pr.head_sha = SHA_2.into();
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::StaleHead));
+        pr.head_sha = SHA_1.into();
+        pr.labels.push("Needs-Human".into());
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::NeedsHuman));
+        pr.labels.pop();
+        pr.author = None;
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::NotAuthor));
+    }
+
+    #[test]
+    fn peer_discovery_requires_a_current_queued_peer_and_respects_ci_opt_out() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.labels.push("needs-review".into());
+        let current = |pr: &AgentPullRequest| is_current_peer_pr_candidate(pr, "agent-beta", SHA_1);
+        assert!(current(&pr));
+        assert!(!is_current_peer_pr_candidate(&pr, "agent-alpha", SHA_1));
+        assert!(!is_current_peer_pr_candidate(&pr, "agent-beta", SHA_2));
+        assert!(review_ci_ready(&summarize_check_runs(&[]), true));
+        let failed = summarize_check_runs(&[check("ci", "completed", Some("failure"), 1)]);
+        assert!(!review_ci_ready(&failed, true));
+        assert!(review_ci_ready(&failed, false));
+        pr.is_draft = true;
+        assert!(!current(&pr));
+    }
+
+    #[test]
     fn draft_pr_selection_keeps_needs_review_authoritative_for_peers_and_authors() {
         let mut pr = detail_with_mergeability(None, None).pr;
         pr.assignees.push("agent-beta".into());
         let passed = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
         let promote = |pr: &AgentPullRequest| {
-            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", &passed, true)
+            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", "main", &passed, true)
         };
         for (labels, queued) in [
             (vec![], false),
@@ -4977,7 +5178,13 @@ index 1111111..2222222 100644
         pr.is_draft = true;
         pr.labels.push("needs-review".into());
         let promote = |pr: &AgentPullRequest, login, checks: &[CheckRunInfo], enabled| {
-            should_promote_draft_pr_in_tier1c(pr, login, &summarize_check_runs(checks), enabled)
+            should_promote_draft_pr_in_tier1c(
+                pr,
+                login,
+                "main",
+                &summarize_check_runs(checks),
+                enabled,
+            )
         };
         let author = "agent-alpha";
         assert!(promote(&pr, author, &[], true));

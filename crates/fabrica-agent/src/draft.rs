@@ -1,6 +1,10 @@
 use crate::runner::{AgentError, IssueAgentRunner};
 use fabrica_core::agent::{AgentPullRequest, DraftTransitionOutcome};
 use fabrica_core::config::LogLevel;
+use fabrica_core::convergence::{
+    AuthoredPrDecision, CheckRunInfo, CiChecksSummary, is_draft_promotion_candidate,
+    summarize_check_runs,
+};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, events};
 use serde_json::{Map, json};
 use std::collections::HashSet;
@@ -17,6 +21,42 @@ pub(crate) enum DraftChange {
 }
 
 impl IssueAgentRunner {
+    /// Return the checks for foreground selection even if the Draft stays queued.
+    pub(crate) async fn reconcile_draft(
+        &self,
+        pr: &AgentPullRequest,
+        issue: Option<u64>,
+    ) -> Result<Option<(Vec<CheckRunInfo>, CiChecksSummary)>, AgentError> {
+        if !is_draft_promotion_candidate(pr, &self.ctx.agent_login, &self.ctx.default_branch)
+            || !self.draft_lifecycle_enabled()
+        {
+            return Ok(None);
+        }
+        let checks = self.get_ci_checks(&pr.head_sha).await?;
+        let summary = summarize_check_runs(&checks);
+        if self.authored_pr_decision(pr, &pr.head_sha, &summary)
+            == AuthoredPrDecision::EligibleForPromotion
+        {
+            // GitHub's Ready mutation accepts only a node ID. Recheck the live PR
+            // against the checked head and resolved default branch before promotion.
+            let mut live = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, pr.number)
+                .await?
+                .pr;
+            if self.authored_pr_decision(&live, &pr.head_sha, &summary)
+                == AuthoredPrDecision::EligibleForPromotion
+            {
+                let mut corr = self.pr_corr(issue, pr.number, None);
+                corr.head_sha = Some(live.head_sha.clone());
+                self.change_draft_state(&mut live, DraftChange::CiPassed, &corr)
+                    .await?;
+            }
+        }
+        Ok(Some((checks, summary)))
+    }
+
     pub(crate) fn draft_lifecycle_enabled(&self) -> bool {
         self.config.review.draft_pr_lifecycle
             && !UNSUPPORTED_REPOS
@@ -66,10 +106,7 @@ impl IssueAgentRunner {
         };
         if pr.is_draft == draft
             || !self.draft_lifecycle_enabled()
-            || !pr
-                .author
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
+            || !pr.is_authored_by(&self.ctx.agent_login)
         {
             return Ok(());
         }

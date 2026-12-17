@@ -178,6 +178,12 @@ pub struct AgentPullRequest {
 }
 
 impl AgentPullRequest {
+    pub fn is_authored_by(&self, login: &str) -> bool {
+        self.author
+            .as_deref()
+            .is_some_and(|author| author.eq_ignore_ascii_case(login))
+    }
+
     /// Converts this PR's author metadata into an ADR 0016 [`MarkerActor`].
     #[must_use]
     pub fn author_marker_actor(&self) -> MarkerActor {
