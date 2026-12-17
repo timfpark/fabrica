@@ -88,7 +88,7 @@ impl IssueAgentRunner {
         &self,
         corr: &CorrelationContext,
         request: &CheckRunRequest<'_>,
-    ) -> Result<Option<u64>, AgentError> {
+    ) -> Result<Option<EscalationCheck>, AgentError> {
         let result = match self
             .ports
             .github
@@ -125,7 +125,11 @@ impl IssueAgentRunner {
             self.ports.runtime.now_utc(),
             fields,
         ));
-        Ok(Some(result.check_run_id))
+        Ok(Some(EscalationCheck {
+            check_kind: CiCheckKind::CheckRun,
+            check_id: result.check_run_id,
+            workflow_run_id: None,
+        }))
     }
 
     pub(crate) async fn publish_push_checks(
@@ -135,6 +139,7 @@ impl IssueAgentRunner {
         issue: &AgentIssue,
         pr: Option<&AgentPullRequest>,
         local: Option<&LocalGateCommandResult>,
+        published: &mut Vec<EscalationCheck>,
     ) -> Result<Option<String>, AgentError> {
         if pr.is_some_and(|pr| {
             !pr.author
@@ -181,7 +186,9 @@ impl IssueAgentRunner {
                 .map_or(&[][..], |d| d.changed_files.as_slice());
             request.annotations = parse_check_annotations(log, files);
         }
-        let run_id = self.publish_check(corr, &request).await?;
+        let local_check = self.publish_check(corr, &request).await?;
+        // Keep successful writes even if a later enforced gate fails.
+        published.extend(local_check);
         if self.check_runs_enabled() {
             match diff {
                 Ok(diff) => {
@@ -191,7 +198,7 @@ impl IssueAgentRunner {
                         pr.map_or(&[], |p| p.labels.as_slice()),
                         &issue.labels,
                     );
-                    self.publish_human_gate(corr, &gate, None, false).await?;
+                    published.extend(self.publish_human_gate(corr, &gate, None, false).await?);
                 }
                 Err(err) => self.check_failed(
                     corr,
@@ -204,11 +211,11 @@ impl IssueAgentRunner {
                 )?,
             }
         }
-        Ok(run_id
-            .map(|id| {
+        Ok(local_check
+            .map(|check| {
                 format!(
-                    "{summary} - [fabrica/local-check](https://github.com/{}/runs/{id})",
-                    self.ctx.repo
+                    "{summary} - [fabrica/local-check](https://github.com/{}/runs/{})",
+                    self.ctx.repo, check.check_id
                 )
             })
             .or(fallback))
@@ -220,9 +227,9 @@ impl IssueAgentRunner {
         gate: &HumanMergeGateDecision,
         approver: Option<&str>,
         manual_merge: bool,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<EscalationCheck>, AgentError> {
         if !self.check_runs_enabled() {
-            return Ok(());
+            return Ok(None);
         }
         let (conclusion, mut summary) = if let Some(login) = approver {
             (
@@ -245,8 +252,7 @@ impl IssueAgentRunner {
         }
         let request =
             self.check_request(corr, CheckGate::HumanMergeGate, Some(conclusion), &summary);
-        self.publish_check(corr, &request).await?;
-        Ok(())
+        self.publish_check(corr, &request).await
     }
 
     pub(crate) async fn publish_peer_review(
@@ -263,14 +269,7 @@ impl IssueAgentRunner {
             })
         {
             let request = self.check_request(corr, CheckGate::PeerReview, conclusion, summary);
-            return Ok(self
-                .publish_check(corr, &request)
-                .await?
-                .map(|check_id| EscalationCheck {
-                    check_kind: CiCheckKind::CheckRun,
-                    check_id,
-                    workflow_run_id: None,
-                }));
+            return self.publish_check(corr, &request).await;
         }
         Ok(None)
     }

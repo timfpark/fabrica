@@ -2382,6 +2382,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(setup),
+                        None,
                     )
                     .await;
             }
@@ -2462,6 +2463,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(post_run),
+                        None,
                     )
                     .await;
             }
@@ -2478,6 +2480,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(post_run),
+                        None,
                     )
                     .await;
             }
@@ -2493,6 +2496,7 @@ impl IssueAgentRunner {
                             0,
                             &issue_budget,
                             Some(post_run),
+                            None,
                         )
                         .await;
                 }
@@ -2592,6 +2596,7 @@ impl IssueAgentRunner {
                     0,
                     &issue_budget,
                     Some(setup),
+                    None,
                 )
                 .await;
         }
@@ -2619,6 +2624,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(setup),
+                        None,
                     )
                     .await;
             }
@@ -2687,6 +2693,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(post_run),
+                        None,
                     )
                     .await;
             }
@@ -2704,6 +2711,7 @@ impl IssueAgentRunner {
                         0,
                         &issue_budget,
                         Some(post_run),
+                        None,
                     )
                     .await;
             }
@@ -2723,6 +2731,7 @@ impl IssueAgentRunner {
                             0,
                             &issue_budget,
                             Some(post_run),
+                            None,
                         )
                         .await;
                 }
@@ -2744,6 +2753,7 @@ impl IssueAgentRunner {
                     0,
                     &issue_budget,
                     Some(post_run),
+                    None,
                 )
                 .await;
         }
@@ -2792,6 +2802,7 @@ impl IssueAgentRunner {
                         &detail,
                         self.config.limits.max_local_fix_attempts,
                         &issue_budget,
+                        None,
                         None,
                     )
                     .await;
@@ -2844,6 +2855,7 @@ impl IssueAgentRunner {
                         local_fix_attempts,
                         &issue_budget,
                         Some(push),
+                        None,
                     )
                     .await;
             }
@@ -2865,10 +2877,12 @@ impl IssueAgentRunner {
                     local_fix_attempts,
                     &issue_budget,
                     Some(push),
+                    None,
                 )
                 .await;
         }
 
+        let mut published_checks = Vec::new();
         match self
             .publish_push_checks(
                 &push.corr,
@@ -2876,6 +2890,7 @@ impl IssueAgentRunner {
                 &issue,
                 None,
                 last_gate_result.as_ref(),
+                &mut published_checks,
             )
             .await
         {
@@ -2896,6 +2911,7 @@ impl IssueAgentRunner {
                         local_fix_attempts,
                         &issue_budget,
                         Some(push),
+                        Some((&head_sha, &published_checks)),
                     )
                     .await;
             }
@@ -2932,6 +2948,7 @@ impl IssueAgentRunner {
                         local_fix_attempts,
                         &issue_budget,
                         Some(pr_open),
+                        Some((&head_sha, &published_checks)),
                     )
                     .await;
             }
@@ -3466,8 +3483,9 @@ impl IssueAgentRunner {
         local_fix_attempts: u32,
         issue_budget: &IssueCreditBudget,
         active_phase: Option<StagePhase<'_>>,
+        pushed: Option<(&str, &[EscalationCheck])>,
     ) -> Result<CycleOutcome, AgentError> {
-        let corr = self.issue_corr(issue_number, Some(stage));
+        let mut corr = self.issue_corr(issue_number, Some(stage));
         let comment = self.redact(&format_escalation_comment(
             reason_code,
             stage,
@@ -3523,13 +3541,19 @@ impl IssueAgentRunner {
             .await?;
 
         drop(active_phase);
+        let checks = if let Some((head_sha, checks)) = pushed {
+            corr.head_sha = Some(self.redact(head_sha));
+            checks
+        } else {
+            &[]
+        };
         self.emit_escalation_triggered(
             &corr,
             LABEL_NEEDS_HUMAN,
             reason_code,
             human.assignee.as_deref(),
             diagnostic,
-            &[],
+            checks,
         );
 
         Ok(CycleOutcome::Escalated {
@@ -4364,6 +4388,7 @@ mod tests {
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
         final_publish_error: Option<u16>,
+        human_gate_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
@@ -5059,9 +5084,16 @@ mod tests {
                     .plan(None);
                 let mut state = self.0.lock().unwrap();
                 state.published.extend(plan.payloads);
+                let (check_run_id, gate_error) = match request.gate {
+                    fabrica_core::check_run::CheckGate::HumanMergeGate => {
+                        (456, state.human_gate_publish_error)
+                    }
+                    _ => (123, None),
+                };
                 if let Some(status) = state
                     .publish_error
                     .or(request.conclusion.and(state.final_publish_error))
+                    .or(gate_error)
                 {
                     return Err(CheckRunError {
                         http_status: Some(status),
@@ -5069,7 +5101,7 @@ mod tests {
                     });
                 }
                 Ok(CheckRunResult {
-                    check_run_id: 123,
+                    check_run_id,
                     updated: state.published.len() > 1,
                     annotations_count: plan.annotations_count,
                 })
@@ -6095,12 +6127,10 @@ mod tests {
         assert!(events.iter().any(|e| e.event == events::STAGE_COMPLETED
             && e.fields["phase"] == "push"
             && e.head_sha == Some("b".repeat(40))));
-        assert!(
-            events
-                .iter()
-                .any(|e| e.event == events::ESCALATION_TRIGGERED
-                    && e.fields["reason_code"] == "check_run_publish_failed")
-        );
+        let escalation = escalation_telemetry::only_escalation(&telemetry);
+        assert_eq!(escalation.fields["reason_code"], "check_run_publish_failed");
+        assert_eq!(escalation.head_sha, Some("b".repeat(40)));
+        assert!(!escalation.fields.contains_key("checks"));
     }
 
     #[tokio::test]
