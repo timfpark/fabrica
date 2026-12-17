@@ -126,9 +126,10 @@ async fn stage5b_inherited_restarts_on_a_push_during_recovery() {
     let old = "a".repeat(40);
     let new = "b".repeat(40);
     let mut state = inherited_state(&[failed()]);
-    state
-        .pr_head_sha_on_get
-        .insert(91, VecDeque::from([old.clone(), old.clone(), new.clone()]));
+    state.pr_head_sha_on_get.insert(
+        91,
+        VecDeque::from([old.clone(), old.clone(), old.clone(), new.clone()]),
+    );
     state.check_runs.insert(old, vec![failed()]);
     state.check_runs.insert(new.clone(), vec![passed()]);
     assert_recovered(state, &new, &[]).await;
@@ -140,8 +141,8 @@ async fn stage5b_watch_timeout_restarts_on_push_before_or_after_rerun() {
     let new = "b".repeat(40);
     for dispatched in [false, true] {
         let mut state = inherited_state(&[failed()]);
-        // Tier 1, initial watch and pre-rerun watch; dispatch and post-rerun watch if accepted.
-        let mut heads = VecDeque::from(vec![old.clone(); if dispatched { 5 } else { 3 }]);
+        // Tier 1, initial watch, attribution and pre-rerun watch; dispatch and post-rerun watch if accepted.
+        let mut heads = VecDeque::from(vec![old.clone(); if dispatched { 6 } else { 4 }]);
         heads.push_back(new.clone());
         state.pr_head_sha_on_get.insert(91, heads);
         if dispatched {
@@ -176,7 +177,7 @@ async fn stage5b_watch_timeout_propagates_failed_head_read_without_labeling() {
         "a".repeat(40),
         vec![make_check(11, "Rust CI", "queued", None, Some(100))],
     );
-    state.get_pr_errors = VecDeque::from([None, None, None, Some("PR unavailable".into())]);
+    state.get_pr_errors = VecDeque::from([None, None, None, None, Some("PR unavailable".into())]);
     let github = FakeGitHub::new(state);
     let git = FakeGitWorkspace::new();
     let mut runner = recovery_runner(github.clone(), git.clone());
@@ -384,8 +385,8 @@ async fn stage5b_inherited_rechecks_head_after_rejected_rerun() {
     let old = "a".repeat(40);
     let new = "b".repeat(40);
     let mut state = inherited_state(&[failed()]);
-    // Tier 1, initial watch, recovery watch and dispatch see the old head.
-    let mut heads = VecDeque::from(vec![old.clone(); 4]);
+    // Tier 1, initial watch, attribution, recovery watch and dispatch see the old head.
+    let mut heads = VecDeque::from(vec![old.clone(); 5]);
     heads.push_back(new.clone());
     state.pr_head_sha_on_get.insert(91, heads);
     state.check_runs.insert(old, vec![failed()]);
