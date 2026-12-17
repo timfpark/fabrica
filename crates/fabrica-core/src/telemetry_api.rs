@@ -786,6 +786,20 @@ pub struct AgentActivityResponse {
     pub next_cursor: Option<String>,
 }
 
+/// One thread's observations. Only a complete, authoritative fetch can identify
+/// unambiguous former synthetic connections, keyed by the replacement event ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitHubTimelineBatch {
+    pub events: Vec<StoredGitHubTimelineEvent>,
+    pub legacy_links: BTreeMap<String, LegacyTimelineLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyTimelineLink {
+    pub github_event_id: String,
+    pub source_pr: u64,
+}
+
 /// Normalized milestone fetched from GitHub (`github_timeline_events` table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredGitHubTimelineEvent {
@@ -3222,7 +3236,19 @@ pub trait TelemetryStore: Send + Sync {
     fn upsert_github_timeline_events<'a>(
         &'a self,
         events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        self.apply_github_timeline(GitHubTimelineBatch {
+            events: events.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    /// Atomically upsert observations and retire only matching legacy `connected`
+    /// rows with the same target, former ID, occurrence time, actor and source PR.
+    fn apply_github_timeline(
+        &self,
+        batch: GitHubTimelineBatch,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>>;
 
     fn get_fleet_state<'a>(
         &'a self,
@@ -3606,6 +3632,20 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.upsert_github_timeline_events(events)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded apply_github_timeline [$($except)*] {
+            fn apply_github_timeline(
+                &$self,
+                batch: $crate::telemetry_api::GitHubTimelineBatch,
+            ) -> $crate::telemetry_api::BoxFuture<
+                '_,
+                ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.apply_github_timeline(batch)
             }
         });
 
@@ -4142,6 +4182,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except upsert_github_timeline_events $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except apply_github_timeline $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except get_fleet_state $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4238,6 +4281,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_fleet_agents [list_fleet_agents $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4334,10 +4378,7 @@ pub trait GitHubTimelineClient: Send + Sync {
         repo: &'a str,
         issue_number: u64,
         etag: Option<&'a str>,
-    ) -> BoxFuture<
-        'a,
-        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
-    >;
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>;
 
     fn fetch_issue_snapshot<'a>(
         &'a self,
@@ -8438,10 +8479,10 @@ mod tests {
                 Box::pin(ready(Ok(IngestResponse::default())))
             }
 
-            fn upsert_github_timeline_events<'a>(
-                &'a self,
-                _events: &'a [StoredGitHubTimelineEvent],
-            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+            fn apply_github_timeline(
+                &self,
+                _batch: GitHubTimelineBatch,
+            ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
                 Box::pin(ready(Ok(0)))
             }
 

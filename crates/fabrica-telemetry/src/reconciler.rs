@@ -5,9 +5,9 @@ use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
 use fabrica_core::telemetry_api::{
-    ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
-    GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
-    PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
+    GitHubTimelineClient, GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssuesQuery, PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
     TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
     decompose_issue_timeline,
 };
@@ -493,13 +493,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let key = EtagKey::PrTimeline(repo.to_owned(), pr);
         let cached = self.get_etag(&key);
         // GitHub serves both thread kinds through /issues/{number}/timeline.
-        let ConditionalResponse::Modified { mut value, etag } = self
+        let ConditionalResponse::Modified { value, etag } = self
             .client
             .fetch_issue_timeline(repo, pr, cached.as_deref())
             .await?
         else {
             return Ok(0);
         };
+        let mut value = value.events;
         value.retain(|event| {
             matches!(
                 event.event_type.as_str(),
@@ -697,7 +698,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         now: DateTime<Utc>,
         changes: &mut crate::fleet::FleetChanges,
     ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
-        let mut to_upsert: Vec<StoredGitHubTimelineEvent> = Vec::new();
+        let mut batch = GitHubTimelineBatch::default();
         let mut pending_etags: Vec<(EtagKey, Option<String>)> = Vec::new();
 
         // 1. Authoritative issue snapshot
@@ -739,7 +740,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
 
         if let Some(snap) = fetched_snapshot.as_ref() {
-            to_upsert.push(StoredGitHubTimelineEvent {
+            batch.events.push(StoredGitHubTimelineEvent {
                 repo: repo.to_string(),
                 entity_type: "issue".to_string(),
                 entity_number: issue_number,
@@ -753,7 +754,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 occurred_at: snap.created_at,
             });
             if let Some(closed_at) = snap.closed_at {
-                to_upsert.push(StoredGitHubTimelineEvent {
+                batch.events.push(StoredGitHubTimelineEvent {
                     repo: repo.to_string(),
                     entity_type: "issue".to_string(),
                     entity_number: issue_number,
@@ -778,13 +779,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .await?
         {
             pending_etags.push((tl_key, etag));
-            to_upsert.extend(value);
+            batch.events.extend(value.events);
+            batch.legacy_links = value.legacy_links;
         }
 
-        let mut inserted_github_events = if to_upsert.is_empty() {
+        let mut inserted_github_events = if batch.events.is_empty() {
             0
         } else {
-            self.store.upsert_github_timeline_events(&to_upsert).await?
+            self.store.apply_github_timeline(batch).await?
         };
 
         // 3. Load runner events + stored GitHub timeline events to determine linked PR
@@ -1707,7 +1709,7 @@ mod tests {
             etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
-            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+            Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
         > {
             Box::pin(async move {
                 let mut st = self.state.lock().unwrap();
@@ -1719,7 +1721,7 @@ mod tests {
                     st.timelines.get(&(repo.to_string(), issue_number))
                 else {
                     return Ok(ConditionalResponse::Modified {
-                        value: Vec::new(),
+                        value: GitHubTimelineBatch::default(),
                         etag: None,
                     });
                 };
@@ -1727,7 +1729,10 @@ mod tests {
                     return Ok(ConditionalResponse::NotModified);
                 }
                 Ok(ConditionalResponse::Modified {
-                    value: events.clone(),
+                    value: GitHubTimelineBatch {
+                        events: events.clone(),
+                        ..Default::default()
+                    },
                     etag: Some(current_etag.clone()),
                 })
             })
@@ -2681,10 +2686,7 @@ mod tests {
                 _etag: Option<&'a str>,
             ) -> BoxFuture<
                 'a,
-                Result<
-                    ConditionalResponse<Vec<StoredGitHubTimelineEvent>>,
-                    GitHubTimelineClientError,
-                >,
+                Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
             > {
                 Box::pin(async move {
                     self.entered.notify_waiters();

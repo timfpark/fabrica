@@ -8,9 +8,9 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
     FleetAgentStatus, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
-    GitHubTimelineClient, GitHubTimelineClientError, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
-    StoredGitHubTimelineEvent, TelemetryStore,
+    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, HealthResponse,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
+    IssueLifecycleSummary, StoredGitHubTimelineEvent, TelemetryStore,
 };
 use fabrica_telemetry::{
     ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
@@ -516,10 +516,8 @@ impl GitHubTimelineClient for RecordingTimelineClient {
         _repo: &'a str,
         _issue_number: u64,
         _etag: Option<&'a str>,
-    ) -> BoxFuture<
-        'a,
-        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
-    > {
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
+    {
         Box::pin(async { Ok(ConditionalResponse::NotModified) })
     }
 
@@ -1026,11 +1024,11 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
-            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+            Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
         > {
             Box::pin(async {
                 Ok(ConditionalResponse::Modified {
-                    value: vec![],
+                    value: GitHubTimelineBatch::default(),
                     etag: Some("\"tl-1\"".to_string()),
                 })
             })
@@ -1232,11 +1230,11 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
-            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+            Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
         > {
             Box::pin(async {
                 Ok(ConditionalResponse::Modified {
-                    value: vec![],
+                    value: GitHubTimelineBatch::default(),
                     etag: Some("\"tl-reconnect\"".to_string()),
                 })
             })
@@ -1604,7 +1602,7 @@ async fn graceful_shutdown_closes_active_sse_stream_and_exits_promptly() {
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
-            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+            Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
         > {
             Box::pin(async { Ok(ConditionalResponse::NotModified) })
         }
