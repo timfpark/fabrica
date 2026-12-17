@@ -693,6 +693,66 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
     })
 }
 
+fn build_list_events_for_work_items_sql(
+    names: &[String],
+    items: &[EventWorkItemFilter],
+    to: Option<&str>,
+) -> Result<(String, Vec<SqlValue>), TelemetryStoreError> {
+    let mut groups: BTreeMap<(&str, &str), Vec<SqlValue>> = BTreeMap::new();
+    for item in items {
+        let (repo, column, value) = match item {
+            EventWorkItemFilter::Pr { repo, pr_number } => (
+                repo,
+                "pr_number",
+                SqlValue::Integer(u64_to_i64(*pr_number, "pr_number")?),
+            ),
+            EventWorkItemFilter::IssueTrace {
+                repo,
+                issue_trace_id,
+            } => (
+                repo,
+                "issue_trace_id",
+                SqlValue::Text(issue_trace_id.clone()),
+            ),
+            EventWorkItemFilter::Issue { repo, issue_number } => (
+                repo,
+                "issue_number",
+                SqlValue::Integer(u64_to_i64(*issue_number, "issue_number")?),
+            ),
+        };
+        groups.entry((repo, column)).or_default().push(value);
+    }
+
+    let placeholders = |count| vec!["?"; count].join(", ");
+    // SQLite's unary + keeps the text event filter out of index selection. Otherwise
+    // large IN lists can make it prefer scanning (event, ts) once per batch.
+    let mut sql = format!(
+        "{TELEMETRY_EVENT_SELECT} WHERE +event IN ({}) AND (",
+        placeholders(names.len())
+    );
+    let mut values = Vec::with_capacity(names.len() + groups.len() + items.len() + 1);
+    values.extend(names.iter().cloned().map(SqlValue::Text));
+    for (idx, ((repo, column), keys)) in groups.into_iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(" OR ");
+        }
+        let _ = write!(
+            sql,
+            "(repo = ? AND {column} IN ({}))",
+            placeholders(keys.len())
+        );
+        values.push(SqlValue::Text(repo.to_owned()));
+        values.extend(keys);
+    }
+    sql.push(')');
+    if let Some(end) = to {
+        sql.push_str(" AND ts <= ?");
+        values.push(SqlValue::Text(end.to_owned()));
+    }
+    sql.push_str(" ORDER BY ts ASC, seq ASC");
+    Ok((sql, values))
+}
+
 /// Builds the SQL query and parameter vector for `list_issue_lifecycles`.
 ///
 /// Extracted so unit tests can inspect the exact production query via `EXPLAIN QUERY PLAN`.
@@ -2263,13 +2323,6 @@ impl TelemetryStore for SqliteTelemetryStore {
                 return Ok(Vec::new());
             }
             self.with_conn(move |conn| {
-                #[derive(Default)]
-                struct RepoKeys<'k> {
-                    pr_numbers: Vec<i64>,
-                    issue_trace_ids: Vec<&'k str>,
-                    issue_numbers: Vec<i64>,
-                }
-
                 let chunks: Vec<&[EventWorkItemFilter]> =
                     deduped_items.chunks(MAX_WORK_ITEMS_PER_BATCH).collect();
                 let multi_chunk = chunks.len() > 1;
@@ -2278,108 +2331,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let to_str = to.map(format_ts);
 
                 for chunk in chunks {
-                    let mut by_repo: BTreeMap<&str, RepoKeys<'_>> = BTreeMap::new();
-                    for item in chunk {
-                        match item {
-                            EventWorkItemFilter::Pr { repo, pr_number } => {
-                                let pr_i64 = u64_to_i64(*pr_number, "pr_number")?;
-                                by_repo
-                                    .entry(repo.as_str())
-                                    .or_default()
-                                    .pr_numbers
-                                    .push(pr_i64);
-                            }
-                            EventWorkItemFilter::IssueTrace {
-                                repo,
-                                issue_trace_id,
-                            } => {
-                                by_repo
-                                    .entry(repo.as_str())
-                                    .or_default()
-                                    .issue_trace_ids
-                                    .push(issue_trace_id.as_str());
-                            }
-                            EventWorkItemFilter::Issue { repo, issue_number } => {
-                                let issue_i64 = u64_to_i64(*issue_number, "issue_number")?;
-                                by_repo
-                                    .entry(repo.as_str())
-                                    .or_default()
-                                    .issue_numbers
-                                    .push(issue_i64);
-                            }
-                        }
-                    }
-
-                    let mut sql = format!("{TELEMETRY_EVENT_SELECT} WHERE event IN (");
-                    let mut values: Vec<SqlValue> =
-                        Vec::with_capacity(names.len() + chunk.len() + by_repo.len() + 1);
-                    for (idx, name) in names.iter().enumerate() {
-                        if idx > 0 {
-                            sql.push_str(", ");
-                        }
-                        values.push(SqlValue::Text(name.clone()));
-                        let _ = write!(sql, "?{}", values.len());
-                    }
-                    sql.push_str(") AND (");
-
-                    for (repo_idx, (repo, keys)) in by_repo.into_iter().enumerate() {
-                        if repo_idx > 0 {
-                            sql.push_str(" OR ");
-                        }
-                        values.push(SqlValue::Text(repo.to_owned()));
-                        let _ = write!(sql, "(repo = ?{} AND (", values.len());
-
-                        let mut has_clause = false;
-                        if !keys.pr_numbers.is_empty() {
-                            sql.push_str("pr_number IN (");
-                            for (idx, pr) in keys.pr_numbers.into_iter().enumerate() {
-                                if idx > 0 {
-                                    sql.push_str(", ");
-                                }
-                                values.push(SqlValue::Integer(pr));
-                                let _ = write!(sql, "?{}", values.len());
-                            }
-                            sql.push(')');
-                            has_clause = true;
-                        }
-                        if !keys.issue_trace_ids.is_empty() {
-                            if has_clause {
-                                sql.push_str(" OR ");
-                            }
-                            sql.push_str("issue_trace_id IN (");
-                            for (idx, trace) in keys.issue_trace_ids.into_iter().enumerate() {
-                                if idx > 0 {
-                                    sql.push_str(", ");
-                                }
-                                values.push(SqlValue::Text(trace.to_owned()));
-                                let _ = write!(sql, "?{}", values.len());
-                            }
-                            sql.push(')');
-                            has_clause = true;
-                        }
-                        if !keys.issue_numbers.is_empty() {
-                            if has_clause {
-                                sql.push_str(" OR ");
-                            }
-                            sql.push_str("issue_number IN (");
-                            for (idx, issue) in keys.issue_numbers.into_iter().enumerate() {
-                                if idx > 0 {
-                                    sql.push_str(", ");
-                                }
-                                values.push(SqlValue::Integer(issue));
-                                let _ = write!(sql, "?{}", values.len());
-                            }
-                            sql.push(')');
-                        }
-                        sql.push_str("))");
-                    }
-                    sql.push(')');
-
-                    if let Some(ref ts_str) = to_str {
-                        values.push(SqlValue::Text(ts_str.clone()));
-                        let _ = write!(sql, " AND ts <= ?{}", values.len());
-                    }
-                    sql.push_str(" ORDER BY ts ASC, seq ASC");
+                    let (sql, values) =
+                        build_list_events_for_work_items_sql(&names, chunk, to_str.as_deref())?;
 
                     let mut stmt = conn.prepare(&sql).map_err(|err| {
                         TelemetryStoreError::Query(format!(
@@ -3035,6 +2988,56 @@ mod tests {
             details.push(detail);
         }
         details
+    }
+
+    #[test]
+    fn list_events_for_work_items_seeks_each_repo_key_index() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        run_migrations(&mut conn).expect("run migrations");
+        let names = [
+            events::REVIEW_SUBMITTED,
+            events::FEEDBACK_COMPLETED,
+            events::WORK_CLAIMED,
+            events::COPILOT_COMPLETED,
+            events::PR_OPENED,
+        ]
+        .map(str::to_owned);
+        let mut items = Vec::new();
+        for n in 1..=65 {
+            items.extend([
+                EventWorkItemFilter::Pr {
+                    repo: "octo/alpha".to_string(),
+                    pr_number: n + 100,
+                },
+                EventWorkItemFilter::IssueTrace {
+                    repo: "octo/alpha".to_string(),
+                    issue_trace_id: format!("trace-{n}"),
+                },
+                EventWorkItemFilter::Issue {
+                    repo: "octo/alpha".to_string(),
+                    issue_number: n,
+                },
+            ]);
+        }
+
+        for to in [None, Some("2026-12-12T00:00:00.000000000Z")] {
+            let (sql, values) = build_list_events_for_work_items_sql(&names, &items, to).unwrap();
+            let plan = explain_plan(&conn, &sql, &values).join("\n");
+            let bound = if to.is_some() { " AND ts<?" } else { "" };
+            for (index, column) in [
+                ("pr", "pr_number"),
+                ("trace", "issue_trace_id"),
+                ("issue", "issue_number"),
+            ] {
+                let search = format!(
+                    "SEARCH telemetry_events USING INDEX idx_telemetry_events_repo_{index}_ts \
+                     (repo=? AND {column}=?{bound})"
+                );
+                assert!(plan.contains(&search), "missing {search} in {plan}");
+            }
+            assert!(!plan.contains("idx_telemetry_events_event_ts"), "{plan}");
+            assert!(!plan.contains("SCAN telemetry_events"), "{plan}");
+        }
     }
 
     #[test]

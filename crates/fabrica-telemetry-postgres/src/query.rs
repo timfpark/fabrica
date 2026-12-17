@@ -352,46 +352,44 @@ pub fn build_list_events_for_work_items_query<'a>(
     }
     names_sep.push_unseparated(") AND (");
 
-    for (repo_idx, (repo, keys)) in by_repo.into_iter().enumerate() {
-        if repo_idx > 0 {
-            qb.push(" OR ");
-        }
-        qb.push("(repo = ").push_bind(repo).push(" AND (");
-
-        let mut has_clause = false;
+    let mut separator = "";
+    for (repo, keys) in by_repo {
         if !keys.pr_numbers.is_empty() {
-            qb.push("pr_number IN (");
+            qb.push(separator)
+                .push("(repo = ")
+                .push_bind(repo)
+                .push(" AND pr_number IN (");
             let mut sep = qb.separated(", ");
             for pr in keys.pr_numbers {
                 sep.push_bind(pr);
             }
-            sep.push_unseparated(")");
-            has_clause = true;
+            sep.push_unseparated("))");
+            separator = " OR ";
         }
         if !keys.issue_trace_ids.is_empty() {
-            if has_clause {
-                qb.push(" OR ");
-            }
-            qb.push("issue_trace_id IN (");
+            qb.push(separator)
+                .push("(repo = ")
+                .push_bind(repo)
+                .push(" AND issue_trace_id IN (");
             let mut sep = qb.separated(", ");
             for trace in keys.issue_trace_ids {
                 sep.push_bind(trace);
             }
-            sep.push_unseparated(")");
-            has_clause = true;
+            sep.push_unseparated("))");
+            separator = " OR ";
         }
         if !keys.issue_numbers.is_empty() {
-            if has_clause {
-                qb.push(" OR ");
-            }
-            qb.push("issue_number IN (");
+            qb.push(separator)
+                .push("(repo = ")
+                .push_bind(repo)
+                .push(" AND issue_number IN (");
             let mut sep = qb.separated(", ");
             for issue in keys.issue_numbers {
                 sep.push_bind(issue);
             }
-            sep.push_unseparated(")");
+            sep.push_unseparated("))");
+            separator = " OR ";
         }
-        qb.push("))");
     }
     qb.push(")");
 
@@ -1417,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn list_events_for_work_items_query_groups_by_repo_and_deduplicates_filters() {
+    fn list_events_for_work_items_query_pairs_each_key_with_repo_and_deduplicates_filters() {
         let names = ["pr.opened", "copilot.completed", "pr.opened"];
         let work_items = vec![
             EventWorkItemFilter::Pr {
@@ -1427,6 +1425,10 @@ mod tests {
             EventWorkItemFilter::Pr {
                 repo: "octo/alpha".to_string(),
                 pr_number: 100,
+            },
+            EventWorkItemFilter::Pr {
+                repo: "octo/alpha".to_string(),
+                pr_number: 101,
             },
             EventWorkItemFilter::IssueTrace {
                 repo: "octo/alpha".to_string(),
@@ -1451,9 +1453,10 @@ mod tests {
 
         assert!(sql.contains("WHERE event IN ($1, $2)"));
         assert!(sql.contains(
-            "AND ((repo = $3 AND (pr_number IN ($4) OR issue_trace_id IN ($5) OR issue_number IN ($6))) OR (repo = $7 AND (issue_trace_id IN ($8))))"
+            "AND ((repo = $3 AND pr_number IN ($4, $5)) OR (repo = $6 AND issue_trace_id IN ($7)) \
+             OR (repo = $8 AND issue_number IN ($9)) OR (repo = $10 AND issue_trace_id IN ($11)))"
         ));
-        assert!(sql.contains("AND ts <= $9"));
+        assert!(sql.contains("AND ts <= $12"));
         assert!(sql.contains("ORDER BY ts ASC, seq ASC"));
     }
 

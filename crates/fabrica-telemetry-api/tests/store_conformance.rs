@@ -2260,7 +2260,56 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     //     ingest, TelemetryIngestionService wrapping the backend, in-memory
     //     TelemetryIngestionService, and fabrica-core::project_fleet_states
     // -------------------------------------------------------------------------
-    Box::pin(run_fleet_projection_parity_suite(store)).await;
+    Box::pin(run_fleet_projection_parity_suite(store.clone())).await;
+    list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows(store.as_ref()).await;
+}
+
+async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows(
+    store: &dyn TelemetryStore,
+) {
+    let repo = "octo/chunk";
+    let to = dt("2026-12-11T18:00:00Z");
+    let make_ev = |id, issue, offset| {
+        let mut record = make_event(
+            id,
+            events::COPILOT_COMPLETED,
+            repo,
+            "agent-a[bot]",
+            to + Duration::seconds(offset),
+            Some(issue),
+            Some(Stage::Implementation),
+        );
+        record.pr_number = Some(1000 + issue);
+        record
+    };
+    store
+        .ingest_events(&[
+            make_ev("chunk-hit-250", 250, 0),
+            make_ev("chunk-hit-1", 1, 0),
+            make_ev("chunk-unrelated", 9999, -20),
+            make_ev("chunk-earlier", 249, -10),
+            make_ev("chunk-later", 1, 1),
+        ])
+        .await
+        .expect("ingest events");
+
+    // PR 1001 matches in the first 200 keys, then issue 1 matches the same row again.
+    let mut filters: Vec<_> = (1001..=1250)
+        .map(|pr_number| EventWorkItemFilter::Pr {
+            repo: repo.to_string(),
+            pr_number,
+        })
+        .collect();
+    filters.push(EventWorkItemFilter::Issue {
+        repo: repo.to_string(),
+        issue_number: 1,
+    });
+    let rows = store
+        .list_events_for_work_items(&[events::COPILOT_COMPLETED], &filters, Some(to))
+        .await
+        .expect("chunked query");
+    let ids: Vec<_> = rows.iter().map(|ev| ev.record.event_id.as_str()).collect();
+    assert_eq!(ids, ["chunk-earlier", "chunk-hit-250", "chunk-hit-1"]);
 }
 
 #[allow(clippy::too_many_arguments)]
