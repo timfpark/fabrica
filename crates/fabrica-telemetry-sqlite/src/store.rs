@@ -17,12 +17,13 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
-    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
-    IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
-    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
+    ExecutionBaselineRecord, GitHubTimelineBatch, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection, derive_issue_participant,
+    normalize_issue_lifecycle_statuses,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -1361,11 +1362,10 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
-    fn upsert_github_timeline_events<'a>(
-        &'a self,
-        events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
-        let owned = events.to_vec();
+    fn apply_github_timeline(
+        &self,
+        batch: GitHubTimelineBatch,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
             self.with_conn(move |conn| {
                 let tx = conn.transaction().map_err(|err| {
@@ -1375,9 +1375,30 @@ impl TelemetryStore for SqliteTelemetryStore {
                 })?;
 
                 let mut affected = BTreeSet::new();
-                for ev in &owned {
+                for ev in &batch.events {
                     let entity_num = u64_to_i64(ev.entity_number, "entity_number")?;
                     let pr_num = opt_u64_to_i64(ev.pr_number, "pr_number")?;
+
+                    if let Some(link) = batch.legacy_links.get(&ev.github_event_id) {
+                        let source = u64_to_i64(link.source_pr, "pr_number")?;
+                        let removed = tx.execute(
+                            "DELETE FROM github_timeline_events
+                             WHERE repo = ?1 AND entity_type = ?2 AND entity_number = ?3
+                               AND github_event_id = ?4 AND event_type = 'connected'
+                               AND occurred_at = ?5 AND actor IS ?6 AND pr_number = ?7
+                               AND label_name IS ?8 AND merge_commit_sha IS ?9 AND state_reason IS ?10",
+                            params![
+                                ev.repo, ev.entity_type, entity_num, link.github_event_id,
+                                format_ts(ev.occurred_at), ev.actor, source, ev.label_name,
+                                ev.merge_commit_sha, ev.state_reason,
+                            ],
+                        ).map_err(|err| TelemetryStoreError::Query(format!(
+                            "failed retiring legacy timeline connection: {err}"
+                        )))?;
+                        if removed > 0 {
+                            affected.insert((&ev.repo, entity_num, Some(source)));
+                        }
+                    }
 
                     tx.execute(
                         "INSERT INTO github_timeline_events (
@@ -1423,7 +1444,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ))
                 })?;
 
-                Ok(owned.len())
+                Ok(batch.events.len())
             })
             .await
         })

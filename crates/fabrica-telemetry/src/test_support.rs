@@ -7,13 +7,14 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
-    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
-    TopologyStatus, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
+    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
+    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
+    normalize_issue_lifecycle_statuses,
 };
 #[cfg(test)]
 use fabrica_core::{TELEMETRY_SCHEMA_VERSION, config::LogLevel, stage::Stage};
@@ -276,25 +277,35 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn upsert_github_timeline_events<'a>(
-        &'a self,
-        events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+    fn apply_github_timeline(
+        &self,
+        batch: GitHubTimelineBatch,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
             }
             let mut inserted = 0usize;
-            for ev in events {
-                let exists = state.github_events.iter().any(|existing| {
+            for ev in batch.events {
+                if let Some(link) = batch.legacy_links.get(&ev.github_event_id) {
+                    let legacy = StoredGitHubTimelineEvent {
+                        github_event_id: link.github_event_id.clone(),
+                        event_type: "connected".into(),
+                        pr_number: Some(link.source_pr),
+                        ..ev.clone()
+                    };
+                    state.github_events.retain(|row| row != &legacy);
+                }
+                if let Some(row) = state.github_events.iter_mut().find(|existing| {
                     existing.repo == ev.repo
                         && existing.entity_type == ev.entity_type
                         && existing.entity_number == ev.entity_number
                         && existing.github_event_id == ev.github_event_id
-                });
-                if !exists {
-                    state.github_events.push(ev.clone());
+                }) {
+                    *row = ev;
+                } else {
+                    state.github_events.push(ev);
                     inserted += 1;
                 }
             }
