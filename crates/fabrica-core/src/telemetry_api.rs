@@ -3356,6 +3356,13 @@ pub trait TelemetryStore: Send + Sync {
         role: Option<AgentIssueRole>,
     ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>;
 
+    /// Returns all author participants for the supplied issue keys, independent of
+    /// when they participated. An empty set matches no participants.
+    fn list_issue_authors_for_keys<'a>(
+        &'a self,
+        keys: &'a BTreeSet<IssueLifecycleKey>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>;
+
     /// Persists normalized [`ExecutionBaselineRecord`] rows idempotently keyed by
     /// `event_id`.
     ///
@@ -3979,6 +3986,23 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded list_issue_authors_for_keys [$($except)*] {
+            fn list_issue_authors_for_keys<'a>(
+                &'a $self,
+                keys: &'a ::std::collections::BTreeSet<$crate::telemetry_api::IssueLifecycleKey>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::IssueParticipantRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_issue_authors_for_keys(keys)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded insert_execution_baselines [$($except)*] {
             fn insert_execution_baselines<'a>(
                 &'a $self,
@@ -4109,6 +4133,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_participants $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except list_issue_authors_for_keys $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except insert_execution_baselines $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4148,6 +4175,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded delete_issue_lifecycle [delete_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_issue_participants [upsert_issue_participants $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_participants [list_issue_participants $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_issue_authors_for_keys [list_issue_authors_for_keys $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_execution_baselines [insert_execution_baselines $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded query_execution_baselines [query_execution_baselines $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded $method:ident [$other:ident $($rest:ident)*] { $($item:tt)* }) => {
@@ -8312,6 +8340,14 @@ mod tests {
                 &'a self,
                 _query: &'a TimeRangeQuery,
                 _role: Option<AgentIssueRole>,
+            ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_issue_authors_for_keys<'a>(
+                &'a self,
+                _keys: &'a BTreeSet<IssueLifecycleKey>,
             ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>
             {
                 Box::pin(ready(Ok(Vec::new())))

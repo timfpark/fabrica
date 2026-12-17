@@ -2016,6 +2016,37 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn list_issue_authors_for_keys<'a>(
+        &'a self,
+        keys: &'a BTreeSet<IssueLifecycleKey>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let keys_json = serde_json::to_string(keys)
+                .map_err(|e| TelemetryStoreError::Query(format!("encoding issue keys: {e}")))?;
+            self.with_conn(move |conn| {
+                let query_err = |e| {
+                    TelemetryStoreError::Query(format!("failed to list_issue_authors_for_keys: {e}"))
+                };
+                let mut stmt = conn.prepare(
+                    "SELECT repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at
+                     FROM issue_participants WHERE role = 'author' AND (repo, issue_number) IN (
+                        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1)
+                     )",
+                ).map_err(query_err)?;
+                let mut rows = stmt.query([keys_json]).map_err(query_err)?;
+                let mut authors = Vec::new();
+                while let Some(row) = rows.next().map_err(query_err)? {
+                    authors.push(decode_participant_row(row)?);
+                }
+                Ok(authors)
+            })
+            .await
+        })
+    }
+
     fn insert_execution_baselines<'a>(
         &'a self,
         baselines: &'a [ExecutionBaselineRecord],

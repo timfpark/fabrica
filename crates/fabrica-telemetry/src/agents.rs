@@ -2,9 +2,10 @@ use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
-    AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
-    IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
+    AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary, AgentsSummaryResponse,
+    FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, PaginationQuery,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status,
+    compute_fleet_liveness,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -92,6 +93,20 @@ pub struct AgentAnalyticsService<S: TelemetryStore + ?Sized> {
 impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
     pub fn new(store: Arc<S>) -> Self {
         Self { store }
+    }
+
+    // A human merge can occur long after the author's last event. Bound merges by
+    // lifecycle recency, independently of the participation window used for work history.
+    async fn merged_issues(
+        &self,
+        range: TimeRangeQuery,
+    ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
+        let query = IssuesQuery {
+            role: range.agent.as_ref().map(|_| AgentRoleFilter::Author),
+            range,
+            statuses: vec![IssueLifecycleStatus::Merged],
+        };
+        crate::kpis::collect_all_issue_lifecycles(&*self.store, &query).await
     }
 
     /// Returns the cross-repo (when `query.repo` is `None`) or single-repo agent roster
@@ -186,40 +201,32 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
-        // Reconciled human-merged PRs emit `pr.merged_reconciled` under the reconciler identity
-        // rather than the author agent, so check `issue_lifecycles` for authored issues not
-        // already counted via a direct `pr.merged` event in a single batched store query.
-        let candidate_keys: BTreeSet<(String, u64)> = agents
-            .values()
-            .flat_map(|acc| {
-                acc.authored_issues
-                    .iter()
-                    .filter(|(r, n)| !acc.merged_prs.contains(&MergedPrKey::Issue(r.clone(), *n)))
-                    .cloned()
-            })
+        let merged = self.merged_issues(effective_query).await?;
+        let keys = merged
+            .iter()
+            .map(|lc| (lc.repo.clone(), lc.issue_number))
             .collect();
-
-        if !candidate_keys.is_empty() {
-            let keys: Vec<(String, u64)> = candidate_keys.into_iter().collect();
-            let lifecycles = self.store.get_issue_lifecycles_batch(&keys).await?;
-            for acc in agents.values_mut() {
-                let reconciled_merges: Vec<(String, u64)> = acc
-                    .authored_issues
-                    .iter()
-                    .filter(|(r, n)| !acc.merged_prs.contains(&MergedPrKey::Issue(r.clone(), *n)))
-                    .filter(|key| {
-                        lifecycles.get(*key).is_some_and(|lc| {
-                            lc.status == IssueLifecycleStatus::Merged
-                                && timestamp_in_range(lc.effective_recency_at(), &effective_query)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                for (issue_repo, issue_number) in reconciled_merges {
-                    acc.merged_prs
-                        .insert(MergedPrKey::Issue(issue_repo, issue_number));
-                }
+        for author in self.store.list_issue_authors_for_keys(&keys).await? {
+            if author.agent.trim().is_empty() {
+                continue;
             }
+            let acc = agents.entry(author.agent).or_default();
+            acc.observe_seen(author.last_seen_at);
+            acc.repos.insert(author.repo.clone());
+            acc.merged_prs
+                .insert(MergedPrKey::Issue(author.repo, author.issue_number));
+        }
+        for lc in merged {
+            let Some(owner) = normalize_filter(lc.owner_agent.as_deref()) else {
+                continue;
+            };
+            let acc = agents.entry(owner.to_string()).or_default();
+            // Only use lifecycle evidence for owners without any observed agent activity.
+            acc.last_seen_at
+                .get_or_insert_with(|| lc.handoff_at.unwrap_or_else(|| lc.effective_recency_at()));
+            acc.repos.insert(lc.repo.clone());
+            acc.merged_prs
+                .insert(MergedPrKey::Issue(lc.repo, lc.issue_number));
         }
 
         let summaries = agents
@@ -405,6 +412,14 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
+        for lc in self.merged_issues(effective_query).await? {
+            repo_map
+                .entry(lc.repo.clone())
+                .or_default()
+                .merged_prs
+                .insert(MergedPrKey::Issue(lc.repo, lc.issue_number));
+        }
+
         let mut lifecycles = if participated_issues.is_empty() {
             BTreeMap::new()
         } else {
@@ -415,19 +430,6 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
         let mut recent_issues = Vec::with_capacity(participated_issues.len());
         for ((issue_repo, issue_number), acc) in participated_issues {
             let lifecycle = lifecycles.remove(&(issue_repo.clone(), issue_number));
-            let is_author = acc.roles.contains(&AgentIssueRole::Author);
-            if is_author
-                && let Some(lc) = lifecycle.as_ref()
-                && lc.status == IssueLifecycleStatus::Merged
-                && timestamp_in_range(lc.effective_recency_at(), &effective_query)
-            {
-                repo_map
-                    .entry(issue_repo.clone())
-                    .or_default()
-                    .merged_prs
-                    .insert(MergedPrKey::Issue(issue_repo.clone(), issue_number));
-            }
-
             let issue_trace_id = lifecycle
                 .as_ref()
                 .map(|lc| lc.issue_trace_id.clone())
@@ -555,14 +557,11 @@ fn merged_pr_key(
     }
 }
 
-fn timestamp_in_range(ts: DateTime<Utc>, query: &TimeRangeQuery) -> bool {
-    query.from.is_none_or(|from| ts >= from) && query.to.is_none_or(|to| ts <= to)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ingestion::TelemetryIngestionService;
+    use crate::kpis::KpisQueryService;
     use crate::test_support::{
         InMemoryTelemetryStore, dt, sample_heartbeat_event, sample_stopped_event,
     };
@@ -574,7 +573,7 @@ mod tests {
     };
     use fabrica_core::telemetry_api::{
         BoxFuture, IngestEventsRequest, IssueLifecycleKey, IssueLifecycleMap,
-        IssueLifecycleSummary, IssueParticipantRecord,
+        IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
     };
     use serde_json::{Map, json};
     use std::sync::Mutex;
@@ -583,6 +582,8 @@ mod tests {
         inner: Arc<InMemoryTelemetryStore>,
         single_lookups: Mutex<Vec<(String, u64)>>,
         batch_lookups: Mutex<Vec<Vec<(String, u64)>>>,
+        lifecycle_queries: Mutex<Vec<IssuesQuery>>,
+        author_lookups: Mutex<Vec<BTreeSet<IssueLifecycleKey>>>,
     }
 
     impl RecordingLifecycleStore {
@@ -591,12 +592,16 @@ mod tests {
                 inner,
                 single_lookups: Mutex::new(Vec::new()),
                 batch_lookups: Mutex::new(Vec::new()),
+                lifecycle_queries: Mutex::default(),
+                author_lookups: Mutex::default(),
             }
         }
 
         fn reset_counts(&self) {
             self.single_lookups.lock().unwrap().clear();
             self.batch_lookups.lock().unwrap().clear();
+            self.lifecycle_queries.lock().unwrap().clear();
+            self.author_lookups.lock().unwrap().clear();
         }
 
         fn single_lookup_count(&self) -> usize {
@@ -611,7 +616,10 @@ mod tests {
     impl TelemetryStore for RecordingLifecycleStore {
         fabrica_core::delegate_telemetry_store!(
             self => self.inner,
-            except: [get_issue_lifecycle, get_issue_lifecycles_batch]
+            except: [
+                get_issue_lifecycle, get_issue_lifecycles_batch, list_issue_lifecycles,
+                list_issue_authors_for_keys
+            ]
         );
 
         fn get_issue_lifecycle<'a>(
@@ -632,6 +640,23 @@ mod tests {
         ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
             self.batch_lookups.lock().unwrap().push(keys.to_vec());
             self.inner.get_issue_lifecycles_batch(keys)
+        }
+
+        fn list_issue_lifecycles<'a>(
+            &'a self,
+            query: &'a IssuesQuery,
+            pagination: &'a PaginationQuery,
+        ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+            self.lifecycle_queries.lock().unwrap().push(query.clone());
+            self.inner.list_issue_lifecycles(query, pagination)
+        }
+
+        fn list_issue_authors_for_keys<'a>(
+            &'a self,
+            keys: &'a BTreeSet<IssueLifecycleKey>,
+        ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+            self.author_lookups.lock().unwrap().push(keys.clone());
+            self.inner.list_issue_authors_for_keys(keys)
         }
     }
 
@@ -907,6 +932,18 @@ mod tests {
         assert_eq!(alejandro.active_issue_count, 2);
         assert_eq!(alejandro.authored_issues, 2);
         assert_eq!(alejandro.merged_prs, 2);
+        let activity = service
+            .get_agent_activity(
+                &alejandro.agent,
+                &TimeRangeQuery::default(),
+                &PaginationQuery::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(activity.totals.merged_prs, alejandro.merged_prs);
+        assert_eq!(activity.repos[0].merged_prs, 1);
+        assert_eq!(activity.repos[1].merged_prs, 1);
         assert_eq!(alejandro.reviews_submitted, 1);
         assert_eq!(alejandro.escalations, 1);
         assert!((alejandro.total_ai_credits - 2.5).abs() < f64::EPSILON);
@@ -1150,7 +1187,7 @@ mod tests {
 
         let now = dt("2026-12-12T12:00:00Z");
 
-        // Empty store -> zero lifecycle queries.
+        // Empty store -> no individual or primary-key batch lookups.
         let empty = service
             .list_agents(&TimeRangeQuery::default(), now)
             .await
@@ -1268,16 +1305,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(recording.single_lookup_count(), 0);
-        let batches = recording.batch_lookups();
-        assert_eq!(batches.len(), 1);
-        // Issue #10 already has a direct pr.merged event so it is excluded; #12 is deduplicated.
+        assert_eq!(recording.batch_lookups().len(), 0);
+        // One merged lifecycle page, then one author batch for just the two merged issues.
         assert_eq!(
-            batches[0],
-            vec![
+            *recording.lifecycle_queries.lock().unwrap(),
+            [IssuesQuery {
+                statuses: vec![IssueLifecycleStatus::Merged],
+                ..Default::default()
+            }]
+        );
+        assert_eq!(
+            *recording.author_lookups.lock().unwrap(),
+            [BTreeSet::from([
                 ("octo/repo-a".to_string(), 11),
                 ("octo/repo-a".to_string(), 12),
-                ("octo/repo-b".to_string(), 20),
-            ]
+            ])]
         );
 
         let agent_a = roster
@@ -1307,7 +1349,7 @@ mod tests {
         let now = dt("2026-12-12T12:00:00Z");
         let agent = "agent-a[bot]";
 
-        // Agent with no participated issues -> zero lifecycle queries.
+        // Agent with no participated issues -> no primary-key lifecycle lookups.
         let empty = service
             .get_agent_activity(
                 agent,
@@ -1433,6 +1475,93 @@ mod tests {
             .expect("issue #2 present");
         assert_eq!(issue_2.status, IssueLifecycleStatus::InProgress);
         assert_eq!(issue_2.pr_number, Some(102));
+    }
+
+    #[tokio::test]
+    async fn cross_window_human_merge_matches_author_kpis() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = AgentAnalyticsService::new(store.clone());
+        let kpis = KpisQueryService::new(store.clone());
+        let repo = "octo/demo";
+        let author = "author[bot]";
+        let handoff = dt("2026-12-01T12:00:00Z");
+        let merged = dt("2026-12-05T12:00:00Z");
+        let now = dt("2026-12-06T12:00:00Z");
+        TelemetryIngestionService::new(store.clone())
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    make_event(TestEvent {
+                        event_id: "handoff",
+                        repo,
+                        agent: author,
+                        event: events::PR_HANDOFF_HUMAN_MERGE,
+                        stage: None,
+                        issue_number: Some(1),
+                        pr_number: Some(101),
+                        ts: handoff,
+                        fields: Map::new(),
+                    }),
+                    make_event(TestEvent {
+                        event_id: "reconciled",
+                        repo,
+                        agent: "reconciler",
+                        event: events::PR_MERGED_RECONCILED,
+                        stage: None,
+                        issue_number: Some(1),
+                        pr_number: Some(101),
+                        ts: merged,
+                        fields: Map::new(),
+                    }),
+                ],
+            })
+            .await
+            .unwrap();
+        let query = TimeRangeQuery {
+            repo: Some(repo.to_string()),
+            agent: Some(author.to_string()),
+            from: Some(merged - ChronoDuration::days(1)),
+            to: Some(merged),
+        };
+
+        for owner in [Some(author), None, Some("coauthor[bot]")] {
+            let mut lifecycle = sample_lifecycle(
+                repo,
+                1,
+                IssueLifecycleStatus::Merged,
+                owner,
+                Some(101),
+                Some(merged),
+                now,
+            );
+            lifecycle.handoff_at = Some(handoff);
+            store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+
+            let summary = kpis.get_kpis_summary(&query, now).await.unwrap();
+            assert_eq!(summary.merged_prs, 1);
+            let roster = service.list_agents(&query, now).await.unwrap();
+            let activity = service
+                .get_agent_activity(author, &query, &PaginationQuery::default(), now)
+                .await
+                .unwrap();
+            assert_eq!(activity.totals.merged_prs, summary.merged_prs);
+            assert_eq!(activity.repos[0].repo, repo);
+            assert_eq!(activity.repos[0].merged_prs, summary.merged_prs);
+            assert_eq!(activity.totals.authored_issues, 0);
+            assert_eq!(activity.recent_issues.len(), 0);
+            if owner == Some("coauthor[bot]") {
+                assert_eq!(roster.agents.len(), 2);
+                assert_eq!(roster.agents[1].agent, "coauthor[bot]");
+                assert_eq!(roster.agents[1].merged_prs, 1);
+            } else {
+                assert_eq!(roster.agents.len(), 1);
+            }
+            let row = &roster.agents[0];
+            assert_eq!(row.agent, author);
+            assert_eq!(row.repos, [repo]);
+            assert_eq!(row.merged_prs, summary.merged_prs);
+            assert_eq!(row.authored_issues, 0);
+            assert_eq!(row.last_seen_at, handoff);
+        }
     }
 
     #[tokio::test]

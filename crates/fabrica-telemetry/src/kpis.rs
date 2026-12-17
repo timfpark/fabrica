@@ -775,7 +775,7 @@ struct ResolvedPhases {
     rework_peer_review_queue_wait_ms: u64,
 }
 
-async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
+pub(crate) async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
     store: &S,
     query: &IssuesQuery,
 ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {

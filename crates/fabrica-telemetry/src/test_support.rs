@@ -987,6 +987,24 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn list_issue_authors_for_keys<'a>(
+        &'a self,
+        keys: &'a BTreeSet<IssueLifecycleKey>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .participants
+                .values()
+                .filter(|p| {
+                    p.role == AgentIssueRole::Author
+                        && keys.contains(&(p.repo.clone(), p.issue_number))
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
     fn insert_execution_baselines<'a>(
         &'a self,
         baselines: &'a [ExecutionBaselineRecord],
