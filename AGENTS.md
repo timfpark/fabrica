@@ -2,7 +2,7 @@
 title: Agent Guide
 description: Repository map, roles, and required checks for contributors and agents working in Fabrica
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-17
 ms.topic: reference
 ---
 
@@ -31,6 +31,11 @@ Read the guide for each area you touch:
 1. Before changing a subsystem, read the `Decision summary` of its [applicable ADRs](./docs/adrs/README.md). For consequential decisions, follow the [ADR checklist](./.github/instructions/adr-authoring.md), write a numbered ADR, index it and link amendments both ways.
 2. Add focused regression tests for behavior changes. All Markdown must follow [.markdownlint.json](./.markdownlint.json) and have YAML `title` and `description` (`description` and `applyTo` for `.github/**/*.instructions.md`).
 3. In interactive work and managed writer stages (not read-only stages), run **`./tools/check`** from the root and fix failures before committing. Use Conventional Commits. [CI](./.github/workflows/ci.yml) splits `./tools/check --skip-rust --skip-webapp` from webapp and Rust jobs, then checks embedded assets and browser E2E separately. Do not substitute the split command locally. Inspect failures with `gh run view --log-failed` when permitted.
+
+Every new native GitHub integration should include its onboarding and upgrade path as part of its definition of done.
+In the same change, update the relevant operator docs and show evidence of fresh setup, a safe upgrade by rerunning `fabrica onboard` on an existing repository, and a no-op rerun.
+Preserve explicit opt-outs and require confirmation before writes.
+If no provisioning is needed, document the runtime default and how to verify it. For administrator-only or manual steps, describe the handoff and how to verify the result.
 
 ## Reserved paths and human merge gates
 
