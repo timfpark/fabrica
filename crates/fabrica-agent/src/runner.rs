@@ -4237,6 +4237,7 @@ mod tests {
     mod stage4_check_runs;
     mod stage5_check_runs;
     mod stage5_inherited_ci;
+    mod stage6_check_runs;
 
     // ---------- Contract test doubles ----------
 
@@ -4387,6 +4388,7 @@ mod tests {
     struct FakeGitHubState {
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
+        publish_errors: VecDeque<Option<u16>>,
         final_publish_error: Option<u16>,
         human_gate_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
@@ -5091,7 +5093,10 @@ mod tests {
                     _ => (123, None),
                 };
                 if let Some(status) = state
-                    .publish_error
+                    .publish_errors
+                    .pop_front()
+                    .flatten()
+                    .or(state.publish_error)
                     .or(request.conclusion.and(state.final_publish_error))
                     .or(gate_error)
                 {
