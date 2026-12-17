@@ -4,6 +4,7 @@ import { cx } from "../lib/cx";
 import { formatDurationMs, formatPercent } from "../lib/format";
 import { computePhaseWaitBarLayout } from "./phaseWaitGeometry";
 import type {
+  DurationDistribution,
   PhaseBreakdownSummary,
   PhaseWaitBucketId,
 } from "./phaseWaitGeometry";
@@ -36,6 +37,20 @@ function formatCount(value: number): string {
     return "0";
   }
   return COUNT_FORMATTER.format(value);
+}
+
+function formatDiagnosticMean(
+  distribution: DurationDistribution | undefined,
+): string {
+  if (
+    distribution === undefined ||
+    distribution.count <= 0 ||
+    distribution.mean_ms === null ||
+    distribution.mean_ms === undefined
+  ) {
+    return "unavailable";
+  }
+  return `${formatDurationMs(distribution.mean_ms)} (n=${formatCount(distribution.count)})`;
 }
 
 export function PhaseWaitStackedBar({
@@ -228,7 +243,7 @@ export function PhaseWaitStackedBar({
                 })}
               </ul>
 
-              {/* Keep the expandable inspector below the interactive legend so hovering Rework never shifts buttons under the pointer. */}
+              {/* Keep the expandable inspector below the legend so hovering never shifts buttons under the pointer. */}
               <div
                 className={styles["inspector"]}
                 aria-live="polite"
@@ -256,12 +271,25 @@ export function PhaseWaitStackedBar({
                         <span>{`n=${activeEntry.distribution.count}`}</span>
                       </div>
                     </div>
+                    {activeEntry.bucket ===
+                    "first_pass_active_agent_execution" ? (
+                      <div className={styles["inspectorDetail"]}>
+                        <span className={styles["inspectorDetailLabel"]}>
+                          All passes (includes rework): non-additive means per
+                          measured merge
+                        </span>
+                        <div className={styles["inspectorMetrics"]}>
+                          <span>{`Copilot LLM ${formatDiagnosticMean(breakdown.copilot_llm_ms)}`}</span>
+                          <span>{`Local checks ${formatDiagnosticMean(breakdown.local_checks_ms)}`}</span>
+                        </div>
+                      </div>
+                    ) : null}
                     {activeEntry.bucket === "rework" ? (
                       <div
-                        className={styles["reworkSubAttribution"]}
+                        className={styles["inspectorDetail"]}
                         data-testid="phase-wait-rework-subattribution"
                       >
-                        <span className={styles["reworkSubLabel"]}>
+                        <span className={styles["inspectorDetailLabel"]}>
                           Rework sub-attribution (mean / issue):
                         </span>
                         <div className={styles["inspectorMetrics"]}>

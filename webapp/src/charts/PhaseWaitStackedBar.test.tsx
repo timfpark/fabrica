@@ -338,6 +338,70 @@ describe("PhaseWaitStackedBar component", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows all-pass means on execution hover and keyboard focus without changing the additive breakdown", () => {
+    const baseline = makeFullBreakdown();
+    const breakdown = {
+      ...baseline,
+      copilot_llm_ms: dist(225_000, { count: 3 }),
+      local_checks_ms: dist(42_500, { count: 2 }),
+    };
+    expect(computePhaseWaitBarLayout(breakdown)).toEqual(
+      computePhaseWaitBarLayout(baseline),
+    );
+
+    const { container } = render(<PhaseWaitStackedBar breakdown={breakdown} />);
+    const inspector = screen.getByTestId("phase-wait-inspector");
+    const execution = screen.getByRole("button", {
+      name: /First-pass Execution/,
+    });
+    const label = "All passes (includes rework)";
+    expect(inspector).not.toHaveTextContent(label);
+
+    fireEvent.mouseEnter(execution);
+    expect(inspector).toHaveTextContent("Mean 3m 20s (20.0%)");
+    expect(inspector).toHaveTextContent("Total 16m 40s");
+    expect(inspector).toHaveTextContent(label);
+    expect(inspector).toHaveTextContent("Copilot LLM 3m 45s (n=3)");
+    expect(inspector).toHaveTextContent("Local checks 42.5s (n=2)");
+    expect(container.querySelector("svg text, [style]")).toBeNull();
+    fireEvent.mouseLeave(execution);
+    expect(inspector).not.toHaveTextContent(label);
+    expect(inspector).toHaveTextContent("Mean 16m 40s");
+    expect(inspector).toHaveTextContent("Total 1h 23m");
+
+    fireEvent.focus(execution);
+    expect(inspector).toHaveTextContent(label);
+    expect(inspector).toHaveTextContent("Copilot LLM 3m 45s");
+    expect(inspector).toHaveTextContent("Local checks 42.5s");
+    fireEvent.blur(execution);
+    fireEvent.focus(screen.getByRole("button", { name: /Rework/ }));
+    expect(inspector).not.toHaveTextContent(label);
+    expect(inspector).toHaveTextContent("Execution 1m 40s");
+  });
+
+  it("distinguishes missing and empty diagnostics from a measured zero", () => {
+    const baseline = makeFullBreakdown();
+    const { rerender } = render(<PhaseWaitStackedBar breakdown={baseline} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: /First-pass Execution/ }),
+    );
+    const inspector = screen.getByTestId("phase-wait-inspector");
+    expect(inspector).toHaveTextContent("Copilot LLM unavailable");
+    expect(inspector).toHaveTextContent("Local checks unavailable");
+
+    rerender(
+      <PhaseWaitStackedBar
+        breakdown={{
+          ...baseline,
+          copilot_llm_ms: dist(0),
+          local_checks_ms: dist(0, { count: 1 }),
+        }}
+      />,
+    );
+    expect(inspector).toHaveTextContent("Copilot LLM unavailable");
+    expect(inspector).toHaveTextContent("Local checks 0ms (n=1)");
+  });
+
   it("displays Rework sub-attribution (Execution / CI / Review queue) in the inspector when Rework is hovered or pinned", () => {
     render(<PhaseWaitStackedBar breakdown={makeFullBreakdown()} />);
 
