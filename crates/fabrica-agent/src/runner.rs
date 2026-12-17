@@ -1274,7 +1274,7 @@ impl IssueAgentRunner {
                 continue;
             }
 
-            let verified_detail = if is_bot {
+            if is_bot {
                 // Bot-safe claim via canonical `fabrica:review-claim` comment + jitter + race verification (ADR 0006).
                 let claim_marker = ReviewClaimMarker {
                     agent: self.ctx.agent_login.clone(),
@@ -1296,47 +1296,6 @@ impl IssueAgentRunner {
                     .github
                     .comment_issue(&self.ctx.repo, candidate_pr.number, &claim_comment)
                     .await?;
-
-                let jitter = self.ports.runtime.claim_jitter_duration();
-                if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    return Ok(CycleOutcome::Shutdown);
-                }
-
-                let detail = self
-                    .ports
-                    .github
-                    .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-                if !is_peer_pr_candidate_for_tier2(&detail.pr, &self.ctx.agent_login)
-                    || !detail
-                        .pr
-                        .head_sha
-                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
-                {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
-                }
-                let comments = self
-                    .ports
-                    .github
-                    .get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-                let now = self.ports.runtime.now_utc();
-                if !self
-                    .verify_bot_review_claim_winner_verified(
-                        &detail.pr,
-                        &comments,
-                        now,
-                        claim_timeout,
-                        Some(Stage::Review),
-                    )
-                    .await
-                {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
-                }
-                detail
             } else {
                 // Claim via PR assignee + jitter + timeline verification (preserving issue assignee for author).
                 if !stale_assignees.is_empty() {
@@ -1358,30 +1317,63 @@ impl IssueAgentRunner {
                         std::slice::from_ref(&self.ctx.agent_login),
                     )
                     .await?;
+            }
 
-                let jitter = self.ports.runtime.claim_jitter_duration();
-                if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    return Ok(CycleOutcome::Shutdown);
-                }
+            let jitter = self.ports.runtime.claim_jitter_duration();
+            if self.ports.runtime.sleep_or_shutdown(jitter).await {
+                self.release_peer_review_claim(candidate_pr).await?;
+                return Ok(CycleOutcome::Shutdown);
+            }
 
-                let detail = self
-                    .ports
-                    .github
-                    .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-                let timeline = self
-                    .ports
-                    .github
-                    .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-
-                match verify_sole_ownership(&self.ctx.agent_login, &detail.pr.assignees, &timeline)
+            let github = &self.ports.github;
+            let verified_detail = self
+                .read_for_tier2_claim(
+                    candidate_pr,
+                    github.get_pr_uncached(&self.ctx.repo, candidate_pr.number),
+                )
+                .await?;
+            let live_pr = &verified_detail.pr;
+            if is_bot {
+                if !is_peer_pr_candidate_for_tier2(live_pr, &self.ctx.agent_login)
+                    || !live_pr
+                        .head_sha
+                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
                 {
+                    self.release_peer_review_claim(candidate_pr).await?;
+                    continue;
+                }
+                let comments = self
+                    .read_for_tier2_claim(
+                        candidate_pr,
+                        github.get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number),
+                    )
+                    .await?;
+                let now = self.ports.runtime.now_utc();
+                if !self
+                    .verify_bot_review_claim_winner_verified(
+                        live_pr,
+                        &comments,
+                        now,
+                        claim_timeout,
+                        Some(Stage::Review),
+                    )
+                    .await
+                {
+                    self.release_peer_review_claim(candidate_pr).await?;
+                    continue;
+                }
+            } else {
+                let timeline = self
+                    .read_for_tier2_claim(
+                        candidate_pr,
+                        github.get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number),
+                    )
+                    .await?;
+
+                match verify_sole_ownership(&self.ctx.agent_login, &live_pr.assignees, &timeline) {
                     OwnershipVerification::SoleOwner => {}
                     OwnershipVerification::LostRace { .. } => {
-                        self.ports
-                            .github
+                        github
                             .remove_issue_assignees(
                                 &self.ctx.repo,
                                 candidate_pr.number,
@@ -1393,12 +1385,11 @@ impl IssueAgentRunner {
                     OwnershipVerification::NotAssigned => continue,
                 }
 
-                if !is_interrupted_peer_review(&detail.pr, &self.ctx.agent_login) {
+                if !is_interrupted_peer_review(live_pr, &self.ctx.agent_login) {
                     self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
-                detail
-            };
+            }
 
             let now = self.ports.runtime.now_utc();
             let ready_at = pr_checks
@@ -1411,14 +1402,14 @@ impl IssueAgentRunner {
             });
 
             let issue_num = self
-                .resolve_pr_issue_number(&verified_detail.pr, Some(Stage::Review))
+                .resolve_pr_issue_number(live_pr, Some(Stage::Review))
                 .await;
-            let corr = self.pr_corr(issue_num, verified_detail.pr.number, Some(Stage::Review));
-            self.emit_work_claimed_pr(&corr, 2, verified_detail.pr.number, queue_wait_ms);
+            let corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
+            self.emit_work_claimed_pr(&corr, 2, live_pr.number, queue_wait_ms);
             self.emit_tier2_ci_run_completed(
                 &corr,
                 &candidate_pr.head_sha,
-                &verified_detail.pr.head_sha,
+                &live_pr.head_sha,
                 &pr_checks,
             );
             return Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await;
@@ -2219,6 +2210,20 @@ impl IssueAgentRunner {
             )
             .await?;
         Ok(Some(outcome))
+    }
+
+    async fn read_for_tier2_claim<T>(
+        &self,
+        claimed_pr: &AgentPullRequest,
+        read: impl Future<Output = Result<T, AgentPortError>>,
+    ) -> Result<T, AgentPortError> {
+        let result = read.await;
+        if result.is_err() {
+            // Before Stage 4, only a bot has posted a marker for this new claim.
+            self.release_known_review_claim(claimed_pr, self.is_bot_actor())
+                .await;
+        }
+        result
     }
 
     pub(crate) async fn release_peer_review_claim(
@@ -4468,11 +4473,14 @@ mod tests {
         comments: HashMap<u64, Vec<AgentIssueComment>>,
         issue_comment_calls: usize,
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
+        assignment_timeline_error: Option<String>,
         open_prs: Vec<AgentPullRequest>,
+        pr_get_error: Option<String>,
         pr_mergeable: HashMap<u64, PrMergeableMeta>,
         pr_reviews: HashMap<u64, Vec<PrReview>>,
         pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
         pr_conversation_comments: HashMap<u64, Vec<PrConversationComment>>,
+        pr_conversation_error_on_call: Option<(u32, String)>,
         comment_clock: Option<Arc<dyn AgentRuntimePort>>,
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
@@ -4504,6 +4512,7 @@ mod tests {
         updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
         pr_labels_at_review_release: Option<Vec<String>>,
+        review_release_error: Option<String>,
         missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -4650,10 +4659,11 @@ mod tests {
             issue_number: u64,
         ) -> BoxFuture<'a, Result<Vec<IssueAssignmentEvent>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let guard = self.0.lock().unwrap();
+                if let Some(err) = &guard.assignment_timeline_error {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
+                Ok(guard
                     .timelines
                     .get(&issue_number)
                     .cloned()
@@ -4810,6 +4820,9 @@ mod tests {
                         .iter()
                         .find(|pr| pr.number == issue_number)
                         .map(|pr| pr.labels.clone());
+                    if let Some(err) = &guard.review_release_error {
+                        return Err(AgentPortError::GitHub(err.clone()));
+                    }
                 }
                 guard.posted_comments.push((issue_number, body.to_string()));
                 let next_id = 1000 + guard.posted_comments.len() as u64;
@@ -4979,6 +4992,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if let Some(err) = &guard.pr_get_error {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 if let Some(next_sha) = guard
                     .pr_head_sha_on_get
                     .get_mut(&pr_number)
@@ -5150,6 +5166,11 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.pr_conversation_calls += 1;
+                if let Some((call, err)) = &guard.pr_conversation_error_on_call
+                    && *call == guard.pr_conversation_calls
+                {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 Ok(guard
                     .pr_conversation_comments
                     .get(&pr_number)
