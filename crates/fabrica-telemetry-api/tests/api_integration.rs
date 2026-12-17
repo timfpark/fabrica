@@ -1594,7 +1594,7 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
 #[cfg(unix)]
 mod process_shutdown {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::process::ExitStatus;
     use tokio::time::{sleep, timeout};
@@ -1707,11 +1707,15 @@ mod process_shutdown {
         signal(&server, "-INT");
         timeout(PROMPT, async {
             loop {
-                match tokio::net::TcpStream::connect(addr).await {
-                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
-                    Err(err) => panic!("probe listener: {err}"),
-                    Ok(_) => sleep(Duration::from_millis(10)).await,
+                if let Err(err) = tokio::net::TcpStream::connect(addr).await {
+                    match err.kind() {
+                        ErrorKind::ConnectionRefused => break,
+                        // Linux can reset a pending connection as the listener closes.
+                        ErrorKind::ConnectionReset => {}
+                        _ => panic!("probe listener: {err}"),
+                    }
                 }
+                sleep(Duration::from_millis(10)).await;
             }
         })
         .await
