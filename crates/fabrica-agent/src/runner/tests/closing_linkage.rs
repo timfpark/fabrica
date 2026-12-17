@@ -73,6 +73,112 @@ async fn tier1c_requires_current_agent_on_uncached_pr() {
 }
 
 #[tokio::test]
+async fn tier1c_skips_closed_issue_then_resumes_after_reopening() {
+    assert_tier1c_skips_then_resumes(43, |state| {
+        state.issues.get_mut(&42).unwrap().state = "closed".into();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tier1c_skips_link_to_another_pull_request() {
+    assert_tier1c_skips_then_resumes(43, |state| {
+        state.issues.get_mut(&42).unwrap().is_pull_request = true;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tier1c_skips_retargeted_review_queue_pr_before_same_issue_work() {
+    for is_draft in [false, true] {
+        let mut queued = manually_linked_pr(100, "agent-alpha", &"a".repeat(40));
+        queued.base_ref = "release".into();
+        queued.labels.push(LABEL_NEEDS_REVIEW.into());
+        queued.is_draft = is_draft;
+        let sha = "b".repeat(40);
+        let state = FakeGitHubState {
+            open_prs: vec![queued, manually_linked_pr(101, "agent-alpha", &sha)],
+            on_first_check: Some(|state| {
+                assert_eq!(state.check_runs_calls[0], state.open_prs[1].head_sha);
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_owned_issue(state).await,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 42,
+                pr_number: 101,
+                head_sha: sha,
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn tier1c_skips_retargeted_pr_then_resumes_on_default_base() {
+    // The second PR links to the same issue as the retargeted one.
+    assert_tier1c_skips_then_resumes(42, |state| {
+        state.open_prs[0].base_ref = "main".into();
+    })
+    .await;
+}
+
+async fn assert_tier1c_skips_then_resumes(next_issue: u64, change: fn(&mut FakeGitHubState)) {
+    let mut state = FakeGitHubState {
+        on_first_check: Some(change),
+        ..Default::default()
+    };
+    for (number, issue, sha) in [(100, 42, "a".repeat(40)), (101, next_issue, "b".repeat(40))] {
+        state.issues.insert(issue, base_issue(issue, &[], &[]));
+        let mut pr = make_pr(number, issue, "agent-alpha", &sha, &[], &[]);
+        pr.head_ref = format!("issue/{issue}-work-{number}");
+        pr.base_ref = "trunk".into();
+        state.open_prs.push(pr);
+        state.check_runs.insert(
+            sha,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+    }
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = make_runner_with_default_branch(
+        FabricaConfig::default(),
+        "trunk",
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: next_issue,
+            pr_number: 101,
+            head_sha: "b".repeat(40),
+        }
+    );
+    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+
+    {
+        let mut state = github.0.lock().unwrap();
+        state.issues.insert(42, base_issue(42, &[], &[]));
+        state.open_prs[0].base_ref = "trunk".into();
+    }
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 42,
+            pr_number: 100,
+            head_sha: "a".repeat(40),
+        }
+    );
+}
+
+#[tokio::test]
 async fn closing_linkage_checks_live_trace_against_manual_links_and_falls_back_by_repo() {
     let telemetry = RecordingTelemetry::new();
     let runner = make_runner(
