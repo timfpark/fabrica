@@ -1,5 +1,6 @@
+pub use crate::decomposition::{DecompositionCritiqueOutput, DecompositionOutput};
 use crate::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
-use crate::stage::Stage;
+use crate::stage::{ReasoningStage, ReasoningStage::Delivery, Stage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -43,6 +44,8 @@ impl StageOutputError {
 #[derive(Debug, Clone, Default)]
 pub struct OutputValidationContext {
     pub expected_unresolved_thread_ids: Vec<String>,
+    pub decomposition: Option<crate::decomposition::DecompositionRequest>,
+    pub critique_targets: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,18 +64,22 @@ pub enum StageOutput {
     CiFix(CiFixOutput),
     ConflictResolution(ConflictResolutionOutput),
     Followup(FollowupOutput),
+    Decomposition(DecompositionOutput),
+    DecompositionCritique(DecompositionCritiqueOutput),
 }
 
 impl StageOutput {
-    pub const fn stage(&self) -> Stage {
+    pub const fn stage(&self) -> ReasoningStage {
         match self {
-            Self::Readiness(_) => Stage::Readiness,
-            Self::Implementation(_) => Stage::Implementation,
-            Self::Review(_) => Stage::Review,
-            Self::Feedback(_) => Stage::Feedback,
-            Self::CiFix(_) => Stage::CiFix,
-            Self::ConflictResolution(_) => Stage::ConflictResolution,
-            Self::Followup(_) => Stage::Followup,
+            Self::Readiness(_) => Delivery(Stage::Readiness),
+            Self::Implementation(_) => Delivery(Stage::Implementation),
+            Self::Review(_) => Delivery(Stage::Review),
+            Self::Feedback(_) => Delivery(Stage::Feedback),
+            Self::CiFix(_) => Delivery(Stage::CiFix),
+            Self::ConflictResolution(_) => Delivery(Stage::ConflictResolution),
+            Self::Followup(_) => Delivery(Stage::Followup),
+            Self::Decomposition(_) => ReasoningStage::Decomposition,
+            Self::DecompositionCritique(_) => ReasoningStage::DecompositionCritique,
         }
     }
 
@@ -85,6 +92,8 @@ impl StageOutput {
             Self::CiFix(o) => &o.summary,
             Self::ConflictResolution(o) => &o.summary,
             Self::Followup(o) => &o.summary,
+            Self::Decomposition(o) => &o.summary,
+            Self::DecompositionCritique(o) => &o.summary,
         }
     }
 }
@@ -374,44 +383,77 @@ pub struct FollowupOutput {
 
 /// Extracts and validates a structured stage JSON output from an assistant message per ADR 0003.
 pub fn parse_and_validate_stage_output(
-    expected_stage: Stage,
+    expected_stage: impl Into<ReasoningStage>,
     assistant_message: &str,
     ctx: &OutputValidationContext,
 ) -> Result<ParsedStageOutput, StageOutputError> {
+    let expected_stage = expected_stage.into();
     let (json_payload, source) = extract_json_payload(expected_stage, assistant_message)?;
 
     let output = match expected_stage {
-        Stage::Readiness => {
+        ReasoningStage::Decomposition => {
+            let parsed: DecompositionOutput = parse_json(&json_payload)?;
+            let mut errors = Vec::new();
+            validate_common_envelope(
+                parsed.schema_version,
+                parsed.stage,
+                expected_stage,
+                &parsed.summary,
+                &mut errors,
+            );
+            if let Err(error) = parsed.validate(ctx.decomposition.as_ref()) {
+                errors.push(error);
+            }
+            finish_validation(errors)?;
+            StageOutput::Decomposition(parsed)
+        }
+        ReasoningStage::DecompositionCritique => {
+            let parsed: DecompositionCritiqueOutput = parse_json(&json_payload)?;
+            let mut errors = Vec::new();
+            validate_common_envelope(
+                parsed.schema_version,
+                parsed.stage,
+                expected_stage,
+                &parsed.summary,
+                &mut errors,
+            );
+            if let Err(error) = parsed.validate(&ctx.critique_targets) {
+                errors.push(error);
+            }
+            finish_validation(errors)?;
+            StageOutput::DecompositionCritique(parsed)
+        }
+        Delivery(Stage::Readiness) => {
             let parsed: ReadinessOutput = parse_json(&json_payload)?;
             validate_readiness(&parsed)?;
             StageOutput::Readiness(parsed)
         }
-        Stage::Implementation => {
+        Delivery(Stage::Implementation) => {
             let parsed: ImplementationOutput = parse_json(&json_payload)?;
             validate_implementation(&parsed)?;
             StageOutput::Implementation(parsed)
         }
-        Stage::Review => {
+        Delivery(Stage::Review) => {
             let parsed: ReviewOutput = parse_json(&json_payload)?;
             validate_review(&parsed)?;
             StageOutput::Review(parsed)
         }
-        Stage::Feedback => {
+        Delivery(Stage::Feedback) => {
             let parsed: FeedbackOutput = parse_json(&json_payload)?;
             validate_feedback(&parsed, ctx)?;
             StageOutput::Feedback(parsed)
         }
-        Stage::CiFix => {
+        Delivery(Stage::CiFix) => {
             let parsed: CiFixOutput = parse_json(&json_payload)?;
             validate_ci_fix(&parsed)?;
             StageOutput::CiFix(parsed)
         }
-        Stage::ConflictResolution => {
+        Delivery(Stage::ConflictResolution) => {
             let parsed: ConflictResolutionOutput = parse_json(&json_payload)?;
             validate_conflict_resolution(&parsed)?;
             StageOutput::ConflictResolution(parsed)
         }
-        Stage::Followup => {
+        Delivery(Stage::Followup) => {
             let parsed: FollowupOutput = parse_json(&json_payload)?;
             validate_followup(&parsed)?;
             StageOutput::Followup(parsed)
@@ -431,7 +473,7 @@ fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, StageOutputE
 /// or falls back narrowly to a trailing fenced ` ```json ` block whose `schema_version` and
 /// `stage` match `expected_stage`.
 fn extract_json_payload(
-    expected_stage: Stage,
+    expected_stage: ReasoningStage,
     text: &str,
 ) -> Result<(String, ExtractionSource), StageOutputError> {
     if let Some(inner) = extract_last_sentinel_block(text) {
@@ -533,11 +575,12 @@ fn extract_trailing_json_fence(text: &str) -> Option<String> {
 
 fn validate_common_envelope(
     schema_version: u32,
-    stage: Stage,
-    expected_stage: Stage,
+    stage: impl Into<ReasoningStage>,
+    expected_stage: impl Into<ReasoningStage>,
     summary: &str,
     errors: &mut Vec<String>,
 ) {
+    let (stage, expected_stage) = (stage.into(), expected_stage.into());
     if schema_version != OUTPUT_SCHEMA_VERSION {
         errors.push(format!(
             "schema_version must be {OUTPUT_SCHEMA_VERSION}, got {schema_version}"
@@ -989,6 +1032,7 @@ mod tests {
         );
         let ctx = OutputValidationContext {
             expected_unresolved_thread_ids: vec!["T1".to_string(), "T2".to_string()],
+            ..Default::default()
         };
         assert!(matches!(
             parse_and_validate_stage_output(Stage::Feedback, &feedback, &ctx),
@@ -1066,6 +1110,7 @@ mod tests {
         );
         let ctx = OutputValidationContext {
             expected_unresolved_thread_ids: vec!["T1".to_string()],
+            ..Default::default()
         };
         let parsed = parse_and_validate_stage_output(Stage::Feedback, &legacy, &ctx).unwrap();
         let StageOutput::Feedback(fb) = parsed.output else {

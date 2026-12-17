@@ -551,7 +551,10 @@ where
         checks.retain(|c| {
             !matches!(
                 c.name.as_str(),
-                "config" | "runner_min_version" | "model_diversity"
+                "config"
+                    | "runner_min_version"
+                    | "model_diversity"
+                    | "decomposition_model_diversity"
             )
         });
         match reloaded {
@@ -1019,6 +1022,13 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
         }
     }
 
+    if let Some(detail) = loaded.config.decomposition_diversity_warning() {
+        out.push(CheckResult {
+            name: "decomposition_model_diversity".to_string(),
+            status: CheckStatus::Warn,
+            detail,
+        });
+    }
     if let Some(warn) = &loaded.diversity_warning {
         out.push(CheckResult {
             name: "model_diversity".to_string(),

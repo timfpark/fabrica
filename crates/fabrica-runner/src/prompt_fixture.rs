@@ -1,7 +1,7 @@
 use crate::config_loader::LoadedConfig;
 use fabrica_core::prompt::{CommentEntry, PromptContext, PromptOverrides, render_stage_prompt};
 use fabrica_core::secret::SecretRedactor;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::ReasoningStage;
 use fabrica_core::telemetry::redact_json_value;
 use fabrica_git::preview::load_preview_guides;
 use serde::Deserialize;
@@ -22,7 +22,7 @@ struct Fixture {
 pub fn render(
     path: &Path,
     root: &Path,
-    stage: Stage,
+    stage: ReasoningStage,
     mut ctx: PromptContext,
     loaded: &LoadedConfig,
     redactor: &SecretRedactor,

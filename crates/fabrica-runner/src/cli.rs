@@ -1,7 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use fabrica_core::config::{CliOverrides, ContextTier, LogFormat, ReasoningEffort};
+use fabrica_core::config::{
+    CliOverrides, ContextTier, DecompositionMode, LogFormat, ReasoningEffort,
+};
 use fabrica_core::pool::PoolEnvFormat;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::ReasoningStage;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -76,6 +78,22 @@ pub struct SharedOverrides {
     #[arg(long)]
     pub max_credits_per_issue: Option<f64>,
 
+    /// Override decomposition policy (off|manual|auto).
+    #[arg(long)]
+    pub decomposition_mode: Option<DecompositionMode>,
+
+    /// Override the decomposition planning timeout.
+    #[arg(long)]
+    pub decomposition_seconds: Option<u64>,
+
+    /// Override the independent critique timeout.
+    #[arg(long)]
+    pub decomposition_critique_seconds: Option<u64>,
+
+    /// Override the combined planning and critique credit ceiling.
+    #[arg(long)]
+    pub decomposition_max_credits: Option<f64>,
+
     /// Override structured log output format (json|pretty).
     #[arg(long)]
     pub log_format: Option<LogFormat>,
@@ -88,6 +106,10 @@ pub struct SharedOverrides {
 impl SharedOverrides {
     pub fn to_cli_overrides(&self) -> CliOverrides {
         CliOverrides {
+            decomposition_mode: self.decomposition_mode,
+            decomposition_seconds: self.decomposition_seconds,
+            decomposition_critique_seconds: self.decomposition_critique_seconds,
+            decomposition_max_credits: self.decomposition_max_credits,
             repo: self.repo.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort,
@@ -208,9 +230,9 @@ pub struct RenderPromptArgs {
     #[command(flatten)]
     pub overrides: SharedOverrides,
 
-    /// Canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`).
+    /// Canonical delivery stage key, `decomposition` or `decomposition_critique`.
     #[arg(long)]
-    pub stage: Stage,
+    pub stage: ReasoningStage,
 
     /// Synthetic or target GitHub issue number.
     #[arg(long, default_value_t = 1)]

@@ -8,6 +8,8 @@ use fabrica_core::copilot::{
 };
 use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
 use fabrica_core::secret::SecretRedactor;
+use fabrica_core::stage::ReasoningStage;
+#[cfg(test)]
 use fabrica_core::stage::Stage;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -99,7 +101,7 @@ impl OriginMainReader for OriginMainPromptLoader {
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,
-        stage: Stage,
+        stage: ReasoningStage,
     ) -> Result<PromptOverrides, String> {
         let dir = prompts_dir.trim_matches('/');
         let join = |file: &str| {
@@ -336,7 +338,7 @@ mod tests {
         let loader = OriginMainPromptLoader::new(&clone);
 
         let overrides = loader
-            .load_prompt_overrides(".fabrica/prompts", Stage::Review)
+            .load_prompt_overrides(".fabrica/prompts", Stage::Review.into())
             .unwrap();
         assert_eq!(overrides.replace_template, None);
         assert_eq!(
@@ -505,7 +507,7 @@ mod tests {
 
         let loader = OriginMainPromptLoader::new(&clone).with_default_branch("master");
         let overrides = loader
-            .load_prompt_overrides(".fabrica/prompts", Stage::Review)
+            .load_prompt_overrides(".fabrica/prompts", Stage::Review.into())
             .unwrap();
         assert_eq!(
             overrides.stage_append.as_deref(),

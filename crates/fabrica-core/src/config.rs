@@ -2,7 +2,7 @@ use crate::SUPPORTED_CONFIG_VERSION;
 pub use crate::backlog::DependencySource;
 use crate::backlog::is_valid_github_login;
 use crate::marker::TrustedActorPolicy;
-use crate::stage::Stage;
+use crate::stage::{ReasoningStage, Stage};
 use globset::Glob;
 use regex::Regex;
 use semver::Version;
@@ -419,18 +419,93 @@ impl Default for BacklogConfig {
     }
 }
 
-/// Native GitHub hierarchy settings for issue decomposition (ADR 0019 Section 2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecompositionMode {
+    #[default]
+    Off,
+    Manual,
+    Auto,
+}
+
+impl FromStr for DecompositionMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            _ => Err("expected off, manual or auto"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecompositionConfig {
+    pub mode: DecompositionMode,
+    pub min_children: usize,
+    pub max_children: usize,
+    pub max_depth: u32,
+    pub require_critique: bool,
+    pub max_critique_rounds: u32,
+    pub max_proposals_per_issue: u32,
+    pub max_credits: Option<f64>,
     pub native_sub_issues: bool,
 }
 
 impl Default for DecompositionConfig {
     fn default() -> Self {
         Self {
+            mode: DecompositionMode::Off,
+            min_children: 2,
+            max_children: 5,
+            max_depth: 1,
+            require_critique: true,
+            max_critique_rounds: 1,
+            max_proposals_per_issue: 2,
+            max_credits: None,
             native_sub_issues: true,
         }
+    }
+}
+
+impl DecompositionConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, valid, message) in [
+            ("min_children", self.min_children >= 2, "must be at least 2"),
+            (
+                "max_children",
+                (self.min_children..=8).contains(&self.max_children),
+                "must be between min_children and 8",
+            ),
+            (
+                "max_depth",
+                (1..=2).contains(&self.max_depth),
+                "must be 1 or 2",
+            ),
+            (
+                "max_critique_rounds",
+                self.max_critique_rounds <= 2,
+                "must be at most 2",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("decomposition.{field}"),
+                    message: message.into(),
+                });
+            }
+        }
+        require_positive_u32(
+            "decomposition.max_proposals_per_issue",
+            self.max_proposals_per_issue,
+        )?;
+        if let Some(limit) = self.max_credits {
+            require_positive_f64("decomposition.max_credits", limit)?;
+        }
+        Ok(())
     }
 }
 
@@ -444,6 +519,8 @@ pub struct ModelsConfig {
     pub ci_fix: Option<String>,
     pub conflict_resolution: Option<String>,
     pub followup: Option<String>,
+    pub decomposition: Option<String>,
+    pub decomposition_critique: Option<String>,
 }
 
 impl Default for ModelsConfig {
@@ -457,37 +534,53 @@ impl Default for ModelsConfig {
             ci_fix: None,
             conflict_resolution: None,
             followup: None,
+            decomposition: None,
+            decomposition_critique: None,
         }
     }
 }
 
 impl ModelsConfig {
-    pub fn stage_override(&self, stage: Stage) -> Option<&str> {
-        match stage {
-            Stage::Readiness => self.readiness.as_deref(),
-            Stage::Implementation => self.implementation.as_deref(),
-            Stage::Review => self.review.as_deref(),
-            Stage::Feedback => self.feedback.as_deref(),
-            Stage::CiFix => self.ci_fix.as_deref(),
-            Stage::ConflictResolution => self.conflict_resolution.as_deref(),
-            Stage::Followup => self.followup.as_deref(),
+    pub fn stage_override(&self, stage: impl Into<ReasoningStage>) -> Option<&str> {
+        match stage.into() {
+            ReasoningStage::Decomposition => self.decomposition.as_deref(),
+            ReasoningStage::DecompositionCritique => self.decomposition_critique.as_deref(),
+            ReasoningStage::Delivery(stage) => match stage {
+                Stage::Readiness => self.readiness.as_deref(),
+                Stage::Implementation => self.implementation.as_deref(),
+                Stage::Review => self.review.as_deref(),
+                Stage::Feedback => self.feedback.as_deref(),
+                Stage::CiFix => self.ci_fix.as_deref(),
+                Stage::ConflictResolution => self.conflict_resolution.as_deref(),
+                Stage::Followup => self.followup.as_deref(),
+            },
         }
     }
 
-    pub fn set_stage_override(&mut self, stage: Stage, model: Option<String>) {
-        match stage {
-            Stage::Readiness => self.readiness = model,
-            Stage::Implementation => self.implementation = model,
-            Stage::Review => self.review = model,
-            Stage::Feedback => self.feedback = model,
-            Stage::CiFix => self.ci_fix = model,
-            Stage::ConflictResolution => self.conflict_resolution = model,
-            Stage::Followup => self.followup = model,
+    pub fn set_stage_override(&mut self, stage: impl Into<ReasoningStage>, model: Option<String>) {
+        match stage.into() {
+            ReasoningStage::Decomposition => self.decomposition = model,
+            ReasoningStage::DecompositionCritique => self.decomposition_critique = model,
+            ReasoningStage::Delivery(stage) => match stage {
+                Stage::Readiness => self.readiness = model,
+                Stage::Implementation => self.implementation = model,
+                Stage::Review => self.review = model,
+                Stage::Feedback => self.feedback = model,
+                Stage::CiFix => self.ci_fix = model,
+                Stage::ConflictResolution => self.conflict_resolution = model,
+                Stage::Followup => self.followup = model,
+            },
         }
     }
 
-    pub fn resolve(&self, stage: Stage) -> &str {
-        self.stage_override(stage).unwrap_or(&self.default)
+    pub fn resolve(&self, stage: impl Into<ReasoningStage>) -> &str {
+        let stage = stage.into();
+        let fallback = if stage == ReasoningStage::DecompositionCritique {
+            self.review.as_deref().unwrap_or(&self.default)
+        } else {
+            &self.default
+        };
+        self.stage_override(stage).unwrap_or(fallback)
     }
 }
 
@@ -501,41 +594,53 @@ pub struct ReasoningEffortConfig {
     pub ci_fix: Option<ReasoningEffort>,
     pub conflict_resolution: Option<ReasoningEffort>,
     pub followup: Option<ReasoningEffort>,
+    pub decomposition: Option<ReasoningEffort>,
+    pub decomposition_critique: Option<ReasoningEffort>,
 }
 
 impl ReasoningEffortConfig {
-    pub fn stage_override(&self, stage: Stage) -> Option<ReasoningEffort> {
-        match stage {
-            Stage::Readiness => self.readiness,
-            Stage::Implementation => self.implementation,
-            Stage::Review => self.review,
-            Stage::Feedback => self.feedback,
-            Stage::CiFix => self.ci_fix,
-            Stage::ConflictResolution => self.conflict_resolution,
-            Stage::Followup => self.followup,
+    pub fn stage_override(&self, stage: impl Into<ReasoningStage>) -> Option<ReasoningEffort> {
+        match stage.into() {
+            ReasoningStage::Decomposition => self.decomposition,
+            ReasoningStage::DecompositionCritique => self.decomposition_critique,
+            ReasoningStage::Delivery(stage) => match stage {
+                Stage::Readiness => self.readiness,
+                Stage::Implementation => self.implementation,
+                Stage::Review => self.review,
+                Stage::Feedback => self.feedback,
+                Stage::CiFix => self.ci_fix,
+                Stage::ConflictResolution => self.conflict_resolution,
+                Stage::Followup => self.followup,
+            },
         }
     }
 
-    pub fn set_stage_override(&mut self, stage: Stage, effort: Option<ReasoningEffort>) {
-        match stage {
-            Stage::Readiness => self.readiness = effort,
-            Stage::Implementation => self.implementation = effort,
-            Stage::Review => self.review = effort,
-            Stage::Feedback => self.feedback = effort,
-            Stage::CiFix => self.ci_fix = effort,
-            Stage::ConflictResolution => self.conflict_resolution = effort,
-            Stage::Followup => self.followup = effort,
+    pub fn set_stage_override(
+        &mut self,
+        stage: impl Into<ReasoningStage>,
+        effort: Option<ReasoningEffort>,
+    ) {
+        match stage.into() {
+            ReasoningStage::Decomposition => self.decomposition = effort,
+            ReasoningStage::DecompositionCritique => self.decomposition_critique = effort,
+            ReasoningStage::Delivery(stage) => match stage {
+                Stage::Readiness => self.readiness = effort,
+                Stage::Implementation => self.implementation = effort,
+                Stage::Review => self.review = effort,
+                Stage::Feedback => self.feedback = effort,
+                Stage::CiFix => self.ci_fix = effort,
+                Stage::ConflictResolution => self.conflict_resolution = effort,
+                Stage::Followup => self.followup = effort,
+            },
         }
     }
 
-    pub fn resolve(&self, stage: Stage) -> Option<ReasoningEffort> {
+    pub fn resolve(&self, stage: impl Into<ReasoningStage>) -> Option<ReasoningEffort> {
         self.stage_override(stage).or(self.default)
     }
 
     pub fn has_any_configured(&self) -> bool {
-        Stage::ALL
-            .iter()
-            .any(|&stage| self.resolve(stage).is_some())
+        ReasoningStage::all().any(|stage| self.resolve(stage).is_some())
     }
 }
 
@@ -846,6 +951,7 @@ impl Default for PromptsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TimeoutsConfig {
     pub readiness_seconds: u64,
     pub implementation_seconds: u64,
@@ -854,6 +960,8 @@ pub struct TimeoutsConfig {
     pub ci_fix_seconds: u64,
     pub conflict_resolution_seconds: u64,
     pub followup_seconds: u64,
+    pub decomposition_seconds: u64,
+    pub decomposition_critique_seconds: u64,
 }
 
 impl Default for TimeoutsConfig {
@@ -866,20 +974,26 @@ impl Default for TimeoutsConfig {
             ci_fix_seconds: 900,
             conflict_resolution_seconds: 600,
             followup_seconds: 300,
+            decomposition_seconds: 600,
+            decomposition_critique_seconds: 300,
         }
     }
 }
 
 impl TimeoutsConfig {
-    pub const fn for_stage(&self, stage: Stage) -> u64 {
-        match stage {
-            Stage::Readiness => self.readiness_seconds,
-            Stage::Implementation => self.implementation_seconds,
-            Stage::Review => self.review_seconds,
-            Stage::Feedback => self.feedback_seconds,
-            Stage::CiFix => self.ci_fix_seconds,
-            Stage::ConflictResolution => self.conflict_resolution_seconds,
-            Stage::Followup => self.followup_seconds,
+    pub fn for_stage(&self, stage: impl Into<ReasoningStage>) -> u64 {
+        match stage.into() {
+            ReasoningStage::Decomposition => self.decomposition_seconds,
+            ReasoningStage::DecompositionCritique => self.decomposition_critique_seconds,
+            ReasoningStage::Delivery(stage) => match stage {
+                Stage::Readiness => self.readiness_seconds,
+                Stage::Implementation => self.implementation_seconds,
+                Stage::Review => self.review_seconds,
+                Stage::Feedback => self.feedback_seconds,
+                Stage::CiFix => self.ci_fix_seconds,
+                Stage::ConflictResolution => self.conflict_resolution_seconds,
+                Stage::Followup => self.followup_seconds,
+            },
         }
     }
 }
@@ -1072,6 +1186,8 @@ struct RawModelsConfig {
     conflict_resolution: Nullable<String>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     followup: Nullable<String>,
+    decomposition: Option<String>,
+    decomposition_critique: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1092,6 +1208,8 @@ struct RawReasoningEffortConfig {
     conflict_resolution: Nullable<ReasoningEffort>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     followup: Nullable<ReasoningEffort>,
+    decomposition: Option<ReasoningEffort>,
+    decomposition_critique: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1209,6 +1327,8 @@ struct RawTimeoutsConfig {
     ci_fix_seconds: Option<u64>,
     conflict_resolution_seconds: Option<u64>,
     followup_seconds: Option<u64>,
+    decomposition_seconds: Option<u64>,
+    decomposition_critique_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1243,9 +1363,13 @@ struct RawObservabilityConfig {
 pub struct EnvOverrides {
     pub repo: Option<String>,
     pub model: Option<String>,
-    pub stage_models: BTreeMap<Stage, String>,
+    pub stage_models: BTreeMap<ReasoningStage, String>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    pub stage_reasoning_efforts: BTreeMap<Stage, ReasoningEffort>,
+    pub stage_reasoning_efforts: BTreeMap<ReasoningStage, ReasoningEffort>,
+    pub decomposition_mode: Option<DecompositionMode>,
+    pub decomposition_seconds: Option<u64>,
+    pub decomposition_critique_seconds: Option<u64>,
+    pub decomposition_max_credits: Option<f64>,
     pub context_tier: Option<ContextTier>,
     pub stage_context_tiers: BTreeMap<Stage, ContextTier>,
     pub max_ai_credits: Option<f64>,
@@ -1268,8 +1392,8 @@ impl EnvOverrides {
         if let Some(val) = non_empty(lookup("FABRICA_MODEL")) {
             overrides.model = Some(val);
         }
-        for stage in Stage::ALL {
-            let key = format!("FABRICA_MODEL_{}", stage.env_suffix());
+        for stage in ReasoningStage::all() {
+            let key = format!("FABRICA_MODEL_{}", stage.as_str().to_ascii_uppercase());
             if let Some(val) = non_empty(lookup(&key)) {
                 overrides.stage_models.insert(stage, val);
             }
@@ -1281,8 +1405,11 @@ impl EnvOverrides {
                     message: format!("invalid reasoning effort '{val}'"),
                 })?);
         }
-        for stage in Stage::ALL {
-            let key = format!("FABRICA_REASONING_EFFORT_{}", stage.env_suffix());
+        for stage in ReasoningStage::all() {
+            let key = format!(
+                "FABRICA_REASONING_EFFORT_{}",
+                stage.as_str().to_ascii_uppercase()
+            );
             if let Some(val) = non_empty(lookup(&key)) {
                 let parsed = val.parse().map_err(|_| ConfigError::InvalidValue {
                     field: key.clone(),
@@ -1291,6 +1418,12 @@ impl EnvOverrides {
                 overrides.stage_reasoning_efforts.insert(stage, parsed);
             }
         }
+        overrides.decomposition_mode = parse_env("FABRICA_DECOMPOSITION_MODE", &mut lookup)?;
+        overrides.decomposition_seconds = parse_env("FABRICA_DECOMPOSITION_SECONDS", &mut lookup)?;
+        overrides.decomposition_critique_seconds =
+            parse_env("FABRICA_DECOMPOSITION_CRITIQUE_SECONDS", &mut lookup)?;
+        overrides.decomposition_max_credits =
+            parse_env("FABRICA_DECOMPOSITION_MAX_CREDITS", &mut lookup)?;
         if let Some(val) = non_empty(lookup("FABRICA_CONTEXT_TIER")) {
             overrides.context_tier = Some(val.parse().map_err(|_| ConfigError::InvalidValue {
                 field: "FABRICA_CONTEXT_TIER".to_string(),
@@ -1341,9 +1474,30 @@ impl EnvOverrides {
     }
 }
 
+fn parse_env<T: FromStr>(
+    field: &str,
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<Option<T>, ConfigError>
+where
+    T::Err: fmt::Display,
+{
+    non_empty(lookup(field))
+        .map(|v| {
+            v.parse::<T>().map_err(|err| ConfigError::InvalidValue {
+                field: field.to_string(),
+                message: err.to_string(),
+            })
+        })
+        .transpose()
+}
+
 /// CLI flag overrides (highest precedence layer).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CliOverrides {
+    pub decomposition_mode: Option<DecompositionMode>,
+    pub decomposition_seconds: Option<u64>,
+    pub decomposition_critique_seconds: Option<u64>,
+    pub decomposition_max_credits: Option<f64>,
     pub repo: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -1439,6 +1593,24 @@ impl FabricaConfig {
 
         config.apply_env(env)?;
         config.apply_cli(cli)?;
+        if let Some(mode) = cli.decomposition_mode.or(env.decomposition_mode) {
+            config.decomposition.mode = mode;
+        }
+        if let Some(seconds) = cli.decomposition_seconds.or(env.decomposition_seconds) {
+            config.timeouts.decomposition_seconds = seconds;
+        }
+        if let Some(seconds) = cli
+            .decomposition_critique_seconds
+            .or(env.decomposition_critique_seconds)
+        {
+            config.timeouts.decomposition_critique_seconds = seconds;
+        }
+        if let Some(credits) = cli
+            .decomposition_max_credits
+            .or(env.decomposition_max_credits)
+        {
+            config.decomposition.max_credits = Some(credits);
+        }
         config.validate()?;
         Ok(config)
     }
@@ -1544,6 +1716,8 @@ impl FabricaConfig {
         }
 
         if let Some(models) = raw.models {
+            self.models.decomposition = models.decomposition;
+            self.models.decomposition_critique = models.decomposition_critique;
             if let Some(default) = models.default {
                 self.models.default = default;
             }
@@ -1561,6 +1735,8 @@ impl FabricaConfig {
         }
 
         if let Some(re) = raw.reasoning_effort {
+            self.reasoning_effort.decomposition = re.decomposition;
+            self.reasoning_effort.decomposition_critique = re.decomposition_critique;
             re.default.apply_to(&mut self.reasoning_effort.default);
             re.readiness.apply_to(&mut self.reasoning_effort.readiness);
             re.implementation
@@ -1772,6 +1948,12 @@ impl FabricaConfig {
             if let Some(v) = timeouts.followup_seconds {
                 self.timeouts.followup_seconds = v;
             }
+            if let Some(v) = timeouts.decomposition_seconds {
+                self.timeouts.decomposition_seconds = v;
+            }
+            if let Some(v) = timeouts.decomposition_critique_seconds {
+                self.timeouts.decomposition_critique_seconds = v;
+            }
         }
 
         if let Some(obs) = raw.observability {
@@ -1836,7 +2018,7 @@ impl FabricaConfig {
         // Per ADR 0003: FABRICA_MODEL_<STAGE> > FABRICA_MODEL > models.<stage> > models.default.
         if let Some(global_model) = &env.model {
             self.models.default.clone_from(global_model);
-            for stage in Stage::ALL {
+            for stage in ReasoningStage::all() {
                 self.models.set_stage_override(stage, None);
             }
         }
@@ -1848,7 +2030,7 @@ impl FabricaConfig {
         // reasoning_effort.<stage> > reasoning_effort.default.
         if let Some(global_effort) = env.reasoning_effort {
             self.reasoning_effort.default = Some(global_effort);
-            for stage in Stage::ALL {
+            for stage in ReasoningStage::all() {
                 self.reasoning_effort.set_stage_override(stage, None);
             }
         }
@@ -1894,13 +2076,13 @@ impl FabricaConfig {
         }
         if let Some(model) = &cli.model {
             self.models.default.clone_from(model);
-            for stage in Stage::ALL {
+            for stage in ReasoningStage::all() {
                 self.models.set_stage_override(stage, None);
             }
         }
         if let Some(effort) = cli.reasoning_effort {
             self.reasoning_effort.default = Some(effort);
-            for stage in Stage::ALL {
+            for stage in ReasoningStage::all() {
                 self.reasoning_effort.set_stage_override(stage, None);
             }
         }
@@ -2056,7 +2238,8 @@ impl FabricaConfig {
                 message: "must not be empty".to_string(),
             });
         }
-        for stage in Stage::ALL {
+        self.decomposition.validate()?;
+        for stage in ReasoningStage::all() {
             if let Some(model) = self.models.stage_override(stage)
                 && model.trim().is_empty()
             {
@@ -2184,7 +2367,7 @@ impl FabricaConfig {
             self.prompts.budgets.total_prompt_bytes,
         )?;
 
-        for stage in Stage::ALL {
+        for stage in ReasoningStage::all() {
             require_positive_u64(
                 &format!("timeouts.{}_seconds", stage.as_str()),
                 self.timeouts.for_stage(stage),
@@ -2270,16 +2453,36 @@ impl FabricaConfig {
         Ok(())
     }
 
-    pub fn resolved_model(&self, stage: Stage) -> &str {
+    pub fn sandbox_for_stage(&self, stage: ReasoningStage) -> bool {
+        self.copilot.sandbox || !matches!(stage, ReasoningStage::Delivery(_))
+    }
+
+    pub fn resolved_model(&self, stage: impl Into<ReasoningStage>) -> &str {
         self.models.resolve(stage)
     }
 
-    pub fn resolved_reasoning_effort(&self, stage: Stage) -> Option<ReasoningEffort> {
+    pub fn resolved_reasoning_effort(
+        &self,
+        stage: impl Into<ReasoningStage>,
+    ) -> Option<ReasoningEffort> {
         self.reasoning_effort.resolve(stage)
     }
 
-    pub fn resolved_context_tier(&self, stage: Stage) -> Option<ContextTier> {
-        self.context_tier.resolve(stage)
+    pub fn resolved_context_tier(&self, stage: impl Into<ReasoningStage>) -> Option<ContextTier> {
+        match stage.into() {
+            ReasoningStage::Delivery(stage) => self.context_tier.resolve(stage),
+            ReasoningStage::Decomposition | ReasoningStage::DecompositionCritique => {
+                self.context_tier.default
+            }
+        }
+    }
+
+    pub fn decomposition_diversity_warning(&self) -> Option<String> {
+        let draft = self.resolved_model(ReasoningStage::Decomposition);
+        let critique = self.resolved_model(ReasoningStage::DecompositionCritique);
+        (self.decomposition.mode != DecompositionMode::Off &&
+            self.decomposition.require_critique && model_family(draft) == model_family(critique))
+            .then(|| format!("decomposition model '{draft}' and decomposition_critique model '{critique}' share a model family; ADR 0011 recommends independent families"))
     }
 
     /// Builds an ADR 0016 [`TrustedActorPolicy`] for `self_login` using the resolved
@@ -2458,6 +2661,68 @@ fn require_positive_f64(field: &str, value: f64) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn decomposition_defaults_and_guardrails() {
+        let load = |settings: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\n{settings}")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let cfg = load("").unwrap();
+        let d = &cfg.decomposition;
+        assert_eq!(d.mode, DecompositionMode::Off);
+        assert_eq!((d.min_children, d.max_children, d.max_depth), (2, 5, 1));
+        assert!(d.require_critique);
+        assert_eq!(
+            (
+                d.max_critique_rounds,
+                d.max_proposals_per_issue,
+                d.max_credits
+            ),
+            (1, 2, None)
+        );
+        assert_eq!(cfg.timeouts.decomposition_seconds, 600);
+        assert_eq!(cfg.timeouts.decomposition_critique_seconds, 300);
+        let cfg = load("decomposition: {mode: auto, max_children: 8, max_depth: 2, max_critique_rounds: 2}\nmodels: {review: synthetic-review, decomposition_critique: null}").unwrap();
+        assert_eq!(
+            cfg.resolved_model(ReasoningStage::DecompositionCritique),
+            "synthetic-review"
+        );
+        assert_eq!(
+            cfg.resolved_model(ReasoningStage::Decomposition),
+            cfg.models.default
+        );
+        assert!(cfg.decomposition_diversity_warning().is_none());
+        let mut same_family =
+            load("decomposition: {mode: manual, native_sub_issues: false}\nmodels: {review: null}")
+                .unwrap();
+        assert_eq!(same_family.decomposition.mode, DecompositionMode::Manual);
+        assert!(!same_family.decomposition.native_sub_issues);
+        assert!(same_family.decomposition_diversity_warning().is_some());
+        same_family.decomposition.require_critique = false;
+        assert!(same_family.decomposition_diversity_warning().is_none());
+        for field in [
+            "mode: unknown",
+            "min_children: 1",
+            "min_children: 6",
+            "max_children: 9",
+            "max_depth: 0",
+            "max_depth: 3",
+            "max_critique_rounds: 3",
+            "max_proposals_per_issue: 0",
+            "max_credits: .nan",
+            "max_credits: -1",
+        ] {
+            assert!(
+                load(&format!("decomposition: {{{field}}}")).is_err(),
+                "{field}"
+            );
+        }
+        assert!(load("timeouts: {decomposition_critique_seconds: 0}").is_err());
+    }
 
     #[test]
     fn native_sub_issues_default_on_and_accept_a_boolean_override() {
@@ -2758,6 +3023,7 @@ observability:
             max_credits_per_issue: Some(30.0),
             log_format: Some(LogFormat::Json),
             trusted_agent_logins: Some(vec!["cli-agent[bot]".to_string()]),
+            ..Default::default()
         };
         let cfg_cli = FabricaConfig::load_from_yaml_str(Some(yaml), &env, &cli).unwrap();
         assert_eq!(cfg_cli.agents.trusted_logins, vec!["cli-agent[bot]"]);

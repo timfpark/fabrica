@@ -578,6 +578,7 @@ impl IssueAgentRunner {
                             correlation: fb_corr.clone(),
                             validation_ctx: OutputValidationContext {
                                 expected_unresolved_thread_ids: expected_ids,
+                                ..Default::default()
                             },
                             host_profile: self.ctx.host_profile.clone(),
                             copilot_home: self.ctx.copilot_home.clone(),
