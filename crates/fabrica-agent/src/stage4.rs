@@ -1,7 +1,7 @@
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    StageAttemptOutcome,
+    StageAttemptOutcome, StageRetries,
 };
 use fabrica_core::agent::{
     AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, OwnershipVerification,
@@ -32,6 +32,7 @@ use fabrica_core::telemetry::{
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::ops::ControlFlow;
 use std::path::{Component, Path};
 use std::time::Duration;
 
@@ -98,7 +99,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Recheck queue eligibility, ownership and head before renewals and submissions, plus CI before submission
+    /// - Recheck queue eligibility, ownership and head before renewals, retries and submissions, plus CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -299,38 +300,44 @@ impl IssueAgentRunner {
             delay = half;
         }
 
-        // Keep polling the harness during GitHub I/O. Neither a running subprocess
-        // nor a renewal write should be abandoned by dropping its future. Closing
-        // the receiver on claim loss prevents the next attempt from starting.
-        let (done, mut finished) = tokio::sync::oneshot::channel();
-        let (attempt, renewal) = tokio::join!(
-            async {
-                let result = self
-                    .run_stage_with_retries_while(req, budget, || !done.is_closed())
-                    .await;
-                let _ = done.send(());
-                result
-            },
-            async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut finished => break Ok(None),
-                        () = tokio::time::sleep(delay) => {}
-                    }
-                    match self
-                        .renew_review_claim(pr, &req.correlation, progress)
-                        .await
-                    {
-                        Ok(None) => delay = half,
-                        other => break other,
+        let mut retries = StageRetries::default();
+        let mut renewal_timer = std::pin::pin!(tokio::time::sleep(delay));
+        loop {
+            // Keep the same renewal deadline across attempts and backoff. Join
+            // both futures so neither a subprocess nor a claim write is dropped.
+            let (done, mut finished) = tokio::sync::oneshot::channel();
+            let (attempt, renewal) = tokio::join!(
+                async {
+                    let result = self.run_stage_attempt(req, budget, &mut retries).await;
+                    let _ = done.send(());
+                    result
+                },
+                async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut finished => break Ok(None),
+                            () = &mut renewal_timer => {}
+                        }
+                        match self
+                            .renew_review_claim(pr, &req.correlation, progress)
+                            .await
+                        {
+                            Ok(None) => renewal_timer.set(tokio::time::sleep(half)),
+                            other => break other,
+                        }
                     }
                 }
+            );
+            if let Some(stale) = renewal? {
+                return Ok(ReviewRun::Stale(stale));
             }
-        );
-        match renewal? {
-            Some(stale) => Ok(ReviewRun::Stale(stale)),
-            None => Ok(ReviewRun::Attempt(attempt)),
+            if let ControlFlow::Break(outcome) = attempt {
+                return Ok(ReviewRun::Attempt(outcome));
+            }
+            if let Some(stale) = self.stale_review(pr, false, progress).await? {
+                return Ok(ReviewRun::Stale(stale));
+            }
         }
     }
 
