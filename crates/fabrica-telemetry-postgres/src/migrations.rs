@@ -56,10 +56,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0008_fleet_escalations",
         sql: include_str!("../migrations/0008_fleet_escalations.sql"),
     },
+    Migration {
+        version: 9,
+        name: "0009_work_item_event_indexes",
+        sql: include_str!("../migrations/0009_work_item_event_indexes.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 8;
+pub const LATEST_SCHEMA_VERSION: u32 = 9;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -287,6 +292,19 @@ mod tests {
         // Verify PostgreSQL 16+ commit-safe seq column and role check constraint
         assert!(init_sql.contains("seq BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE"));
         assert!(init_sql.contains("CHECK (role IN ('author', 'reviewer'))"));
+    }
+
+    #[test]
+    fn work_item_migration_indexes_event_keys_by_repo_and_time() {
+        let migration = MIGRATIONS.iter().find(|m| m.version == 9).expect("v9");
+        let statements = split_sql_statements(migration.sql);
+        for key in ["pr_number", "issue_number"] {
+            let columns = format!("ON telemetry_events (repo, {key}, ts)");
+            assert!(
+                statements.iter().any(|sql| sql.contains(&columns)),
+                "{columns}"
+            );
+        }
     }
 
     #[test]
