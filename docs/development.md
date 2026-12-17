@@ -129,7 +129,10 @@ Keep [root guidance](../AGENTS.md) short. Put path-specific rules in the nearest
 wc -c AGENTS.md crates/AGENTS.md .github/instructions/rust.instructions.md
 cargo run --locked -p fabrica-runner -- render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fabrica-core/src/config.rs
 cargo test --locked -p fabrica-core -p fabrica-git scoped_guides
+cargo test --locked -p fabrica-runner --test stage_harness
 ```
+
+The [Stage 4 harness](../crates/fabrica-runner/tests/stage_harness.rs) renders the checked-out guides with [repository budgets](../.fabrica/config.yml) for Rust, root Cargo and toolchain files, webapp, and a mixed change across all guide directories. Extend the mixed case when adding a guide or instruction scope. A match alone does not guarantee the last rule survived: the harness checks the rendered text and fails on `scoped_guides` or `total_prompt` truncation, reporting source sizes, requested bytes and the limit. ADR packing is separate. Links such as the [ADR authoring checklist](../.github/instructions/adr-authoring.md) do not inject the referenced file.
 
 The [default preview](./cli.md#fabrica-render-prompt) uses synthetic issue/PR data and locally compiled templates. The [guide loader](../crates/fabrica-git/src/origin_main.rs) reads guides and prompt overrides from `origin/<default>`, **not local edits**, even with `--config`. Use the [offline `--fixture` example](./cli.md#preview-an-unmerged-guide) to check unmerged guides and cited ADR summaries. Repeat `--changed-file` to check combined scope. Inspect truncation warnings: `prompts.budgets.scoped_guides_bytes` covers matched guides together; root guidance and the rest of the prompt count toward `total_prompt_bytes`. The ADR index and summaries share `adrs_bytes`.
 
