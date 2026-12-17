@@ -11,20 +11,53 @@ use fabrica_core::decomposition::{
     DecompositionVerdict, DeliverySurface, TriggerSource,
 };
 use fabrica_core::marker::{
-    ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext,
+    ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext, TrustedActorPolicy,
     extract_verified_markers, format_decomposition_marker,
 };
 use fabrica_core::output::{FindingSeverity, ReadinessOutput};
+use fabrica_core::prompt::AdrSummaryEntry;
 use fabrica_core::telemetry::{
     DecompositionEvent as Event, DecompositionFailure as Failure, DecompositionSkip as Skip,
     sha256_hex,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+mod commands;
 
 pub(super) const LABEL: &str = "needs-decomposition";
 const AWAITING_APPROVAL: &str = "Decomposition proposed; awaiting human approval";
+const PROPOSAL_PAYLOAD: &str = "<details><summary>Full proposal</summary>";
+
+struct PendingProposal<'a> {
+    comment: &'a AgentIssueComment,
+    hash: String,
+}
+
+impl PendingProposal<'_> {
+    fn matches_issue(&self, current: &str) -> bool {
+        self.comment
+            .body
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix("Issue fingerprint: "))
+            .is_none_or(|hash| hash == current)
+    }
+}
+
+#[derive(Default)]
+struct SplitHistory<'a> {
+    open: BTreeMap<String, PendingProposal<'a>>,
+    count: usize,
+    last_decline: Option<(String, String)>,
+}
+
+fn comment_actor(comment: &AgentIssueComment) -> MarkerActor {
+    let mut actor = MarkerActor::new(&comment.author);
+    actor.user_type = comment.author_user_type;
+    actor
+}
 
 struct DecompositionProposal {
     id: String,
@@ -63,6 +96,27 @@ fn issue_hash(issue: &AgentIssue) -> String {
 }
 
 impl IssueAgentRunner {
+    fn governing_adr_hash(
+        &self,
+        subsystems: &[String],
+        relevant_adrs: &[AdrSummaryEntry],
+    ) -> Result<String, AgentPortError> {
+        let blobs = self.ports.git.origin_adr_blobs()?;
+        let governing: Vec<_> = blobs
+            .iter()
+            .filter(|(path, _)| {
+                if subsystems.is_empty() {
+                    *path == "docs/adrs/README.md"
+                } else {
+                    relevant_adrs
+                        .iter()
+                        .any(|entry| entry.matches_scope && entry.path == **path)
+                }
+            })
+            .collect();
+        Ok(fingerprint(&json!(governing).to_string()))
+    }
+
     fn emit_decomposition(&self, issue: u64, event: &Event<'_>) {
         let record = event.record(
             &self.base_corr(),
@@ -295,20 +349,7 @@ impl IssueAgentRunner {
         let corr = self.issue_corr(number, None);
         let (agents_guide, adr_index, relevant_adrs) =
             self.load_origin_main_guides(subsystems, &[], &corr);
-        let blobs = self.ports.git.origin_adr_blobs()?;
-        let governing: Vec<_> = blobs
-            .iter()
-            .filter(|(path, _)| {
-                if subsystems.is_empty() {
-                    *path == "docs/adrs/README.md"
-                } else {
-                    relevant_adrs
-                        .iter()
-                        .any(|entry| entry.matches_scope && entry.path == **path)
-                }
-            })
-            .collect();
-        let adr_hash = fingerprint(&json!(governing).to_string());
+        let adr_hash = self.governing_adr_hash(subsystems, &relevant_adrs)?;
         let depth = self
             .check_split_history(issue, &comments, trigger, &adr_hash)
             .await?;
@@ -405,21 +446,12 @@ impl IssueAgentRunner {
         let corr = self.issue_corr(number, None);
         let mut author = MarkerActor::new(issue.author.as_ref().map_or("", |a| a.login.as_str()));
         author.user_type = issue.author_user_type;
-        let actors = comments
-            .iter()
-            .map(|comment| {
-                let mut actor = MarkerActor::new(&comment.author);
-                actor.user_type = comment.author_user_type;
-                actor
-            })
-            .collect::<Vec<_>>();
         let policy = self
             .resolve_trusted_actor_policy_for_actors(
-                actors
+                comments
                     .iter()
-                    .zip(comments)
-                    .filter(|(_, c)| c.body.contains("fabrica:decomposition"))
-                    .map(|(a, _)| a.clone())
+                    .filter(|c| c.body.contains("fabrica:decomposition"))
+                    .map(comment_actor)
                     .chain(
                         issue
                             .body
@@ -462,17 +494,47 @@ impl IssueAgentRunner {
                 "Maximum decomposition depth reached.".into(),
             ));
         }
-        let mut ids = Vec::new();
-        let mut open = BTreeSet::new();
-        let mut declined = false;
+        let history = self.split_history(number, comments, &policy);
         let current = issue_hash(issue);
-        for (comment, actor) in comments.iter().zip(&actors) {
+        if history.open.values().any(|p| p.matches_issue(&current)) {
+            return Err(Stop::Skip(Skip::AlreadyProposed, String::new()));
+        }
+        if history.count >= self.config.decomposition.max_proposals_per_issue as usize {
+            return Err(Stop::Skip(
+                Skip::MaxProposalsReached,
+                "Maximum proposals reached. Please split this issue manually.".into(),
+            ));
+        }
+        if trigger != TriggerSource::ManualLabel
+            && history
+                .last_decline
+                .is_some_and(|(parent, adrs)| parent == current && adrs == adr_hash)
+        {
+            return Err(Stop::Skip(
+                Skip::PreviouslyDeclined,
+                "A split was declined for this issue and ADR revision.".into(),
+            ));
+        }
+        Ok(depth)
+    }
+
+    fn split_history<'a>(
+        &self,
+        number: u64,
+        comments: &'a [AgentIssueComment],
+        policy: &TrustedActorPolicy,
+    ) -> SplitHistory<'a> {
+        let corr = self.issue_corr(number, None);
+        let mut ids = Vec::new();
+        let mut history = SplitHistory::default();
+        for comment in comments {
+            let actor = comment_actor(comment);
             let verified = extract_verified_markers(
                 &comment.body,
                 MarkerSurface::IssueComment,
-                &MarkerVerificationContext::for_issue_comment(actor, number)
+                &MarkerVerificationContext::for_issue_comment(&actor, number)
                     .with_trusted_proposal_ids(&ids),
-                &policy,
+                policy,
             );
             self.emit_marker_rejections(
                 &corr,
@@ -487,40 +549,32 @@ impl IssueAgentRunner {
                     KnownMarkerKind::Decomposition => {
                         let id = marker.field("id").expect("verified proposal").to_owned();
                         ids.push(id.clone());
-                        let prior = comment
-                            .body
-                            .lines()
-                            .nth(1)
-                            .and_then(|line| line.strip_prefix("Issue fingerprint: "));
-                        if prior.is_none_or(|hash| hash == current) {
-                            open.insert(id);
-                        }
+                        history.open.insert(
+                            id,
+                            PendingProposal {
+                                comment,
+                                hash: marker.field("hash").expect("verified hash").to_owned(),
+                            },
+                        );
                     }
                     KnownMarkerKind::DecompositionDeclined => {
-                        open.remove(marker.field("proposal").expect("verified decline"));
-                        declined = marker.field("issue_hash") == Some(&current)
-                            && marker.field("adr_hash") == Some(adr_hash);
+                        history
+                            .open
+                            .remove(marker.field("proposal").expect("verified decline"));
+                        history.last_decline = Some((
+                            marker
+                                .field("issue_hash")
+                                .expect("verified issue hash")
+                                .into(),
+                            marker.field("adr_hash").expect("verified ADR hash").into(),
+                        ));
                     }
                     _ => {}
                 }
             }
         }
-        if !open.is_empty() {
-            return Err(Stop::Skip(Skip::AlreadyProposed, String::new()));
-        }
-        if ids.len() >= self.config.decomposition.max_proposals_per_issue as usize {
-            return Err(Stop::Skip(
-                Skip::MaxProposalsReached,
-                "Maximum proposals reached. Please split this issue manually.".into(),
-            ));
-        }
-        if declined && trigger != TriggerSource::ManualLabel {
-            return Err(Stop::Skip(
-                Skip::PreviouslyDeclined,
-                "A split was declined for this issue and ADR revision.".into(),
-            ));
-        }
-        Ok(depth)
+        history.count = ids.len();
+        history
     }
 
     async fn planning_stage(
@@ -835,7 +889,7 @@ impl DecompositionProposal {
         // Compact JSON stays on one fenced line so child Markdown cannot inject commands or markers.
         writeln!(
             out,
-            "\n<details><summary>Full proposal</summary>\n\n```json\n{}\n```\n\n</details>",
+            "\n{PROPOSAL_PAYLOAD}\n\n```json\n{}\n```\n\n</details>",
             self.payload
         )
         .unwrap();

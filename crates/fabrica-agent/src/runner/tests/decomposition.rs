@@ -52,6 +52,10 @@ fn draft(manual: bool, revised: bool) -> StageCallback {
             "stage":"decomposition","schema_version":1,"summary":"Two increments","verdict":"proposed",
             "rationale":if revised {"Integrated"} else {"Separate"}, "parent_disposition":"replace_with_children",
             "children":[child("c1"),child("c2")],
+            "open_design_decisions":[{"decision_id":"d1","question":"Which format?",
+                "options":[{"id":"text","label":"Text","summary":"Plain","tradeoffs":"Long"},
+                    {"id":"binary","label":"Binary","summary":"Compact","tradeoffs":"Opaque"}],
+                "recommended_option_id":"text","affects_children":["c1"],"blocking":true}],
             "downstream_prerequisite_rewrites":[{"downstream_issue":12,"keep_parent":false,
                 "replace_parent_with_local":["c2"],"rationale":"Needs export"}]
         })).unwrap();
@@ -372,6 +376,195 @@ fn comment(body: String) -> AgentIssueComment {
         created_at: None,
         body,
     }
+}
+
+async fn pending_split() -> (Fixture, String) {
+    let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
+    f.runner.config.decomposition.require_critique = false;
+    let CycleOutcome::DecompositionProposed { proposal_id, .. } =
+        f.runner.run_once().await.unwrap()
+    else {
+        panic!("expected proposal");
+    };
+    {
+        let mut state = f.github.0.lock().unwrap();
+        let mut proposal = comment(state.posted_comments.pop().unwrap().1);
+        proposal.created_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap());
+        state.comments.insert(11, vec![proposal]);
+        state.permission_checks.clear();
+    }
+    f.backlog.recorded_mutations.lock().unwrap().clear();
+    (f, proposal_id)
+}
+
+fn command(text: &str, author: &str) -> AgentIssueComment {
+    AgentIssueComment {
+        id: "34".into(),
+        author: author.into(),
+        author_user_type: Some(fabrica_core::marker::ActorUserType::User),
+        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap()),
+        body: format!("/fabrica {text}"),
+    }
+}
+
+fn send_command(f: &Fixture, text: &str) {
+    let mut state = f.github.0.lock().unwrap();
+    let history = state.comments.get_mut(&11).unwrap();
+    let mut sent = command(text, "maintainer-alice");
+    sent.id = (33 + history.len()).to_string();
+    history.push(sent);
+}
+
+#[tokio::test]
+async fn split_decline_persists_current_hashes_and_only_emits_once() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("decline-split {id} not needed"));
+    f.runner.run_once().await.unwrap();
+    {
+        let mut state = f.github.0.lock().unwrap();
+        assert_eq!(state.permission_checks, ["maintainer-alice"]);
+        assert_eq!(state.posted_comments.len(), 1);
+        let marker = state.posted_comments[0].1.clone();
+        let events = f.telemetry.events();
+        let event = events
+            .iter()
+            .find(|e| e.event == events::DECOMPOSITION_DECLINED)
+            .unwrap();
+        assert_eq!(event.issue_number, Some(11));
+        assert_eq!(event.fields["decliner"], "maintainer-alice");
+        assert_eq!(event.fields["proposal_id"], id);
+        let issue = &state.issues[&11];
+        let issue_hash = fabrica_core::telemetry::sha256_hex(
+            format!("{}\n{}", issue.title, issue.body.trim()).as_bytes(),
+        );
+        let adr_hash = fabrica_core::telemetry::sha256_hex(
+            json!([["docs/adrs/0002-life.md", "a".repeat(40)]])
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(event.fields["issue_hash"], &issue_hash[..12]);
+        assert_eq!(event.fields["adr_hash"], &adr_hash[..12]);
+        assert!(marker.starts_with(&format!(
+            "<!-- fabrica:decomposition-declined v=1 proposal={id} issue_hash={} adr_hash={} by=maintainer-alice at=",
+            &issue_hash[..12], &adr_hash[..12]
+        )));
+        state.comments.get_mut(&11).unwrap().push(comment(marker));
+    }
+    f.runner.run_once().await.unwrap();
+    assert_eq!(f.github.0.lock().unwrap().posted_comments.len(), 1);
+    assert_eq!(
+        f.telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == events::DECOMPOSITION_DECLINED)
+            .count(),
+        1
+    );
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_commands_require_a_live_human_and_a_prior_trusted_proposal() {
+    let (mut f, id) = pending_split().await;
+    {
+        let mut state = f.github.0.lock().unwrap();
+        state.write_permission_users.insert("writer[bot]".into());
+        let history = state.comments.get_mut(&11).unwrap();
+        let decline = format!("decline-split {id}");
+        let mut premature = command(&decline, "maintainer-alice");
+        premature.created_at = history[0].created_at;
+        history.extend([
+            premature,
+            command(&decline, "reader"),
+            command(&decline, "writer[bot]"),
+            command(&decline, "agent-alpha"),
+            command(&format!("approve-split {id} d1=invalid"), "reader"),
+        ]);
+    }
+    f.runner.run_once().await.unwrap();
+    for reason in ["bot_not_allowed", "untrusted_author", "scope_mismatch"] {
+        assert!(
+            f.telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "marker.rejected"
+                    && e.level == LogLevel::Warn
+                    && e.fields["reason_code"] == reason)
+        );
+    }
+    {
+        let mut state = f.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments, []);
+        let history = state.comments.get_mut(&11).unwrap();
+        history[0].author = "untrusted[bot]".into();
+    }
+    send_command(&f, &format!("decline-split {id}"));
+    f.runner.run_once().await.unwrap();
+    assert_eq!(f.github.0.lock().unwrap().posted_comments, []);
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_approval_validates_the_posted_options_before_accepting_a_correction() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("approve-split {id} d1=bogus"));
+    f.runner.run_once().await.unwrap();
+    {
+        let mut state = f.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments.len(), 1);
+        let reply = state.posted_comments[0].1.clone();
+        assert!(reply.contains("d1") && reply.contains("option") && reply.contains(&id));
+        state.comments.get_mut(&11).unwrap().push(comment(reply));
+    }
+    f.runner.run_once().await.unwrap();
+    assert!(
+        !f.telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::DECOMPOSITION_APPROVED)
+    );
+    send_command(&f, &format!("approve-split {id} d1=binary"));
+    f.runner.run_once().await.unwrap();
+    f.runner.run_once().await.unwrap();
+    let events = f.telemetry.events();
+    let approvals: Vec<_> = events
+        .iter()
+        .filter(|e| e.event == events::DECOMPOSITION_APPROVED)
+        .collect();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].fields["decision_overrides"]["d1"], "binary");
+    assert_eq!(f.github.0.lock().unwrap().posted_comments.len(), 1);
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_commands_ignore_changed_payloads_and_issues_no_longer_awaiting_review() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("approve-split {id} d1=edited"));
+    {
+        let mut state = f.github.0.lock().unwrap();
+        let proposal = &mut state.comments.get_mut(&11).unwrap()[0];
+        proposal.body = proposal.body.replace("binary", "edited");
+    }
+    f.runner.run_once().await.unwrap();
+    assert!(
+        !f.telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::DECOMPOSITION_APPROVED)
+    );
+    send_command(&f, &format!("decline-split {id}"));
+    f.github
+        .0
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&11)
+        .unwrap()
+        .labels
+        .clear();
+    f.runner.run_once().await.unwrap();
+    assert_eq!(f.github.0.lock().unwrap().posted_comments, []);
 }
 
 fn assert_reason(f: &Fixture, event: &str, reason: &str) {
