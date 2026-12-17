@@ -564,8 +564,10 @@ impl IssueAgentRunner {
                 reason_code,
                 detail,
             } => {
-                if let Err(error) = credits {
-                    return Err(Stop::Failure(Failure::CreditExceeded, error.to_string()));
+                if credits.is_err()
+                    && (reason_code == "credit_exceeded" || detail.starts_with("credit_exceeded:"))
+                {
+                    return Err(Stop::Failure(Failure::CreditExceeded, detail));
                 }
                 let failure = if reason_code == "timeout" {
                     Failure::Timeout
