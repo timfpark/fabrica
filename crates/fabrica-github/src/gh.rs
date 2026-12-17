@@ -3757,11 +3757,14 @@ mutation($threadId: ID!) {
             })
             .await
         {
-            Ok((statuses, _)) => checks.extend(
-                statuses
-                    .into_iter()
-                    .map(GhCommitStatus::into_check_run_info),
-            ),
+            Ok((statuses, _)) => {
+                *denied_generation = None;
+                checks.extend(
+                    statuses
+                        .into_iter()
+                        .map(GhCommitStatus::into_check_run_info),
+                );
+            }
             Err(GhError::ApiStatus {
                 status_code: 403,
                 message,
@@ -6682,6 +6685,10 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
         );
+        let statuses = http_200_with_headers(
+            "",
+            r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+        );
         let saml = r#"{"message":"Resource protected by organization SAML enforcement."}"#;
         let telemetry = Arc::new(Recorder::default());
         let client = check_client(vec![
@@ -6693,11 +6700,10 @@ X-RateLimit-Remaining: 4990\r\n\
             runs.clone(),
             runs.clone(),
             forbidden_response("", saml),
+            runs.clone(),
+            statuses.clone(),
             runs,
-            http_200_with_headers(
-                "",
-                r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
-            ),
+            statuses,
         ])
         .with_telemetry(telemetry.clone(), CorrelationContext::default());
         let read =
@@ -6725,6 +6731,12 @@ X-RateLimit-Remaining: 4990\r\n\
         let restored = read().await.unwrap();
         assert_eq!(restored[1].kind, CiCheckKind::CommitStatus);
         assert_eq!(restored[1].conclusion.as_deref(), Some("failure"));
+        let polled = client
+            .get_check_runs_info("octo/demo", "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(polled, restored);
+        assert_eq!(client.executor.status_requests(), 4);
     }
 
     #[tokio::test]
