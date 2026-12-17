@@ -796,25 +796,29 @@ fn validate_feedback(
             }
         }
         FeedbackStatus::Addressed => {
-            let present: BTreeSet<&str> = out
-                .dispositions
+            let expected: BTreeSet<_> = ctx
+                .expected_unresolved_thread_ids
                 .iter()
-                .map(|d| d.thread_id.as_str())
+                .map(String::as_str)
                 .collect();
-            for expected_id in &ctx.expected_unresolved_thread_ids {
-                if !present.contains(expected_id.as_str()) {
-                    errors.push(format!(
-                        "status 'addressed' is missing a disposition for unresolved thread '{expected_id}'"
-                    ));
-                }
-            }
+            let mut seen = BTreeSet::new();
             for (idx, d) in out.dispositions.iter().enumerate() {
-                if d.thread_id.trim().is_empty() {
+                let id = d.thread_id.as_str();
+                if id.trim().is_empty() {
                     errors.push(format!("dispositions[{idx}].thread_id must be non-empty"));
+                } else if !seen.insert(id) {
+                    errors.push(format!("dispositions[{idx}].thread_id is a duplicate"));
+                } else if !expected.contains(id) {
+                    errors.push(format!("dispositions[{idx}].thread_id is not actionable"));
                 }
                 if d.rationale.trim().is_empty() {
                     errors.push(format!("dispositions[{idx}].rationale must be non-empty"));
                 }
+            }
+            for expected_id in expected.difference(&seen) {
+                errors.push(format!(
+                    "status 'addressed' is missing a disposition for unresolved thread '{expected_id}'"
+                ));
             }
         }
     }
@@ -1023,6 +1027,75 @@ mod tests {
         } else {
             panic!("expected review output");
         }
+    }
+
+    fn parse_addressed_feedback(
+        ctx: &OutputValidationContext,
+        ids: &[&str],
+    ) -> Result<ParsedStageOutput, StageOutputError> {
+        let dispositions: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"thread_id": id, "action": "implemented", "rationale": "Fixed."})
+            })
+            .collect();
+        let response = wrap_sentinels(
+            &serde_json::json!({
+                "schema_version": 1, "stage": "feedback", "summary": "Handled.",
+                "status": "addressed", "dispositions": dispositions
+            })
+            .to_string(),
+        );
+        parse_and_validate_stage_output(Stage::Feedback, &response, ctx)
+    }
+
+    #[test]
+    fn feedback_rejects_superseded_or_duplicate_ids_alongside_current_feedback() {
+        let ctx = OutputValidationContext {
+            expected_unresolved_thread_ids: vec!["T1".into(), "review:503".into()],
+            ..Default::default()
+        };
+        for extra in ["review:502", "unknown", "T1", "review:503"] {
+            assert!(
+                matches!(
+                    parse_addressed_feedback(&ctx, &["review:503", "T1", extra]),
+                    Err(StageOutputError::ValidationFailed { .. })
+                ),
+                "accepted extra disposition for {extra}"
+            );
+        }
+        assert!(matches!(
+            parse_addressed_feedback(&ctx, &["review:503", "t1"]),
+            Err(StageOutputError::ValidationFailed { .. })
+        ));
+        parse_addressed_feedback(&ctx, &["review:503", "T1"]).unwrap();
+    }
+
+    #[test]
+    fn feedback_requires_no_dispositions_without_actionable_ids() {
+        let ctx = OutputValidationContext::default();
+        parse_addressed_feedback(&ctx, &[]).unwrap();
+        assert!(matches!(
+            parse_addressed_feedback(&ctx, &["review:502"]),
+            Err(StageOutputError::ValidationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn feedback_blocked_requires_a_reason_but_not_dispositions() {
+        let ctx = OutputValidationContext {
+            expected_unresolved_thread_ids: vec!["T1".into()],
+            ..Default::default()
+        };
+        let blocked = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"feedback","summary":"Blocked","status":"blocked","blocking_reason":"Need clarification."}"#,
+        );
+        parse_and_validate_stage_output(Stage::Feedback, &blocked, &ctx).unwrap();
+        let missing_reason = blocked.replace("Need clarification.", "");
+        assert!(matches!(
+            parse_and_validate_stage_output(Stage::Feedback, &missing_reason, &ctx),
+            Err(StageOutputError::ValidationFailed { .. })
+        ));
     }
 
     #[test]
