@@ -148,11 +148,11 @@ pub(crate) fn scrubbed_git_command(repo_dir: &Path) -> Command {
     cmd
 }
 
-fn run_git_with_token_raw(
+fn run_git_bytes(
     repo_dir: &Path,
     args: &[&str],
     gh_token: Option<&SecretString>,
-) -> Result<String, WorktreeError> {
+) -> Result<Vec<u8>, WorktreeError> {
     let mut cmd = scrubbed_git_command(repo_dir);
     cmd.args(args);
 
@@ -196,7 +196,15 @@ fn run_git_with_token_raw(
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
+}
+
+fn run_git_with_token_raw(
+    repo_dir: &Path,
+    args: &[&str],
+    gh_token: Option<&SecretString>,
+) -> Result<String, WorktreeError> {
+    Ok(String::from_utf8_lossy(&run_git_bytes(repo_dir, args, gh_token)?).into_owned())
 }
 
 fn run_git_with_token(
@@ -357,18 +365,44 @@ pub fn compute_pr_diff(
     base_branch: &str,
     head_sha: &str,
 ) -> Result<PrDiffSnapshot, WorktreeError> {
+    if !fabrica_core::attempt::is_valid_sha40(head_sha) {
+        return Err(WorktreeError::InvariantViolation(
+            "PR diff requires a full head SHA".into(),
+        ));
+    }
     let base_ref = format!("refs/remotes/origin/{base_branch}");
-    let range = format!("{base_ref}...{head_sha}");
-    let unified_diff = run_git_raw(workdir, &["diff", "--unified=3", &range])?;
-    let diff_stat = run_git(workdir, &["diff", "--stat", &range])?;
-    // Disable rename detection so renaming/deleting a reserved path still reports the source path.
-    let names_raw = run_git(workdir, &["diff", "--name-only", "--no-renames", &range])?;
-    let changed_files = names_raw
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    let base = run_git(workdir, &["merge-base", "--all", &base_ref, head_sha])?;
+    if !fabrica_core::attempt::is_valid_sha40(&base) {
+        return Err(WorktreeError::InvariantViolation(
+            "PR diff requires a unique merge base".into(),
+        ));
+    }
+    let unified_diff = run_git_raw(workdir, &["diff", "--unified=3", &base, head_sha, "--"])?;
+    let diff_stat = run_git(workdir, &["diff", "--stat", &base, head_sha, "--"])?;
+    // Keep both rename endpoints, without Git quoting or lossy path conversion.
+    let names = run_git_bytes(
+        workdir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &base,
+            head_sha,
+            "--",
+        ],
+        None,
+    )?;
+    let names = String::from_utf8(names).map_err(|_| {
+        WorktreeError::InvariantViolation("PR diff contains a non-UTF-8 path".into())
+    })?;
+    if !names.is_empty() && !names.ends_with('\0') {
+        return Err(WorktreeError::InvariantViolation(
+            "Incomplete PR changed-path list".into(),
+        ));
+    }
+    let changed_files = names.split_terminator('\0').map(str::to_owned).collect();
     Ok(PrDiffSnapshot {
         unified_diff,
         diff_stat,
@@ -1850,6 +1884,32 @@ mod tests {
             err,
             WorktreeError::InvalidPath(WorktreePathError::InsideTrustedParent { .. })
         ));
+    }
+
+    #[test]
+    fn pr_diff_preserves_both_rename_paths_beyond_prompt_limit() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let reserved = ".fabrica/old\tpolicy.yml";
+        git(&clone, &["mv", ".fabrica/config.yml", reserved]);
+        git(&clone, &["commit", "-m", "test: seed reserved path"]);
+        git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&clone, &["mv", reserved, "z-policy.yml"]);
+        std::fs::write(clone.join("a.txt"), "a".repeat(65_537)).unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-m", "test: move policy"]);
+        let head = current_head_sha(&clone).unwrap();
+        let diff = compute_pr_diff(&clone, "main", &head).unwrap();
+        assert!(diff.unified_diff.find("z-policy.yml").unwrap() > 65_536);
+        assert_eq!(diff.changed_files, [reserved, "a.txt", "z-policy.yml"]);
+        let gate = fabrica_core::completion::evaluate_human_merge_gate(
+            &diff.changed_files,
+            &[".fabrica/**".into()],
+            &[],
+            &[],
+        );
+        assert_eq!(gate.matched_paths, [reserved]);
+        assert!(compute_pr_diff(&clone, "missing", &head).is_err());
+        assert!(compute_pr_diff(&clone, "main", &head[..12]).is_err());
     }
 
     #[test]

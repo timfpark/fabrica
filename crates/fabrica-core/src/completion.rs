@@ -350,7 +350,8 @@ pub fn format_human_merge_handoff_comment(
         let _ = writeln!(
             out,
             "- **Option 1 (automated merge + cleanup):** Approve PR #{pr_number} on commit \
-             `{head_sha}` and remove `{LABEL_NEEDS_HUMAN}` so the agent merges it, updates the \
+             `{head_sha}` and remove `{LABEL_NEEDS_HUMAN}` from both PR #{pr_number} and \
+             issue #{issue_number} so the agent merges it, updates the \
              central Backlog Issue, and runs Stage 7 follow-up discovery automatically."
         );
         let _ = writeln!(

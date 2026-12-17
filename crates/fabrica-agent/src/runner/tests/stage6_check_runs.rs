@@ -1,5 +1,159 @@
 use super::*;
 
+#[tokio::test]
+async fn stage6_rechecks_live_evidence_after_gate_publication() {
+    type Race = (&'static str, fn(&mut FakeGitHubState));
+    let races: &[Race] = &[
+        ("head", |g| g.open_prs[0].head_sha = "e".repeat(40)),
+        ("link", |g| g.open_prs[0].closing_issues = Some(vec![99])),
+        ("author", |g| g.open_prs[0].author = Some("other".into())),
+        ("base", |g| g.open_prs[0].base_ref = "release".into()),
+        ("closed", |g| g.open_prs[0].state = "closed".into()),
+        ("draft", |g| g.open_prs[0].is_draft = true),
+        ("pr hold", |g| {
+            g.open_prs[0].labels.push(LABEL_NEEDS_HUMAN.into());
+        }),
+        ("issue hold", |g| {
+            g.issues
+                .get_mut(&13)
+                .unwrap()
+                .labels
+                .push(LABEL_NEEDS_HUMAN.into());
+        }),
+        ("pr gate", |g| {
+            g.open_prs[0].labels.push(LABEL_REQUIRE_HUMAN_MERGE.into());
+        }),
+        ("issue gate", |g| {
+            g.issues
+                .get_mut(&13)
+                .unwrap()
+                .labels
+                .push(LABEL_REQUIRE_HUMAN_MERGE.into());
+        }),
+        ("blocking review", |g| {
+            g.pr_reviews.get_mut(&110).unwrap()[0].state = "CHANGES_REQUESTED".into();
+        }),
+        ("dismissed", |g| {
+            g.pr_reviews.get_mut(&110).unwrap()[0].state = "DISMISSED".into();
+        }),
+        ("dismissed human", |g| {
+            g.pr_reviews.get_mut(&110).unwrap()[0].state = "DISMISSED".into();
+        }),
+        ("permission", |g| g.write_permission_users.clear()),
+        ("missing CI", |g| g.check_runs.clear()),
+        ("pending check", |g| {
+            let pending = make_check(2, "queue", "queued", None, None);
+            g.check_runs.values_mut().next().unwrap().push(pending);
+        }),
+        ("pending status", |g| {
+            let mut pending = make_check(2, "queue", "in_progress", None, None);
+            pending.kind = CiCheckKind::CommitStatus;
+            g.check_runs.values_mut().next().unwrap().push(pending);
+        }),
+    ];
+    for &(name, change) in races {
+        let head = "d".repeat(40);
+        let mut state = FakeGitHubState {
+            after_gate_publication: Some(change),
+            ..Default::default()
+        };
+        let mut pr = make_pr(110, 13, "agent-alpha", &head, &[], &[]);
+        pr.head_ref = "feature".into();
+        pr.closing_issues = Some(vec![13]);
+        if matches!(name, "permission" | "dismissed human") {
+            pr.labels.push(LABEL_REQUIRE_HUMAN_MERGE.into());
+            state.write_permission_users.insert("maintainer".into());
+        }
+        state.open_prs.push(pr);
+        state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        state.pr_reviews.insert(
+            110,
+            vec![PrReview {
+                id: 1,
+                author: "maintainer".into(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".into(),
+                commit_id: Some(head.clone()),
+                body: String::new(),
+                submitted_at: None,
+            }],
+        );
+        if matches!(name, "dismissed human" | "blocking review") {
+            let reviews = state.pr_reviews.get_mut(&110).unwrap();
+            reviews.push(PrReview {
+                id: 2,
+                author: "peer[bot]".into(),
+                ..reviews[0].clone()
+            });
+        }
+        state.check_runs.insert(
+            head,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let mut config = FabricaConfig::default();
+        config.review.wait_for_ci = false;
+        let mut runner = make_runner(
+            config,
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Followup);
+                Ok(ok_stage_result(
+                    StageOutput::Followup(FollowupOutput {
+                        schema_version: 1,
+                        stage: Stage::Followup,
+                        summary: "No follow-ups".into(),
+                        proposals: vec![],
+                    }),
+                    0.0,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_checks_write(true);
+        let outcome = runner.run_once().await.unwrap();
+        {
+            let g = github.0.lock().unwrap();
+            assert!(g.after_gate_publication.is_none(), "{name}");
+            assert_eq!(g.merge_pr_attempts, 0, "{name}");
+            assert_eq!(git.live_worktree_count(), 0, "{name}");
+            match name {
+                "pr gate" | "issue gate" | "permission" | "dismissed human" => {
+                    assert!(
+                        matches!(outcome, CycleOutcome::HandedOffForHumanMerge { .. }),
+                        "{name}"
+                    );
+                    assert_eq!(g.published.last().unwrap()["conclusion"], "action_required");
+                }
+                "dismissed" => assert_eq!(g.open_prs[0].labels, [LABEL_NEEDS_REVIEW]),
+                "pending status" | "pending check" | "missing CI" => {
+                    assert_eq!(outcome, CycleOutcome::Idle);
+                    assert_eq!(g.open_prs[0].labels, Vec::<String>::new());
+                }
+                _ => {}
+            }
+        }
+        if name == "missing CI" {
+            github.0.lock().unwrap().check_runs.insert(
+                "d".repeat(40),
+                vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+            );
+            assert!(matches!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PrMergedAndCompleted { .. }
+            ));
+            assert_eq!(github.0.lock().unwrap().merged_prs[0].2, "d".repeat(40));
+        }
+    }
+}
+
 async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) -> Arc<FakeGitHub> {
     let head = "d".repeat(40);
     state.human_owner = Some("maintainer".into());

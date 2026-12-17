@@ -9,8 +9,8 @@ pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
-    AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
-    PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    AgentPullRequestDetail, CheckRunInfo, CiReadMode, MergeOriginMainResult, PrDiffSnapshot,
+    PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
@@ -1605,6 +1605,7 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         git_ref: &'a str,
         include_commit_statuses: bool,
+        mode: CiReadMode,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>>;
 
     fn get_failed_run_logs<'a>(
