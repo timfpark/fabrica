@@ -1394,9 +1394,11 @@ pub(crate) async fn get_issue_timeline_handler(
     }
 }
 
-/// Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket
-/// phase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and
-/// backlog anomaly counts) across one or all repositories and optionally sliced by agent.
+/// Returns engineering system KPIs across one or all repositories, optionally sliced by agent.
+///
+/// Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,
+/// active CONWIP and backlog anomalies. For the non-additive Copilot and local check
+/// distributions, the window selects tracked merges, not individual execution events.
 #[utoipa::path(
     get,
     path = "/v1/kpis/summary",

@@ -214,9 +214,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket
-         *     phase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and
-         *     backlog anomaly counts) across one or all repositories and optionally sliced by agent.
+         * Returns engineering system KPIs across one or all repositories, optionally sliced by agent.
+         * @description Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,
+         *     active CONWIP and backlog anomalies. For the non-additive Copilot and local check
+         *     distributions, the window selects tracked merges, not individual execution events.
          */
         get: operations["get_kpis_summary_handler"];
         put?: never;
@@ -830,6 +831,11 @@ export interface components {
         };
         PhaseBreakdownSummary: {
             active_agent_execution_ms: components["schemas"]["DurationDistribution"];
+            /**
+             * @description Non-additive Copilot LLM time across all passes including rework, per tracked merge
+             *     with a measured Copilot completion through the merge.
+             */
+            copilot_llm_ms?: components["schemas"]["DurationDistribution"];
             /** @description Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3). */
             first_pass_active_agent_execution_ms?: components["schemas"]["DurationDistribution"];
             /** @description Additive Option A first-pass peer review queue wait (`peer_review_queue_wait_ms - rework_peer_review_queue_wait_ms`, ADR 0018 §3.3). */
@@ -837,6 +843,11 @@ export interface components {
             /** @description Additive Option A first-pass remote CI wait (`remote_ci_wait_ms - rework_remote_ci_wait_ms`, ADR 0018 §3.3). */
             first_pass_remote_ci_wait_ms?: components["schemas"]["DurationDistribution"];
             human_wait_ms: components["schemas"]["DurationDistribution"];
+            /**
+             * @description Non-additive local check time across all passes including rework, per tracked merge
+             *     with a measured command completion through the merge.
+             */
+            local_checks_ms?: components["schemas"]["DurationDistribution"];
             peer_review_queue_wait_ms: components["schemas"]["DurationDistribution"];
             pre_claim_backlog_wait_ms: components["schemas"]["DurationDistribution"];
             pre_claim_triage_wait_ms: components["schemas"]["DurationDistribution"];
