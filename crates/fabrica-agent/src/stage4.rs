@@ -43,6 +43,11 @@ struct ReviewProgress {
     check: Option<EscalationCheck>,
 }
 
+struct FreshReview {
+    claim_age: Duration,
+    comments: Vec<PrConversationComment>,
+}
+
 enum ReviewRun {
     Attempt(StageAttemptOutcome),
     Stale(CycleOutcome),
@@ -100,7 +105,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Recheck queue eligibility, ownership and head before renewals, retries, failures and submissions, plus CI before submission
+    /// - Recheck queue eligibility, ownership and head before each attempt, renewal, failure and submission, plus CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -220,7 +225,7 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         check_ci: bool,
         progress: &mut ReviewProgress,
-    ) -> Result<ControlFlow<CycleOutcome, Vec<PrConversationComment>>, AgentError> {
+    ) -> Result<ControlFlow<CycleOutcome, FreshReview>, AgentError> {
         let live = self
             .ports
             .github
@@ -239,12 +244,11 @@ impl IssueAgentRunner {
                 .github
                 .get_pr_conversation_comments(&self.ctx.repo, pr.number)
                 .await?;
-            if self
-                .review_claim_age(&live, &comments, progress)
-                .await?
-                .is_some()
-            {
-                return Ok(ControlFlow::Continue(comments));
+            if let Some(claim_age) = self.review_claim_age(&live, &comments, progress).await? {
+                return Ok(ControlFlow::Continue(FreshReview {
+                    claim_age,
+                    comments,
+                }));
             }
         }
         Ok(ControlFlow::Break(CycleOutcome::PeerReviewDiscardedStale {
@@ -254,15 +258,12 @@ impl IssueAgentRunner {
         }))
     }
 
-    async fn renew_review_claim(
+    async fn post_review_renewal(
         &self,
         pr: &AgentPullRequest,
         corr: &CorrelationContext,
         progress: &mut ReviewProgress,
-    ) -> Result<Option<CycleOutcome>, AgentError> {
-        if let ControlFlow::Break(stale) = self.check_review_freshness(pr, false, progress).await? {
-            return Ok(Some(stale));
-        }
+    ) -> Result<(), AgentError> {
         let marker = ReviewClaimMarker {
             agent: self.ctx.agent_login.clone(),
             sha: pr.head_sha.clone(),
@@ -276,28 +277,26 @@ impl IssueAgentRunner {
             .github
             .comment_issue(&self.ctx.repo, pr.number, &body)
             .await?;
-        Ok(None)
+        Ok(())
     }
 
     async fn run_claimed_review(
         &self,
         pr: &AgentPullRequest,
-        comments: &[PrConversationComment],
         req: &StageRunRequest,
         budget: &mut IssueCreditBudget,
         progress: &mut ReviewProgress,
     ) -> Result<ReviewRun, AgentError> {
         let half = Duration::from_secs(self.config.polling.review_claim_timeout_seconds) / 2;
-        let age = self.review_claim_age(pr, comments, progress).await?;
-        let mut delay = half.saturating_sub(age.unwrap_or(half));
-        // A resumed claim may already be in its renewal window.
+        // One live check covers both launch and any renewal already due after setup.
+        let age = match self.check_review_freshness(pr, false, progress).await? {
+            ControlFlow::Break(stale) => return Ok(ReviewRun::Stale(stale)),
+            ControlFlow::Continue(fresh) => fresh.claim_age,
+        };
+        let mut delay = half.saturating_sub(age);
         if delay.is_zero() {
-            if let Some(stale) = self
-                .renew_review_claim(pr, &req.correlation, progress)
-                .await?
-            {
-                return Ok(ReviewRun::Stale(stale));
-            }
+            self.post_review_renewal(pr, &req.correlation, progress)
+                .await?;
             delay = half;
         }
 
@@ -317,16 +316,17 @@ impl IssueAgentRunner {
                     loop {
                         tokio::select! {
                             biased;
-                            _ = &mut finished => break Ok(None),
+                            _ = &mut finished => break Ok::<_, AgentError>(None),
                             () = &mut renewal_timer => {}
                         }
-                        match self
-                            .renew_review_claim(pr, &req.correlation, progress)
-                            .await
+                        if let ControlFlow::Break(stale) =
+                            self.check_review_freshness(pr, false, progress).await?
                         {
-                            Ok(None) => renewal_timer.set(tokio::time::sleep(half)),
-                            other => break other,
+                            break Ok(Some(stale));
                         }
+                        self.post_review_renewal(pr, &req.correlation, progress)
+                            .await?;
+                        renewal_timer.set(tokio::time::sleep(half));
                     }
                 }
             );
@@ -540,7 +540,7 @@ impl IssueAgentRunner {
 
         drop(setup);
         let stage_attempt = self
-            .run_claimed_review(pr, &prior_comments, &req, &mut issue_budget, progress)
+            .run_claimed_review(pr, &req, &mut issue_budget, progress)
             .await;
         let post_run = self.stage_phase(corr, "post_run");
         let mut suggestions = BTreeMap::new();
@@ -886,7 +886,7 @@ impl IssueAgentRunner {
     ) -> Result<CycleOutcome, AgentError> {
         let comments = match self.check_review_freshness(pr, false, progress).await? {
             ControlFlow::Break(stale) => return Ok(stale),
-            ControlFlow::Continue(comments) => comments,
+            ControlFlow::Continue(fresh) => fresh.comments,
         };
         let checks = progress.check.as_slice();
         let head_sha = pr.head_sha.as_str();

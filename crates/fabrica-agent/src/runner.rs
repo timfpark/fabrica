@@ -4616,6 +4616,7 @@ mod tests {
         pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
         pr_conversation_comments: HashMap<u64, Vec<PrConversationComment>>,
         pr_conversation_error_on_call: Option<(u32, String)>,
+        after_pr_conversation_read: Option<fn(&mut FakeGitHubState)>,
         comment_clock: Option<Arc<dyn AgentRuntimePort>>,
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
@@ -5311,11 +5312,15 @@ mod tests {
                 {
                     return Err(AgentPortError::GitHub(err.clone()));
                 }
-                Ok(guard
+                let comments = guard
                     .pr_conversation_comments
                     .get(&pr_number)
                     .cloned()
-                    .unwrap_or_default())
+                    .unwrap_or_default();
+                if let Some(update) = guard.after_pr_conversation_read.take() {
+                    update(&mut guard);
+                }
+                Ok(comments)
             })
         }
 
@@ -12849,10 +12854,11 @@ mod tests {
             )],
             ..Default::default()
         };
-        // First get_pr_uncached (Tier 1a verify) returns sha_old; second (pre-submit freshness) returns sha_new!
-        gh_state
-            .pr_head_sha_on_get
-            .insert(60, VecDeque::from([sha_old.clone(), sha_new.clone()]));
+        // Keep the original head through Tier 1a and launch, then change it before submission.
+        gh_state.pr_head_sha_on_get.insert(
+            60,
+            VecDeque::from([sha_old.clone(), sha_old.clone(), sha_new.clone()]),
+        );
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
         let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
@@ -12882,12 +12888,13 @@ mod tests {
                 vec![],
             ),
             git.clone(),
-            stages,
+            stages.clone(),
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
         );
         let stale_outcome = runner.run_once().await.unwrap();
+        assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
         assert_eq!(
             stale_outcome,
             CycleOutcome::PeerReviewDiscardedStale {
