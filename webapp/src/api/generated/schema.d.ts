@@ -912,9 +912,11 @@ export interface components {
          */
         SpanPassKind: "pre_claim" | "first_pass" | "backward_loop" | "intra_phase_loop";
         StageBreakdownItem: {
+            context_tier?: string | null;
             /** Format: int64 */
             invocations: number;
             model?: string | null;
+            reasoning_effort?: string | null;
             stage: components["schemas"]["StageId"];
             /** Format: double */
             total_ai_credits: number;

@@ -270,7 +270,7 @@ impl CopilotStageHarness {
         let mut invocation = PendingInvocation {
             telemetry: self.telemetry.as_ref(),
             corr: &corr,
-            model: &spec.model,
+            spec: &spec,
             started: Instant::now(),
             emitted: false,
         };
@@ -482,7 +482,7 @@ impl CopilotStageHarness {
         );
         self.record_stage_metrics(
             &corr,
-            &spec.model,
+            &spec,
             outcome,
             total_duration_ms,
             total_usage.as_ref(),
@@ -788,22 +788,7 @@ impl CopilotStageHarness {
         timeout: Duration,
         invoked_at: DateTime<Utc>,
     ) {
-        let mut fields = Map::new();
-        fields.insert("model".to_string(), json!(spec.model));
-        fields.insert(
-            "reasoning_effort".to_string(),
-            match spec.reasoning_effort {
-                Some(e) => json!(e.as_str()),
-                None => Value::Null,
-            },
-        );
-        fields.insert(
-            "context_tier".to_string(),
-            match spec.context_tier {
-                Some(t) => json!(t.as_str()),
-                None => Value::Null,
-            },
-        );
+        let mut fields = copilot_model_fields(spec);
         fields.insert("timeout_seconds".to_string(), json!(timeout.as_secs()));
         fields.insert(
             "workdir_mode".to_string(),
@@ -999,10 +984,18 @@ impl CopilotStageHarness {
     }
 }
 
+fn copilot_model_fields(spec: &CopilotInvocationSpec) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("model".to_string(), json!(spec.model));
+    fields.insert("reasoning_effort".to_string(), json!(spec.reasoning_effort));
+    fields.insert("context_tier".to_string(), json!(spec.context_tier));
+    fields
+}
+
 struct PendingInvocation<'a> {
     telemetry: &'a dyn TelemetrySink,
     corr: &'a CorrelationContext,
-    model: &'a str,
+    spec: &'a CopilotInvocationSpec,
     started: Instant,
     emitted: bool,
 }
@@ -1036,8 +1029,7 @@ impl PendingInvocation<'_> {
         } else {
             LogLevel::Warn
         };
-        let mut fields = Map::new();
-        fields.insert("model".to_string(), json!(self.model));
+        let mut fields = copilot_model_fields(self.spec);
         fields.insert("outcome".to_string(), json!(outcome));
         fields.insert("exit_code".to_string(), json!(exit_code));
         fields.insert(event_fields::DURATION_MS.to_string(), json!(duration_ms));
@@ -1116,7 +1108,7 @@ impl CopilotStageHarness {
     fn record_stage_metrics(
         &self,
         corr: &CorrelationContext,
-        model: &str,
+        spec: &CopilotInvocationSpec,
         outcome: StageOutcome,
         duration_ms: u64,
         usage: Option<&CopilotUsage>,
@@ -1143,6 +1135,14 @@ impl CopilotStageHarness {
         ));
 
         if let Some(u) = usage {
+            let mut usage_labels = BTreeMap::new();
+            usage_labels.insert("repo".to_string(), corr.repo.clone());
+            usage_labels.insert("agent".to_string(), corr.agent.clone());
+            usage_labels.insert("stage".to_string(), stage_str);
+            usage_labels.insert("model".to_string(), spec.model.clone());
+            if let Some(tier) = spec.context_tier {
+                usage_labels.insert("context_tier".to_string(), tier.to_string());
+            }
             let token_pairs = [
                 ("input", u.input_tokens),
                 ("output", u.output_tokens),
@@ -1152,11 +1152,7 @@ impl CopilotStageHarness {
             ];
             for (token_type, val_opt) in token_pairs {
                 if let Some(v) = val_opt {
-                    let mut labels = BTreeMap::new();
-                    labels.insert("repo".to_string(), corr.repo.clone());
-                    labels.insert("agent".to_string(), corr.agent.clone());
-                    labels.insert("stage".to_string(), stage_str.clone());
-                    labels.insert("model".to_string(), model.to_string());
+                    let mut labels = usage_labels.clone();
                     labels.insert("token_type".to_string(), token_type.to_string());
                     #[allow(clippy::cast_precision_loss)]
                     let val_f64 = v as f64;
@@ -1169,15 +1165,10 @@ impl CopilotStageHarness {
                 }
             }
             if let Some(credits) = u.ai_credits {
-                let mut labels = BTreeMap::new();
-                labels.insert("repo".to_string(), corr.repo.clone());
-                labels.insert("agent".to_string(), corr.agent.clone());
-                labels.insert("stage".to_string(), stage_str);
-                labels.insert("model".to_string(), model.to_string());
                 self.metrics.record(MetricRecord::counter(
                     METRIC_COPILOT_CREDITS,
                     credits,
-                    labels,
+                    usage_labels,
                     now,
                 ));
             }
@@ -1592,6 +1583,8 @@ exit 0
                 .iter()
                 .find(|r| r.event == events::COPILOT_COMPLETED)
                 .unwrap();
+            assert_eq!(completed.fields.get("context_tier"), Some(&Value::Null));
+            assert_eq!(completed.fields.get("reasoning_effort"), Some(&Value::Null));
             let start: DateTime<Utc> = setup.fields["started_at"]
                 .as_str()
                 .unwrap()
@@ -1620,9 +1613,9 @@ exit 0
         }
         assert!(!metrics.0.lock().unwrap().is_empty());
 
-        // Verify configured context_tier is emitted in copilot.invoked telemetry
         let mut long_ctx_cfg = FabricaConfig::default();
         long_ctx_cfg.context_tier.readiness = Some(fabrica_core::config::ContextTier::LongContext);
+        long_ctx_cfg.reasoning_effort.default = Some(fabrica_core::config::ReasoningEffort::High);
         let req2 = base_request(tmp.path().to_path_buf(), copilot_home);
         let mut budget2 = IssueCreditBudget::new(Some(10.0), 0.0);
         let result2 = harness
@@ -1640,6 +1633,24 @@ exit 0
             last_invoked.fields.get("context_tier"),
             Some(&json!("long_context"))
         );
+        assert_eq!(last_invoked.fields["reasoning_effort"], "high");
+        let completed = records
+            .iter()
+            .rev()
+            .find(|r| r.event == events::COPILOT_COMPLETED)
+            .unwrap();
+        for key in ["model", "reasoning_effort", "context_tier"] {
+            assert_eq!(completed.fields[key], last_invoked.fields[key]);
+        }
+
+        let metrics = metrics.0.lock().unwrap();
+        for name in [METRIC_COPILOT_TOKENS, METRIC_COPILOT_CREDITS] {
+            let mut counters = metrics.iter().filter(|m| m.name == name);
+            assert!(!counters.next().unwrap().labels.contains_key("context_tier"));
+            let configured = counters.next_back().unwrap();
+            assert_eq!(configured.labels["context_tier"], "long_context");
+            assert!(!configured.labels.contains_key("reasoning_effort"));
+        }
     }
 
     #[cfg(unix)]
@@ -1836,6 +1847,9 @@ sleep 30
         assert_eq!(invoked.event, events::COPILOT_INVOKED);
         assert_eq!(completed.event, events::COPILOT_COMPLETED);
         assert_eq!(completed.copilot_session_id, invoked.copilot_session_id);
+        for key in ["reasoning_effort", "context_tier"] {
+            assert_eq!(completed.fields[key], invoked.fields[key]);
+        }
         assert_eq!(completed.fields["outcome"], outcome);
         assert_eq!(completed.fields["exit_code"], Value::Null);
         completed.fields[event_fields::DURATION_MS]

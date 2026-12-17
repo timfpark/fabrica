@@ -3744,12 +3744,24 @@
           "total_output_tokens"
         ],
         "properties": {
+          "context_tier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "invocations": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
           },
           "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
             "type": [
               "string",
               "null"

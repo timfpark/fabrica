@@ -1579,6 +1579,10 @@ pub struct StageBreakdownItem {
     pub stage: StageId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tier: Option<String>,
     pub invocations: u64,
     pub total_duration_ms: u64,
     pub total_ai_credits: f64,
