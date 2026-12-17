@@ -27,10 +27,11 @@ Checks:
   2. Conventional Commits format for commits ahead of the base branch
   3. Markdown YAML frontmatter structure and required fields
   4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  5. ADR integrity (unique NNNN prefixes, frontmatter title parity, README Records index parity, relative ./NNNN-*.md links)
-  6. Tool script self-tests (tools/tests/*.sh)
-  7. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
-  8. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
+  5. Tracked AGENTS.md files below 300 lines and a README.md per workspace member
+  6. ADR integrity (unique NNNN prefixes, title parity, nonempty Decision summary, Records and subsystem parity, relative links)
+  7. Tool script self-tests (tools/tests/*.sh)
+  8. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+  9. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
@@ -472,6 +473,73 @@ check_markdown() {
   return "$status"
 }
 
+check_guide_lengths() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  log "Checking tracked AGENTS.md line counts..."
+  git -C "$REPO_ROOT" ls-files -z -- ':(glob)**/AGENTS.md' | (
+    local file lines status=0
+    while IFS= read -r -d '' file; do
+      if ! lines="$(awk 'END { print NR }' "${REPO_ROOT}/${file}")"; then
+        err "${file}: cannot read tracked guide"
+        status=1
+      elif [[ "$lines" -ge 300 ]]; then
+        err "${file}: ${lines} lines; keep AGENTS.md below 300 lines including frontmatter"
+        status=1
+      fi
+    done
+    exit "$status"
+  )
+}
+
+check_workspace_readmes() {
+  if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+    return 0
+  fi
+
+  log "Checking workspace member READMEs..."
+  # Read the explicit path array without requiring Cargo in the metadata lane.
+  awk '
+    !members && /^[[:space:]]*\[/ {
+      workspace = ($0 ~ /^[[:space:]]*\[workspace\][[:space:]]*(#.*)?$/)
+      next
+    }
+    workspace && sub(/^[[:space:]]*members[[:space:]]*=[[:space:]]*\[[[:space:]]*/, "") {
+      members = 1
+    }
+    members {
+      sub(/^[[:space:]]*/, "")
+      while (match($0, /^("[^"]+"|\047[^\047]+\047)/)) {
+        print substr($0, 2, RLENGTH - 2)
+        $0 = substr($0, RLENGTH + 1)
+        sub(/^[[:space:]]*,?[[:space:]]*/, "")
+      }
+      if ($0 ~ /^\][[:space:]]*(#.*)?$/) {
+        complete = 1
+        exit
+      }
+      if ($0 !~ /^(#.*)?$/) exit 1
+    }
+    END {
+      if (!complete) {
+        print "error: Cargo.toml: expected [workspace] members array of quoted paths" > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "${REPO_ROOT}/Cargo.toml" | (
+    local member status=0
+    while IFS= read -r member; do
+      if [[ ! -f "${REPO_ROOT}/${member}/README.md" ]]; then
+        err "${member}/README.md: missing workspace member README.md (Cargo.toml)"
+        status=1
+      fi
+    done
+    exit "$status"
+  )
+}
+
 should_check_adr_integrity() {
   if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
     return 0
@@ -590,14 +658,13 @@ validate_adr_readme_index() {
     return 1
   fi
 
-  {
-    if [[ $# -gt 0 ]]; then
-      local f
-      for f in "$@"; do
-        printf '%s\n' "$f"
-      done
-    fi
-  } | awk -v readme_display="$readme_display" -v display_dir="$display_dir" '
+  local inputs=() base
+  for base in "$@"; do
+    inputs+=("${readme_path%/*}/${base}")
+  done
+  inputs+=("$readme_path")
+
+  awk -v readme_display="$readme_display" -v display_dir="$display_dir" '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -634,8 +701,46 @@ validate_adr_readme_index() {
         return 1
       }
     }
+    function add_tags(file, list,    items, n, i, tag) {
+      n = split(list, items, ",")
+      for (i = 1; i <= n; i++) {
+        tag = trim(items[i])
+        gsub(/^["\047]|["\047]$/, "", tag)
+        if (tag != "" && !((file, tag) in expected)) {
+          expected[file, tag] = 1
+          tags[file, ++tag_count[file]] = tag
+        }
+      }
+    }
+    function compare_tags(file, cell,    items, n, i, tag) {
+      n = split(cell, items, ",")
+      for (i = 1; i <= n; i++) {
+        tag = trim(items[i])
+        gsub(/^`|`$/, "", tag)
+        if (tag == "") continue
+        indexed[file, tag] = 1
+        if (!((file, tag) in expected)) {
+          printf "error: %s:%d: Subsystems: unexpected \047%s\047 for %s/%s\n", readme_display, FNR, tag, display_dir, file > "/dev/stderr"
+          errors++
+        }
+      }
+      for (i = 1; i <= tag_count[file]; i++) {
+        tag = tags[file, i]
+        if (!((file, tag) in indexed)) {
+          printf "error: %s:%d: Subsystems: missing \047%s\047 for %s/%s\n", readme_display, FNR, tag, display_dir, file > "/dev/stderr"
+          errors++
+        }
+      }
+    }
     BEGIN {
-      disk_count = 0
+      # Read numbered ADRs first, then compare their metadata with the index.
+      readme = ARGV[ARGC - 1]
+      for (i = 1; i < ARGC - 1; i++) {
+        base = ARGV[i]
+        sub(/^.*\//, "", base)
+        disk_adrs[base] = 1
+        disk_adr_order[++disk_count] = base
+      }
       in_fence = 0
       fence_char = ""
       fence_len = 0
@@ -645,17 +750,43 @@ validate_adr_readme_index() {
       table_state = 0
       errors = 0
     }
-    FILENAME == "-" {
-      sub(/\r$/, "", $0)
-      if ($0 != "") {
-        disk_adrs[$0] = 1
-        disk_adr_order[++disk_count] = $0
-      }
-      next
+    FNR == 1 {
+      base = FILENAME
+      sub(/^.*\//, "", base)
+      in_fence = in_subsystems = in_summary = 0
+      in_fm = ($0 ~ /^---\r?$/)
+      if (in_fm) next
     }
     {
       sub(/\r$/, "", $0)
+      if (in_fm) {
+        if ($0 == "---") {
+          in_fm = 0
+        } else if ($0 ~ /^subsystems:/) {
+          in_subsystems = 1
+          sub(/^subsystems:[[:space:]]*/, "")
+          sub(/[[:space:]]+#.*/, "")
+          $0 = trim($0)
+          if ($0 ~ /^\[.*\]$/) add_tags(base, substr($0, 2, length($0) - 2))
+        } else if (in_subsystems && $0 ~ /^[[:space:]]*-[[:space:]]+/) {
+          sub(/^[[:space:]]*-[[:space:]]+/, "")
+          sub(/[[:space:]]+#.*/, "")
+          add_tags(base, $0)
+        } else if ($0 ~ /^[^[:space:]#]/) {
+          in_subsystems = 0
+        }
+        next
+      }
       if (update_fence($0)) {
+        next
+      }
+      if (FILENAME != readme) {
+        if ($0 ~ /^##?[[:space:]]+/) {
+          in_summary = (tolower(trim($0)) == "## decision summary")
+          if (in_summary) found_summary[base] = 1
+        } else if (in_summary && trim($0) != "") {
+          has_content[base] = 1
+        }
         next
       }
       if ($0 ~ /^##[[:space:]]+Records[[:space:]]*$/) {
@@ -675,6 +806,15 @@ validate_adr_readme_index() {
         next
       }
       if (table_state == 0) {
+        subsystem_column = 0
+        n = split($0, columns, /[|]/)
+        for (i = 2; i <= n; i++) {
+          if (trim(columns[i]) == "Subsystems") subsystem_column = i
+        }
+        if (!subsystem_column) {
+          printf "error: %s:%d: missing Subsystems column in Records table\n", readme_display, FNR > "/dev/stderr"
+          errors++
+        }
         table_state = 1
         next
       }
@@ -725,6 +865,10 @@ validate_adr_readme_index() {
       if (!(target_file in disk_adrs)) {
         printf "error: %s:%d: ADR Records link \047./%s\047 points to missing file \047%s/%s\047\n", readme_display, FNR, target_file, display_dir, target_file > "/dev/stderr"
         errors++
+      } else if (subsystem_column) {
+        gsub(/\\[|]/, "", $0)
+        split($0, columns, /[|]/)
+        compare_tags(target_file, columns[subsystem_column])
       }
     }
     END {
@@ -737,6 +881,14 @@ validate_adr_readme_index() {
       }
       for (i = 1; i <= disk_count; i++) {
         f = disk_adr_order[i]
+        if (!has_content[f]) {
+          printf "error: %s/%s: %s \047## Decision summary\047 section\n", display_dir, f, (found_summary[f] ? "empty" : "missing") > "/dev/stderr"
+          errors++
+        }
+        if (!tag_count[f]) {
+          printf "error: %s/%s: missing or empty frontmatter \047subsystems\047 list\n", display_dir, f > "/dev/stderr"
+          errors++
+        }
         if (!(f in seen_target)) {
           n = substr(f, 1, 4)
           printf "error: %s: missing Records table entry for \047%s/%s\047 (expected \047[%s](./%s)\047)\n", readme_display, display_dir, f, n, f > "/dev/stderr"
@@ -747,7 +899,7 @@ validate_adr_readme_index() {
         exit 1
       }
     }
-  ' - "$readme_path"
+  ' "${inputs[@]}"
 }
 
 validate_adr_relative_links() {
@@ -1244,6 +1396,15 @@ main() {
 
   if ! check_markdown; then
     status=1
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
+    if ! check_guide_lengths; then
+      status=1
+    fi
+    if ! check_workspace_readmes; then
+      status=1
+    fi
   fi
 
   if should_check_adr_integrity; then

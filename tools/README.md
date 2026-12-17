@@ -239,14 +239,19 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
 2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
 3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
 4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
-5. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
+5. Checks the working tree on full-repository runs, including `--skip-rust --skip-webapp`, without invoking Cargo:
+   * Every Git-tracked `AGENTS.md` must have **fewer than 300 lines**. Frontmatter, blank lines and an unterminated final line all count.
+   * Each member listed in the root `Cargo.toml` `[workspace]` `members` array must have a `README.md` in its directory.
+6. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
    * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
    * **Filename-to-frontmatter title parity:** each ADR's YAML `title` starts with `ADR NNNN:` matching its filename prefix.
+   * **Decision summary:** each ADR has a `## Decision summary` section with content before the next top-level or second-level heading or the end of the file.
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
+   * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-6. Runs executable tool self-test scripts in `tools/tests/*.sh` (including `tools/tests/check-adr.sh` covering ADR integrity pass and failure modes; skipped when explicit Markdown path arguments are passed).
-7. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
-8. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
+7. Runs executable tool self-test scripts in `tools/tests/*.sh` (including `tools/tests/check-adr.sh` covering guides, workspace READMEs and ADR integrity; skipped when explicit Markdown path arguments are passed).
+8. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
+9. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 
@@ -263,7 +268,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
 # Validate specific Markdown files or directories
 ./tools/check README.md docs/
 
-# Skip Rust or webapp checks (for example, when CI runs jobs in parallel)
+# Run the metadata-only lane (no Rust or webapp build)
 ./tools/check --skip-rust --skip-webapp
 
 # Allow running checks on the default branch (for example, after pulling main)
