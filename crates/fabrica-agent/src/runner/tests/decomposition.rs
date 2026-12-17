@@ -186,6 +186,11 @@ async fn decomposition_triggers_revise_then_handoff_a_single_proposal() {
         assert_eq!(f.git.live_worktree_count(), 0);
         assert!(f.git.pushed_branches.lock().unwrap().is_empty());
         let events = f.telemetry.events();
+        let handoff = events
+            .iter()
+            .find(|e| e.event == events::ESCALATION_TRIGGERED)
+            .unwrap();
+        assert_eq!(handoff.stage, Some(ReasoningStage::Decomposition.into()));
         assert_eq!(
             events
                 .iter()
@@ -199,6 +204,146 @@ async fn decomposition_triggers_revise_then_handoff_a_single_proposal() {
                 "decomposition.proposed"
             ]
         );
+    }
+}
+
+#[tokio::test]
+async fn decomposition_read_error_keeps_the_claim_and_label_for_retry() {
+    let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
+    f.runner.config.decomposition.require_critique = false;
+    f.github.0.lock().unwrap().label_actor_error =
+        Some(AgentPortError::GitHub("timeline unavailable".into()));
+    assert!(matches!(
+        f.runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(_)))
+    ));
+    {
+        let state = f.github.0.lock().unwrap();
+        assert_eq!(state.issues[&11].assignees, ["agent-alpha"]);
+        assert_eq!(state.issues[&11].labels, ["needs-decomposition"]);
+        assert_eq!(state.posted_comments, []);
+    }
+    assert_eq!(
+        *f.backlog.recorded_mutations.lock().unwrap(),
+        [BacklogMutation::claim(11, "agent-alpha")]
+    );
+    assert!(!f.telemetry.events().iter().any(|e| matches!(
+        e.event.as_str(),
+        events::DECOMPOSITION_FAILED | events::ESCALATION_TRIGGERED
+    )));
+    assert!(matches!(
+        f.runner.run_once().await.unwrap(),
+        CycleOutcome::DecompositionProposed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn decomposition_cleanup_failure_preserves_shutdown_and_proposal() {
+    for cancelled in [true, false] {
+        let stage: StageCallback = if cancelled {
+            Box::new(|_, _, _| Err(StageRunError::Cancelled))
+        } else {
+            draft(true, false)
+        };
+        let mut f = fixture(DecompositionMode::Manual, true, vec![stage]);
+        f.runner.config.decomposition.require_critique = false;
+        f.git.fail_detached_cleanup.store(true, Ordering::SeqCst);
+        let outcome = f.runner.run_once().await.unwrap();
+        if cancelled {
+            assert_eq!(outcome, CycleOutcome::Shutdown);
+            assert_eq!(f.github.0.lock().unwrap().posted_comments, []);
+        } else {
+            assert!(matches!(
+                outcome,
+                CycleOutcome::DecompositionProposed { .. }
+            ));
+        }
+        assert!(
+            !f.telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::DECOMPOSITION_FAILED)
+        );
+    }
+}
+
+#[tokio::test]
+async fn decomposition_only_reports_backlog_failures_for_backlog_mutations() {
+    for backlog_error in [true, false] {
+        let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
+        f.runner.config.decomposition.require_critique = false;
+        if backlog_error {
+            f.backlog.mutation_statuses.lock().unwrap().extend([
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::AcquireExhaustedNotedOnIssue,
+            ]);
+        } else {
+            f.github
+                .0
+                .lock()
+                .unwrap()
+                .remove_label_error
+                .insert(11, "unavailable".into());
+        }
+        assert!(matches!(
+            f.runner.run_once().await,
+            Err(AgentError::Port(_))
+        ));
+        if backlog_error {
+            assert_reason(&f, events::DECOMPOSITION_FAILED, "backlog_error");
+        } else {
+            assert!(
+                !f.telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::DECOMPOSITION_FAILED)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn decomposition_releases_closed_parents_without_a_human_handoff() {
+    for (reason, verdict) in [
+        ("completed", "approve"),
+        ("not_planned", "approve"),
+        ("completed", "reject"),
+    ] {
+        let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+        let github = f.github.clone();
+        let mut review = critique(verdict);
+        f.runner.ports.stage_runner = FakeStageRunner::new(vec![
+            draft(true, false),
+            Box::new(move |config, req, budget| {
+                let mut state = github.0.lock().unwrap();
+                let issue = state.issues.get_mut(&11).unwrap();
+                issue.state = "closed".into();
+                issue.state_reason = Some(reason.into());
+                review(config, req, budget)
+            }),
+        ]);
+        assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = f.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments, []);
+        assert_eq!(state.issues[&11].assignees, [] as [String; 0]);
+        assert_eq!(state.issues[&11].labels, ["needs-decomposition"]);
+        assert!(!f.telemetry.events().iter().any(|e| matches!(
+            e.event.as_str(),
+            events::DECOMPOSITION_PROPOSED | events::ESCALATION_TRIGGERED
+        )));
+        let mutations = f.backlog.recorded_mutations.lock().unwrap();
+        let release = mutations.last().unwrap();
+        if reason == "completed" {
+            assert_eq!(release, &BacklogMutation::reconcile_complete(11));
+        } else {
+            assert!(
+                matches!(release, BacklogMutation::Release { issue_number: 11, agent, outcome }
+                if agent == "agent-alpha" && outcome != "Needs clarification")
+            );
+        }
     }
 }
 

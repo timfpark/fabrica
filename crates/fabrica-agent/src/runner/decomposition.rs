@@ -36,6 +36,8 @@ struct DecompositionProposal {
 
 enum Stop {
     Shutdown,
+    Port(AgentPortError),
+    Closed { completed: bool },
     Skip(Skip, String),
     Failure(Failure, String),
     Clarify(String),
@@ -43,7 +45,7 @@ enum Stop {
 
 impl From<AgentPortError> for Stop {
     fn from(error: AgentPortError) -> Self {
-        Self::Failure(Failure::BacklogError, error.to_string())
+        Self::Port(error)
     }
 }
 
@@ -93,12 +95,36 @@ impl IssueAgentRunner {
         } else {
             TriggerSource::ManualLabel
         };
-        let number = issue.number;
         let start = self.ports.runtime.now_utc();
         let mut budget = planning_budget(issue_budget, self.config.decomposition.max_credits);
         let result = self
             .plan_split(issue, subsystems, trigger, seed, &mut budget)
             .await;
+        self.finish_decomposition(issue.number, trigger, start, result)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, AgentError::Port(AgentPortError::Backlog(_))) {
+                    self.emit_decomposition(
+                        issue.number,
+                        &Event::Failed {
+                            trigger_source: trigger,
+                            reason_code: Failure::BacklogError,
+                            details: &error.to_string(),
+                        },
+                    );
+                }
+            })
+    }
+
+    async fn finish_decomposition(
+        &self,
+        number: u64,
+        trigger: TriggerSource,
+        start: chrono::DateTime<chrono::Utc>,
+        result: Result<(DecompositionProposal, String), Stop>,
+    ) -> Result<CycleOutcome, AgentError> {
+        let mut corr = self.issue_corr(number, None);
+        corr.stage = Some(ReasoningStage::Decomposition.into());
         let (proposal, comment, label, mutation) = match result {
             Ok((proposal, comment)) => (
                 Some(proposal),
@@ -133,6 +159,11 @@ impl IssueAgentRunner {
                     }
                     Stop::Clarify(detail) => detail,
                     Stop::Shutdown => return Ok(CycleOutcome::Shutdown),
+                    Stop::Port(error) => return Err(error.into()),
+                    Stop::Closed { completed } => {
+                        self.release_closed_parent(number, completed, &corr).await?;
+                        return Ok(CycleOutcome::Idle);
+                    }
                 };
                 let comment = (!open).then(|| {
                     self.redact(&format!(
@@ -156,41 +187,22 @@ impl IssueAgentRunner {
                 (None, comment, label, mutation)
             }
         };
-        let handoff = self
+        let status = self
             .handoff_issue(
-                number,
+                &corr,
                 label,
                 "decomposition",
                 comment.as_deref(),
                 &mutation,
                 None,
             )
-            .await;
-        let delivered = match handoff {
-            Ok(BacklogMutationStatus::Updated { .. }) if trigger == TriggerSource::ManualLabel => {
-                self.ports
-                    .github
-                    .remove_issue_label(&self.ctx.repo, number, LABEL)
-                    .await
-                    .map_err(AgentError::from)
-            }
-            Ok(BacklogMutationStatus::Updated { .. }) => Ok(()),
-            Ok(status) => Err(AgentPortError::Backlog(format!(
-                "Decomposition release aborted: {status:?}"
-            ))
-            .into()),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = delivered {
-            self.emit_decomposition(
-                number,
-                &Event::Failed {
-                    trigger_source: trigger,
-                    reason_code: Failure::BacklogError,
-                    details: &error.to_string(),
-                },
-            );
-            return Err(error);
+            .await?;
+        verify_release(&status)?;
+        if trigger == TriggerSource::ManualLabel {
+            self.ports
+                .github
+                .remove_issue_label(&self.ctx.repo, number, LABEL)
+                .await?;
         }
         let Some(proposal) = proposal else {
             return Ok(CycleOutcome::Escalated {
@@ -219,6 +231,36 @@ impl IssueAgentRunner {
             issue_number: number,
             proposal_id: proposal.id,
         })
+    }
+
+    async fn release_closed_parent(
+        &self,
+        issue_number: u64,
+        completed: bool,
+        corr: &super::CorrelationContext,
+    ) -> Result<(), AgentPortError> {
+        self.unassign_self_from_issue_if_user(issue_number).await;
+        let mutation = if completed {
+            BacklogMutation::reconcile_complete(issue_number)
+        } else {
+            BacklogMutation::Release {
+                issue_number,
+                agent: self.ctx.agent_login.clone(),
+                outcome: "Closed without completion".into(),
+            }
+        };
+        let status = self
+            .ports
+            .backlog
+            .apply_mutation(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                &self.config,
+                &mutation,
+                corr,
+            )
+            .await?;
+        verify_release(&status)
     }
 
     fn proposal_release(&self, issue_number: u64) -> BacklogMutation {
@@ -339,12 +381,19 @@ impl IssueAgentRunner {
                 budget,
             )
             .await;
-        worktree.cleanup()?;
+        let _ = worktree.cleanup();
+        if matches!(result, Err(Stop::Shutdown)) {
+            return Err(Stop::Shutdown);
+        }
+        let live = self.ports.github.get_issue_uncached(repo, number).await?;
+        if !live.is_open() {
+            return Err(Stop::Closed {
+                completed: live.is_closed_completed(),
+            });
+        }
         let proposal = result?;
         let comment = proposal.render(trigger, depth + 1)?;
-        let live = self.ports.github.get_issue_uncached(repo, number).await?;
-        if !live.is_open()
-            || live.title != issue.title
+        if live.title != issue.title
             || live.body != issue.body
             || (trigger == TriggerSource::ManualLabel && !live.has_any_label(&[LABEL]))
         {
@@ -677,6 +726,15 @@ impl IssueAgentRunner {
                 }
             }
         }
+    }
+}
+
+fn verify_release(status: &BacklogMutationStatus) -> Result<(), AgentPortError> {
+    match status {
+        BacklogMutationStatus::Updated { .. } => Ok(()),
+        _ => Err(AgentPortError::Backlog(format!(
+            "Decomposition release aborted: {status:?}"
+        ))),
     }
 }
 

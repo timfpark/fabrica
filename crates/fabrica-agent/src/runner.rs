@@ -3454,7 +3454,7 @@ impl IssueAgentRunner {
         active_phase: Option<StagePhase<'_>>,
     ) -> Result<(), AgentError> {
         self.handoff_issue(
-            issue_number,
+            &self.issue_corr(issue_number, Some(Stage::Readiness)),
             label,
             reason_code,
             Some(comment),
@@ -3467,14 +3467,14 @@ impl IssueAgentRunner {
 
     async fn handoff_issue(
         &self,
-        issue_number: u64,
+        corr: &CorrelationContext,
         label: &str,
         reason_code: &str,
         comment: Option<&str>,
         backlog_mutation: &BacklogMutation,
         active_phase: Option<StagePhase<'_>>,
     ) -> Result<BacklogMutationStatus, AgentError> {
-        let corr = self.issue_corr(issue_number, Some(Stage::Readiness));
+        let issue_number = backlog_mutation.issue_number();
 
         let diagnostic = if let Some(body) = comment {
             self.post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), body)
@@ -3514,13 +3514,13 @@ impl IssueAgentRunner {
                 &self.ctx.backlog_target,
                 &self.config,
                 backlog_mutation,
-                &corr,
+                corr,
             )
             .await?;
 
         drop(active_phase);
         self.emit_escalation_triggered(
-            &corr,
+            corr,
             label,
             reason_code,
             human.assignee.as_deref(),
@@ -4451,6 +4451,7 @@ mod tests {
     struct FakeGitHubState {
         parents: Vec<u64>,
         label_actor: Option<Actor>,
+        label_actor_error: Option<AgentPortError>,
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
         publish_errors: VecDeque<Option<u16>>,
@@ -4568,7 +4569,13 @@ mod tests {
             _: u64,
             _: &'a str,
         ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>> {
-            Box::pin(async { Ok(self.0.lock().unwrap().label_actor.clone()) })
+            Box::pin(async {
+                let mut state = self.0.lock().unwrap();
+                if let Some(error) = state.label_actor_error.take() {
+                    return Err(error);
+                }
+                Ok(state.label_actor.clone())
+            })
         }
 
         fn list_assigned_open_issues<'a>(
@@ -5543,6 +5550,7 @@ mod tests {
         reaped: Vec<fabrica_core::worktree::ReapedWorktree>,
         live_counter: Arc<AtomicUsize>,
         cleaned: AtomicBool,
+        fail_cleanup: bool,
     }
 
     impl FakeWorktreeLease {
@@ -5561,6 +5569,7 @@ mod tests {
                 reaped: Vec::new(),
                 live_counter,
                 cleaned: AtomicBool::new(false),
+                fail_cleanup: false,
             }
         }
 
@@ -5592,7 +5601,9 @@ mod tests {
             &self.reaped
         }
         fn cleanup(self: Box<Self>) -> Result<(), AgentPortError> {
-            drop(self);
+            if self.fail_cleanup {
+                return Err(AgentPortError::Git("cleanup failed".into()));
+            }
             Ok(())
         }
     }
@@ -5602,6 +5613,7 @@ mod tests {
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
+        fail_detached_cleanup: AtomicBool,
         branch_probes: Mutex<Vec<String>>,
         remote_branch: Mutex<Result<Option<String>, String>>,
         pushed_branches: Mutex<Vec<String>>,
@@ -5628,6 +5640,7 @@ mod tests {
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
+                fail_detached_cleanup: AtomicBool::new(false),
                 branch_probes: Mutex::new(Vec::new()),
                 remote_branch: Mutex::new(Ok(None)),
                 pushed_branches: Mutex::new(Vec::new()),
@@ -5723,12 +5736,14 @@ mod tests {
             &self,
             label: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
-            Ok(Box::new(FakeWorktreeLease::new(
+            let mut lease = FakeWorktreeLease::new(
                 PathBuf::from(format!("/tmp/fake-wt/{label}")),
                 "a".repeat(40),
                 None,
                 self.live_worktrees.clone(),
-            )))
+            );
+            lease.fail_cleanup = self.fail_detached_cleanup.load(Ordering::SeqCst);
+            Ok(Box::new(lease))
         }
 
         fn create_detached_review_worktree(
