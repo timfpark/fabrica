@@ -101,6 +101,7 @@ struct StoreState {
     fail_next_lifecycle_upsert: Option<String>,
     fail_next_lifecycle_delete: Option<String>,
     fail_next_latest_event_seq: Option<String>,
+    fail_next_fleet_agents: Option<String>,
 }
 
 impl StoreState {
@@ -197,6 +198,10 @@ impl InMemoryTelemetryStore {
 
     pub(crate) fn fail_next_latest_event_seq(&self, msg: impl Into<String>) {
         self.inner.lock().unwrap().fail_next_latest_event_seq = Some(msg.into());
+    }
+
+    pub(crate) fn fail_next_fleet_agents(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_fleet_agents = Some(msg.into());
     }
 }
 
@@ -392,7 +397,10 @@ impl TelemetryStore for InMemoryTelemetryStore {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
         Box::pin(async move {
-            let state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap();
+            if let Some(msg) = state.fail_next_fleet_agents.take() {
+                return Err(TelemetryStoreError::Query(msg));
+            }
             let list = state
                 .fleet_state
                 .values()

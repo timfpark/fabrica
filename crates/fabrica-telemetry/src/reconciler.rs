@@ -518,9 +518,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 changes.watch(self.store.as_ref(), repo).await?;
             }
             inserted = self.store.upsert_github_timeline_events(&value).await?;
-            if let Some(hub) = &self.event_hub
-                && hub.subscriber_count() > 0
-            {
+            if let Some(hub) = &self.event_hub {
                 changes.publish(self.store.as_ref(), hub).await?;
             }
         }
@@ -681,9 +679,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             )
             .await;
         // Timeline writes can commit even if a subsequent GitHub fetch fails.
-        if let Some(hub) = &self.event_hub
-            && hub.subscriber_count() > 0
-        {
+        if let Some(hub) = &self.event_hub {
             changes.publish(self.store.as_ref(), hub).await?;
         }
         result
@@ -1628,6 +1624,7 @@ mod tests {
     #[derive(Default)]
     struct MockGitHubTimelineClient {
         state: Mutex<MockGitHubState>,
+        timeline_gate: Option<tokio::sync::Barrier>,
     }
 
     impl MockGitHubTimelineClient {
@@ -1712,6 +1709,10 @@ mod tests {
             Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
         > {
             Box::pin(async move {
+                if let Some(gate) = &self.timeline_gate {
+                    gate.wait().await;
+                    gate.wait().await;
+                }
                 let mut st = self.state.lock().unwrap();
                 st.calls += 1;
                 if let Some(err) = st.timeline_errors.get(&(repo.to_string(), issue_number)) {
@@ -2450,6 +2451,174 @@ mod tests {
             auth_err,
             ReconcilerError::GitHub(GitHubTimelineClientError::Auth(_))
         ));
+    }
+
+    enum InterveningUpdate {
+        NewerTrigger,
+        CountOnlyHeartbeat,
+    }
+
+    #[tokio::test]
+    async fn overlapping_fleet_reconciliation_restores_the_streamed_view() {
+        check_overlapping_fleet_watch(InterveningUpdate::NewerTrigger, true).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_fleet_reconciliation_corrects_a_count_only_heartbeat() {
+        check_overlapping_fleet_watch(InterveningUpdate::CountOnlyHeartbeat, true).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_fleet_reconciliation_skips_an_already_published_view() {
+        check_overlapping_fleet_watch(InterveningUpdate::NewerTrigger, false).await;
+    }
+
+    async fn check_overlapping_fleet_watch(update: InterveningUpdate, close_issue: bool) {
+        use crate::stream::StreamNotification;
+        use crate::test_support::sample_heartbeat_event;
+        use crate::{FleetLivenessService, TelemetryIngestionService};
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+
+        let repo = "octo/demo";
+        let agent = "agent-a";
+        let now = dt("2026-12-11T10:00:00Z");
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let mut rx = hub.subscribe();
+        let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub.clone());
+        let client = Arc::new(MockGitHubTimelineClient {
+            timeline_gate: Some(tokio::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        let reconciler = GitHubTimelineReconciler::new(
+            store.clone(),
+            client.clone(),
+            ReconcilerConfig::for_repos([repo]),
+        )
+        .with_event_hub(hub);
+        let label = |n| StoredGitHubTimelineEvent {
+            repo: repo.into(),
+            entity_type: "issue".into(),
+            entity_number: n,
+            github_event_id: format!("label-{n}"),
+            event_type: "labeled".into(),
+            label_name: Some("needs-human".into()),
+            actor: None,
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: now - ChronoDuration::minutes(5),
+        };
+        store
+            .upsert_github_timeline_events(&[label(1), label(2)])
+            .await
+            .unwrap();
+        let trigger = |n, minutes| {
+            make_runner_event(
+                events::ESCALATION_TRIGGERED,
+                agent,
+                None,
+                n,
+                None,
+                now - ChronoDuration::minutes(minutes),
+                Map::from_iter([("label".into(), json!("needs-human"))]),
+            )
+        };
+        let heartbeat = |id, repo, ts| {
+            sample_heartbeat_event(
+                id,
+                repo,
+                agent,
+                "run-1",
+                RunnerState::Idle,
+                None,
+                None,
+                0,
+                ts,
+            )
+        };
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    heartbeat("initial", repo, now - ChronoDuration::minutes(1)),
+                    trigger(1, 3),
+                ],
+            })
+            .await
+            .unwrap();
+        let snapshot = GitHubIssueSnapshot {
+            number: 2,
+            state: if close_issue { "closed" } else { "open" }.into(),
+            state_reason: None,
+            labels: vec!["needs-human".into()],
+            created_at: now - ChronoDuration::minutes(6),
+            closed_at: close_issue.then_some(now),
+            updated_at: now,
+        };
+        let during_fetch = async {
+            let gate = client.timeline_gate.as_ref().unwrap();
+            gate.wait().await;
+            let event = match update {
+                InterveningUpdate::NewerTrigger => trigger(2, 2),
+                InterveningUpdate::CountOnlyHeartbeat => {
+                    // The trigger committed, but only a heartbeat has published its count.
+                    store.ingest_events(&[trigger(2, 4)]).await.unwrap();
+                    heartbeat("next", repo, now)
+                }
+            };
+            ingestion
+                .ingest_events(IngestEventsRequest {
+                    events: vec![event, heartbeat("other", "octo/other", now)],
+                })
+                .await
+                .unwrap();
+            gate.wait().await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(
+                reconciler.reconcile_issue(repo, 2, Some(&snapshot), now),
+                during_fetch
+            );
+            result.unwrap();
+        })
+        .await
+        .expect("ingestion must publish while the GitHub request is pending");
+
+        let mut views = Vec::new();
+        while let Ok(notification) = rx.try_recv() {
+            if let StreamNotification::FleetUpdated { view, .. } = notification {
+                views.push(view);
+            }
+        }
+        let selected = match update {
+            InterveningUpdate::NewerTrigger => 2,
+            InterveningUpdate::CountOnlyHeartbeat => 1,
+        };
+        let mut expected = vec![
+            (repo, Some(1), 1),
+            (repo, Some(selected), 2),
+            ("octo/other", None, 0),
+        ];
+        if close_issue {
+            expected.push((repo, Some(1), 1));
+        }
+        assert_eq!(
+            views
+                .iter()
+                .map(|view| (
+                    view.repo.as_str(),
+                    view.escalation.as_ref().and_then(|e| e.issue_number),
+                    view.outstanding_escalation_count,
+                ))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let rest = FleetLivenessService::new(store)
+            .list_fleet_agents(Some(repo), None, now)
+            .await
+            .unwrap();
+        assert_eq!(views.iter().rfind(|v| v.repo == repo), rest.agents.first());
     }
 
     #[tokio::test]
