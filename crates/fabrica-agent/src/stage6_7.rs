@@ -271,7 +271,7 @@ impl IssueAgentRunner {
         let eligibility = self.stage_phase(&merge_corr, "eligibility");
         let head_branch = s6.merge_detail.pr.head_ref.clone();
         let base_branch = s6.merge_detail.pr.base_ref.clone();
-        // Stage 5 can spend a full CI watch on the previous label snapshot.
+        // Labels and manual issue links can change during CI without a push.
         s6.merge_detail = self
             .ports
             .github
@@ -281,6 +281,9 @@ impl IssueAgentRunner {
         if !live_pr.state.eq_ignore_ascii_case("open")
             || !live_pr.head_sha.eq_ignore_ascii_case(&head_sha)
             || live_pr.base_ref != base_branch
+            || !self
+                .pr_links_issue_verified(live_pr, s6.issue.number, None)
+                .await
         {
             let _ = s6.feature_worktree.cleanup();
             return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
