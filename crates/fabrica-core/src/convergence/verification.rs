@@ -1,4 +1,5 @@
 use super::{PrReview, PrReviewThread, is_valid_sha40};
+use crate::markdown::{MarkdownFence, detect_opening_fence};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -124,36 +125,104 @@ pub fn build_review_targets(
         {
             return Err("Expected a unique submitted review on an earlier commit.");
         }
-        // Top-level prose can carry additional objections alongside inline or folded findings.
-        for (index, line) in review.body.trim().lines().enumerate() {
-            let text = line.trim();
-            if text.is_empty() || text == "## Findings" || text.starts_with("- **[non-blocking]**")
-            {
-                continue;
-            }
-            if let Some(folded) = text.strip_prefix("- **[blocking]**") {
-                if !folded.trim_start().starts_with('`')
-                    || folded
-                        .split_once("`:")
-                        .is_none_or(|(_, detail)| detail.trim().is_empty())
-                {
-                    return Err("Incomplete folded finding.");
-                }
-                anchored.insert(review.id);
-            }
-            targets.push(ReviewTarget {
-                review_id: review.id,
-                finding_id: format!("body:{}", index + 1),
-                source: format!(
-                    "@{} on {sha}, review body line {}: {text}",
-                    review.author,
-                    index + 1
-                ),
-            });
-        }
-        if !anchored.contains(&review.id) {
+        let folded_blocker = append_body_targets(review, sha, &mut targets)?;
+        if !folded_blocker && !anchored.contains(&review.id) {
             return Err("No attributable blocking finding for active change request.");
         }
     }
     Ok(targets)
+}
+
+fn append_body_targets(
+    review: &PrReview,
+    sha: &str,
+    targets: &mut Vec<ReviewTarget>,
+) -> Result<bool, &'static str> {
+    let lines: Vec<_> = review.body.trim().lines().collect();
+    let mut in_findings = false;
+    let mut folded_blocker = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let start = index;
+        let line = lines[start];
+        index += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("## ") {
+            in_findings = line.trim_end() == "## Findings";
+            if in_findings {
+                continue;
+            }
+        }
+        if in_findings {
+            let blocking = line.strip_prefix("- **[blocking]**");
+            let note = line.strip_prefix("- **[non-blocking]**");
+            if let Some(item) = blocking.or(note) {
+                let (_, detail) = item
+                    .trim_start()
+                    .strip_prefix('`')
+                    .and_then(|s| s.split_once("`:"))
+                    .ok_or("Incomplete folded finding.")?;
+                index = folded_finding_end(&lines, index, detail)?;
+                if note.is_some() {
+                    continue;
+                }
+                folded_blocker = true;
+            }
+        }
+        // Top-level prose can carry additional objections alongside folded findings.
+        let number = start + 1;
+        let text = lines[start..index].join("\n");
+        targets.push(ReviewTarget {
+            review_id: review.id,
+            finding_id: format!("body:{number}"),
+            source: format!(
+                "@{} on {sha}, review body line {number}: {}",
+                review.author,
+                text.trim()
+            ),
+        });
+    }
+    Ok(folded_blocker)
+}
+
+fn folded_finding_end(
+    lines: &[&str],
+    mut index: usize,
+    detail: &str,
+) -> Result<usize, &'static str> {
+    let mut has_comment = !detail.trim().is_empty();
+    let mut fence: Option<(MarkdownFence, &str)> = None;
+    while let Some(&line) = lines.get(index) {
+        // The renderer indents replacement blocks by four spaces, but a comment
+        // or suggestion starting with a fence opens it at column zero.
+        if let Some((open, indent)) = fence {
+            if line
+                .strip_prefix(indent)
+                .is_some_and(|s| open.is_closed_by(s))
+            {
+                fence = None;
+            } else {
+                has_comment |= !line.trim().is_empty();
+            }
+        } else if let Some(open) = detect_opening_fence(line) {
+            fence = Some((open, ""));
+        } else if let Some(open) = line.strip_prefix("    ").and_then(detect_opening_fence) {
+            fence = Some((open, "    "));
+        } else if !line.trim().is_empty() {
+            if !line.starts_with("  ") {
+                break;
+            }
+            if !has_comment && line.starts_with("  - ") {
+                return Err("Incomplete folded finding.");
+            }
+            has_comment = true;
+        }
+        index += 1;
+    }
+    if !has_comment || fence.is_some() {
+        return Err("Incomplete folded finding.");
+    }
+    Ok(index)
 }

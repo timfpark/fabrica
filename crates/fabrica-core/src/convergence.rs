@@ -3599,6 +3599,117 @@ mod tests {
         }
     }
 
+    fn body_targets(body: String) -> Result<Vec<ReviewTarget>, &'static str> {
+        let review = PrReview {
+            id: 101,
+            author: "agent-peer".into(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".into(),
+            commit_id: Some(SHA_1.into()),
+            body,
+            submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap()),
+        };
+        build_review_targets(&[&review], &[], &[], SHA_2)
+    }
+
+    #[test]
+    fn folded_review_targets_keep_suggestions_and_code_with_their_parent() {
+        let finding = |severity, line, comment: &str| ReviewFinding {
+            severity,
+            path: "src/lib.rs".into(),
+            line,
+            end_line: None,
+            side: DiffSide::Right,
+            comment: comment.into(),
+            suggestion: Some("Return early.".into()),
+            suggested_code: Some("return;\n".into()),
+        };
+        let output = ReviewOutput {
+            verification: None,
+            schema_version: 1,
+            stage: Stage::Review,
+            summary: "Check the error path.".into(),
+            verdict: ReviewVerdict::RequestChanges,
+            review_body: String::new(),
+            findings: vec![
+                finding(FindingSeverity::NonBlocking, 2, "Simplify this branch."),
+                finding(FindingSeverity::Blocking, 5, "Avoid falling through."),
+            ],
+        };
+        let redactor = crate::secret::SecretRedactor::new();
+        let suggestions = output
+            .findings
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                let code = ValidatedReviewSuggestion::validate(
+                    SHA_1,
+                    f.line,
+                    f.line,
+                    "break;",
+                    f.suggested_code.as_deref().unwrap(),
+                    &redactor,
+                )
+                .unwrap();
+                (index, code)
+            })
+            .collect();
+        let request =
+            build_review_submission_with_suggestions(&output, SHA_1, None, true, &suggestions);
+        let targets = body_targets(request.body).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].finding_id, "body:1");
+        assert_eq!(targets[1].finding_id, "body:11");
+        assert!(targets[1].source.contains("Avoid falling through."));
+        assert!(targets[1].source.contains("**Suggestion:** Return early."));
+        assert!(targets[1].source.contains("    return;"));
+    }
+
+    #[test]
+    fn folded_review_targets_accept_fence_first_comments_and_keep_numbering() {
+        let body = "## Findings
+
+- **[non-blocking]** `lib.rs:2`:
+~~~md
+- **[blocking]** `example:1`: Example only.
+~~~
+- **[blocking]** `lib.rs:5`:
+````rs
+    ````
+fail();
+````
+  - **Suggestion:**
+```rs
+recover();
+```
+Separate objection.
+- **[blocking]** `lib.rs:7`: Another bug.";
+        let targets = body_targets(body.into()).unwrap();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].finding_id, "body:7");
+        assert!(targets[0].source.contains("fail();"));
+        assert!(targets[0].source.contains("recover();"));
+        assert_eq!(targets[1].finding_id, "body:16");
+        assert_eq!(targets[2].finding_id, "body:17");
+    }
+
+    #[test]
+    fn folded_review_targets_reject_missing_or_truncated_comments() {
+        for detail in [
+            "",
+            "\n```rs\n```",
+            "\n```rs\nfail();",
+            "\n  - **Suggestion:** Fix it.",
+        ] {
+            assert!(
+                body_targets(format!(
+                    "## Findings\n\n- **[blocking]** `lib.rs:5`:{detail}"
+                ))
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn diff_line_map_and_review_submission_inline_valid_lines_and_fold_out_of_diff_findings() {
         let diff = "\

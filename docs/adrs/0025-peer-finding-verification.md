@@ -47,12 +47,15 @@ summaries as untrusted context. Source claims are not evidence.
 For each selected review require a prior full SHA different from the current
 head and at least one attributable inline or folded blocking finding. Assign
 `comment:<REST ID>` to each original `**[blocking]**` inline finding. Assign
-`body:<one-based line>` in the trimmed review body to each nonblank line
-except the `## Findings` heading and explicitly non-blocking bullets. This
-includes separate folded findings and top-level prose even when inline findings
-exist. This conservative rule can require explaining a summary as well as its
-details. Reject unsupported or ambiguous inventories rather than infer blockers
-from prose alone.
+`body:<one-based line>` in the trimmed review body to each folded blocker
+under `## Findings`, using its opening bullet's line. Indented continuations,
+suggestions and fenced blocks belong to that item, even when the comment
+starts with a fence on the next line. Skip the heading and entire non-blocking
+items. Reject empty comments and unclosed fences in folded findings.
+Each other nonblank line remains a separate target even when inline findings
+exist, since top-level prose can carry additional objections. This can require
+explaining a summary as well as its details. Reject unsupported or ambiguous
+inventories rather than infer blockers from prose alone.
 
 The reviewer uses the read-only detached current head and the existing
 three-context-line PR diff. Its effective base is the unique merge base of
