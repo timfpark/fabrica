@@ -714,9 +714,9 @@ pub struct PeerReviewRouting {
 /// - An automated `CHANGES_REQUESTED` reviewer remains eligible (`Proceed`) even when other
 ///   peers already satisfied `required_approvals` on `head_sha`, so it can clear its own blocking
 ///   review.
-/// - Non-blocking peers never strip `needs-review` while another automated reviewer holds an active
-///   `CHANGES_REQUESTED` review, and defer when existing approvals plus distinct active blocking
-///   automated reviewers already cover `required_approvals`.
+/// - Explicit pool peers can take an open approval slot to verify earlier pool blockers.
+///   Once a pool peer has approved, leave outstanding blockers to their original reviewers.
+///   Neither an approval nor a bot suffix authorizes dismissal.
 /// - When only human `CHANGES_REQUESTED` reviews remain and `required_approvals` is met,
 ///   returns `SkipAndRemoveNeedsReview` so Stage 5a escalates `changes_requested_awaiting_reviewer`.
 pub fn evaluate_peer_review_routing(
@@ -776,6 +776,35 @@ pub fn evaluate_peer_review_routing(
     }
 
     if !active_bot_cr.is_empty() {
+        let trusted: Vec<_> = active_bot_cr
+            .iter()
+            .filter(|r| policy.is_in_trusted_pool(&r.author))
+            .collect();
+        if !trusted.is_empty() {
+            let can_verify = policy.trusted_logins().contains(policy.self_login())
+                && !policy.is_self(pr_author)
+                && !pr_author.trim().is_empty()
+                && is_valid_sha40(head_sha)
+                && trusted.iter().all(|r| {
+                    r.id != 0
+                        && r.submitted_at.is_some()
+                        && r.commit_id.as_deref().is_some_and(|sha| {
+                            is_valid_sha40(sha) && !sha.eq_ignore_ascii_case(head_sha)
+                        })
+                })
+                && !approvers
+                    .iter()
+                    .any(|login| policy.is_in_trusted_pool(login));
+            return PeerReviewRouting {
+                decision: if can_verify {
+                    PeerReviewRoutingDecision::Proceed
+                } else {
+                    PeerReviewRoutingDecision::DeferToBlockingBotReviewers
+                },
+                approvals_count,
+                active_blocking_bot_reviewers,
+            };
+        }
         let additional_blocking_bots = active_bot_cr
             .iter()
             .filter(|r| !approvers.contains(&r.author.trim().to_ascii_lowercase()))
@@ -2966,6 +2995,58 @@ mod tests {
             Vec::<&PrReview>::new()
         );
         assert!(!has_active_changes_requested("agent-author", &cleared));
+    }
+
+    #[test]
+    fn substitute_requires_two_explicit_peers_and_never_replays_a_pool_approval() {
+        use PeerReviewRoutingDecision::{DeferToBlockingBotReviewers, Proceed};
+        let pool = ["first[bot]", "second", "third"];
+        let blocker = PrReview {
+            id: 11,
+            author: pool[0].into(),
+            state: "CHANGES_REQUESTED".into(),
+            commit_id: Some(SHA_1.into()),
+            author_association: AuthorAssociation::Contributor,
+            submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap()),
+            body: "Fix empty input".into(),
+        };
+        let route = |login, head, reviews: &[PrReview]| {
+            evaluate_peer_review_routing(
+                &TrustedActorPolicy::new(login, pool),
+                "author",
+                head,
+                2,
+                reviews,
+            )
+            .decision
+        };
+        let before = std::slice::from_ref(&blocker);
+        assert_eq!(route("second", SHA_2, before), Proceed);
+        assert_eq!(route("second", SHA_1, before), DeferToBlockingBotReviewers);
+        assert_eq!(
+            route("unlisted[bot]", SHA_2, before),
+            DeferToBlockingBotReviewers
+        );
+        let approval = PrReview {
+            id: 12,
+            author: "second".into(),
+            state: "APPROVED".into(),
+            commit_id: Some(SHA_2.into()),
+            ..blocker.clone()
+        };
+        let interrupted = [blocker, approval];
+        assert_eq!(
+            route("third", SHA_2, &interrupted),
+            DeferToBlockingBotReviewers
+        );
+        assert_eq!(route("first[bot]", SHA_2, &interrupted), Proceed);
+        assert!(!are_required_approvals_met(
+            "author",
+            SHA_2,
+            1,
+            Some("APPROVED"),
+            &interrupted
+        ));
     }
 
     #[test]

@@ -1,5 +1,102 @@
 use super::*;
 
+fn approved_pr(head: &str) -> FakeGitHubState {
+    let mut state = FakeGitHubState::default();
+    let mut pr = make_pr(110, 13, "agent-alpha", head, &[], &[]);
+    pr.head_ref = "feature".into();
+    pr.closing_issues = Some(vec![13]);
+    state.open_prs.push(pr);
+    state
+        .issues
+        .insert(13, base_issue(13, &["agent-alpha"], &[]));
+    state.pr_reviews.insert(
+        110,
+        vec![PrReview {
+            id: 1,
+            author: "maintainer".into(),
+            author_association: AuthorAssociation::Member,
+            state: "APPROVED".into(),
+            commit_id: Some(head.into()),
+            body: String::new(),
+            submitted_at: None,
+        }],
+    );
+    state
+}
+
+#[tokio::test]
+async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
+    let head = "d".repeat(40);
+    let replacement = "e".repeat(40);
+    for (fabrica_only, pushed) in [(false, false), (true, false), (false, true)] {
+        let mut state = approved_pr(&head);
+        state.human_owner = Some("owner".into());
+        if fabrica_only {
+            state.check_runs.insert(
+                head.clone(),
+                vec![make_check(
+                    1,
+                    "fabrica/local-check",
+                    "completed",
+                    Some("success"),
+                    None,
+                )],
+            );
+        }
+        if pushed {
+            // Tier 1 and Stage 5 capture the old head; the timeout refresh sees the push.
+            state.pr_head_sha_on_get.insert(
+                110,
+                VecDeque::from([head.clone(), head.clone(), replacement.clone()]),
+            );
+        }
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let mut config = FabricaConfig::default();
+        config.polling.ci_timeout_seconds = 60;
+        config.polling.ci_poll_interval_seconds = 30;
+        let mut runner = make_runner(
+            config,
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        let outcome = runner.run_once().await.unwrap();
+        let state = github.0.lock().unwrap();
+        if pushed {
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 13,
+                    pr_number: 110,
+                    head_sha: replacement.clone(),
+                }
+            );
+            assert_eq!(state.check_runs_calls.last(), Some(&replacement));
+            assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+            assert!(!state.issues[&13].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        } else {
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 13,
+                    reason_code: "ci_timeout".into(),
+                }
+            );
+            assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_HUMAN]);
+            assert!(state.issues[&13].has_any_label(&[LABEL_NEEDS_HUMAN]));
+            assert_ci_poll_wait(&telemetry, &head, "pr", true, 0, 0);
+        }
+        assert_eq!(state.merge_pr_attempts, 0);
+        assert_eq!(git.live_worktree_count(), 0);
+    }
+}
+
 #[tokio::test]
 async fn stage6_rechecks_live_evidence_after_gate_publication() {
     type Race = (&'static str, fn(&mut FakeGitHubState));
@@ -9,6 +106,9 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
         ("author", |g| g.open_prs[0].author = Some("other".into())),
         ("base", |g| g.open_prs[0].base_ref = "release".into()),
         ("closed", |g| g.open_prs[0].state = "closed".into()),
+        ("closed issue", |g| {
+            g.issues.get_mut(&13).unwrap().state = "closed".into();
+        }),
         ("draft", |g| g.open_prs[0].is_draft = true),
         ("pr hold", |g| {
             g.open_prs[0].labels.push(LABEL_NEEDS_HUMAN.into());
@@ -53,33 +153,14 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
     ];
     for &(name, change) in races {
         let head = "d".repeat(40);
-        let mut state = FakeGitHubState {
-            after_gate_publication: Some(change),
-            ..Default::default()
-        };
-        let mut pr = make_pr(110, 13, "agent-alpha", &head, &[], &[]);
-        pr.head_ref = "feature".into();
-        pr.closing_issues = Some(vec![13]);
+        let mut state = approved_pr(&head);
+        state.after_gate_publication = Some(change);
         if matches!(name, "permission" | "dismissed human") {
-            pr.labels.push(LABEL_REQUIRE_HUMAN_MERGE.into());
+            state.open_prs[0]
+                .labels
+                .push(LABEL_REQUIRE_HUMAN_MERGE.into());
             state.write_permission_users.insert("maintainer".into());
         }
-        state.open_prs.push(pr);
-        state
-            .issues
-            .insert(13, base_issue(13, &["agent-alpha"], &[]));
-        state.pr_reviews.insert(
-            110,
-            vec![PrReview {
-                id: 1,
-                author: "maintainer".into(),
-                author_association: AuthorAssociation::Member,
-                state: "APPROVED".into(),
-                commit_id: Some(head.clone()),
-                body: String::new(),
-                submitted_at: None,
-            }],
-        );
         if matches!(name, "dismissed human" | "blocking review") {
             let reviews = state.pr_reviews.get_mut(&110).unwrap();
             reviews.push(PrReview {
@@ -141,10 +222,17 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
             }
         }
         if name == "missing CI" {
-            github.0.lock().unwrap().check_runs.insert(
-                "d".repeat(40),
-                vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
-            );
+            // Still absent at Tier 1 and through two polls of the resumed Stage 5b watch.
+            {
+                let mut state = github.0.lock().unwrap();
+                state
+                    .check_runs_sequence
+                    .insert("d".repeat(40), VecDeque::from([vec![], vec![], vec![]]));
+                state.check_runs.insert(
+                    "d".repeat(40),
+                    vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+                );
+            }
             assert!(matches!(
                 runner.run_once().await.unwrap(),
                 CycleOutcome::PrMergedAndCompleted { .. }

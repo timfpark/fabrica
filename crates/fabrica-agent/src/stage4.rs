@@ -1,3 +1,6 @@
+mod dismissal;
+
+use self::dismissal::SubstituteApproval;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
@@ -12,12 +15,13 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType, PrConversationComment};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, DiffLineMap, PrReview, PrReviewThread, ReviewClaimMarker, ReviewClaimState,
-    ReviewSubmissionOutcome, ReviewTarget, ValidatedReviewSuggestion,
-    active_changes_requested_reviews, active_pr_assignment_since,
+    CiCheckStatus, DiffLineMap, PeerReviewRoutingDecision, PrReview, PrReviewThread,
+    ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome, ReviewTarget,
+    ValidatedReviewSuggestion, active_changes_requested_reviews, active_pr_assignment_since,
     build_review_submission_with_suggestions, build_review_targets,
-    build_stage4_review_context_entries, evaluate_post_approval_needs_review,
-    find_timed_out_pr_assignees, format_review_escalation_comment, format_review_failure_comment,
+    build_stage4_review_context_entries, evaluate_peer_review_routing,
+    evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
+    format_review_escalation_comment, format_review_failure_comment,
     is_peer_pr_candidate_for_tier2, parse_diff_commentable_lines, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
@@ -45,11 +49,6 @@ struct ReviewProgress {
     check: Option<EscalationCheck>,
 }
 
-struct FreshReview {
-    claim_age: Duration,
-    comments: Vec<PrConversationComment>,
-}
-
 enum ReviewRun {
     Attempt(StageAttemptOutcome),
     Stale(CycleOutcome),
@@ -60,6 +59,12 @@ struct ReviewHistory {
     reviews: Vec<PrReview>,
     threads: Vec<PrReviewThread>,
     targets: Vec<ReviewTarget>,
+}
+
+struct LiveReview {
+    claim_age: Duration,
+    comments: Vec<PrConversationComment>,
+    decision: Option<String>,
 }
 
 fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Option<String> {
@@ -267,13 +272,13 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         check_ci: bool,
         progress: &mut ReviewProgress,
-    ) -> Result<ControlFlow<CycleOutcome, FreshReview>, AgentError> {
-        let live = self
+    ) -> Result<ControlFlow<CycleOutcome, LiveReview>, AgentError> {
+        let detail = self
             .ports
             .github
             .get_pr_uncached(&self.ctx.repo, pr.number)
-            .await?
-            .pr;
+            .await?;
+        let live = detail.pr;
         if is_peer_pr_candidate_for_tier2(&live, &self.ctx.agent_login)
             && live.number == pr.number
             && live.author == pr.author
@@ -290,9 +295,10 @@ impl IssueAgentRunner {
                 .get_pr_conversation_comments(&self.ctx.repo, pr.number)
                 .await?;
             if let Some(claim_age) = self.review_claim_age(&live, &comments, progress).await? {
-                return Ok(ControlFlow::Continue(FreshReview {
+                return Ok(ControlFlow::Continue(LiveReview {
                     claim_age,
                     comments,
+                    decision: detail.review_decision,
                 }));
             }
         }
@@ -336,7 +342,7 @@ impl IssueAgentRunner {
         // One live check covers both launch and any renewal already due after setup.
         let age = match self.check_review_freshness(pr, false, progress).await? {
             ControlFlow::Break(stale) => return Ok(ReviewRun::Stale(stale)),
-            ControlFlow::Continue(fresh) => fresh.claim_age,
+            ControlFlow::Continue(live) => live.claim_age,
         };
         let mut delay = half.saturating_sub(age);
         if delay.is_zero() {
@@ -507,16 +513,46 @@ impl IssueAgentRunner {
                 return Err(err);
             }
         };
-        let prior_comments = match self
-            .ports
-            .github
-            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
-            .await
+        // The claim may have raced another peer's approval after Tier 2 discovery.
+        if !history.targets.is_empty()
+            && evaluate_peer_review_routing(
+                &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                &pr_author,
+                &reviewed_head_sha,
+                self.config.review.required_approvals,
+                &history.reviews,
+            )
+            .decision
+                != PeerReviewRoutingDecision::Proceed
         {
+            let _ = review_wt.cleanup();
+            return Ok(CycleOutcome::PeerReviewDiscardedStale {
+                pr_number: pr.number,
+                reviewed_head_sha,
+                live_head_sha: pr.head_sha.clone(),
+            });
+        }
+        let prior_comments = if history.targets.is_empty() {
+            self.ports
+                .github
+                .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+                .await
+                .map_err(AgentError::from)
+        } else {
+            match self.check_review_freshness(pr, true, progress).await {
+                Ok(ControlFlow::Continue(live)) => Ok(live.comments),
+                Ok(ControlFlow::Break(stale)) => {
+                    let _ = review_wt.cleanup();
+                    return Ok(stale);
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let prior_comments = match prior_comments {
             Ok(comments) => comments,
             Err(err) => {
                 let _ = review_wt.cleanup();
-                return Err(err.into());
+                return Err(err);
             }
         };
         let (_, comment_policy) = self
@@ -704,7 +740,7 @@ impl IssueAgentRunner {
 
         // 4. Recheck freshness before each commit-pinned submission, including the 422 retry.
         let mut inline_error = None;
-        let review_id = loop {
+        let (review_id, submitted_body, submitted_comments) = loop {
             let mut request = build_review_submission_with_suggestions(
                 &review_output,
                 &reviewed_head_sha,
@@ -729,7 +765,7 @@ impl IssueAgentRunner {
             };
             let comments = match self.check_review_freshness(pr, true, progress).await? {
                 ControlFlow::Break(stale) => return Ok(stale),
-                ControlFlow::Continue(fresh) => fresh.comments,
+                ControlFlow::Continue(live) => live.comments,
             };
             if history_changed
                 || (!history.targets.is_empty()
@@ -753,7 +789,9 @@ impl IssueAgentRunner {
                 .submit_pr_review(&self.ctx.repo, pr.number, &request)
                 .await?
             {
-                ReviewSubmissionOutcome::Submitted { review_id } => break review_id,
+                ReviewSubmissionOutcome::Submitted { review_id } => {
+                    break (review_id, request.body, comments);
+                }
                 ReviewSubmissionOutcome::UnprocessableEntity { message } => {
                     if let Some(first) = inline_error {
                         let detail = format!(
@@ -798,7 +836,26 @@ impl IssueAgentRunner {
             self.ctx.repo, pr.number
         );
 
-        // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
+        // Keep exclusive ownership through all targeted writes and the final queue decision.
+        let substitution =
+            if review_output.verdict == ReviewVerdict::Approve && !history.targets.is_empty() {
+                Some(
+                    self.reconcile_substitute_approval(
+                        pr,
+                        corr,
+                        progress,
+                        SubstituteApproval {
+                            id: review_id,
+                            body: submitted_body,
+                            comments: submitted_comments,
+                            history,
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
         self.release_stage4_claim(pr, progress).await?;
         // The review is already on GitHub. Finish its bookkeeping before escalating a failed check.
         let publication = self
@@ -815,6 +872,7 @@ impl IssueAgentRunner {
                     .await?;
                 (0usize, true)
             }
+            ReviewVerdict::Approve if let Some(result) = substitution => result?,
             ReviewVerdict::Approve => {
                 let reviews = self
                     .ports
@@ -1001,7 +1059,7 @@ impl IssueAgentRunner {
     ) -> Result<CycleOutcome, AgentError> {
         let comments = match self.check_review_freshness(pr, false, progress).await? {
             ControlFlow::Break(stale) => return Ok(stale),
-            ControlFlow::Continue(fresh) => fresh.comments,
+            ControlFlow::Continue(live) => live.comments,
         };
         let checks = progress.check.as_slice();
         let head_sha = pr.head_sha.as_str();

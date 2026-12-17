@@ -68,6 +68,7 @@ impl PushChecks {
 }
 
 enum CiRerunOutcome {
+    Unlinked,
     Watch(PostRerunExpectation),
     Escalate {
         reason_code: &'static str,
@@ -76,6 +77,23 @@ enum CiRerunOutcome {
 }
 
 impl IssueAgentRunner {
+    // Closing references and the PR body can change without a new commit.
+    async fn linked_stage5_pr(
+        &self,
+        pr_number: u64,
+        issue_number: u64,
+    ) -> Result<Option<AgentPullRequestDetail>, AgentPortError> {
+        let detail = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, pr_number)
+            .await?;
+        Ok(self
+            .pr_links_issue_verified(&detail.pr, issue_number, None)
+            .await
+            .then_some(detail))
+    }
+
     async fn initial_pr_attempt_counts(
         &self,
         pr: &AgentPullRequest,
@@ -101,6 +119,19 @@ impl IssueAgentRunner {
                 corr,
             )
             .await)
+    }
+
+    async fn requeue_after_feedback(
+        &self,
+        pr: &mut AgentPullRequest,
+        corr: &CorrelationContext,
+    ) -> Result<(), AgentError> {
+        self.ports
+            .github
+            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+            .await?;
+        self.change_draft_state(pr, DraftChange::Stage5PushNoCiWait, corr)
+            .await
     }
 
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
@@ -225,7 +256,7 @@ impl IssueAgentRunner {
         let mut base_sync_required_heads: HashSet<String> = HashSet::new();
         let mut pending_rerun: Option<PendingCiRerun> = None;
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
-        let mut replacement_after_timeout = None;
+        let mut replacement_after_watch = None;
         let mut prev_stage: Option<Stage> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
@@ -237,15 +268,14 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
 
-            let head_changed_during_watch = replacement_after_timeout.is_some();
-            let mut live_detail = match replacement_after_timeout.take() {
-                Some(replacement) => replacement,
-                None => {
-                    self.ports
-                        .github
-                        .get_pr_uncached(&self.ctx.repo, pr_number)
-                        .await?
-                }
+            let head_changed_during_watch = replacement_after_watch.is_some();
+            let snapshot = match replacement_after_watch.take() {
+                Some(replacement) => Some(replacement),
+                None => self.linked_stage5_pr(pr_number, issue.number).await?,
+            };
+            let Some(mut live_detail) = snapshot else {
+                let _ = worktree.cleanup();
+                return Ok(CycleOutcome::Idle);
             };
             let current_head_sha = live_detail.pr.head_sha.clone();
             let mut rerun_request = pending_rerun.take();
@@ -357,18 +387,21 @@ impl IssueAgentRunner {
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
                 setup.corr.stage = Some(Stage::Feedback.into());
-                // Before spending a Stage 5a Copilot session (or counting against
-                // `limits.max_review_rounds`), escalate immediately when every active
-                // `CHANGES_REQUESTED` review was already addressed by an author-posted
-                // `type=feedback` marker in the active reset window, no actionable unresolved
-                // threads remain, and required peer approvals on `current_head_sha` are met.
+                // An interrupted feedback round can leave its marker but no queue label.
+                // The author can restore the queue, never dismiss another review.
+                let has_active_bot_cr = !active_bot_changes_requested_reviews(
+                    &pr_author,
+                    &reviews,
+                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                )
+                .is_empty();
                 let peer_approvals_on_head =
                     count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
                 if unresolved_threads.is_empty()
                     && changes_requested
-                    && peer_approvals_on_head_met
+                    && (has_active_bot_cr || peer_approvals_on_head_met)
                     && are_changes_requested_already_addressed(
                         &pr_author,
                         &active_changes_requested,
@@ -377,6 +410,16 @@ impl IssueAgentRunner {
                         &comment_policy,
                     )
                 {
+                    if has_active_bot_cr {
+                        self.requeue_after_feedback(&mut live_detail.pr, &iter_corr)
+                            .await?;
+                        let _ = worktree.cleanup();
+                        return Ok(CycleOutcome::PrAwaitingReview {
+                            issue_number: issue.number,
+                            pr_number,
+                            head_sha: current_head_sha,
+                        });
+                    }
                     let reviewers = active_changes_requested
                         .iter()
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
@@ -996,12 +1039,6 @@ impl IssueAgentRunner {
                     count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                let has_active_bot_cr = !active_bot_changes_requested_reviews(
-                    &pr_author,
-                    &reviews,
-                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
-                )
-                .is_empty();
                 if !actual_commits_created
                     && changes_requested
                     && peer_approvals_on_head_met
@@ -1045,20 +1082,8 @@ impl IssueAgentRunner {
                         &reviews,
                     );
                 if needs_reapproval {
-                    self.ports
-                        .github
-                        .add_issue_labels(
-                            &self.ctx.repo,
-                            pr_number,
-                            &[LABEL_NEEDS_REVIEW.to_string()],
-                        )
+                    self.requeue_after_feedback(&mut live_detail.pr, &fb_corr)
                         .await?;
-                    self.change_draft_state(
-                        &mut live_detail.pr,
-                        DraftChange::Stage5PushNoCiWait,
-                        &fb_corr,
-                    )
-                    .await?;
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,
@@ -1074,6 +1099,23 @@ impl IssueAgentRunner {
             // ---------- Sub-phase 5b: Watch, Attribute, and Fix CI ----------
             let mut ci_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::CiFix));
             ci_corr.head_sha = Some(current_head_sha.clone());
+            let awaiting_review = has_needs_review
+                || !are_required_approvals_met(
+                    &pr_author,
+                    &current_head_sha,
+                    self.config.review.required_approvals,
+                    live_detail.review_decision.as_deref(),
+                    &reviews,
+                );
+            // CI polls a captured SHA, not the PR's current head or issue links.
+            let refresh_after_ci = async || {
+                self.linked_stage5_pr(pr_number, issue.number)
+                    .await
+                    .map(|snapshot| snapshot.filter(|detail| self.can_advance_owned_pr(&detail.pr)))
+            };
+            let head_changed = |detail: &AgentPullRequestDetail| {
+                !detail.pr.head_sha.eq_ignore_ascii_case(&current_head_sha)
+            };
 
             // The watchers own the full remote wait, including retries between polls.
             let ci_summary = match self
@@ -1083,6 +1125,7 @@ impl IssueAgentRunner {
                     &mut seen_completed_checks,
                     post_rerun,
                     rerun_request.is_some(),
+                    awaiting_review,
                 )
                 .await
             {
@@ -1098,22 +1141,12 @@ impl IssueAgentRunner {
                     checks,
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
-                    // The watch polls only the captured SHA, even after a remote push.
-                    let refreshed = self
-                        .ports
-                        .github
-                        .get_pr_uncached(&self.ctx.repo, pr_number)
-                        .await?;
-                    if !self.can_advance_owned_pr(&refreshed.pr) {
+                    let Some(refreshed) = refresh_after_ci().await? else {
                         let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Idle);
-                    }
-                    if !refreshed
-                        .pr
-                        .head_sha
-                        .eq_ignore_ascii_case(&current_head_sha)
-                    {
-                        replacement_after_timeout = Some(refreshed);
+                    };
+                    if head_changed(&refreshed) {
+                        replacement_after_watch = Some(refreshed);
                         continue;
                     }
                     let detail = match last_poll_error {
@@ -1123,6 +1156,10 @@ impl IssueAgentRunner {
                         ),
                         None if waiting_for_rerun => format!(
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not advance past the pre-rerun terminal snapshot within polling.ci_timeout_seconds ({}s; elapsed {}s).",
+                            self.config.polling.ci_timeout_seconds, elapsed_secs
+                        ),
+                        None if checks.is_empty() => format!(
+                            "No external CI checks were visible on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
                         None => format!(
@@ -1164,6 +1201,7 @@ impl IssueAgentRunner {
                     let rerun = self.stage_phase(&ci_corr, "rerun");
                     match self
                         .rerun_failed_checks(
+                            issue.number,
                             &live_detail.pr,
                             remaining,
                             &ci_summary,
@@ -1173,6 +1211,10 @@ impl IssueAgentRunner {
                         )
                         .await?
                     {
+                        CiRerunOutcome::Unlinked => {
+                            let _ = worktree.cleanup();
+                            return Ok(CycleOutcome::Idle);
+                        }
                         CiRerunOutcome::Watch(expectation) => {
                             pending_post_rerun = Some(expectation);
                             continue;
@@ -1181,12 +1223,20 @@ impl IssueAgentRunner {
                             reason_code,
                             detail,
                         } => {
+                            let Some(refreshed) = refresh_after_ci().await? else {
+                                let _ = worktree.cleanup();
+                                return Ok(CycleOutcome::Idle);
+                            };
+                            if head_changed(&refreshed) {
+                                replacement_after_watch = Some(refreshed);
+                                continue;
+                            }
                             let _ = worktree.cleanup();
                             drop(rerun);
                             return self
                                 .escalate_pr_with_checks(
                                     issue.number,
-                                    &live_detail.pr,
+                                    &refreshed.pr,
                                     Stage::CiFix,
                                     reason_code,
                                     &detail,
@@ -1238,6 +1288,16 @@ impl IssueAgentRunner {
                 };
 
                 let setup = self.stage_phase(&ci_corr, "setup");
+                // Both the PR watch and the default-branch baseline can wait for CI.
+                let Some(refreshed) = refresh_after_ci().await? else {
+                    let _ = worktree.cleanup();
+                    return Ok(CycleOutcome::Idle);
+                };
+                if head_changed(&refreshed) {
+                    replacement_after_watch = Some(refreshed);
+                    continue;
+                }
+                live_detail = refreshed;
                 let mut classifications = Vec::with_capacity(ci_summary.failed_checks.len());
                 let mut inherited_checks = Vec::new();
                 for check in &ci_summary.failed_checks {
@@ -1805,6 +1865,14 @@ impl IssueAgentRunner {
                         }
 
                         let recovery = self.stage_phase(&ci_corr, "convergence");
+                        let Some(refreshed) = refresh_after_ci().await? else {
+                            let _ = worktree.cleanup();
+                            return Ok(CycleOutcome::Idle);
+                        };
+                        if head_changed(&refreshed) {
+                            replacement_after_watch = Some(refreshed);
+                            continue;
+                        }
                         let detail = match last_poll_error {
                             Some(err) => format!(
                                 "Required check(s) {} did not confirm recovery on `{}` before timeout (last check-runs API error: {err}); escalated without consuming ci_fix_attempts.",
@@ -1822,7 +1890,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_with_checks(
                                 issue.number,
-                                &live_detail.pr,
+                                &refreshed.pr,
                                 Stage::CiFix,
                                 "ci_inherited_from_main",
                                 &detail,
@@ -1881,16 +1949,28 @@ impl IssueAgentRunner {
             let mut conv_corr = self.pr_corr(Some(issue.number), pr_number, None);
             conv_corr.head_sha = Some(current_head_sha.clone());
             let mut convergence = self.stage_phase(&conv_corr, "convergence");
+            // Clean PRs go through Stage 6's live guard; unknown mergeability is polled below.
+            // Refresh before Stage 5 itself can requeue or sync after a green watch.
+            let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
+            if awaiting_review
+                || is_pr_github_behind_or_conflicted(&live_detail)
+                || stage6_base_sync_required
+            {
+                let Some(refreshed) = refresh_after_ci().await? else {
+                    let _ = worktree.cleanup();
+                    return Ok(CycleOutcome::Idle);
+                };
+                if head_changed(&refreshed) {
+                    replacement_after_watch = Some(refreshed);
+                    continue;
+                }
+                live_detail = refreshed;
+            }
             // Ensure required approvals are satisfied before advancing to Stage 6.
-            let approvals_met = are_required_approvals_met(
-                &pr_author,
-                &current_head_sha,
-                self.config.review.required_approvals,
-                live_detail.review_decision.as_deref(),
-                &reviews,
-            );
-            if has_needs_review || !approvals_met {
-                if !has_needs_review {
+            if awaiting_review {
+                if !has_needs_review
+                    && !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
+                {
                     self.ports
                         .github
                         .add_issue_labels(
@@ -1918,16 +1998,12 @@ impl IssueAgentRunner {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
-                merge_detail = self
-                    .ports
-                    .github
-                    .get_pr_uncached(&self.ctx.repo, pr_number)
-                    .await?;
-                if !merge_detail
-                    .pr
-                    .head_sha
-                    .eq_ignore_ascii_case(&current_head_sha)
-                {
+                let Some(refreshed) = self.linked_stage5_pr(pr_number, issue.number).await? else {
+                    let _ = worktree.cleanup();
+                    return Ok(CycleOutcome::Idle);
+                };
+                merge_detail = refreshed;
+                if head_changed(&merge_detail) {
                     break;
                 }
             }
@@ -1935,11 +2011,7 @@ impl IssueAgentRunner {
             // If the PR head changed during mergeability polling, discard the stale worktree and
             // restart convergence so reviews, CI, ancestry, and human-approval checks evaluate
             // against the new head SHA.
-            if !merge_detail
-                .pr
-                .head_sha
-                .eq_ignore_ascii_case(&current_head_sha)
-            {
+            if head_changed(&merge_detail) {
                 let _ = worktree.cleanup();
                 worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
                     Ok(wt) => {
@@ -1997,7 +2069,6 @@ impl IssueAgentRunner {
 
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
-            let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
 
             if !needs_stage5c_sync(
                 &merge_detail,
@@ -2486,9 +2557,12 @@ impl IssueAgentRunner {
         let cleanup = self.stage_phase(&corr, "cleanup");
         let _ = worktree.cleanup();
         drop(cleanup);
+        let Some(latest) = self.linked_stage5_pr(pr_number, issue.number).await? else {
+            return Ok(CycleOutcome::Idle);
+        };
         self.escalate_pr_to_human(
             issue.number,
-            &initial_pr_detail.pr,
+            &latest.pr,
             Stage::ConflictResolution,
             "convergence_loop_limit",
             "Stage 5 convergence loop exceeded maximum bounded iterations without converging.",
@@ -2567,8 +2641,10 @@ impl IssueAgentRunner {
         Ok(updates)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rerun_failed_checks(
         &self,
+        issue_number: u64,
         pr: &AgentPullRequest,
         failed: Vec<CheckRunInfo>,
         snapshot: &CiChecksSummary,
@@ -2634,15 +2710,18 @@ impl IssueAgentRunner {
         }
         while let Some((run_id, targets)) = runs.pop_first() {
             // The watch may have waited for a manual retry in another workflow.
-            let live = github.get_pr_uncached(repo, pr.number).await?;
+            let Some(live) = self.linked_stage5_pr(pr.number, issue_number).await? else {
+                return Ok(CiRerunOutcome::Unlinked);
+            };
             if !live.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha) {
                 break;
             }
             let before = RerunCheckBaseline::from_check_runs(&targets);
             if let Err(err) = github.rerun_failed_workflow(repo, run_id).await {
-                let refreshed = match github.get_pr_uncached(repo, pr.number).await {
-                    Ok(live) if !live.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha) => break,
-                    Ok(_) => self.get_ci_checks(&pr.head_sha).await,
+                let refreshed = match self.linked_stage5_pr(pr.number, issue_number).await {
+                    Ok(None) => return Ok(CiRerunOutcome::Unlinked),
+                    Ok(Some(live)) if !live.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha) => break,
+                    Ok(Some(_)) => self.get_ci_checks(&pr.head_sha).await,
                     Err(error) => Err(error),
                 };
                 let diagnostic = match refreshed {
@@ -2776,11 +2855,9 @@ impl IssueAgentRunner {
         pr_author: &str,
         new_head_sha: &str,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        let detail = self
-            .ports
-            .github
-            .get_pr_uncached(&self.ctx.repo, pr_number)
-            .await?;
+        let Some(detail) = self.linked_stage5_pr(pr_number, issue_number).await? else {
+            return Ok(Some(CycleOutcome::Idle));
+        };
         let reviews = self
             .ports
             .github
@@ -2844,6 +2921,7 @@ impl IssueAgentRunner {
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun: Option<PostRerunExpectation>,
         rechecking_before_rerun: bool,
+        awaiting_review: bool,
     ) -> CiWatchOutcome {
         let (post_rerun_baselines, mut refreshed_checks) =
             post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
@@ -2921,7 +2999,11 @@ impl IssueAgentRunner {
                         &checks,
                         &observed_non_terminal,
                     );
-                    if summary.all_terminal && !waiting_for_rerun {
+                    // Zero checks permit peer review (ADR 0002), but never satisfy Stage 6a.
+                    if summary.all_terminal
+                        && !waiting_for_rerun
+                        && (awaiting_review || summary.total_checks > 0)
+                    {
                         // A pre-rerun refresh of the same failure isn't a second CI run.
                         if rechecking_before_rerun
                             && seen_completed.len() == previously_seen

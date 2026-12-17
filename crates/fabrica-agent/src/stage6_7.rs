@@ -294,7 +294,6 @@ impl IssueAgentRunner {
             || pr.head_sha.is_empty()
             || !pr.head_sha.eq_ignore_ascii_case(&expected.head_sha)
             || pr.head_ref != expected.head_ref
-            || pr.base_ref != self.ctx.default_branch
             || pr.base_ref != expected.base_ref
             || (pr.is_draft && (previous.is_some() || !expected.is_draft))
             || !self.pr_links_issue_verified(pr, issue_number, None).await
@@ -302,11 +301,7 @@ impl IssueAgentRunner {
             return Ok(awaiting_review());
         }
         let issue = github.get_issue_uncached(repo, issue_number).await?;
-        if issue.number != issue_number
-            || !issue.is_open()
-            || issue.is_pull_request
-            || issue.has_any_label(&[LABEL_NEEDS_HUMAN])
-        {
+        if !Self::can_advance_linked_issue(&issue, issue_number) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
         if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
