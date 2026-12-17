@@ -2,7 +2,7 @@
 title: Fabrica Development Guide
 description: Contributor setup, Dev Container environment, Cargo workspace crate architecture, and validation workflow for developing Fabrica
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-17
 ms.topic: how-to
 keywords:
   - development
@@ -84,7 +84,7 @@ cargo test --locked -p fabrica-telemetry-sqlite -p fabrica-telemetry-postgres
 cargo test --locked -p fabrica-telemetry-api --no-default-features --test store_conformance
 ```
 
-SQLite runs locally. **Live PostgreSQL is opt-in** for both commands: export `FABRICA_TEST_POSTGRES_URL` pointing to a disposable PostgreSQL 16+ database with permission to create schemas. Without it, PostgreSQL cases can report success without exercising a database. [CI](../.github/workflows/ci.yml) supplies the service and URL.
+SQLite runs locally. **Live PostgreSQL is opt-in** for both commands: export `FABRICA_TEST_POSTGRES_URL` pointing to a disposable PostgreSQL 16+ database with permission to create schemas. Without it, PostgreSQL cases can report success without exercising a database. [CI](../.github/workflows/ci.yml) supplies the URL and pulls the official PostgreSQL 16 image directly from `mirror.gcr.io/library/postgres:16` to avoid Docker Hub's anonymous pull quota on shared runners.
 
 ### Add or change a UI route
 
