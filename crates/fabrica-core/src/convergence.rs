@@ -550,8 +550,8 @@ impl RerunCheckBaseline {
     }
 }
 
-/// Returns `true` while any rerun check baseline has neither been observed in a
-/// non-terminal state nor advanced beyond its pre-rerun terminal failure snapshot.
+/// Returns `true` if any rerun target is missing or still shows its pre-rerun failure.
+/// A prior non-terminal observation permits ID reuse only for a present Check Run.
 pub fn is_post_rerun_snapshot_stale(
     baselines: &[RerunCheckBaseline],
     checks: &[CheckRunInfo],
@@ -563,15 +563,13 @@ pub fn is_post_rerun_snapshot_stale(
     let latest = latest_check_runs_by_name(checks);
     baselines.iter().any(|baseline| {
         let target = baseline.check_name.trim().to_ascii_lowercase();
-        if observed_non_terminal.contains(&target) {
-            return false;
-        }
         let Some(mc) = latest.iter().copied().find(|c| {
             c.kind == CiCheckKind::CheckRun && c.name.trim().eq_ignore_ascii_case(&target)
         }) else {
             return true;
         };
-        is_check_completed(mc)
+        !observed_non_terminal.contains(&target)
+            && is_check_completed(mc)
             && mc.id == baseline.check_run_id
             && mc.run_attempt <= baseline.run_attempt
             && is_check_failing_conclusion(mc.conclusion.as_deref())
