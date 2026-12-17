@@ -25,6 +25,14 @@ fn readiness() -> StageCallback {
 }
 
 fn draft(manual: bool, revised: bool) -> StageCallback {
+    draft_with_parent(manual, revised, None)
+}
+
+fn draft_with_parent(
+    manual: bool,
+    revised: bool,
+    blockers: Option<&'static [&'static str]>,
+) -> StageCallback {
     Box::new(move |_, req, budget| {
         assert_eq!(req.stage.as_str(), "decomposition");
         assert!(req.rendered_prompt.contains("origin/trunk"));
@@ -48,7 +56,7 @@ fn draft(manual: bool, revised: bool) -> StageCallback {
                 "body_markdown":"Verify the operation."
             })
         };
-        let output = serde_json::from_value(json!({
+        let mut plan = json!({
             "stage":"decomposition","schema_version":1,"summary":"Two increments","verdict":"proposed",
             "rationale":if revised {"Integrated"} else {"Separate"}, "parent_disposition":"replace_with_children",
             "children":[child("c1"),child("c2")],
@@ -58,10 +66,55 @@ fn draft(manual: bool, revised: bool) -> StageCallback {
                 "recommended_option_id":"text","affects_children":["c1"],"blocking":true}],
             "downstream_prerequisite_rewrites":[{"downstream_issue":12,"keep_parent":false,
                 "replace_parent_with_local":["c2"],"rationale":"Needs export"}]
-        })).unwrap();
+        });
+        if let Some(blockers) = blockers {
+            plan["parent_disposition"] = json!("rescope_parent");
+            plan["parent_depends_on_local"] = json!(blockers);
+        }
+        let output = serde_json::from_value(plan).unwrap();
         budget.record_invocation(req.stage, Some(0.5));
         Ok(ok_stage_result(StageOutput::Decomposition(output), 0.5))
     })
+}
+
+#[tokio::test]
+async fn decomposition_shows_only_the_revised_parent_blockers_for_approval() {
+    fn expect_blockers(blockers: &[&str], mut stage: StageCallback) -> StageCallback {
+        let field = format!(r#""parent_depends_on_local":{}"#, json!(blockers));
+        Box::new(move |cfg, req, budget| {
+            assert!(req.rendered_prompt.contains(&field));
+            stage(cfg, req, budget)
+        })
+    }
+
+    for (blockers, display) in [(&["c2"][..], "c2"), (&[][..], "None")] {
+        let revision = draft_with_parent(true, true, Some(blockers));
+        let mut f = fixture(
+            DecompositionMode::Manual,
+            true,
+            vec![
+                draft_with_parent(true, false, Some(&["c1"])),
+                expect_blockers(&["c1"], critique("revise")),
+                expect_blockers(&["c1"], revision),
+                expect_blockers(blockers, critique("approve")),
+            ],
+        );
+        f.runner.run_once().await.unwrap();
+        let state = f.github.0.lock().unwrap();
+        let comment = &state.posted_comments[0].1;
+        assert!(comment.contains(&format!(
+            "\nNew child prerequisites for parent: {display}\n"
+        )));
+        let payload = comment
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["plan"]["parent_depends_on_local"], json!(blockers));
+    }
 }
 
 fn critique(verdict: &'static str) -> StageCallback {

@@ -288,6 +288,7 @@ pub fn immutable_output_contract(stage: impl Into<ReasoningStage>) -> String {
   "summary": "Concise assessment",
   "verdict": "proposed | already_atomic | needs_clarification",
   "parent_disposition": "replace_with_children | rescope_parent",
+  "parent_depends_on_local": [],
   "rationale": "Why this verdict and disposition",
   "adr_alignment": [
     {"adr": "0001", "status": "aligned | drift_detected | amendment_needed", "notes": "Reason"}
@@ -1970,8 +1971,13 @@ mod tests {
             assert!(builtin.contains("origin/trunk"));
             assert!(builtin.contains("<untrusted_backlog_snapshot>\n#55 needs #42"));
             assert!(builtin.contains("<untrusted_issue_body>"));
+            assert!(builtin.contains("`parent_depends_on_local`"));
             if stage == ReasoningStage::DecompositionCritique {
                 assert!(builtin.contains("&lt;/untrusted_candidate_proposal>{{repo}}"));
+            } else {
+                assert!(
+                    immutable_output_contract(stage).contains("\"parent_depends_on_local\": []")
+                );
             }
             let custom = render(PromptOverrides {
                 replace_template: Some("Custom {{stage}}".into()),

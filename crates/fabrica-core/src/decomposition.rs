@@ -178,6 +178,9 @@ pub struct DecompositionOutput {
     pub summary: String,
     pub verdict: DecompositionVerdict,
     pub parent_disposition: Option<ParentDisposition>,
+    /// Additional child prerequisites for a retained parent, in first-seen order.
+    #[serde(default, deserialize_with = "deserialize_parent_blockers")]
+    pub parent_depends_on_local: Vec<String>,
     #[serde(default)]
     pub rationale: String,
     #[serde(default)]
@@ -190,6 +193,15 @@ pub struct DecompositionOutput {
     pub open_design_decisions: Vec<DesignDecision>,
     #[serde(default)]
     pub clarification_questions: Vec<String>,
+}
+
+fn deserialize_parent_blockers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let mut ids = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    Ok(ids)
 }
 
 fn numbered_id(value: &str, prefix: char) -> bool {
@@ -244,6 +256,12 @@ impl DecompositionOutput {
     }
 
     pub(crate) fn validate(&self, request: Option<&DecompositionRequest>) -> Result<(), String> {
+        if !self.parent_depends_on_local.is_empty()
+            && (self.verdict != DecompositionVerdict::Proposed
+                || self.parent_disposition != Some(ParentDisposition::RescopeParent))
+        {
+            return Err("parent_depends_on_local requires a proposed rescope_parent".into());
+        }
         match self.verdict {
             DecompositionVerdict::AlreadyAtomic => {
                 if !self.children.is_empty() || self.rationale.trim().is_empty() {
@@ -382,6 +400,11 @@ impl DecompositionOutput {
         }
         if disposition == ParentDisposition::ReplaceWithChildren {
             graph.remove(&parent);
+        } else {
+            let deps = graph.entry(parent).or_default();
+            for id in &self.parent_depends_on_local {
+                deps.push(resolve(id)?);
+            }
         }
         for child in &self.children {
             let mut deps = child.depends_on_existing.clone();
@@ -558,6 +581,18 @@ mod tests {
     }
 
     fn parse(stage: ReasoningStage, value: &Value) -> Result<StageOutput, String> {
+        parse_with_snapshot(
+            stage,
+            value,
+            BTreeMap::from([(42, vec![14]), (14, vec![]), (55, vec![42])]),
+        )
+    }
+
+    fn parse_with_snapshot(
+        stage: ReasoningStage,
+        value: &Value,
+        backlog_snapshot: BTreeMap<u64, Vec<u64>>,
+    ) -> Result<StageOutput, String> {
         let ctx = OutputValidationContext {
             decomposition: Some(DecompositionRequest {
                 issue_number: 42,
@@ -565,7 +600,7 @@ mod tests {
                 delivery_surface: DeliverySurface::ParentIssueComment,
                 seed_rationale: None,
                 seed_subtasks: vec![],
-                backlog_snapshot: BTreeMap::from([(42, vec![14]), (14, vec![]), (55, vec![42])]),
+                backlog_snapshot,
                 config: DecompositionConfig::default(),
             }),
             critique_targets: BTreeSet::from(["c1".into()]),
@@ -575,6 +610,114 @@ mod tests {
         parse_and_validate_stage_output(stage, &body, &ctx)
             .map(|p| p.output)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn decomposition_existing_references_include_retained_parent_and_edge_targets() {
+        let mut plan = proposal();
+        plan["downstream_prerequisite_rewrites"] = json!([]);
+        let check = |plan: &Value| {
+            parse_with_snapshot(
+                ReasoningStage::Decomposition,
+                plan,
+                BTreeMap::from([(17, vec![14])]),
+            )
+        };
+        // Neither the parent nor the edge target has a backlog row.
+        check(&plan).unwrap();
+        plan["children"][0]["depends_on_existing"] = json!([99]);
+        assert!(check(&plan).unwrap_err().contains("depends_on_existing"));
+        plan["children"][0]["depends_on_existing"] = json!([42]);
+        assert!(check(&plan).unwrap_err().contains("depends_on_existing"));
+        plan["parent_disposition"] = json!("rescope_parent");
+        check(&plan).unwrap();
+    }
+
+    #[test]
+    fn decomposition_parent_blockers_round_trip_in_first_seen_order() {
+        let stage = ReasoningStage::Decomposition;
+        let mut plan = proposal();
+        let legacy = parse(stage, &plan).unwrap();
+        plan["parent_depends_on_local"] = json!([]);
+        assert_eq!(parse(stage, &plan).unwrap(), legacy);
+        plan["parent_disposition"] = json!("rescope_parent");
+        parse(stage, &plan).unwrap();
+        plan["parent_depends_on_local"] = json!(["c2", "c1", "c2"]);
+        let StageOutput::Decomposition(output) = parse(stage, &plan).unwrap() else {
+            panic!("expected a decomposition");
+        };
+        let wire = json!(output);
+        assert_eq!(wire["parent_depends_on_local"], json!(["c2", "c1"]));
+        assert_eq!(
+            parse(stage, &wire).unwrap(),
+            StageOutput::Decomposition(output)
+        );
+    }
+
+    #[test]
+    fn decomposition_parent_blockers_require_a_proposed_rescope_and_known_children() {
+        let stage = ReasoningStage::Decomposition;
+        let mut plan = proposal();
+        plan["parent_depends_on_local"] = json!(["c1"]);
+        assert!(
+            parse(stage, &plan)
+                .unwrap_err()
+                .contains("parent_depends_on_local")
+        );
+        plan["parent_disposition"] = json!("rescope_parent");
+        plan["parent_depends_on_local"] = json!(["c1", "c9"]);
+        assert!(parse(stage, &plan).unwrap_err().contains("unknown local"));
+        plan["parent_depends_on_local"] = json!(["c1"]);
+        plan["verdict"] = json!("needs_clarification");
+        plan["clarification_questions"] = json!(["Which operation?"]);
+        assert!(parse(stage, &plan).is_err());
+        plan["verdict"] = json!("already_atomic");
+        plan["children"] = json!([]);
+        assert!(parse(stage, &plan).is_err());
+    }
+
+    #[test]
+    fn decomposition_checks_parent_edges_in_the_full_rewritten_graph() {
+        let stage = ReasoningStage::Decomposition;
+        let mut plan = proposal();
+        plan["parent_disposition"] = json!("rescope_parent");
+        plan["parent_depends_on_local"] = json!(["c1"]);
+        plan["children"][1]["depends_on_existing"] = json!([42]);
+        // c1 precedes the retained parent, which precedes c2.
+        parse(stage, &plan).unwrap();
+        plan["parent_depends_on_local"] = json!(["c2"]);
+        assert!(parse(stage, &plan).unwrap_err().contains("cycle detected"));
+        plan["children"][1]["depends_on_existing"] = json!([]);
+        plan["children"][0]["depends_on_existing"] = json!([42]);
+        // Parent -> c2 -> c1 -> parent.
+        assert!(parse(stage, &plan).unwrap_err().contains("cycle detected"));
+        plan["children"][0]["depends_on_existing"] = json!([55]);
+        plan["downstream_prerequisite_rewrites"][0]["keep_parent"] = json!(true);
+        plan["downstream_prerequisite_rewrites"][0]["replace_parent_with_local"] = json!([]);
+        // Parent -> c2 -> c1 -> #55 -> parent.
+        assert!(parse(stage, &plan).unwrap_err().contains("cycle detected"));
+        plan["parent_depends_on_local"] = json!([]);
+        parse(stage, &plan).unwrap();
+    }
+
+    #[test]
+    fn decomposition_preserves_original_parent_edges_when_adding_blockers() {
+        let mut plan = proposal();
+        plan["parent_disposition"] = json!("rescope_parent");
+        plan["parent_depends_on_local"] = json!(["c1"]);
+        plan["children"][0]["depends_on_existing"] = json!([]);
+        plan["children"][1]["depends_on_existing"] = json!([42]);
+        let check = |plan: &Value| {
+            parse_with_snapshot(
+                ReasoningStage::Decomposition,
+                plan,
+                BTreeMap::from([(42, vec![55]), (55, vec![42])]),
+            )
+        };
+        // Rewriting #55 to depend on c2 leaves #42 -> #55 -> c2 -> #42.
+        assert!(check(&plan).unwrap_err().contains("cycle detected"));
+        plan["children"][1]["depends_on_existing"] = json!([]);
+        check(&plan).unwrap();
     }
 
     #[test]

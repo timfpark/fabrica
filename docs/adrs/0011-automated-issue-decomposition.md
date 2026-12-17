@@ -110,6 +110,7 @@ Both `decomposition` and `decomposition_critique` execute strictly **read-only**
   "verdict": "proposed | already_atomic | needs_clarification",
   "summary": "Split #42 into 3 vertical slices with 1 open design decision.",
   "parent_disposition": "replace_with_children | rescope_parent",
+  "parent_depends_on_local": [],
   "rationale": "Issue spans core wire schema, SQLite/Postgres adapters, and CLI commands.",
   "adr_alignment": [
     {
@@ -177,10 +178,12 @@ Both `decomposition` and `decomposition_critique` execute strictly **read-only**
 
 Runner-side structural invariants (checked before critique and before any GitHub output; violations trigger [ADR 0003](./0003-stage-prompts-contracts-observability.md)'s single bounded non-mutating repair pass):
 
+* `parent_depends_on_local` is an optional array of child `local_id` strings. Omission or `[]` adds no blockers. A nonempty list requires `verdict: proposed` and `parent_disposition: rescope_parent`. Reject unknown IDs and keep the first occurrence of each ID in order.
 * `verdict == "proposed"` requires:
   * `children.len()` in `[decomposition.min_children, decomposition.max_children]` (defaults `2..=5`; hard config ceiling `8`).
   * Every `local_id` matches `^c[1-9][0-9]*$` and is unique.
-  * Every `depends_on_local` entry references an existing `local_id` in `children`, and the local dependency graph is acyclic (verified via three-color DFS).
+  * Every `depends_on_local` entry references an existing `local_id` in `children`. A child's `depends_on_existing` may name an issue present only as a snapshot edge target, or the parent if retained.
+  * Add `parent_depends_on_local` to the retained parent's original prerequisites. Check the whole graph (children, existing issues and downstream rewrites) for cycles via three-color DFS. [ADR 0019](./0019-native-github-work-graph-and-backlog-backends.md) separates sub-issue hierarchy from execution order.
   * Every child has non-empty `title`, `scope_summary`, `acceptance_criteria`, `subsystems`, and `body_markdown`.
   * Every existing Backlog row that currently lists `#<parent>` in `Prerequisite` is accounted for in `downstream_prerequisite_rewrites` (for `replace_with_children`, `keep_parent` MUST be `false` and `replace_parent_with_local` MUST be non-empty; for `rescope_parent`, either `keep_parent: true` or non-empty `replace_parent_with_local` is required).
   * Every `open_design_decisions` entry has a unique `decision_id` (`^d[1-9][0-9]*$`), at least two distinct `options`, a `recommended_option_id` matching one of its `options[].id`, and `affects_children` referencing valid `local_id`s.
@@ -194,7 +197,7 @@ A single model drafting a decomposition often falls into predictable anti-patter
 When `decomposition.require_critique: true` (default), the runner invokes a second read-only stage (`decomposition_critique`) using a **different model family** from `models.decomposition`:
 
 * Model resolution: `models.decomposition_critique` if set, otherwise `models.review` (mirroring [ADR 0002](./0002-issue-agent-lifecycle.md)'s cross-model diversity rule). At runner startup, when `decomposition.mode != "off"` and `decomposition.require_critique == true`, the runner checks model-family diversity between effective `decomposition` and `decomposition_critique` models and logs a startup warning if they share the same family.
-* The critique stage inspects the parent issue, `origin/main` codebase/ADRs, and the candidate `decomposition` JSON, returning `schema_version: 1`, `stage: "decomposition_critique"`:
+* The critique stage inspects the parent issue, `origin/main` codebase/ADRs, and the candidate `decomposition` JSON. Each round checks the proposed directions and subset of parent blockers. It returns `schema_version: 1`, `stage: "decomposition_critique"`:
 
 ```json
 {
@@ -245,6 +248,7 @@ Agents never create child issues or rewrite Backlog rows autonomously.
     ```
 
     where `id` is a deterministic proposal ID (`dec-<parent>-<8-hex>` derived from the canonical proposal payload), and `hash` is the 12-hex SHA-256 prefix of the canonicalized `DecompositionProposal` JSON.
+  * For a retained parent, show the exact child IDs that add prerequisites, or `None` if the list is empty.
   * Human-readable tables: proposed child stories (`local_id`, title, subsystems, prerequisites, estimated surface), `downstream_prerequisite_rewrites`, `open_design_decisions` (options, trade-offs, recommended default), and cross-model critique summary.
   * Explicit human command footer:
     * `/fabrica approve-split <proposal_id>` (approves with all recommended defaults)
