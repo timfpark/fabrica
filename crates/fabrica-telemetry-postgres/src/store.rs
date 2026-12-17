@@ -572,6 +572,18 @@ pub(crate) async fn upsert_lifecycle(
     crate::escalations::refresh(tx, &summary.repo, Some(issue_number), None).await
 }
 
+fn issue_key_columns(
+    keys: &BTreeSet<IssueLifecycleKey>,
+) -> Result<(Vec<String>, Vec<i64>), TelemetryStoreError> {
+    let mut repos = Vec::with_capacity(keys.len());
+    let mut numbers = Vec::with_capacity(keys.len());
+    for (repo, number) in keys {
+        repos.push(repo.clone());
+        numbers.push(u64_to_i64(*number, "issue_number")?);
+    }
+    Ok((repos, numbers))
+}
+
 impl TelemetryStore for PostgresTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "postgres"
@@ -1161,17 +1173,7 @@ impl TelemetryStore for PostgresTelemetryStore {
             let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
             let cursor = decode_issues_cursor(pagination)?;
 
-            let key_columns = if let Some(keys) = keys {
-                let mut repos = Vec::with_capacity(keys.len());
-                let mut numbers = Vec::with_capacity(keys.len());
-                for (repo, number) in keys {
-                    repos.push(repo.clone());
-                    numbers.push(u64_to_i64(*number, "issue_number")?);
-                }
-                Some((repos, numbers))
-            } else {
-                None
-            };
+            let key_columns = keys.map(issue_key_columns).transpose()?;
             let mut qb =
                 build_list_issue_lifecycles_query(query, cursor.as_ref(), fetch_limit, key_columns);
             let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
@@ -1289,6 +1291,29 @@ impl TelemetryStore for PostgresTelemetryStore {
             let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
                 TelemetryStoreError::Query(format!("failed to list_issue_participants: {e}"))
             })?;
+            rows.iter().map(row_to_issue_participant).collect()
+        })
+    }
+
+    fn list_issue_authors_for_keys<'a>(
+        &'a self,
+        keys: &'a BTreeSet<IssueLifecycleKey>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (repos, numbers) = issue_key_columns(keys)?;
+            let rows = sqlx_core::query::query(
+                "SELECT repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at
+                 FROM issue_participants WHERE role = 'author' AND (repo, issue_number) IN
+                 (SELECT * FROM UNNEST($1::text[], $2::bigint[]))",
+            )
+            .bind(repos)
+            .bind(numbers)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| TelemetryStoreError::Query(format!("failed to list_issue_authors_for_keys: {e}")))?;
             rows.iter().map(row_to_issue_participant).collect()
         })
     }

@@ -53,10 +53,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0008_fleet_escalations",
         sql: include_str!("../migrations/0008_fleet_escalations.sql"),
     },
+    Migration {
+        version: 9,
+        name: "0009_work_item_event_indexes",
+        sql: include_str!("../migrations/0009_work_item_event_indexes.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 8;
+pub const LATEST_SCHEMA_VERSION: u32 = 9;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

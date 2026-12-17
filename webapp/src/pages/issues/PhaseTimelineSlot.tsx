@@ -1,17 +1,15 @@
 import { useMemo, useState } from "react";
 import { summarizePhaseSpans } from "../../charts/phaseGanttGeometry";
 import { PhaseGanttTimeline } from "../../charts/PhaseGanttTimeline";
+import type { PhaseGanttTimelineProps } from "../../charts/PhaseGanttTimeline";
 import { Panel } from "../../components";
-import type {
-  IssueLifecycleSummary,
-  PhaseSpan,
-  TimelineEntry,
-} from "./issueHelpers";
+import type { IssueLifecycleSummary } from "./issueHelpers";
 import styles from "./PhaseTimelineSlot.module.css";
 
-export interface PhaseTimelineSlotProps {
-  readonly phaseSpans: ReadonlyArray<PhaseSpan>;
-  readonly entries?: ReadonlyArray<TimelineEntry>;
+export interface PhaseTimelineSlotProps extends Pick<
+  PhaseGanttTimelineProps,
+  "phaseSpans" | "entries" | "loopCycles" | "onActiveSelectionChange"
+> {
   readonly summary: IssueLifecycleSummary;
 }
 
@@ -21,8 +19,8 @@ export interface PhaseTimelineSlotProps {
  */
 export function PhaseTimelineSlot({
   phaseSpans,
-  entries = [],
   summary,
+  ...timelineProps
 }: PhaseTimelineSlotProps) {
   const scopeKey = summary.issue_trace_id;
   const [minorGapsState, setMinorGapsState] = useState<{
@@ -67,7 +65,7 @@ export function PhaseTimelineSlot({
       >
         <PhaseGanttTimeline
           phaseSpans={phaseSpans}
-          entries={entries}
+          {...timelineProps}
           traceId={summary.issue_trace_id}
           showMinorGaps={showMinorGaps}
           onShowMinorGapsChange={(nextShow) =>

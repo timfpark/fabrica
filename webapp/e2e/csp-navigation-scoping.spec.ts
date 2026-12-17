@@ -373,7 +373,7 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await expect(ganttContainer).toBeVisible();
 
     const ganttSvg = ganttContainer.locator(
-      'svg[role="img"][aria-label*="Horizontal wall-clock phase-span timeline"]',
+      'svg[role="group"][aria-label*="Horizontal wall-clock phase-span timeline"]',
     );
     await expect(ganttSvg).toBeVisible();
     expect(
@@ -409,8 +409,13 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     expect(await rowTop()).toBe(initialTop);
 
     // Click a phase span bar and verify docked HTML inspector updates.
-    await ganttSvg.locator('[data-testid="gantt-bar-0"]').click();
+    const firstBar = ganttSvg.getByRole("button", { name: /^Span #1:/ });
+    await firstBar.click();
     await expect(ganttInspector).toContainText("Span #1");
+    await expect(firstBar).toHaveAttribute("aria-pressed", "true");
+    await firstBar.press("Space");
+    await expect(firstBar).toHaveAttribute("aria-pressed", "false");
+    expect(await rowTop()).toBe(initialTop);
 
     await assertZeroInlineStyleAttributes(page, "/issues/101 Gantt chart");
     await assertZeroSvgTextElements(page, "/issues/101 Gantt chart");

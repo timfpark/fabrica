@@ -452,6 +452,7 @@ pub struct DecompositionConfig {
     pub max_critique_rounds: u32,
     pub max_proposals_per_issue: u32,
     pub max_credits: Option<f64>,
+    pub native_sub_issues: bool,
 }
 
 impl Default for DecompositionConfig {
@@ -465,6 +466,7 @@ impl Default for DecompositionConfig {
             max_critique_rounds: 1,
             max_proposals_per_issue: 2,
             max_credits: None,
+            native_sub_issues: true,
         }
     }
 }
@@ -1709,9 +1711,10 @@ impl FabricaConfig {
             }
         }
 
-        if let Some(settings) = raw.decomposition {
-            self.decomposition = settings;
+        if let Some(decomposition) = raw.decomposition {
+            self.decomposition = decomposition;
         }
+
         if let Some(models) = raw.models {
             self.models.decomposition = models.decomposition;
             self.models.decomposition_critique = models.decomposition_critique;
@@ -2694,7 +2697,10 @@ mod tests {
         );
         assert!(cfg.decomposition_diversity_warning().is_none());
         let mut same_family =
-            load("decomposition: {mode: manual}\nmodels: {review: null}").unwrap();
+            load("decomposition: {mode: manual, native_sub_issues: false}\nmodels: {review: null}")
+                .unwrap();
+        assert_eq!(same_family.decomposition.mode, DecompositionMode::Manual);
+        assert!(!same_family.decomposition.native_sub_issues);
         assert!(same_family.decomposition_diversity_warning().is_some());
         same_family.decomposition.require_critique = false;
         assert!(same_family.decomposition_diversity_warning().is_none());
@@ -2716,6 +2722,22 @@ mod tests {
             );
         }
         assert!(load("timeouts: {decomposition_critique_seconds: 0}").is_err());
+    }
+
+    #[test]
+    fn native_sub_issues_default_on_and_accept_a_boolean_override() {
+        let load = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .map(|cfg| cfg.decomposition.native_sub_issues)
+        };
+        assert!(load("version: 1").unwrap());
+        assert!(load("version: 1\ndecomposition: {}").unwrap());
+        assert!(!load("version: 1\ndecomposition:\n  native_sub_issues: false").unwrap());
+        assert!(load("version: 1\ndecomposition:\n  native_sub_issues: invalid").is_err());
     }
 
     #[test]

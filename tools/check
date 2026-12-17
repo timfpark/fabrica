@@ -32,11 +32,11 @@ Checks:
   7. ADR integrity (unique NNNN prefixes, frontmatter title parity, nonempty Decision summary, Records index and subsystem parity, relative ./NNNN-*.md links)
   8. Tool script self-tests (tools/tests/*.sh)
   9. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
- 10. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
+ 10. Rust checks (cargo fmt --check, standalone fabrica-core check, workspace build, clippy, and tests)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
-  --skip-rust             Skip Rust fmt, build, clippy, and tests, but not ADR 0012
+  --skip-rust             Skip Rust fmt, standalone check, build, clippy, and tests, but not ADR 0012
   --skip-webapp           Skip webapp checks (uses --no-default-features for Rust if webapp/dist is absent)
   -h, --help              Show this help message and exit
 
@@ -1264,7 +1264,7 @@ check_crate_architecture() {
 
 check_rust() {
   if [[ "$SKIP_RUST" == "true" ]]; then
-    log "Skipping Rust fmt, build, clippy, and tests (--skip-rust)."
+    log "Skipping Rust fmt, standalone check, build, clippy, and tests (--skip-rust)."
     return 0
   fi
 
@@ -1277,11 +1277,16 @@ check_rust() {
 
   if [[ "$SKIP_WEBAPP" == "true" && ! -f "${REPO_ROOT}/webapp/dist/index.html" ]]; then
     headless_rust="true"
-    log "webapp/dist/index.html not found with --skip-webapp; running Cargo checks with --no-default-features (headless mode)."
+    log "webapp/dist/index.html not found with --skip-webapp; running workspace checks with --no-default-features (headless mode)."
   fi
 
   log "Checking Rust formatting (cargo fmt --all -- --check)..."
   if ! (cd "$REPO_ROOT" && cargo fmt --all -- --check); then
+    status=1
+  fi
+
+  log "Checking fabrica-core standalone (cargo check --locked -p fabrica-core --all-targets)..."
+  if ! (cd "$REPO_ROOT" && cargo check --locked -p fabrica-core --all-targets); then
     status=1
   fi
 

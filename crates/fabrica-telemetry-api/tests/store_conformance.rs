@@ -2260,7 +2260,56 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     //     ingest, TelemetryIngestionService wrapping the backend, in-memory
     //     TelemetryIngestionService, and fabrica-core::project_fleet_states
     // -------------------------------------------------------------------------
-    Box::pin(run_fleet_projection_parity_suite(store)).await;
+    Box::pin(run_fleet_projection_parity_suite(store.clone())).await;
+    list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows(store.as_ref()).await;
+}
+
+async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows(
+    store: &dyn TelemetryStore,
+) {
+    let repo = "octo/chunk";
+    let to = dt("2026-12-11T18:00:00Z");
+    let make_ev = |id, issue, offset| {
+        let mut record = make_event(
+            id,
+            events::COPILOT_COMPLETED,
+            repo,
+            "agent-a[bot]",
+            to + Duration::seconds(offset),
+            Some(issue),
+            Some(Stage::Implementation),
+        );
+        record.pr_number = Some(1000 + issue);
+        record
+    };
+    store
+        .ingest_events(&[
+            make_ev("chunk-hit-250", 250, 0),
+            make_ev("chunk-hit-1", 1, 0),
+            make_ev("chunk-unrelated", 9999, -20),
+            make_ev("chunk-earlier", 249, -10),
+            make_ev("chunk-later", 1, 1),
+        ])
+        .await
+        .expect("ingest events");
+
+    // PR 1001 matches in the first 200 keys, then issue 1 matches the same row again.
+    let mut filters: Vec<_> = (1001..=1250)
+        .map(|pr_number| EventWorkItemFilter::Pr {
+            repo: repo.to_string(),
+            pr_number,
+        })
+        .collect();
+    filters.push(EventWorkItemFilter::Issue {
+        repo: repo.to_string(),
+        issue_number: 1,
+    });
+    let rows = store
+        .list_events_for_work_items(&[events::COPILOT_COMPLETED], &filters, Some(to))
+        .await
+        .expect("chunked query");
+    let ids: Vec<_> = rows.iter().map(|ev| ev.record.event_id.as_str()).collect();
+    assert_eq!(ids, ["chunk-earlier", "chunk-hit-250", "chunk-hit-1"]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3950,6 +3999,27 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
         ])
         .await
         .unwrap();
+
+    // Match complete (repo, issue) pairs, not reviewers or a cross-product of the keys.
+    let authors = store
+        .list_issue_authors_for_keys(&BTreeSet::from([
+            ("octo/tp-a".to_string(), 102),
+            ("octo/tp-a".to_string(), 103),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(authors.len(), 1);
+    assert_eq!(authors[0].issue_number, 103);
+    assert_eq!(authors[0].agent, "octo-agent-beatriz[bot]");
+    assert_eq!(authors[0].last_seen_at, dt("2026-12-09T11:00:00Z"));
+    let unmatched = store
+        .list_issue_authors_for_keys(&BTreeSet::from([
+            ("octo/tp-a".to_string(), 102),
+            ("octo/tp-b".to_string(), 103),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(unmatched.len(), 0);
 
     let ev_103 = make_event(
         "tp-ev-103-merged",

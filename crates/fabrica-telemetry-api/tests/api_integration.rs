@@ -3145,6 +3145,8 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     };
 
     let mut copilot_a = Map::new();
+    copilot_a.insert("duration_ms".to_string(), json!(120_000));
+    copilot_a.insert("copilot_llm_ms".to_string(), json!(90_000));
     copilot_a.insert("ai_credits".to_string(), json!(3.0));
     copilot_a.insert("input_tokens".to_string(), json!(9_000));
     copilot_a.insert("output_tokens".to_string(), json!(1_500));
@@ -3167,6 +3169,15 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     rel_2.insert("hold_ms".to_string(), json!(2_000));
 
     let seed_events = vec![
+        make_ev(
+            "kpi-command-b",
+            "octo/beta",
+            "agent-a[bot]",
+            events::COMMAND_COMPLETED,
+            Some(20),
+            dt(9, 30),
+            Map::from_iter([("duration_ms".into(), json!(12_000))]),
+        ),
         make_ev(
             "kpi-copilot-a",
             "octo/alpha",
@@ -3360,6 +3371,10 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     assert!((all_kpis.tokens_per_merge.unwrap() - 7_000.0).abs() < 1e-6);
     // 7 non-overlapping phase bucket means sum to mean lead time (3_600_000ms), orthogonal to rework_ms
     let pb = &all_kpis.phase_breakdown;
+    assert_eq!(pb.copilot_llm_ms.count, 1);
+    assert_eq!(pb.copilot_llm_ms.mean_ms, Some(90_000.0));
+    assert_eq!(pb.local_checks_ms.count, 1);
+    assert_eq!(pb.local_checks_ms.mean_ms, Some(12_000.0));
     let phase_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
         + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
         + pb.active_agent_execution_ms.mean_ms.unwrap()
@@ -3408,6 +3423,8 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     assert_eq!(alpha_kpis.merged_prs, 1);
     assert_eq!(alpha_kpis.human_merged_prs, 0);
     assert_eq!(alpha_kpis.active_conwip, 1);
+    assert_eq!(alpha_kpis.phase_breakdown.local_checks_ms.count, 0);
+    assert_eq!(alpha_kpis.phase_breakdown.copilot_llm_ms, pb.copilot_llm_ms);
     assert!((alpha_kpis.total_ai_credits - 3.0).abs() < 1e-6);
     assert!((alpha_kpis.phase_breakdown.rework_ms.p50_ms.unwrap() - 450_000.0).abs() < 1e-6);
 
@@ -3430,6 +3447,11 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         .unwrap();
     assert_eq!(agent_b_kpis.merged_prs, 1);
     assert_eq!(agent_b_kpis.human_merged_prs, 1);
+    assert_eq!(agent_b_kpis.phase_breakdown.copilot_llm_ms.count, 0);
+    assert_eq!(
+        agent_b_kpis.phase_breakdown.local_checks_ms,
+        pb.local_checks_ms
+    );
     assert!(agent_b_kpis.escalations_by_reason.is_empty());
     assert!((agent_b_kpis.total_ai_credits - 1.0).abs() < 1e-6);
 

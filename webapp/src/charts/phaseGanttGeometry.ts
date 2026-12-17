@@ -9,6 +9,7 @@ import type { PhaseBucket } from "./phaseWaitGeometry";
 
 export type PhaseSpan = components["schemas"]["PhaseSpan"];
 export type TimelineEntry = components["schemas"]["TimelineEntry"];
+export type LoopCycle = components["schemas"]["WorkflowLoopCycleItem"];
 
 export type HandoffDirection =
   "author_to_reviewer" | "reviewer_to_author" | "agent_handoff";
@@ -43,9 +44,13 @@ export interface PhaseGanttGapContext {
 }
 
 export interface PhaseGanttBar {
+  readonly kind: "span";
   readonly id: string;
   readonly index: number;
   readonly bucket: PhaseBucket;
+  readonly passKind: components["schemas"]["SpanPassKind"] | null;
+  readonly loopId: string | null;
+  readonly loopCycle: number | null;
   readonly stage: string | null;
   readonly stageLabel: string | null;
   readonly label: string;
@@ -67,6 +72,23 @@ export interface PhaseGanttBar {
   readonly gapContext: PhaseGanttGapContext | null;
 }
 
+export interface PhaseGanttCycle {
+  readonly kind: "cycle";
+  readonly id: string;
+  readonly passKind: "backward_loop" | "intra_phase_loop";
+  readonly loopId: string;
+  readonly loopCycle: number;
+  readonly startAt: string;
+  readonly endAt: string;
+  readonly durationMs: number;
+  readonly x: number;
+  readonly width: number;
+  readonly stages: readonly string[];
+  readonly agents: readonly string[];
+}
+
+export type PhaseGanttSelection = PhaseGanttBar | PhaseGanttCycle;
+
 export interface PhaseGanttTick {
   readonly index: number;
   readonly tsMs: number;
@@ -75,6 +97,7 @@ export interface PhaseGanttTick {
 }
 
 export interface PhaseGanttLayoutOptions {
+  readonly loopCycles?: readonly LoopCycle[];
   readonly viewBoxWidth?: number;
   readonly viewBoxHeight?: number;
   readonly barHeight?: number;
@@ -114,12 +137,13 @@ export interface PhaseGanttLayout {
     readonly count: number;
   }>;
   readonly bars: ReadonlyArray<PhaseGanttBar>;
+  readonly cycles: readonly PhaseGanttCycle[];
   readonly handoffs: ReadonlyArray<PhaseGanttHandoff>;
   readonly ticks: ReadonlyArray<PhaseGanttTick>;
 }
 
 export const DEFAULT_GANTT_VIEWBOX_WIDTH = 800;
-export const DEFAULT_GANTT_VIEWBOX_HEIGHT = 64;
+export const DEFAULT_GANTT_VIEWBOX_HEIGHT = 96;
 export const DEFAULT_GANTT_BAR_HEIGHT = 30;
 export const DEFAULT_GANTT_MIN_SPAN_WIDTH = 12;
 export const DEFAULT_GANTT_TICK_COUNT = 5;
@@ -406,7 +430,7 @@ function detectPauseReasons(
 }
 
 function collectSpanAgents(
-  span: NormalizedSpan,
+  span: Pick<NormalizedSpan, "startMs" | "endMs">,
   entries: ReadonlyArray<ParsedEntry>,
 ): ReadonlyArray<string> {
   const agents: string[] = [];
@@ -796,6 +820,158 @@ function computeLaidOutSlots(
   return laidOut;
 }
 
+function cycleKey(loopId: string, cycle: number): string {
+  return `cycle-${loopId}-${cycle}`;
+}
+
+function fitCycleTrack(
+  track: PhaseGanttCycle[],
+  viewBoxWidth: number,
+  requestedMinSpanWidth: number,
+): PhaseGanttCycle[] {
+  if (track.length === 0) return [];
+  const minWidth = Math.min(
+    Math.max(1, requestedMinSpanWidth),
+    viewBoxWidth / track.length,
+  );
+  let cursor = 0;
+  return track
+    .sort((a, b) => a.x - b.x)
+    .map((cycle, index) => {
+      // Center short controls on their projection, reserving room for later
+      // controls even when several retries land at the very end of the chart.
+      const limit = viewBoxWidth - (track.length - index - 1) * minWidth;
+      const preferredX = cycle.x - Math.max(0, minWidth - cycle.width) / 2;
+      const x = Math.max(cursor, Math.min(preferredX, limit - minWidth));
+      const width = Math.min(
+        limit - x,
+        Math.max(minWidth, cycle.x + cycle.width - x),
+      );
+      cursor = x + width;
+      return { ...cycle, x, width };
+    });
+}
+
+function layoutCycles(
+  bars: readonly PhaseGanttBar[],
+  records: ReadonlyMap<string, LoopCycle>,
+  entries: readonly ParsedEntry[],
+  project: (ms: number) => number,
+  domainStartMs: number,
+  domainEndMs: number,
+  viewBoxWidth: number,
+  requestedMinSpanWidth: number,
+): PhaseGanttCycle[] {
+  const groups = new Map<
+    string,
+    Pick<
+      PhaseGanttCycle,
+      "loopId" | "loopCycle" | "passKind" | "startAt" | "endAt"
+    > & {
+      members: PhaseGanttBar[];
+    }
+  >();
+
+  // A local retry nested inside a backward loop has a cycle record but no
+  // separate phase span: the wall-clock partition gives the backward loop priority.
+  for (const [id, record] of records) {
+    groups.set(id, {
+      loopId: record.loop_id,
+      loopCycle: record.cycle_number,
+      passKind:
+        record.loop_kind === "backward" ? "backward_loop" : "intra_phase_loop",
+      startAt: record.started_at,
+      endAt: record.ended_at,
+      members: [],
+    });
+  }
+  for (const bar of bars) {
+    if (
+      (bar.passKind !== "backward_loop" &&
+        bar.passKind !== "intra_phase_loop") ||
+      bar.loopId === null ||
+      bar.loopCycle === null
+    ) {
+      continue;
+    }
+    const key = cycleKey(bar.loopId, bar.loopCycle);
+    const group = groups.get(key);
+    if (group) {
+      group.members.push(bar);
+    } else {
+      groups.set(key, {
+        loopId: bar.loopId,
+        loopCycle: bar.loopCycle,
+        passKind: bar.passKind,
+        startAt: bar.startAt,
+        endAt: bar.endAt,
+        members: [bar],
+      });
+    }
+  }
+
+  const tracks: Record<PhaseGanttCycle["passKind"], PhaseGanttCycle[]> = {
+    backward_loop: [],
+    intra_phase_loop: [],
+  };
+  for (const [id, group] of groups) {
+    const { members, loopId, loopCycle, passKind } = group;
+    const record = records.get(id);
+    const first = members[0];
+    const last = members.at(-1);
+    const startAt = first?.startAt ?? group.startAt;
+    const endAt = last?.endAt ?? group.endAt;
+    const startMs = Date.parse(startAt);
+    const endMs = Date.parse(endAt);
+    if (
+      !Number.isFinite(startMs) ||
+      !Number.isFinite(endMs) ||
+      endMs < startMs ||
+      endMs < domainStartMs ||
+      startMs > domainEndMs
+    ) {
+      continue;
+    }
+    const x = first?.x ?? project(startMs);
+    const right = last ? last.x + last.width : project(endMs);
+
+    const stages = new Set<string>();
+    const agents = new Set<string>();
+    for (const bar of members) {
+      if (bar.stage !== null) stages.add(bar.stage);
+      for (const agent of bar.agents) agents.add(agent);
+    }
+    if (stages.size === 0 && record?.return_node) {
+      stages.add(record.return_node);
+    }
+    if (members.length === 0) {
+      for (const agent of collectSpanAgents({ startMs, endMs }, entries)) {
+        agents.add(agent);
+      }
+      if (record?.agent) agents.add(record.agent);
+    }
+    tracks[passKind].push({
+      kind: "cycle",
+      id,
+      passKind,
+      loopId,
+      loopCycle,
+      startAt,
+      endAt,
+      durationMs: endMs - startMs,
+      x,
+      width: right - x,
+      stages: [...stages],
+      agents: [...agents],
+    });
+  }
+  return Object.values(tracks)
+    .flatMap((track) =>
+      fitCycleTrack(track, viewBoxWidth, requestedMinSpanWidth),
+    )
+    .sort((a, b) => a.x - b.x);
+}
+
 /**
  * Pure-math layout for the horizontal wall-clock SVG Gantt phase-span timeline.
  * Enforces a minimum visible/focusable bar width under extreme dynamic ranges
@@ -850,6 +1026,7 @@ export function computePhaseGanttLayout(
       hasDynamicRangeCompression: false,
       presentBuckets: [],
       bars: [],
+      cycles: [],
       handoffs: [],
       ticks: [],
     };
@@ -873,6 +1050,14 @@ export function computePhaseGanttLayout(
     requestedMinSpanWidth,
     hideMinorUnattributedGaps,
   );
+  const project = (ms: number) =>
+    projectTimestampToX(
+      ms,
+      domainStartMs,
+      domainEndMs,
+      laidOutSlots,
+      viewBoxWidth,
+    );
 
   // Detect multi-agent handoffs between consecutive runner agents.
   const rawHandoffs: PhaseGanttHandoff[] = [];
@@ -900,13 +1085,7 @@ export function computePhaseGanttLayout(
         label = "Peer Reviewer → Author";
       }
 
-      const x = projectTimestampToX(
-        parsed.tsMs,
-        domainStartMs,
-        domainEndMs,
-        laidOutSlots,
-        viewBoxWidth,
-      );
+      const x = project(parsed.tsMs);
       const spanIndex = findContainingSpanIndex(parsed.tsMs, normalizedSpans);
 
       rawHandoffs.push({
@@ -939,6 +1118,12 @@ export function computePhaseGanttLayout(
   }
 
   const bars: PhaseGanttBar[] = [];
+  const records = new Map(
+    options.loopCycles?.map((cycle) => [
+      cycleKey(cycle.loop_id, cycle.cycle_number),
+      cycle,
+    ]),
+  );
   const visibleIndexByNormalizedIndex = new Map<number, number>();
   const bucketTotals = new Map<
     PhaseBucket,
@@ -982,6 +1167,13 @@ export function computePhaseGanttLayout(
       ? detectPauseReasons(span, sortedEntries)
       : [];
     const agents = collectSpanAgents(span, sortedEntries);
+    const source = phaseSpans[span.originalIndex]!;
+    const loopId = source.loop_id ?? null;
+    const loopCycle = source.loop_cycle ?? null;
+    const cycleAgent =
+      loopId !== null && loopCycle !== null
+        ? records.get(cycleKey(loopId, loopCycle))?.agent?.trim()
+        : undefined;
     const displayIndex = bars.length;
     visibleIndexByNormalizedIndex.set(slot.spanIndex, displayIndex);
     const spanHandoffs = (handoffsBySpan.get(slot.spanIndex) ?? []).map(
@@ -1004,9 +1196,13 @@ export function computePhaseGanttLayout(
     }
 
     bars.push({
+      kind: "span",
       id: `span-${slot.spanIndex}-${span.bucket}-${span.startAt}`,
       index: displayIndex,
       bucket: span.bucket,
+      passKind: source.pass_kind ?? null,
+      loopId,
+      loopCycle,
       stage: span.stage,
       stageLabel: span.stage !== null ? formatStageLabel(span.stage) : null,
       label: meta.label,
@@ -1024,7 +1220,10 @@ export function computePhaseGanttLayout(
       isMinorGap,
       isHumanPause,
       pauseReasons,
-      agents,
+      agents:
+        cycleAgent && !agents.includes(cycleAgent)
+          ? [...agents, cycleAgent]
+          : agents,
       handoffs: spanHandoffs,
       gapContext,
     });
@@ -1063,17 +1262,7 @@ export function computePhaseGanttLayout(
     const ratio = i / (effectiveTickCount - 1);
     const tsMs = domainStartMs + Math.round(totalWallClockMs * ratio);
     const x =
-      i === 0
-        ? 0
-        : i === effectiveTickCount - 1
-          ? viewBoxWidth
-          : projectTimestampToX(
-              tsMs,
-              domainStartMs,
-              domainEndMs,
-              laidOutSlots,
-              viewBoxWidth,
-            );
+      i === 0 ? 0 : i === effectiveTickCount - 1 ? viewBoxWidth : project(tsMs);
     ticks.push({
       index: i,
       tsMs,
@@ -1106,6 +1295,16 @@ export function computePhaseGanttLayout(
     hasDynamicRangeCompression,
     presentBuckets,
     bars,
+    cycles: layoutCycles(
+      bars,
+      records,
+      sortedEntries,
+      project,
+      domainStartMs,
+      domainEndMs,
+      viewBoxWidth,
+      requestedMinSpanWidth,
+    ),
     handoffs,
     ticks,
   };

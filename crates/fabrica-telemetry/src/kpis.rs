@@ -3,12 +3,13 @@ use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
-    DEFAULT_THROUGHPUT_WINDOW_DAYS, EventWorkItemFilter, FleetAgentStatus, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssuesQuery, KpisSummaryResponse, PaginationQuery,
-    PhaseBreakdownSummary, RepoConwipCapacity, TelemetryStore, TelemetryStoreError,
-    ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery, TimelineDecompositionInput,
-    build_throughput_series, compute_duration_distribution, compute_fleet_liveness,
-    decompose_issue_timeline, default_throughput_bucket, validate_throughput_bucket_count,
+    DEFAULT_THROUGHPUT_WINDOW_DAYS, DurationDistribution, EventWorkItemFilter,
+    ExecutionDiagnostics, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssuesQuery, KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
+    TelemetryStore, TelemetryStoreError, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
+    TimelineDecompositionInput, build_throughput_series, compute_duration_distribution,
+    compute_fleet_liveness, decompose_issue_timeline, default_throughput_bucket,
+    validate_throughput_bucket_count,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,6 +156,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         let mut rework_active_execs: Vec<u64> = Vec::new();
         let mut rework_ci_waits: Vec<u64> = Vec::new();
         let mut rework_review_waits: Vec<u64> = Vec::new();
+        let mut tracked_merges = Vec::new();
 
         let mut lifecycle_credits_fallback: f64 = 0.0;
         let mut lifecycle_tokens_fallback: u64 = 0;
@@ -234,6 +236,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             // they do not inject artificial 0ms samples while preserving the 7-bucket additive
             // invariant across the sampled cohort.
             if has_post_claim_phase_telemetry(&phases) {
+                tracked_merges.push(lc);
                 triage_waits.push(phases.pre_claim_triage_wait_ms);
                 backlog_waits.push(phases.pre_claim_backlog_wait_ms);
                 active_execs.push(phases.active_agent_execution_ms);
@@ -262,6 +265,9 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 rework_review_waits.push(phases.rework_peer_review_queue_wait_ms);
             }
         }
+
+        let (copilot_llm_ms, local_checks_ms) =
+            execution_distributions(&*self.store, &tracked_merges).await?;
 
         if !pending_human_merged_candidates.is_empty() {
             resolve_pending_human_merges(
@@ -356,6 +362,8 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 rework_peer_review_queue_wait_ms: compute_duration_distribution(
                     &rework_review_waits,
                 ),
+                copilot_llm_ms,
+                local_checks_ms,
             },
             active_work,
             escalations_by_reason,
@@ -775,7 +783,7 @@ struct ResolvedPhases {
     rework_peer_review_queue_wait_ms: u64,
 }
 
-async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
+pub(crate) async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
     store: &S,
     query: &IssuesQuery,
 ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
@@ -815,6 +823,67 @@ fn has_post_claim_phase_telemetry(phases: &ResolvedPhases) -> bool {
         || phases.peer_review_queue_wait_ms > 0
         || phases.unattributed_gap_ms > 0
         || phases.rework_ms > 0
+}
+
+/// The reporting window and author select merges, not individual executions. Read all
+/// participants' completions, including earlier passes, up to each trace's own terminal time.
+async fn execution_distributions<S: TelemetryStore + ?Sized>(
+    store: &S,
+    tracked: &[&IssueLifecycleSummary],
+) -> Result<(DurationDistribution, DurationDistribution), TelemetryStoreError> {
+    let mut traces = BTreeMap::new();
+    for &lc in tracked {
+        if !lc.issue_trace_id.trim().is_empty() {
+            traces.insert(
+                (lc.repo.as_str(), lc.issue_trace_id.as_str()),
+                (lc, ExecutionDiagnostics::default()),
+            );
+        }
+    }
+    let Some(to) = traces
+        .values()
+        .map(|(lc, _)| lc.effective_recency_at())
+        .max()
+    else {
+        return Ok(Default::default());
+    };
+    let filters: Vec<_> = traces
+        .keys()
+        .map(|&(repo, trace)| EventWorkItemFilter::IssueTrace {
+            repo: repo.to_owned(),
+            issue_trace_id: trace.to_owned(),
+        })
+        .collect();
+    let completions = store
+        .list_events_for_work_items(
+            &[events::COPILOT_COMPLETED, events::COMMAND_COMPLETED],
+            &filters,
+            Some(to),
+        )
+        .await?;
+    for stored in &completions {
+        let event = &stored.record;
+        if let Some(trace) = event.issue_trace_id.as_deref()
+            && let Some((lc, totals)) = traces.get_mut(&(event.repo.as_str(), trace))
+            && timestamp_in_range(
+                Some(event.ts),
+                lc.issue_created_at.or(lc.first_claimed_at),
+                Some(lc.effective_recency_at()),
+            )
+        {
+            totals.record_completion(event);
+        }
+    }
+    let mut copilot = Vec::new();
+    let mut checks = Vec::new();
+    for (_, totals) in traces.into_values() {
+        copilot.extend(totals.copilot_llm_ms);
+        checks.extend(totals.local_checks_ms);
+    }
+    Ok((
+        compute_duration_distribution(&copilot),
+        compute_duration_distribution(&checks),
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -2734,6 +2803,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_diagnostics_follow_tracked_merges_not_the_spend_window() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let merge = dt("2026-12-14T10:00:00Z");
+        let later = merge + Duration::minutes(1);
+        let repo = "octo/alpha";
+        let mut first = make_merged_lifecycle(repo, 1, "a", merge, None, 120_000, 90_000, 0);
+        first.has_runner_telemetry = true;
+        let mut second =
+            make_merged_lifecycle("octo/beta", 1, "b", later, None, 120_000, 90_000, 0);
+        second.has_runner_telemetry = true;
+        second.issue_trace_id.clone_from(&first.issue_trace_id);
+        let untracked = make_untracked_merged_lifecycle(repo, 2, merge, 120_000, None);
+        let outside = make_merged_lifecycle(
+            repo,
+            3,
+            "a",
+            later + Duration::seconds(1),
+            None,
+            120_000,
+            90_000,
+            0,
+        );
+        for lc in [&first, &second, &untracked, &outside] {
+            store.upsert_issue_lifecycle(lc).await.unwrap();
+        }
+
+        let completion = |id: &str, lc: &IssueLifecycleSummary, event: &str, ts, fields: Value| {
+            let mut rec = make_event(
+                id,
+                &lc.repo,
+                "peer",
+                event,
+                Some(lc.issue_number),
+                None,
+                ts,
+                fields.as_object().unwrap().clone(),
+            );
+            rec.issue_trace_id = Some(lc.issue_trace_id.clone());
+            rec
+        };
+        let copilot = events::COPILOT_COMPLETED;
+        let command = events::COMMAND_COMPLETED;
+        let mut unrelated = completion(
+            "other-trace",
+            &first,
+            copilot,
+            merge,
+            json!({"duration_ms": 999}),
+        );
+        unrelated.issue_trace_id = Some("other".into());
+        let early = merge - Duration::seconds(30);
+        let before_creation = merge - Duration::minutes(3);
+        let fallback = json!({
+            "duration_ms": 100, "local_build_ms": 10, "local_test_ms": 20,
+            "local_check_ms": 5, "ai_credits": 7
+        });
+        let explicit = json!({"duration_ms": 100, "copilot_llm_ms": 15});
+        let zero = json!({"duration_ms": 10, "local_test_ms": 20});
+        let excluded = json!({"duration_ms": 999});
+        store
+            .ingest_events(&[
+                completion("before-window", &first, copilot, early, fallback),
+                completion("explicit", &first, copilot, merge, explicit),
+                completion(
+                    "early-check",
+                    &first,
+                    command,
+                    early,
+                    json!({"duration_ms": 10}),
+                ),
+                completion("check", &first, command, merge, json!({"duration_ms": 30})),
+                completion("zero", &second, copilot, later, zero),
+                completion(
+                    "invalid",
+                    &second,
+                    command,
+                    later,
+                    json!({"duration_ms": -1}),
+                ),
+                completion("missing", &second, command, later, json!({})),
+                completion("post-merge", &first, command, later, excluded.clone()),
+                completion(
+                    "pre-issue",
+                    &first,
+                    copilot,
+                    before_creation,
+                    excluded.clone(),
+                ),
+                completion("untracked", &untracked, command, merge, excluded.clone()),
+                completion("outside", &outside, command, later, excluded),
+                unrelated,
+            ])
+            .await
+            .unwrap();
+
+        let summary = KpisQueryService::new(store)
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    from: Some(merge),
+                    to: Some(later),
+                    ..Default::default()
+                },
+                later,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.merged_prs, 3);
+        assert_eq!(summary.human_merged_prs, 0);
+        assert!(summary.total_ai_credits.abs() < f64::EPSILON);
+        let pb = summary.phase_breakdown;
+        assert_eq!(pb.active_agent_execution_ms.count, 2);
+        assert_eq!(pb.copilot_llm_ms, compute_duration_distribution(&[80, 0]));
+        assert_eq!(pb.local_checks_ms, compute_duration_distribution(&[40]));
+    }
+
+    #[tokio::test]
     async fn option_a_phase_breakdown_persisted_and_premigration_fallback_preserve_identities() {
         let store = Arc::new(InMemoryTelemetryStore::new());
         let now = dt("2026-12-14T12:00:00Z");
@@ -2995,6 +3180,10 @@ mod tests {
             .unwrap();
 
         let pb = &summary.phase_breakdown;
+
+        // Both implementation and feedback contribute to one sample, not two work items.
+        assert_eq!(pb.copilot_llm_ms, compute_duration_distribution(&[600_000]));
+        assert_eq!(pb.local_checks_ms, DurationDistribution::default());
 
         // Cohort count = 3 (excludes untracked #4) across all 8 raw + 6 additive Option A fields.
         for dist in [
