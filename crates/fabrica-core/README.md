@@ -2,7 +2,7 @@
 title: fabrica-core
 description: Pure, I/O-free Contract crate owning Fabrica configuration, domain types, secret redaction, routing, and diagnostic calculations
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-16
 ms.topic: reference
 keywords:
   - rust
@@ -19,6 +19,7 @@ estimated_reading_time: 1
 `fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and telemetry services:
 
 * `config`: `.fabrica/config.yml` (`version: 1`) schema (including ADR 0016 `agents.trusted_logins` pool allowlist, per-stage `models`, `reasoning_effort`, `context_tier`, and ADR 0019 `backlog` backend/dependency-source/`project_v2`/`issue_types` settings), strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
+  * ADR 0019 adds `decomposition.native_sub_issues` (default `true`) for native GitHub hierarchy alongside `fabrica:lineage` markers. This setting does not enable decomposition itself.
   * ADR 0022 adds `review.draft_pr_lifecycle` and `review.auto_apply_peer_suggestions` (both default `true`), plus `review.request_human_reviewers` (`all` by default, `handoff_only`, or `off`).
 * `check_run`: ADR 0020 Check Run requests, trace-linked IDs, redacted output budgets, workflow command and diff-scoped diagnostic parsing, and prioritized append-only annotation batches. `checks.github_check_runs` defaults to `mode: auto`, `annotations: true`, and `max_annotations: 50` (range `1..=100`).
 * `stage`: Exhaustive seven-stage lifecycle enum (`readiness` through `followup`), open-ended validated `StageId` (including `StageId::merge()`), and workspace mode metadata.

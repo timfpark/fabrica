@@ -28,7 +28,8 @@ use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, RepoOwnerType, TelemetrySink, events,
+    BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
+    RepoOwnerType, TelemetrySink, events,
 };
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -37,7 +38,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
@@ -660,6 +661,29 @@ impl GraphqlErrorItem {
             || (self.repository_alias().is_none()
                 && self.message.contains("closingIssuesReferences"))
     }
+
+    fn is_unsupported_parent_field(&self) -> bool {
+        let message = self.message.to_ascii_lowercase();
+        if self.error_type.as_deref() == Some("undefinedField") {
+            return self.path.last().is_some_and(|field| field == "parent")
+                || message.contains("parent");
+        }
+        // A missing parent issue is not evidence that the schema lacks Issue.parent.
+        matches!(
+            self.error_type.as_deref(),
+            None | Some("GRAPHQL_VALIDATION_FAILED")
+        ) && message.contains("field")
+            && message.contains("parent")
+            && [
+                "doesn't exist",
+                "does not exist",
+                "cannot query field",
+                "unknown field",
+                "not supported",
+            ]
+            .iter()
+            .any(|needle| message.contains(needle))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -993,6 +1017,7 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
     status_denials: StatusDenials,
     statuses_warning: Once,
+    sub_issues_warning: OnceCell<()>,
     api_base_url: String,
     max_pagination_pages: usize,
     sleep_enabled: bool,
@@ -1025,6 +1050,7 @@ impl<E: GhExecutor> GhClient<E> {
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
             status_denials: Mutex::default(),
             statuses_warning: Once::new(),
+            sub_issues_warning: OnceCell::new(),
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
@@ -1044,6 +1070,7 @@ impl<E: GhExecutor> GhClient<E> {
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
             status_denials: Mutex::default(),
             statuses_warning: Once::new(),
+            sub_issues_warning: OnceCell::new(),
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
@@ -1246,6 +1273,7 @@ impl<E: GhExecutor> GhClient<E> {
                         || is_rate_limit_message(&parsed.body)));
             // Append-only writes must reconcile even when a 5xx looks transient.
             let is_transient_5xx = (500..600).contains(&parsed.status_code)
+                && !(parsed.status_code == 501 && allowed_statuses.contains(&501))
                 && matches!(policy, RequestPolicy::Standard { .. });
 
             if (is_rate_limited || is_transient_5xx) && attempt < MAX_RATE_LIMIT_RETRIES {
@@ -1950,6 +1978,125 @@ impl<E: GhExecutor> GhClient<E> {
         }
 
         Ok(snapshot)
+    }
+
+    /// Attaches a child by database ID, returning `true` only for a new attachment.
+    /// A duplicate on this parent or an unsupported host leaves lineage markers intact.
+    pub async fn add_sub_issue(
+        &self,
+        repo: &str,
+        parent_number: u64,
+        child_database_id: u64,
+    ) -> Result<bool, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{parent_number}/sub_issues");
+        let body = serde_json::json!({ "sub_issue_id": child_database_id });
+        let resp = self
+            .api_request_allowing_statuses(
+                "POST",
+                &endpoint,
+                Some(&body),
+                false,
+                &[404, 410, 422, 501],
+            )
+            .await?;
+        match resp.status_code {
+            404 | 410 | 501 => {
+                self.warn_sub_issues_unavailable(
+                    repo,
+                    format!("Sub-issues API returned HTTP {}", resp.status_code),
+                )
+                .await;
+                Ok(false)
+            }
+            422 if api_error_matches(&resp.body, is_existing_sub_issue) => Ok(false),
+            422 => Err(GhError::ApiStatus {
+                status_code: 422,
+                message: self.redact(resp.body.trim()),
+            }),
+            _ => Ok(true),
+        }
+    }
+
+    /// Returns up to three native ancestor numbers, nearest first (ADR 0019 Section 2).
+    /// Only an explicit null parent ends the chain early. Hosts without `Issue.parent`
+    /// fall back to marker-only depth; other GraphQL failures propagate.
+    pub async fn get_parent_chain(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<u64>, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+        let payload = serde_json::json!({
+            "query": "query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                    issue(number: $number) {
+                        parent { number parent { number parent { number } } }
+                    }
+                }
+            }",
+            "variables": { "owner": owner, "name": name, "number": issue_number }
+        });
+        let response: GraphqlResponse = self.query_graphql(&payload).await?;
+        if !response.errors.is_empty() {
+            if response
+                .errors
+                .iter()
+                .all(GraphqlErrorItem::is_unsupported_parent_field)
+            {
+                self.warn_sub_issues_unavailable(
+                    repo,
+                    "GraphQL Issue.parent is unsupported".into(),
+                )
+                .await;
+                return Ok(Vec::new());
+            }
+            return Err(self.graphql_error(&response.errors, "Issue.parent query"));
+        }
+        let mut issue = &response.data["repository"]["issue"];
+        let mut chain = Vec::new();
+        for _ in 0..3 {
+            let parent = issue.get("parent").ok_or_else(|| {
+                GhError::Json("GraphQL Issue.parent query omitted the issue or parent field".into())
+            })?;
+            if parent.is_null() {
+                break;
+            }
+            let number = parent["number"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    GhError::Json("GraphQL Issue.parent returned an invalid issue number".into())
+                })?;
+            chain.push(number);
+            issue = parent;
+        }
+        Ok(chain)
+    }
+
+    async fn warn_sub_issues_unavailable(&self, repo: &str, details: String) {
+        if let Some((sink, corr)) = &self.telemetry {
+            self.sub_issues_warning
+                .get_or_init(|| async {
+                    let mut corr = corr.clone();
+                    corr.repo = repo.to_string();
+                    let fields = BacklogCapabilityUnavailableFields {
+                        capability: BacklogCapability::SubIssues,
+                        repo_owner_type: self.resolve_repo_owner_type_best_effort(repo).await,
+                        fallback: "fabrica:lineage".into(),
+                        details,
+                    };
+                    sink.emit(LogRecord::new(
+                        LogLevel::Warn,
+                        events::BACKLOG_CAPABILITY_UNAVAILABLE,
+                        &corr,
+                        Utc::now(),
+                        fields.into_fields_map(),
+                    ));
+                })
+                .await;
+        }
     }
 
     /// Adds a native GitHub `blocked_by` dependency edge via
@@ -3859,15 +4006,29 @@ fn is_draft_creation_unsupported(status: u16, body: &str) -> bool {
         422 => is_draft_plan_error,
         _ => return false,
     };
+    api_error_matches(body, matches_plan)
+}
+
+fn is_existing_sub_issue(message: &str) -> bool {
+    let message = message
+        .to_ascii_lowercase()
+        .replace("sub-issue", "sub issue");
+    message.contains("already a sub issue of this parent")
+        || message.contains("already a sub issue of this issue")
+        || message.contains("already attached to this parent")
+        || message.contains("already has this sub issue")
+}
+
+fn api_error_matches(body: &str, matches: fn(&str) -> bool) -> bool {
     let Ok(error) = serde_json::from_str::<serde_json::Value>(body) else {
-        return matches_plan(body);
+        return matches(body);
     };
-    error["message"].as_str().is_some_and(matches_plan)
+    error["message"].as_str().is_some_and(matches)
         || error["errors"].as_array().is_some_and(|errors| {
             errors.iter().any(|e| {
                 e.as_str()
                     .or_else(|| e["message"].as_str())
-                    .is_some_and(matches_plan)
+                    .is_some_and(matches)
             })
         })
 }
@@ -7411,6 +7572,135 @@ X-RateLimit-Remaining: 4990\r\n\
             .unwrap();
         assert_eq!(hydrated[&10].state, LiveIssueState::Open);
         assert!(hydrated[&10].blocked_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn sub_issue_attachment_uses_database_id_and_only_accepts_same_parent_duplicates() {
+        let client = check_client(vec![
+            http_200_with_headers("", "{}"),
+            pr_rejected(422, "Issue is already a sub-issue of this parent"),
+            pr_rejected(422, "Issue is already a sub-issue of another parent"),
+            pr_rejected(422, "Invalid sub_issue_id"),
+            pr_rejected(403, "Forbidden"),
+        ]);
+        assert!(
+            client
+                .add_sub_issue("example/demo", 42, 9001)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .add_sub_issue("example/demo", 42, 9001)
+                .await
+                .unwrap()
+        );
+        for expected in [422, 422, 403] {
+            assert!(matches!(
+                client.add_sub_issue("example/demo", 42, 9002).await,
+                Err(GhError::ApiStatus { status_code, .. }) if status_code == expected
+            ));
+        }
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls[0].args[3], "POST");
+        assert_eq!(calls[0].args[4], "/repos/example/demo/issues/42/sub_issues");
+        assert_eq!(
+            check_body(&calls[0]),
+            serde_json::json!({"sub_issue_id": 9001})
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_issues_unavailable_warns_once_across_reads_and_writes() {
+        let telemetry = Arc::new(Recorder::default());
+        let client = check_client(vec![
+            pr_rejected(501, "Not Implemented"),
+            http_200_with_headers(
+                "",
+                r#"{"default_branch":"main","owner":{"type":"Organization"}}"#,
+            ),
+            pr_rejected(404, "Not Found"),
+            pr_rejected(410, "Gone"),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Field 'parent' doesn't exist on type 'Issue'"}]}"#,
+            ),
+        ])
+        .with_telemetry(telemetry.clone(), CorrelationContext::default());
+        for child in 9001..=9003 {
+            assert!(
+                !client
+                    .add_sub_issue("example/demo", 42, child)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            client.get_parent_chain("example/demo", 42).await.unwrap(),
+            Vec::<u64>::new()
+        );
+        let records = telemetry.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, events::BACKLOG_CAPABILITY_UNAVAILABLE);
+        assert_eq!(records[0].level, LogLevel::Warn);
+        assert_eq!(records[0].repo, "example/demo");
+        assert_eq!(records[0].fields["capability"], "sub_issues");
+        assert_eq!(records[0].fields["repo_owner_type"], "Organization");
+        assert_eq!(records[0].fields["fallback"], "fabrica:lineage");
+        assert!(
+            records[0].fields["details"]
+                .as_str()
+                .unwrap()
+                .contains("501")
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_issue_parent_chain_reads_at_most_three_ancestors_in_one_query() {
+        for (issue, expected) in [
+            (r#"{"parent":null}"#, vec![]),
+            (r#"{"parent":{"number":7,"parent":null}}"#, vec![7]),
+            (
+                r#"{"parent":{"number":7,"parent":{"number":5,"parent":{"number":2}}}}"#,
+                vec![7, 5, 2],
+            ),
+        ] {
+            let body = format!(r#"{{"data":{{"repository":{{"issue":{issue}}}}}}}"#);
+            let client = check_client(vec![http_200_with_headers("", &body)]);
+            assert_eq!(
+                client.get_parent_chain("example/demo", 42).await.unwrap(),
+                expected
+            );
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].args[3], "POST");
+            assert_eq!(calls[0].args[4], "/graphql");
+            let payload = check_body(&calls[0]);
+            assert_eq!(
+                payload["variables"],
+                serde_json::json!({"owner":"example","name":"demo","number":42})
+            );
+            let query = payload["query"].as_str().unwrap();
+            assert!(query.contains("parent { number parent { number parent { number } } }"));
+            assert_eq!(query.matches("parent").count(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_issue_parent_chain_does_not_count_partial_or_denied_data_as_a_root() {
+        for body in [
+            r#"{"data":{"repository":{"issue":null}}}"#,
+            r#"{"data":{"repository":{"issue":{"parent":{"number":7}}}}}"#,
+            r#"{"data":{"repository":{"issue":{"parent":{"number":0,"parent":null}}}}}"#,
+            r#"{"data":{"repository":{"issue":{"parent":null}}},"errors":[{"type":"FORBIDDEN","message":"parent not supported"}]}"#,
+            r#"{"errors":[{"path":["repository","issue","parent"],"message":"Parent issue does not exist"}]}"#,
+        ] {
+            let client = check_client(vec![http_200_with_headers("", body)]);
+            assert!(
+                client.get_parent_chain("example/demo", 42).await.is_err(),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
