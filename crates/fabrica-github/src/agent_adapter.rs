@@ -845,6 +845,43 @@ fn require_issue_target(target: &BacklogTarget) -> Result<u64, AgentPortError> {
 impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
     for GitHubBacklogAdapter<E, R>
 {
+    fn list_labeled_backlog_items<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+        Box::pin(async move {
+            let backlog = require_issue_target(target)?;
+            let (issues, _) = self
+                .gh
+                .list_open_issues_by_label(repo, label)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            if issues.is_empty() {
+                return Ok(Vec::new());
+            }
+            let numbers: BTreeSet<_> = issues.into_iter().map(|issue| issue.number).collect();
+            let issue = self
+                .gh
+                .get_issue(repo, backlog)
+                .await
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+            let doc = parse_backlog_document(issue.body.as_deref().unwrap_or_default(), Some(repo))
+                .map_err(|e| AgentPortError::Backlog(e.details().to_string()))?;
+            Ok(doc
+                .valid_rows()
+                .filter(|(_, row)| {
+                    row.issue_number != backlog && numbers.contains(&row.issue_number)
+                })
+                .map(|(_, row)| EligibleBacklogItem {
+                    issue_number: row.issue_number,
+                    subsystems: row.subsystems.clone(),
+                })
+                .collect())
+        })
+    }
+
     fn prerequisite_edges<'a>(
         &'a self,
         repo: &'a str,
@@ -1114,6 +1151,13 @@ mod tests {
                 })
             } else if endpoint == "/graphql" {
                 self.graphql_response.clone()
+            } else if endpoint
+                == "/repos/example-org/example-repo/issues?state=open&labels=needs-clarification&per_page=100"
+            {
+                json!([
+                    {"number":14,"title":"Blocked","state":"open","labels":[{"name":"needs-clarification"}],"assignees":[]},
+                    {"number":99,"title":"Not in backlog","state":"open","labels":[{"name":"needs-clarification"}],"assignees":[]}
+                ])
             } else {
                 panic!("unexpected sequential per-row REST call during scan_backlog: {endpoint}");
             };
@@ -1231,6 +1275,19 @@ mod tests {
                 "/repos/example-org/example-repo/issues/1".to_string(),
                 "/graphql".to_string(),
             ]
+        );
+
+        // Human decisions are independent of prerequisites, but still scoped to valid rows.
+        let labeled = adapter
+            .list_labeled_backlog_items("example-org/example-repo", &target, "needs-clarification")
+            .await
+            .unwrap();
+        assert_eq!(
+            labeled,
+            [EligibleBacklogItem {
+                issue_number: 14,
+                subsystems: vec!["core".into()]
+            }]
         );
     }
 

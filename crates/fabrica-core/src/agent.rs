@@ -1661,6 +1661,14 @@ pub trait GitHubAgentPort: Send + Sync {
 
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
+    /// Open issues with this label on valid rows, regardless of claim eligibility.
+    fn list_labeled_backlog_items<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>>;
+
     /// Includes blocked and owned rows, not just Stage 1 candidates.
     fn prerequisite_edges<'a>(
         &'a self,

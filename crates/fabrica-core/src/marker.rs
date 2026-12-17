@@ -918,7 +918,7 @@ pub fn format_kv_marker(
     Ok(formatted)
 }
 
-fn proposal_parent(id: &str) -> Option<u64> {
+pub(crate) fn proposal_parent(id: &str) -> Option<u64> {
     let (parent, suffix) = id.strip_prefix("dec-")?.split_once('-')?;
     if !is_valid_lower_hex(suffix, 8) {
         return None;

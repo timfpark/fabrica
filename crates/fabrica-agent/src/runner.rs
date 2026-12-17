@@ -297,6 +297,7 @@ pub struct IssueAgentRunner {
     startup_reap_done: bool,
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
     poll_write_permission_cache: Mutex<BTreeMap<String, bool>>,
+    observed_split_approvals: BTreeMap<u64, String>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
@@ -313,6 +314,7 @@ impl IssueAgentRunner {
             startup_reap_done: false,
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
             poll_write_permission_cache: Mutex::new(BTreeMap::new()),
+            observed_split_approvals: BTreeMap::new(),
             work_graph_capabilities: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
@@ -1432,6 +1434,13 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
+        if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off {
+            self.poll_split_commands().await?;
+            if self.ports.runtime.is_shutdown() {
+                return Ok(CycleOutcome::Shutdown);
+            }
+        }
+
         // Enforce per-agent active issue cap (`limits.max_active_issues_per_agent`).
         let owned_active_count = owned_issues
             .iter()
@@ -5535,6 +5544,22 @@ mod tests {
     }
 
     impl BacklogPort for FakeBacklog {
+        fn list_labeled_backlog_items<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a BacklogTarget,
+            label: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+            Box::pin(async move {
+                assert_eq!(label, LABEL_NEEDS_CLARIFICATION);
+                let scan = self.fallback_scan.lock().unwrap();
+                let BacklogScanResult::Ready(snapshot) = &*scan else {
+                    return Ok(Vec::new());
+                };
+                Ok(snapshot.eligible_items.clone())
+            })
+        }
+
         fn prerequisite_edges<'a>(
             &'a self,
             _: &'a str,
@@ -22968,6 +22993,15 @@ mod tests {
     }
 
     impl BacklogPort for SharedAtomicBacklog {
+        fn list_labeled_backlog_items<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a BacklogTarget,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+            unreachable!("decomposition is disabled in claim races")
+        }
+
         fn prerequisite_edges<'a>(
             &'a self,
             repo: &'a str,
