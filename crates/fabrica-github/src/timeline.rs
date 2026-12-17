@@ -1,4 +1,5 @@
 use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
+use crate::gh::{GraphqlResponse, read_closing_issues};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::agent::pr_body_links_issue_authoritatively;
 use fabrica_core::config::parse_trusted_agent_logins_csv;
@@ -316,11 +317,11 @@ impl HttpGitHubTimelineClient {
         }
     }
 
-    async fn send_conditional_request(
+    async fn send_request(
         &self,
         repo: &str,
         url: &str,
-        etag: Option<&str>,
+        request: TimelineRequest<'_>,
     ) -> Result<RawConditionalFetch, GitHubTimelineClientError> {
         let can_retry_auth = matches!(
             self.credential_source,
@@ -332,18 +333,22 @@ impl HttpGitHubTimelineClient {
             let token = self.resolve_token(repo).await?;
             let redactor = self.redactor_snapshot();
 
-            let mut req = self
-                .http
-                .get(url)
-                .header(ACCEPT, "application/vnd.github+json")
-                .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
-                .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
-
-            if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
-                req = req.header(IF_NONE_MATCH, tag);
-            }
+            let req = match request {
+                TimelineRequest::Get(etag) => {
+                    let req = self.http.get(url);
+                    if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
+                        req.header(IF_NONE_MATCH, tag)
+                    } else {
+                        req
+                    }
+                }
+                TimelineRequest::Graphql(payload) => self.http.post(url).json(payload),
+            };
 
             let resp = req
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
                 .send()
                 .await
                 .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
@@ -378,7 +383,11 @@ impl HttpGitHubTimelineClient {
 
             if !status.is_success() {
                 let redacted_body = redactor.redact(body.trim());
-                let detail = format!("GET {url} returned HTTP {status}: {redacted_body}");
+                let method = match request {
+                    TimelineRequest::Get(_) => "GET",
+                    TimelineRequest::Graphql(_) => "POST",
+                };
+                let detail = format!("{method} {url} returned HTTP {status}: {redacted_body}");
 
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     return Err(GitHubTimelineClientError::RateLimited(detail));
@@ -424,7 +433,10 @@ impl HttpGitHubTimelineClient {
         url: &str,
         etag: Option<&str>,
     ) -> Result<RawConditionalPage, GitHubTimelineClientError> {
-        match self.send_conditional_request(repo, url, etag).await? {
+        match self
+            .send_request(repo, url, TimelineRequest::Get(etag))
+            .await?
+        {
             RawConditionalFetch::NotModified { link } => {
                 Ok(RawConditionalPage::NotModified { link })
             }
@@ -556,6 +568,11 @@ impl HttpGitHubTimelineClient {
             ),
         )))
     }
+}
+
+enum TimelineRequest<'a> {
+    Get(Option<&'a str>),
+    Graphql(&'a serde_json::Value),
 }
 
 enum RawConditionalFetch {
@@ -754,8 +771,28 @@ struct ApiTimelineEvent {
     source: Option<ApiTimelineSource>,
 }
 
-#[derive(Debug, Clone)]
+impl ApiTimelineEvent {
+    fn cross_referenced_pr(&self, repo: &str) -> Option<&ApiTimelineSourceIssue> {
+        let issue = self.source.as_ref()?.issue.as_ref()?;
+        (self
+            .event
+            .as_deref()?
+            .trim()
+            .eq_ignore_ascii_case("cross-referenced")
+            && issue.pull_request.is_some()
+            && issue.is_same_repo(repo))
+        .then_some(issue)
+    }
+}
+
+#[derive(Debug)]
 struct TimelinePrProvenance {
+    closing_issues: Option<Vec<u64>>,
+    trace: Option<TimelineTraceProvenance>,
+}
+
+#[derive(Debug)]
+struct TimelineTraceProvenance {
     is_fork: bool,
     author: MarkerActor,
 }
@@ -810,19 +847,99 @@ fn parse_collaborator_permission(raw: &str) -> Option<CollaboratorPermission> {
 }
 
 impl HttpGitHubTimelineClient {
+    async fn query_graphql(
+        &self,
+        repo: &str,
+        payload: &serde_json::Value,
+    ) -> Result<GraphqlResponse, GitHubTimelineClientError> {
+        let base = self.api_base_url.trim_end_matches('/');
+        let url = match base.strip_suffix("/api/v3") {
+            Some(host) => format!("{host}/api/graphql"),
+            None => format!("{base}/graphql"),
+        };
+        match self
+            .send_request(repo, &url, TimelineRequest::Graphql(payload))
+            .await?
+        {
+            RawConditionalFetch::Modified { page, .. } => {
+                serde_json::from_str(&page.body).map_err(|e| {
+                    GitHubTimelineClientError::Request(
+                        self.redactor_snapshot().redact(&e.to_string()),
+                    )
+                })
+            }
+            RawConditionalFetch::NotFound { detail } => {
+                Err(GitHubTimelineClientError::Request(detail))
+            }
+            RawConditionalFetch::NotModified { .. } => Err(GitHubTimelineClientError::Request(
+                "unexpected HTTP 304 on uncached GraphQL query".into(),
+            )),
+        }
+    }
+
     async fn fetch_pr_provenance(
         &self,
         repo: &str,
         owner: &str,
         name: &str,
+        issue_number: u64,
+        events: &[ApiTimelineEvent],
+    ) -> Result<HashMap<u64, TimelinePrProvenance>, GitHubTimelineClientError> {
+        let mut candidates = BTreeMap::<u64, Vec<&str>>::new();
+        for pr in events.iter().filter_map(|ev| ev.cross_referenced_pr(repo)) {
+            let traces = candidates.entry(pr.number).or_default();
+            if let Some(body) = pr.body.as_deref().filter(|body| body.contains("fabrica:")) {
+                traces.push(body);
+            }
+        }
+        let numbers: Vec<_> = candidates.keys().copied().collect();
+        let results = read_closing_issues(repo.trim(), &numbers, |payload| async move {
+            self.query_graphql(repo, &payload).await
+        })
+        .await;
+        let mut provenance = HashMap::with_capacity(numbers.len());
+        for ((number, traces), result) in candidates.into_iter().zip(results) {
+            let closing_issues = result.ok();
+            // Skip REST fork and author checks when the closing link already suffices.
+            let needs_trace = traces.iter().any(|body| {
+                !closing_issues.as_ref().map_or_else(
+                    || pr_body_links_issue_authoritatively(body, repo, issue_number, None),
+                    |issues| issues.contains(&issue_number),
+                )
+            });
+            let trace = if needs_trace {
+                self.fetch_trace_provenance(repo, owner, name, number)
+                    .await?
+            } else {
+                None
+            };
+            provenance.insert(
+                number,
+                TimelinePrProvenance {
+                    closing_issues,
+                    trace,
+                },
+            );
+        }
+        Ok(provenance)
+    }
+
+    async fn fetch_trace_provenance(
+        &self,
+        repo: &str,
+        owner: &str,
+        name: &str,
         pr_number: u64,
-    ) -> Result<Option<TimelinePrProvenance>, GitHubTimelineClientError> {
+    ) -> Result<Option<TimelineTraceProvenance>, GitHubTimelineClientError> {
         let url = format!(
             "{}/repos/{owner}/{name}/pulls/{pr_number}",
             self.api_base_url.trim_end_matches('/')
         );
         let redactor = self.redactor_snapshot();
-        let page = match self.send_conditional_request(repo, &url, None).await? {
+        let page = match self
+            .send_request(repo, &url, TimelineRequest::Get(None))
+            .await?
+        {
             RawConditionalFetch::NotFound { .. } => return Ok(None),
             RawConditionalFetch::NotModified { .. } => {
                 return Err(GitHubTimelineClientError::Request(
@@ -881,7 +998,7 @@ impl HttpGitHubTimelineClient {
             author = author.with_collaborator_permission(perm);
         }
 
-        Ok(Some(TimelinePrProvenance { is_fork, author }))
+        Ok(Some(TimelineTraceProvenance { is_fork, author }))
     }
 
     async fn fetch_collaborator_permission(
@@ -911,7 +1028,7 @@ impl HttpGitHubTimelineClient {
             segments.push("permission");
         }
         let page = match self
-            .send_conditional_request(repo, url.as_str(), None)
+            .send_request(repo, url.as_str(), TimelineRequest::Get(None))
             .await?
         {
             RawConditionalFetch::NotFound { .. } => return Ok(None),
@@ -958,22 +1075,27 @@ fn normalize_timeline_event(
     } else if event_type.eq_ignore_ascii_case("cross-referenced") {
         let verified_pr = source_pr
             .filter(|i| {
-                i.body.as_deref().is_some_and(|body| {
-                    let trace_ctx = provenance.map(|p| TraceVerificationContext {
+                let closing_issues = provenance.and_then(|p| p.closing_issues.as_deref());
+                let trace_ctx = provenance.and_then(|p| p.trace.as_ref()).map(|trace| {
+                    TraceVerificationContext {
                         repo,
                         backlog_issue,
-                        closing_issues: None,
-                        is_fork: p.is_fork,
-                        pr_author: &p.author,
-                    });
-                    let trace_verification = trace_ctx.as_ref().map(|ctx| (ctx, policy));
-                    pr_body_links_issue_authoritatively(
-                        body,
-                        repo,
-                        issue_number,
-                        trace_verification,
-                    )
-                })
+                        closing_issues,
+                        is_fork: trace.is_fork,
+                        pr_author: &trace.author,
+                    }
+                });
+                if trace_ctx.is_none()
+                    && let Some(issues) = closing_issues
+                {
+                    return issues.contains(&issue_number);
+                }
+                pr_body_links_issue_authoritatively(
+                    i.body.as_deref().unwrap_or_default(),
+                    repo,
+                    issue_number,
+                    trace_ctx.as_ref().map(|ctx| (ctx, policy)),
+                )
             })
             .map(|i| i.number);
         if let Some(pr_num) = verified_pr {
@@ -1041,42 +1163,21 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                 ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
                 ConditionalResponse::Modified { value, etag } => {
                     let backlog_issue = self.backlog_issue_for(repo);
-                    let mut provenance_cache: HashMap<u64, Option<TimelinePrProvenance>> =
-                        HashMap::new();
+                    let provenance_cache = self
+                        .fetch_pr_provenance(repo, owner, name, issue_number, &value)
+                        .await?;
+                    // A REST 304 would prevent retrying unavailable GraphQL connections.
+                    let etag = etag.filter(|_| {
+                        provenance_cache
+                            .values()
+                            .all(|p| p.closing_issues.is_some())
+                    });
                     let mut normalized = Vec::with_capacity(value.len());
 
                     for raw in value {
-                        let trace_pr_number = raw
-                            .event
-                            .as_deref()
-                            .filter(|ev| ev.trim().eq_ignore_ascii_case("cross-referenced"))
-                            .and_then(|_| raw.source.as_ref()?.issue.as_ref())
-                            .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo))
-                            .filter(|i| {
-                                i.body.as_deref().is_some_and(|body| {
-                                    body.contains("fabrica:")
-                                        && !pr_body_links_issue_authoritatively(
-                                            body,
-                                            repo,
-                                            issue_number,
-                                            None,
-                                        )
-                                })
-                            })
-                            .map(|i| i.number);
-
-                        let provenance = if let Some(pr_num) = trace_pr_number {
-                            if let Some(cached) = provenance_cache.get(&pr_num) {
-                                cached.as_ref()
-                            } else {
-                                let fetched =
-                                    self.fetch_pr_provenance(repo, owner, name, pr_num).await?;
-                                provenance_cache.insert(pr_num, fetched);
-                                provenance_cache.get(&pr_num).and_then(Option::as_ref)
-                            }
-                        } else {
-                            None
-                        };
+                        let provenance = raw
+                            .cross_referenced_pr(repo)
+                            .and_then(|pr| provenance_cache.get(&pr.number));
 
                         if let Some(ev) = normalize_timeline_event(
                             repo,
@@ -1214,7 +1315,7 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     async fn spawn_mock_server<F>(responses: F) -> String
@@ -1232,14 +1333,22 @@ mod tests {
                 };
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(n) = socket.read(&mut buf).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut req = String::new();
+                    while !req.ends_with("\r\n\r\n") {
+                        if !matches!(reader.read_line(&mut req).await, Ok(n) if n > 0) {
+                            return;
+                        }
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(len) = req.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    }) {
+                        let mut body = vec![0; len];
+                        reader.read_exact(&mut body).await.unwrap();
+                        req.push_str(std::str::from_utf8(&body).unwrap());
+                    }
                     let resp = handler(req);
                     let _ = socket.write_all(resp.as_bytes()).await;
                 });
@@ -1255,6 +1364,9 @@ mod tests {
         let calls_clone = Arc::clone(&calls);
 
         let base_url = spawn_mock_server(move |req| {
+            if req.starts_with("POST /graphql ") {
+                return "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string();
+            }
             let n = calls_clone.fetch_add(1, Ordering::SeqCst);
             assert!(req.contains("authorization: Bearer github_pat_readonly_test_123"));
 
@@ -2216,6 +2328,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeline_batches_distinct_local_prs_and_prefers_complete_closing_references() {
+        use serde_json::json;
+
+        let xref = |number: u64, body: Option<&str>| {
+            json!({
+                "event": "cross-referenced", "created_at": "2026-12-11T10:00:00Z",
+                "source": {"issue": {
+                    "number": number, "body": body, "pull_request": {},
+                    "repository": {"full_name": "octo/demo"}
+                }}
+            })
+        };
+        let mut foreign = xref(80, Some("Closes #45"));
+        foreign["source"]["issue"]["repository"]["full_name"] = json!("other/demo");
+        let trace_id = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);
+        let trace = format!(
+            "<!-- fabrica:trace v=1 issue=45 trace_id={trace_id} claimed_at=2026-12-11T09:50:00Z -->"
+        );
+        let timeline = json!([
+            xref(71, None),
+            {"event":"labeled", "label":{"name":"triaged"}, "created_at":"2026-12-11T10:01:00Z"},
+            xref(72, Some("Closes #45")),
+            xref(73, Some("Fixes OCTO/demo#45")),
+            xref(74, Some("Fixes other/demo#45")),
+            xref(75, Some("Fixes octo/demo#45")),
+            xref(76, Some(&trace)),
+            xref(71, Some("Related work")),
+            foreign,
+            xref(76, Some(&trace)),
+            xref(77, Some(&trace)),
+        ]);
+        let local = |number| json!({"number":number, "repository":{"nameWithOwner":"OCTO/Demo"}});
+        let connection = |nodes: Vec<serde_json::Value>| {
+            json!({"closingIssuesReferences": {
+                "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+            }})
+        };
+        let graphql = json!({
+            "data":{"repository":{
+                "pr71": connection(vec![local(45)]),
+                "pr72": connection(vec![]),
+                "pr73": connection(vec![]),
+                "pr74": null,
+                "pr75": connection(vec![json!({"number":45,"repository":{"nameWithOwner":"other/demo"}})]),
+                "pr76": connection(vec![local(99), local(99)]),
+                "pr77": connection(vec![local(98), local(99)])
+            }},
+            "errors":[{"path":["repository","pr73","closingIssuesReferences"]}]
+        });
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        let pr_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&pr_calls);
+        let base_url = spawn_mock_server(move |req| {
+            let body = if req.starts_with("GET /repos/octo/demo/issues/45/timeline") {
+                timeline.to_string()
+            } else if req.starts_with("POST /graphql ") {
+                let payload: serde_json::Value =
+                    serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                recorded.lock().unwrap().push(payload);
+                graphql.to_string()
+            } else {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let branch = json!({"repo":{"full_name":"octo/demo"}});
+                json!({"head":branch,"base":branch,"user":{"login":"author"}}).to_string()
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"timeline\"\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_linkage"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_issue_timeline("octo/demo", 45, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected modified timeline");
+        };
+        assert_eq!(etag, None, "retry unavailable references on the next poll");
+        assert_eq!(
+            value
+                .iter()
+                .map(|e| (e.event_type.as_str(), e.pr_number))
+                .collect::<Vec<_>>(),
+            [
+                ("connected", Some(71)),
+                ("labeled", None),
+                ("cross-referenced", None),
+                ("connected", Some(73)),
+                ("cross-referenced", None),
+                ("cross-referenced", None),
+                ("cross-referenced", None),
+                ("connected", Some(71)),
+                ("cross-referenced", None),
+                ("cross-referenced", None),
+                ("connected", Some(77)),
+            ]
+        );
+        assert_eq!(value[1].label_name.as_deref(), Some("triaged"));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 2);
+        let queries = queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            queries[0]["variables"],
+            json!({"owner":"octo","name":"demo"})
+        );
+        let query = queries[0]["query"].as_str().unwrap();
+        assert_eq!(query.matches("pullRequest(number:").count(), 7);
+        for number in 71..=77 {
+            assert_eq!(query.matches(&format!("pr{number}:")).count(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_issue_timeline_verifies_pr_trace_fork_provenance_backlog_exclusion_and_fallback()
     {
         let trace_45 = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);
@@ -2569,6 +2802,16 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: W/\"tl-unchanged-1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     timeline_45.len(),
                     timeline_45
+                );
+            }
+            if req.starts_with("POST /graphql ") {
+                let empty = serde_json::json!({"closingIssuesReferences": {
+                    "totalCount": 0, "pageInfo": {"hasNextPage": false}, "nodes": []
+                }});
+                let body = serde_json::json!({"data":{"repository":{"pr91":empty,"pr92":empty}}}).to_string();
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
                 );
             }
             if req.starts_with("GET /repos/octo/demo/pulls/91 ") {

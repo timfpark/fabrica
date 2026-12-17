@@ -663,7 +663,7 @@ impl GraphqlErrorItem {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphqlResponse {
+pub(crate) struct GraphqlResponse {
     #[serde(default)]
     data: serde_json::Value,
     #[serde(default)]
@@ -2522,56 +2522,15 @@ impl<E: GhExecutor> GhClient<E> {
         let (mut prs, response) = self
             .get_paginated_list::<GhPullRequest>(&endpoint, true)
             .await?;
-        for chunk in prs.chunks_mut(CLOSING_ISSUES_BATCH_SIZE) {
-            let response = self.query_closing_issues(repo, chunk).await;
-            for pr in chunk {
-                let alias = format!("pr{}", pr.number);
-                let result = response
-                    .as_ref()
-                    .map_err(|_| "request_failed")
-                    .and_then(|batch| {
-                        // An error without a path cannot be isolated to a single PR.
-                        if batch
-                            .errors
-                            .iter()
-                            .any(|err| err.repository_alias().is_none_or(|a| a == alias))
-                        {
-                            return Err("graphql_error");
-                        }
-                        parse_closing_issues(
-                            repo,
-                            &batch.data["repository"][&alias]["closingIssuesReferences"],
-                        )
-                    });
-                self.set_closing_issues(repo, pr, result);
-            }
+        let numbers: Vec<_> = prs.iter().map(|pr| pr.number).collect();
+        let results = read_closing_issues(repo, &numbers, |payload| async move {
+            self.query_graphql(&payload).await
+        })
+        .await;
+        for (pr, result) in prs.iter_mut().zip(results) {
+            self.set_closing_issues(repo, pr, result);
         }
         Ok((prs, response))
-    }
-
-    async fn query_closing_issues(
-        &self,
-        repo: &str,
-        prs: &[GhPullRequest],
-    ) -> Result<GraphqlResponse, GhError> {
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| GhError::Json("expected owner/name".into()))?;
-        let mut fields = String::new();
-        for pr in prs {
-            let _ = writeln!(
-                fields,
-                "pr{0}: pullRequest(number: {0}) {{ {CLOSING_ISSUES_FIELD} }}",
-                pr.number
-            );
-        }
-        let payload = serde_json::json!({
-            "query": format!("query($owner: String!, $name: String!) {{
-                repository(owner: $owner, name: $name) {{ {fields} }}
-            }}"),
-            "variables": { "owner": owner, "name": name }
-        });
-        self.query_graphql(&payload).await
     }
 
     fn set_closing_issues(
@@ -3804,6 +3763,58 @@ pub(crate) fn url_encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Returns one complete local connection or fallback reason per PR, in input order.
+pub(crate) async fn read_closing_issues<E, F>(
+    repo: &str,
+    numbers: &[u64],
+    query: impl Fn(serde_json::Value) -> F,
+) -> Vec<Result<Vec<u64>, &'static str>>
+where
+    F: Future<Output = Result<GraphqlResponse, E>>,
+{
+    let Some((owner, name)) = repo.split_once('/') else {
+        return vec![Err("request_failed"); numbers.len()];
+    };
+    let mut results = Vec::with_capacity(numbers.len());
+    for chunk in numbers.chunks(CLOSING_ISSUES_BATCH_SIZE) {
+        let mut fields = String::new();
+        for number in chunk {
+            let _ = writeln!(
+                fields,
+                "pr{number}: pullRequest(number: {number}) {{ {CLOSING_ISSUES_FIELD} }}"
+            );
+        }
+        let Ok(batch) = query(serde_json::json!({
+            "query": format!("query($owner: String!, $name: String!) {{
+                repository(owner: $owner, name: $name) {{ {fields} }}
+            }}"),
+            "variables": { "owner": owner, "name": name }
+        }))
+        .await
+        else {
+            results.extend(std::iter::repeat_n(Err("request_failed"), chunk.len()));
+            continue;
+        };
+        for number in chunk {
+            let alias = format!("pr{number}");
+            // An error without a path cannot be isolated to a single PR.
+            if batch
+                .errors
+                .iter()
+                .any(|err| err.repository_alias().is_none_or(|a| a == alias))
+            {
+                results.push(Err("graphql_error"));
+            } else {
+                results.push(parse_closing_issues(
+                    repo,
+                    &batch.data["repository"][&alias]["closingIssuesReferences"],
+                ));
+            }
+        }
+    }
+    results
 }
 
 fn parse_closing_issues(
