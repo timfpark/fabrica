@@ -690,7 +690,7 @@ pub fn build_list_issue_participants_query(
         qb.push(" AND last_seen_at >= ").push_bind(from);
     }
     if let Some(to) = query.to {
-        qb.push(" AND last_seen_at <= ").push_bind(to);
+        qb.push(" AND first_seen_at <= ").push_bind(to);
     }
     qb.push(" ORDER BY last_seen_at DESC, repo ASC, issue_number DESC, agent ASC, role ASC");
     qb
@@ -1334,6 +1334,18 @@ mod tests {
         let fleet_both = build_list_fleet_agents_query(Some("octo/a"), Some("bot-a"));
         assert!(fleet_both.sql().contains("AND repo = $1"));
         assert!(fleet_both.sql().contains("AND agent = $2"));
+    }
+
+    #[test]
+    fn list_issue_participants_query_uses_inclusive_interval_overlap() {
+        let range = TimeRangeQuery {
+            from: Some(dt("2026-12-12T10:00:00Z")),
+            to: Some(dt("2026-12-12T11:00:00Z")),
+            ..Default::default()
+        };
+        let qb = build_list_issue_participants_query(&range, None);
+        assert!(qb.sql().contains("AND last_seen_at >= $1"));
+        assert!(qb.sql().contains("AND first_seen_at <= $2"));
     }
 
     #[test]

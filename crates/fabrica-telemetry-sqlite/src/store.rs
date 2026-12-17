@@ -1981,7 +1981,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 }
                 if let Some(to) = query.to {
                     values.push(SqlValue::Text(format_ts(to)));
-                    let _ = write!(sql, " AND last_seen_at <= ?{}", values.len());
+                    let _ = write!(sql, " AND first_seen_at <= ?{}", values.len());
                 }
                 if let Some(role_val) = role {
                     values.push(SqlValue::Text(agent_role_to_str(role_val).to_string()));
