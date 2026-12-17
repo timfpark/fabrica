@@ -518,7 +518,7 @@ impl IssueAgentRunner {
             };
 
         let req = StageRunRequest {
-            stage: Stage::Review,
+            stage: Stage::Review.into(),
             workdir: review_wt.path().to_path_buf(),
             base_sha: reviewed_head_sha.clone(),
             rendered_prompt,

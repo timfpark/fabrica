@@ -578,7 +578,7 @@ impl IssueAgentRunner {
                         )?;
 
                         let fb_req = StageRunRequest {
-                            stage: Stage::Feedback,
+                            stage: Stage::Feedback.into(),
                             workdir: worktree.path().to_path_buf(),
                             base_sha: prior_head_sha.clone(),
                             rendered_prompt: fb_rendered,
@@ -1371,7 +1371,7 @@ impl IssueAgentRunner {
                             &ci_corr,
                         )?;
                         let ci_req = StageRunRequest {
-                            stage: Stage::CiFix,
+                            stage: Stage::CiFix.into(),
                             workdir: worktree.path().to_path_buf(),
                             base_sha: from_sha.clone(),
                             rendered_prompt: ci_rendered,
@@ -2160,7 +2160,7 @@ impl IssueAgentRunner {
                         &sync_corr,
                     )?;
                     let cr_req = StageRunRequest {
-                        stage: Stage::ConflictResolution,
+                        stage: Stage::ConflictResolution.into(),
                         workdir: worktree.path().to_path_buf(),
                         base_sha: from_sha.clone(),
                         rendered_prompt: rendered,

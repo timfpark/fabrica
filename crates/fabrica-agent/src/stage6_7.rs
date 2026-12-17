@@ -947,7 +947,7 @@ impl IssueAgentRunner {
             };
 
         let req = StageRunRequest {
-            stage: Stage::Followup,
+            stage: Stage::Followup.into(),
             workdir: followup_wt.path().to_path_buf(),
             base_sha: followup_wt.base_sha().to_string(),
             rendered_prompt: rendered,

@@ -2,7 +2,7 @@
 title: Operations and Multi-Agent Pool Runbook
 description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-17
 ms.topic: how-to
 keywords:
   - operations
@@ -54,6 +54,15 @@ Confirm `rulesets_audit` verifies active protections before rollout. Classic Bra
 
 * **HTTP `403`:** Use a human account with `administration: write` to provision. Private repositories need GitHub Pro, Team, or Enterprise. Never give agents this permission or add them to `bypass_actors`. Investigate `WARN` in `fabrica pool status` or `fabrica doctor` and remove excess grants. Agent access can verify active rules even when GitHub hides bypasses; use an operator with ruleset write access to inspect those.
 * **HTTP `422`:** Check the JSON and plan. Omit `--include-conventional-commits` and use `active` instead of `evaluate` outside Enterprise. A failed Ruleset step appears in the init report without undoing labels, the Backlog Issue or starter files. Correct the cause and rerun.
+
+### Verify merge queue CI before enforcement
+
+Adding the [CI trigger](../.github/workflows/ci.yml) does not enable a queue. Before requiring one on the default branch, test the [ADR 0023 rollout](./adrs/0023-native-merge-and-branch-updates.md#7-ci-and-rollout) on a protected test branch:
+
+1. Include the test branch in the PR and push filters. Add `merge_group` with `types: [checks_requested]` to **every** required Actions workflow. Keep required job names and dependencies. A group has no `pull_request` object: avoid PR-only guards, check out `github.event.merge_group.head_sha` in every job and key concurrency by group SHA. Cancel superseded PR runs only. Download artifacts from the same run, not from a member PR.
+2. Configure external CI to build `gh-readonly-queue/` refs and report checks or statuses on the combined SHA. Never copy green PR results. Do not require PR-only `fabrica/*` contexts unless an independent producer verifies every member and reports on the group.
+3. Queue two independently green PRs that fail together, for example one adding a Markdown link and one deleting its target. Record the group head SHA from the event. Use `gh run list --event merge_group --commit <sha>` and inspect each run's checkout logs. Compare the check names, producers and conclusions from `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` and `GET /repos/{owner}/{repo}/commits/{sha}/status` with the test branch's required contexts. Follow all pages.
+4. Confirm the combined run fails and the queue rejects the broken combination despite both PRs passing. Fix the incompatibility and verify all required checks run again on the new group SHA. Leave the default branch queue disabled if any required result is missing, skipped or attributed to another SHA.
 
 ## 2. Pool sizing and CONWIP tuning
 

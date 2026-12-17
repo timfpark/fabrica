@@ -42,6 +42,11 @@ pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
         state_reason: raw.state_reason,
         created_at: raw.created_at,
         author,
+        author_user_type: raw
+            .user
+            .as_ref()
+            .and_then(|u| u.user_type.as_deref())
+            .map(ActorUserType::from_github_str),
         labels: raw.labels.into_iter().map(|l| l.name).collect(),
         assignees: raw.assignees.into_iter().map(|a| a.login).collect(),
         is_pull_request: raw.pull_request.is_some(),
@@ -189,6 +194,33 @@ impl<E: GhExecutor> GitHubAgentAdapter<E> {
 }
 
 impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
+    fn get_parent_chain<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_parent_chain(repo, issue_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn latest_label_actor<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<Option<fabrica_core::routing::Actor>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .latest_label_actor(repo, issue_number, label)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn list_assigned_open_issues<'a>(
         &'a self,
         repo: &'a str,
@@ -248,6 +280,11 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .into_iter()
                 .map(|c| AgentIssueComment {
                     id: c.id.to_string(),
+                    author_user_type: c
+                        .user
+                        .as_ref()
+                        .and_then(|u| u.user_type.as_deref())
+                        .map(ActorUserType::from_github_str),
                     author: c.user.map_or_else(|| "unknown".to_string(), |u| u.login),
                     body: c.body.unwrap_or_default(),
                     created_at: c.created_at,
@@ -808,6 +845,23 @@ fn require_issue_target(target: &BacklogTarget) -> Result<u64, AgentPortError> {
 impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
     for GitHubBacklogAdapter<E, R>
 {
+    fn prerequisite_edges<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+    ) -> BoxFuture<'a, Result<std::collections::BTreeMap<u64, Vec<u64>>, AgentPortError>> {
+        Box::pin(async move {
+            let (issue, _) = self
+                .gh
+                .get_issue_uncached(repo, require_issue_target(target)?)
+                .await
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+            let doc = parse_backlog_document(issue.body.as_deref().unwrap_or_default(), Some(repo))
+                .map_err(|e| AgentPortError::Backlog(e.details().to_string()))?;
+            Ok(doc.prerequisite_edges())
+        })
+    }
+
     fn scan_backlog<'a>(
         &'a self,
         repo: &'a str,

@@ -7,12 +7,14 @@ on:
   push:
     branches:
       - main
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.merge_group.head_sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -24,8 +26,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          # Empty on PRs and pushes, preserving checkout's default ref and SHA.
+          ref: ${{ github.event.merge_group.head_sha }}
           # Full history lets tools/check resolve origin/main and validate PR commits.
           fetch-depth: 0
+
+      - &verify-merge-group
+        name: Verify merge group checkout
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [[ "$actual" != "$GROUP_SHA" || "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checked out $actual, expected merge group $GROUP_SHA and event SHA $GITHUB_SHA"
+            exit 1
+          fi
 
       - name: Setup Node.js 26 LTS
         uses: actions/setup-node@v7
@@ -40,8 +56,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout repository
+      - &checkout
+        name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+      - *verify-merge-group
 
       - name: Setup Node.js 26 LTS
         uses: actions/setup-node@v7
@@ -91,8 +111,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - *verify-merge-group
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -108,8 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - *verify-merge-group
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -125,13 +145,16 @@ jobs:
       - name: Run clippy (headless)
         run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 
+      - name: Check fabrica-core and its tests in isolation
+        run: cargo check --locked -p fabrica-core --all-targets
+
   rust-test:
     name: Rust build & test
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -144,8 +167,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - *verify-merge-group
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -171,8 +194,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - *verify-merge-group
 
       - name: Download webapp dist artifact
         uses: actions/download-artifact@v4
@@ -203,8 +226,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - *verify-merge-group
 
       - name: Download webapp dist artifact
         uses: actions/download-artifact@v4

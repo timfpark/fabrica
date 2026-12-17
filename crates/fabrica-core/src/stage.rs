@@ -134,6 +134,12 @@ impl From<Stage> for ReasoningStage {
     }
 }
 
+impl PartialEq<Stage> for ReasoningStage {
+    fn eq(&self, other: &Stage) -> bool {
+        *self == Self::Delivery(*other)
+    }
+}
+
 impl From<ReasoningStage> for StageId {
     fn from(stage: ReasoningStage) -> Self {
         Self(stage.as_str().to_owned())

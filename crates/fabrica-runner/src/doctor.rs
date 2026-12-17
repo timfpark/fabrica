@@ -2294,6 +2294,27 @@ mod tests {
     }
 
     #[test]
+    fn decomposition_preflight_warns_on_shared_effective_family_only_when_active() {
+        let mut loaded = LoadedConfig {
+            config: FabricaConfig::default(),
+            source: crate::config_loader::ConfigSource::BuiltInDefaults,
+            diversity_warning: None,
+        };
+        loaded.config.models.decomposition = Some("gpt-5.2".into());
+        loaded.config.models.decomposition_critique = Some("gpt-5.3".into());
+        let warns = |cfg: &LoadedConfig| {
+            build_config_checks(cfg, &Version::new(1, 0, 0))
+                .iter()
+                .any(|c| c.name == "decomposition_model_diversity" && c.status == CheckStatus::Warn)
+        };
+        assert!(!warns(&loaded));
+        loaded.config.decomposition.mode = fabrica_core::config::DecompositionMode::Manual;
+        assert!(warns(&loaded));
+        loaded.config.decomposition.require_critique = false;
+        assert!(!warns(&loaded));
+    }
+
+    #[test]
     fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers_or_non_bot() {
         let empty_cfg = FabricaConfig::default();
 
