@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 mod decomposition;
+mod observation;
 
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
@@ -321,6 +322,7 @@ pub struct IssueAgentRunner {
     pub(crate) ports: RunnerPorts,
     pub(crate) checks_write: AtomicBool,
     heartbeat: Arc<dyn HeartbeatStatePort>,
+    observer: Option<observation::Supervisor>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
@@ -338,6 +340,7 @@ impl IssueAgentRunner {
             ports,
             checks_write: AtomicBool::new(false),
             heartbeat: Arc::new(NoopHeartbeatStatePort),
+            observer: None,
             transient_retry_base_delay: Duration::from_secs(2),
             startup_reap_done: false,
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
@@ -418,7 +421,7 @@ impl IssueAgentRunner {
                 });
             }
 
-            let outcome = self.run_once().await?;
+            let outcome = self.run_cycle(true).await?;
             cycles_executed = cycles_executed.saturating_add(1);
 
             if outcome == CycleOutcome::Shutdown {
@@ -453,7 +456,11 @@ impl IssueAgentRunner {
 
             if outcome == CycleOutcome::Idle {
                 let poll_delay = Duration::from_secs(self.config.polling.interval_seconds);
-                if self.ports.runtime.sleep_or_shutdown(poll_delay).await {
+                let mut workers = tokio::task::JoinSet::new();
+                self.start_observation(Some(&mut workers), None, None);
+                let shutdown = self.ports.runtime.sleep_or_shutdown(poll_delay).await;
+                self.drain_observation(workers).await;
+                if shutdown {
                     self.set_heartbeat_state(RunnerState::Draining);
                     return Ok(AgentRunSummary {
                         cycles_executed,
@@ -467,13 +474,21 @@ impl IssueAgentRunner {
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
+        self.run_cycle(false).await
+    }
+
+    async fn run_cycle(&mut self, continuous: bool) -> Result<CycleOutcome, AgentError> {
         self.reset_poll_cycle_caches();
         let effective_source = self
             .enforce_dependency_source_capabilities(self.config.backlog.dependency_source)
             .await?;
         self.config.backlog.dependency_source = effective_source;
         self.ensure_startup_worktree_reap();
-        let result = self.run_once_inner().await;
+        let mut workers = tokio::task::JoinSet::new();
+        let result = self
+            .run_once_inner(continuous.then_some(&mut workers))
+            .await;
+        self.drain_observation(workers).await;
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
             Ok(_) => self.set_heartbeat_state(RunnerState::Idle),
@@ -920,7 +935,10 @@ impl IssueAgentRunner {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn run_once_inner(&mut self) -> Result<CycleOutcome, AgentError> {
+    async fn run_once_inner(
+        &mut self,
+        workers: Option<&mut tokio::task::JoinSet<()>>,
+    ) -> Result<CycleOutcome, AgentError> {
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
@@ -977,6 +995,9 @@ impl IssueAgentRunner {
         hb.active_issue_count = active_count;
         self.heartbeat.update(hb);
         let open_prs = self.ports.github.list_open_prs(&self.ctx.repo).await?;
+        if workers.is_some() {
+            self.seed_observation(&open_prs);
+        }
         let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
         let mut tier1a_skipped_prs = BTreeSet::new();
@@ -1046,6 +1067,7 @@ impl IssueAgentRunner {
                     };
                     self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
+                    self.start_observation(workers, None, Some(&live_detail.pr));
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 }
             }
@@ -1083,6 +1105,7 @@ impl IssueAgentRunner {
                     };
                     self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
+                    self.start_observation(workers, None, Some(&live_detail.pr));
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                     if assigned_draft(&live_detail.pr) {
@@ -1128,6 +1151,7 @@ impl IssueAgentRunner {
             );
 
             let subsystems = extract_subsystems_from_issue_body(&live_issue.body);
+            self.start_observation(workers, Some(live_issue.number), None);
             return Box::pin(self.execute_claimed_issue(live_issue, subsystems, claimed_at)).await;
         }
 
@@ -1247,6 +1271,7 @@ impl IssueAgentRunner {
                     self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
                     None
                 };
+                self.start_observation(workers, Some(live_issue.number), Some(&live_detail.pr));
                 return Box::pin(self.execute_stage5_convergence(
                     live_issue,
                     live_detail,
@@ -1469,6 +1494,7 @@ impl IssueAgentRunner {
                 &live_pr.head_sha,
                 &pr_checks,
             );
+            self.start_observation(workers, issue_num, Some(&verified_detail.pr));
             return Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await;
         }
 
@@ -1674,6 +1700,7 @@ impl IssueAgentRunner {
                         triaged_at,
                         queue_wait_ms,
                     );
+                    self.start_observation(workers, Some(verified_issue.number), None);
                     return Box::pin(self.execute_claimed_issue(
                         verified_issue,
                         candidate.subsystems,
@@ -2382,6 +2409,7 @@ impl IssueAgentRunner {
         &self,
         git_ref: &str,
     ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
+        let poll = self.foreground_poll(git_ref);
         let checks = self
             .ports
             .github
@@ -2392,6 +2420,9 @@ impl IssueAgentRunner {
                 CiReadMode::Poll,
             )
             .await?;
+        if let Some(poll) = poll {
+            poll.complete(&checks);
+        }
         Ok(filter_external_ci_checks(&checks)
             .into_iter()
             .cloned()
@@ -2403,6 +2434,11 @@ impl IssueAgentRunner {
             return Ok(());
         }
         let yaml_opt = self.ports.git.refresh_origin_main_config()?;
+        if let Some(observer) = &mut self.observer {
+            observer.revision = yaml_opt
+                .as_deref()
+                .map(|yaml| fabrica_core::telemetry::sha256_hex(yaml.trim().as_bytes()));
+        }
         if let Some(yaml) = yaml_opt {
             let mut refreshed = FabricaConfig::load_from_yaml_str(
                 Some(&yaml),
@@ -3069,6 +3105,7 @@ impl IssueAgentRunner {
             }
         };
 
+        self.reserve_published_pr(pr.number);
         pr_open.corr.pr_number = Some(pr.number);
         let pr_corr = pr_open.corr.clone();
         if draft && !pr.is_draft {
@@ -4440,6 +4477,7 @@ mod tests {
     mod decomposition;
     mod escalation_telemetry;
     mod human_owner;
+    mod observation;
     mod stage3_remote_branch;
     mod stage4_check_runs;
     mod stage4_claims;

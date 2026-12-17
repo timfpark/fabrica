@@ -72,6 +72,38 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 * **Recommended starter pool:** **3–5** distinct agent identities provisioned via `fabrica pool provision --count 3` (for example `alejandro`, `beatriz`, `carlos`, `daniela`, `eduardo` per [ADR 0006](./adrs/0006-github-app-agent-identities.md)) paired with `limits.max_active_backlog_items: 3` in `.fabrica/config.yml`.
 * **Why CONWIP matters:** Capping active backlog items at `3` keeps agents waiting on CI or peer reviews free to service Stage 1 Tier 2 peer reviews without causing merge-conflict storms, CI queue congestion, or GitHub API rate-limit pressure.
 
+### Observe authored PRs during foreground work
+
+To try [ADR 0026](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
+without enabling writes, add this section to the trusted default branch's `.fabrica/config.yml`:
+
+```yaml
+reconciliation:
+  mode: observe
+```
+
+No provisioning, extra credentials, webhook or database is needed. The default is `off`.
+Continuous runners load the mode at the normal Stage 1 boundary. During foreground work or an idle wait,
+the worker checks the trusted config digest before each sweep. An unreadable file defers observation;
+a change stops it until the next trusted reload. An explicit `--config` stays pinned until restart.
+Set `mode: off` to roll back. `--once` remains foreground only.
+
+The worker starts with jitter, then polls no faster than `polling.ci_poll_interval_seconds`
+(minimum 30 seconds). It rotates through at most one page of 100 pending PR numbers,
+checks up to two per 25-second sweep and budgets 1,200 calls per rolling hour.
+It skips the foreground PR and linked issues, drops changed snapshots and defers incomplete reads.
+Failures back off independently of stage retries. Low or unknown quota, throttling or a token
+awaiting foreground renewal can suspend reads. No task crosses a selection or update boundary.
+Heartbeat and review renewal keep their own deadlines. The existing same-host lock still applies;
+observation does not provide a cross-host lease.
+
+Check the runner's NDJSON for `reconciliation.attempt` and `reconciliation.result`.
+Compare `scope: pr` results by repo, PR, issue trace and head against the next foreground decision.
+`action: would_promote` predicts discovery only, not approval or complete merge evidence.
+Use `scope: sweep` for total `requests` (including conditional requests), `duration_ms` and
+`rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish,
+start an AI session or change Draft state.
+
 ## 3. Decoupled identity and cross-model diversity
 
 Fabrica enforces a hard credential boundary between the outer runner and Copilot CLI child processes ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md) and [ADR 0006](./adrs/0006-github-app-agent-identities.md)):

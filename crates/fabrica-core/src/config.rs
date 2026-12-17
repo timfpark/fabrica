@@ -713,6 +713,20 @@ const fn default_blocking_reviewer_timeout_seconds() -> u64 {
     3600
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReconciliationMode {
+    #[default]
+    Off,
+    Observe,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReconciliationConfig {
+    pub mode: ReconciliationMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollingConfig {
     pub interval_seconds: u64,
@@ -1172,6 +1186,8 @@ pub struct FabricaConfig {
     pub reasoning_effort: ReasoningEffortConfig,
     pub context_tier: ContextTierConfig,
     pub polling: PollingConfig,
+    #[serde(default)]
+    pub reconciliation: ReconciliationConfig,
     pub checks: ChecksConfig,
     pub review: ReviewConfig,
     pub limits: LimitsConfig,
@@ -1196,6 +1212,7 @@ impl Default for FabricaConfig {
             reasoning_effort: ReasoningEffortConfig::default(),
             context_tier: ContextTierConfig::default(),
             polling: PollingConfig::default(),
+            reconciliation: ReconciliationConfig::default(),
             checks: ChecksConfig::default(),
             review: ReviewConfig::default(),
             limits: LimitsConfig::default(),
@@ -1223,6 +1240,7 @@ struct RawFabricaConfig {
     reasoning_effort: Option<RawReasoningEffortConfig>,
     context_tier: Option<RawContextTierConfig>,
     polling: Option<RawPollingConfig>,
+    reconciliation: Option<ReconciliationConfig>,
     checks: Option<RawChecksConfig>,
     review: Option<RawReviewConfig>,
     limits: Option<RawLimitsConfig>,
@@ -1882,6 +1900,9 @@ impl FabricaConfig {
             ct.followup.apply_to(&mut self.context_tier.followup);
         }
 
+        if let Some(reconciliation) = raw.reconciliation {
+            self.reconciliation = reconciliation;
+        }
         if let Some(polling) = raw.polling {
             if let Some(v) = polling.interval_seconds {
                 self.polling.interval_seconds = v;
@@ -2885,6 +2906,33 @@ mod tests {
         assert!(load("off").is_ok());
         for mode in ["advisory", "enforce", "invalid"] {
             assert!(load(mode).is_err());
+        }
+    }
+
+    #[test]
+    fn reconciliation_accepts_only_observation_and_defaults_off() {
+        let load = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        for yaml in ["version: 1", "version: 1\nreconciliation: {mode: off}"] {
+            assert_eq!(
+                load(yaml).unwrap().reconciliation.mode,
+                ReconciliationMode::Off
+            );
+        }
+        assert_eq!(
+            load("version: 1\nreconciliation: {mode: observe}")
+                .unwrap()
+                .reconciliation
+                .mode,
+            ReconciliationMode::Observe
+        );
+        for invalid in ["enabled", "write", "invalid"] {
+            assert!(load(&format!("version: 1\nreconciliation: {{mode: {invalid}}}")).is_err());
         }
     }
 
