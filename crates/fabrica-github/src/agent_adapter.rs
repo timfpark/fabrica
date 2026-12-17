@@ -867,8 +867,11 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 .get_issue(repo, backlog)
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
-            let doc = parse_backlog_document(issue.body.as_deref().unwrap_or_default(), Some(repo))
-                .map_err(|e| AgentPortError::Backlog(e.details().to_string()))?;
+            let Ok(doc) =
+                parse_backlog_document(issue.body.as_deref().unwrap_or_default(), Some(repo))
+            else {
+                return Ok(Vec::new());
+            };
             Ok(doc
                 .valid_rows()
                 .filter(|(_, row)| {
