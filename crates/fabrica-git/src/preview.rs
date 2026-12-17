@@ -51,7 +51,7 @@ pub fn load_preview_guides(
             });
         }
     }
-    let scoped = if stage.into() == Stage::Review.into() {
+    let scoped = if stage.into() == Stage::Review {
         let mut sources = ScopedGuideSources {
             copilot_instructions: read_optional(root, ".github/copilot-instructions.md")?,
             ..Default::default()

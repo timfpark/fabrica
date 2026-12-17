@@ -28,7 +28,7 @@ use crate::output::{
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
-use crate::stage::Stage;
+use crate::stage::{ReasoningStage, Stage};
 use crate::telemetry::{
     CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile, RepoOwnerType,
 };
@@ -96,6 +96,8 @@ pub struct AgentIssue {
     pub state_reason: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
     pub author: Option<Actor>,
+    #[serde(default)]
+    pub author_user_type: Option<ActorUserType>,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
     pub is_pull_request: bool,
@@ -130,6 +132,8 @@ impl AgentIssue {
 pub struct AgentIssueComment {
     pub id: String,
     pub author: String,
+    #[serde(default)]
+    pub author_user_type: Option<ActorUserType>,
     pub body: String,
     pub created_at: Option<DateTime<Utc>>,
 }
@@ -351,7 +355,7 @@ pub fn is_transient_local_gate_crash(res: &LocalGateCommandResult) -> bool {
 /// Request passed across [`StageRunnerPort`] to invoke a single Copilot CLI stage.
 #[derive(Debug, Clone)]
 pub struct StageRunRequest {
-    pub stage: Stage,
+    pub stage: ReasoningStage,
     pub workdir: PathBuf,
     pub base_sha: String,
     pub rendered_prompt: String,
@@ -1380,6 +1384,19 @@ pub trait WorktreeLease: Send + Sync {
 
 /// Outbound port for GitHub issue/PR queries and mutations (implemented by `fabrica-github`).
 pub trait GitHubAgentPort: Send + Sync {
+    fn get_parent_chain<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>>;
+
+    fn latest_label_actor<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>>;
+
     fn list_assigned_open_issues<'a>(
         &'a self,
         repo: &'a str,
@@ -1644,6 +1661,13 @@ pub trait GitHubAgentPort: Send + Sync {
 
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
+    /// Includes blocked and owned rows, not just Stage 1 candidates.
+    fn prerequisite_edges<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+    ) -> BoxFuture<'a, Result<BTreeMap<u64, Vec<u64>>, AgentPortError>>;
+
     fn scan_backlog<'a>(
         &'a self,
         repo: &'a str,
@@ -1718,8 +1742,10 @@ pub trait GitWorkspacePort: Send + Sync {
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,
-        stage: Stage,
+        stage: ReasoningStage,
     ) -> Result<PromptOverrides, AgentPortError>;
+
+    fn origin_adr_blobs(&self) -> Result<BTreeMap<String, String>, AgentPortError>;
 
     fn load_scoped_guides(
         &self,
@@ -1845,6 +1871,7 @@ mod tests {
             state_reason: None,
             created_at: None,
             author: Some(Actor::human("alice")),
+            author_user_type: Some(ActorUserType::User),
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
             assignees: assignees.iter().map(|s| (*s).to_string()).collect(),
             is_pull_request: false,

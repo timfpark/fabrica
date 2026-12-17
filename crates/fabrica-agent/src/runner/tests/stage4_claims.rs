@@ -88,6 +88,98 @@ fn reviewer(github: &Arc<FakeGitHub>, login: &str) -> IssueAgentRunner {
     runner
 }
 
+#[tokio::test]
+async fn tier2_bot_verification_errors_release_original_head_once() {
+    for fail_pr_read in [true, false] {
+        let mut state = stage4_final_check_state();
+        state.comment_author = Some("alpha[bot]".into());
+        let expected = if fail_pr_read {
+            state.pr_get_error = Some("PR unavailable".into());
+            "PR unavailable"
+        } else {
+            // Tier 1 resume and the Tier 2 eligibility check read comments before acquisition.
+            state.pr_conversation_error_on_call = Some((3, "comments unavailable".into()));
+            "comments unavailable"
+        };
+        let pr = state.open_prs[0].clone();
+        let github = FakeGitHub::new(state);
+        let mut runner = reviewer(&github, "alpha[bot]");
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
+        ));
+        let state = github.0.lock().unwrap();
+        assert_eq!(
+            state.pr_conversation_calls,
+            if fail_pr_read { 2 } else { 3 }
+        );
+        assert_eq!(
+            state.posted_comments,
+            [ReviewClaimState::Claimed, ReviewClaimState::Released].map(|state| {
+                let marker = ReviewClaimMarker {
+                    agent: "alpha[bot]".into(),
+                    sha: pr.head_sha.clone(),
+                    state,
+                };
+                (pr.number, marker.format_comment_line().unwrap())
+            })
+        );
+        assert!(state.timelines.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
+    for fail_pr_read in [true, false] {
+        let mut state = stage4_final_check_state();
+        let expected = if fail_pr_read {
+            state.pr_get_error = Some("PR unavailable".into());
+            "PR unavailable"
+        } else {
+            state.assignment_timeline_error = Some("timeline unavailable".into());
+            "timeline unavailable"
+        };
+        let github = FakeGitHub::new(state);
+        let mut runner = reviewer(&github, "alpha");
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
+        ));
+        let state = github.0.lock().unwrap();
+        let pr = &state.open_prs[0];
+        assert_eq!(pr.assignees.len(), 0);
+        assert_eq!(
+            state.timelines[&pr.number]
+                .iter()
+                .map(|event| (event.event_type, event.assignee.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (AssignmentEventType::Assigned, "alpha"),
+                (AssignmentEventType::Unassigned, "alpha"),
+            ]
+        );
+        assert_eq!(state.pr_conversation_calls, 1);
+        assert_eq!(state.posted_comments.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn tier2_failed_release_preserves_verification_error() {
+    let github = FakeGitHub::new(FakeGitHubState {
+        comment_author: Some("alpha[bot]".into()),
+        pr_get_error: Some("PR unavailable".into()),
+        review_release_error: Some("release denied".into()),
+        ..stage4_final_check_state()
+    });
+    let mut runner = reviewer(&github, "alpha[bot]");
+    assert!(matches!(
+        runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "PR unavailable"
+    ));
+    let state = github.0.lock().unwrap();
+    assert!(state.pr_labels_at_review_release.is_some());
+}
+
 fn long_review(owner: &str, repair: bool) -> (Arc<FakeGitHub>, IssueAgentRunner, Arc<LongReview>) {
     let clock = Arc::new(ReviewClock(tokio::time::Instant::now()));
     let github = FakeGitHub::new(FakeGitHubState {
@@ -167,6 +259,83 @@ async fn stage4_claim_loss_discards_review_without_touching_successor() {
         assert_eq!(state.submitted_reviews.len(), 0);
         assert_eq!(state.open_prs[0].assignees, ["gamma"]);
         assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_draft_transition_stops_renewals_until_ready_again() {
+    for owner in ["alpha", "alpha[bot]"] {
+        let (github, mut runner, _) = long_review(owner, true);
+        runner.config.polling.review_claim_timeout_seconds = 100;
+        let (result, before_draft) = tokio::join!(runner.run_once(), async {
+            tokio::time::sleep(Duration::from_secs(75)).await;
+            let mut state = github.0.lock().unwrap();
+            assert!(
+                state
+                    .posted_comments
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("state=claimed")
+            );
+            state.open_prs[0].is_draft = true;
+            state.posted_comments.len()
+        });
+        assert!(matches!(
+            result.unwrap(),
+            CycleOutcome::PeerReviewDiscardedStale { reviewed_head_sha, live_head_sha, .. }
+                if reviewed_head_sha == live_head_sha
+        ));
+        {
+            let mut state = github.0.lock().unwrap();
+            assert_eq!(state.posted_comments.len(), before_draft + 1);
+            assert!(
+                state.posted_comments[before_draft]
+                    .1
+                    .contains("state=released")
+            );
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(state.open_prs[0].assignees.len(), 0);
+            assert!(state.open_prs[0].is_draft);
+            assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+            state.open_prs[0].is_draft = false;
+            state.comment_author = Some("gamma[bot]".into());
+        }
+        let mut peer = reviewer(&github, "gamma[bot]");
+        peer.ports.runtime = runner.ports.runtime;
+        assert!(matches!(
+            peer.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn stage4_queue_label_changes_discard_completed_review_before_submission() {
+    for owner in ["alpha", "alpha[bot]"] {
+        for labels in [&[LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN][..], &["paused"]] {
+            let github = FakeGitHub::new(FakeGitHubState {
+                comment_author: Some(owner.into()),
+                ..stage4_final_check_state()
+            });
+            let mut runner = reviewer(&github, owner);
+            let gh = github.clone();
+            runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+                gh.0.lock().unwrap().open_prs[0].labels =
+                    labels.iter().map(ToString::to_string).collect();
+                Ok(approval())
+            })]);
+            assert!(matches!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PeerReviewDiscardedStale { .. }
+            ));
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(state.open_prs[0].assignees.len(), 0);
+            assert_eq!(state.open_prs[0].labels, labels);
+            assert_eq!(state.added_labels.len(), 0);
+            assert_eq!(state.removed_labels.len(), 0);
+        }
     }
 }
 

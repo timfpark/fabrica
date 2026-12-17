@@ -2536,6 +2536,37 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
+    pub async fn latest_label_actor(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<Option<Actor>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
+        let (events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
+        Ok(events
+            .into_iter()
+            .rev()
+            .find(|event| {
+                matches!(event.event.as_deref(), Some("labeled" | "unlabeled"))
+                    && event
+                        .label
+                        .as_ref()
+                        .is_some_and(|l| l.name.eq_ignore_ascii_case(label))
+            })
+            .filter(|event| event.event.as_deref() == Some("labeled"))
+            .and_then(|event| event.actor)
+            .filter(|actor| {
+                actor
+                    .user_type
+                    .as_deref()
+                    .is_none_or(|kind| kind == "User" || kind == "Bot")
+            })
+            .map(|actor| actor.to_actor()))
+    }
+
     /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
     /// timeline growth past page 1 is never masked by a page-1 `304 Not Modified`.
     pub async fn get_issue_unlabel_events(
@@ -6179,6 +6210,39 @@ X-RateLimit-Remaining: 4990\r\n\
         assert!(calls[2].args.contains(
             &"/repos/example-org/example-repo/collaborators/maintainer-a/permission".to_string()
         ));
+    }
+
+    #[tokio::test]
+    async fn decomposition_label_uses_only_the_latest_application_across_pages() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues/77/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"event":"labeled","label":{"name":"needs-decomposition"},"actor":{"login":"alice","type":"User"}}]"#,
+        );
+        let second = http_200_with_headers(
+            "",
+            r#"[
+            {"event":"unlabeled","label":{"name":"needs-decomposition"}},
+            {"event":"labeled","label":{"name":"Needs-Decomposition"},"actor":{"login":"peer","type":"Bot"}},
+            {"event":"labeled","label":{"name":"other"},"actor":{"login":"alice","type":"User"}}
+        ]"#,
+        );
+        let removed = http_200_with_headers(
+            "",
+            r#"[
+            {"event":"labeled","label":{"name":"needs-decomposition"},"actor":{"login":"alice","type":"User"}},
+            {"event":"unlabeled","label":{"name":"needs-decomposition"}}
+        ]"#,
+        );
+        let client = check_client(vec![first, second, removed]);
+        for expected in [Some(Actor::bot("peer")), None] {
+            assert_eq!(
+                client
+                    .latest_label_actor("example-org/example-repo", 77, "needs-decomposition")
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

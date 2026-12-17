@@ -143,6 +143,20 @@ async fn stage5b_inherited_reruns_only_remaining_workflow_once_and_waits_for_fre
     assert_recovered(state, &sha, &[200]).await;
 }
 
+#[tokio::test]
+async fn stage5b_queued_rerun_waits_through_empty_poll_for_reused_id_to_pass() {
+    let sha = "a".repeat(40);
+    let mut state = inherited_state(&[failed()]);
+    let success = make_check(10, "Rust CI", "completed", Some("success"), Some(100));
+    state.check_runs_sequence.get_mut(&sha).unwrap().extend([
+        vec![failed()], // Still failing when main recovers.
+        vec![make_check(10, "Rust CI", "queued", None, Some(100))],
+        vec![],
+        vec![success],
+    ]);
+    assert_recovered(state, &sha, &[100]).await;
+}
+
 async fn rerun_timeout(failures: Vec<CheckRunInfo>, polls: [Vec<CheckRunInfo>; 3]) -> LogRecord {
     let sha = "a".repeat(40);
     let mut state = inherited_state(&failures);
@@ -190,6 +204,20 @@ async fn stage5b_rerun_timeout_retains_identifiers_through_empty_polls() {
     assert_eq!(
         event.fields.get("checks"),
         Some(&json!([{"check_kind": "check_run", "check_id": 10, "workflow_run_id": 100}]))
+    );
+}
+
+#[tokio::test]
+async fn stage5b_queued_rerun_missing_through_timeout_retains_queued_identifiers() {
+    let mut queued = make_check(11, "Rust CI", "queued", None, Some(100));
+    queued.run_attempt = 2;
+    let mut status = make_check(12, "Rust CI", "completed", Some("success"), None);
+    status.kind = CiCheckKind::CommitStatus;
+    let lint = make_check(13, "Lint", "completed", Some("success"), Some(200));
+    let event = rerun_timeout(vec![failed()], [vec![queued], vec![], vec![lint, status]]).await;
+    assert_eq!(
+        event.fields.get("checks"),
+        Some(&json!([{"check_kind": "check_run", "check_id": 11, "workflow_run_id": 100}]))
     );
 }
 

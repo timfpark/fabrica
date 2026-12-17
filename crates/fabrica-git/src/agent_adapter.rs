@@ -11,7 +11,7 @@ use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
 use fabrica_core::secret::SecretString;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::ReasoningStage;
 use fabrica_core::worktree::ReapedWorktree;
 use std::path::{Path, PathBuf};
 
@@ -164,11 +164,36 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,
-        stage: Stage,
+        stage: ReasoningStage,
     ) -> Result<PromptOverrides, AgentPortError> {
         self.prompt_loader
-            .load_prompt_overrides(prompts_dir, stage.into())
+            .load_prompt_overrides(prompts_dir, stage)
             .map_err(AgentPortError::Git)
+    }
+
+    fn origin_adr_blobs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, AgentPortError> {
+        let origin = crate::worktree::origin_branch_ref(&self.default_branch);
+        let tree = crate::worktree::run_git(
+            &self.repo_root,
+            &[
+                "ls-tree",
+                "-r",
+                "--format=%(path)%x09%(objectname)",
+                &origin,
+                "--",
+                "docs/adrs/",
+            ],
+        )
+        .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        tree.lines()
+            .map(|line| {
+                line.split_once('\t')
+                    .map(|(path, sha)| (path.to_owned(), sha.to_owned()))
+                    .ok_or_else(|| AgentPortError::Git("invalid ADR tree entry".into()))
+            })
+            .collect()
     }
 
     fn load_scoped_guides(
