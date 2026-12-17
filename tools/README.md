@@ -118,7 +118,9 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 ## `tools/cli`
 
-`tools/cli` builds the `fabrica` binary from `crates/fabrica-runner` in Cargo `--release` mode and `exec`s it with all command-line arguments forwarded verbatim while preserving the caller's working directory. Cargo build progress writes to `stderr`, keeping `stdout` clean for `--json` output.
+`tools/cli` runs `cargo build --release` in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain even when the caller's repository pins a different version. It then runs `fabrica` in the caller's original working directory, forwarding all arguments and returning the CLI's exit status. Cargo writes build progress to `stderr`, keeping `stdout` clean for `--json` output.
+
+The wrapper honors `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR`. Relative target directories are resolved from the caller's working directory. If the build fails, the wrapper returns Cargo's exit status without running an older binary.
 
 ### CLI prerequisites
 
@@ -137,6 +139,9 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 # Inspect CLI version or subcommand help
 ./tools/cli version
 ./tools/cli --help
+
+# From the repository you want to onboard, inspect the options first
+/path/to/fabrica/tools/cli onboard --help
 ```
 
 ## `tools/run-agent`
