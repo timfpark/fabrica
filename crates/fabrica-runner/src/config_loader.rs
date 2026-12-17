@@ -14,6 +14,7 @@ pub const DEFAULT_CONFIG_REL_PATH: &str = ".fabrica/config.yml";
 pub enum ConfigSource {
     ExplicitFile(PathBuf),
     OriginBranch(String),
+    GitHubCommit(String),
     LocalFile(PathBuf),
     BuiltInDefaults,
 }
@@ -23,6 +24,7 @@ impl std::fmt::Display for ConfigSource {
         match self {
             Self::ExplicitFile(p) | Self::LocalFile(p) => write!(f, "{}", p.display()),
             Self::OriginBranch(branch) => write!(f, "origin/{branch}:{DEFAULT_CONFIG_REL_PATH}"),
+            Self::GitHubCommit(sha) => write!(f, "{sha}:{DEFAULT_CONFIG_REL_PATH}"),
             Self::BuiltInDefaults => write!(f, "built-in defaults"),
         }
     }
@@ -137,18 +139,23 @@ where
         (None, ConfigSource::BuiltInDefaults)
     };
 
+    load_yaml(yaml_opt.as_deref(), source, &env, cli)
+}
+
+pub fn load_yaml(
+    yaml: Option<&str>,
+    source: ConfigSource,
+    env: &EnvOverrides,
+    cli: &CliOverrides,
+) -> Result<LoadedConfig, ConfigLoadError> {
     let trust_source = match source {
         ConfigSource::LocalFile(_) => ConfigTrustSource::UntrustedLocalFallback,
         ConfigSource::ExplicitFile(_)
         | ConfigSource::OriginBranch(_)
+        | ConfigSource::GitHubCommit(_)
         | ConfigSource::BuiltInDefaults => ConfigTrustSource::TrustedYaml,
     };
-    let config = FabricaConfig::load_from_yaml_str_with_trust_source(
-        yaml_opt.as_deref(),
-        trust_source,
-        &env,
-        cli,
-    )?;
+    let config = FabricaConfig::load_from_yaml_str_with_trust_source(yaml, trust_source, env, cli)?;
     let diversity_warning = config.check_model_diversity();
 
     Ok(LoadedConfig {

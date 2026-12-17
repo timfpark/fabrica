@@ -1,30 +1,35 @@
-use crate::config_loader::DEFAULT_CONFIG_REL_PATH;
+use crate::config_loader::{ConfigSource, DEFAULT_CONFIG_REL_PATH, load_yaml};
+use crate::doctor::{CheckStatus, DoctorOptions, run_doctor_with_inputs};
 use crate::pool::{resolve_github_api_base_url, resolve_pool_dir};
-use fabrica_core::config::{FabricaConfig, MergeConfig, MergeStrategy};
+use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, MergeConfig, MergeStrategy};
 use fabrica_core::governance::{audit_branch_rules, validate_codeowners_owner};
 use fabrica_core::init::onboard::{
     CONFIG, SetupDecisions, SetupFiles, managed_owners, parse_config, prepare_owners,
 };
 use fabrica_core::init::{InitActionStatus, InitItemReport, STARTER_BACKLOG_ISSUE_BODY};
 use fabrica_core::pool::{
-    DEFAULT_POOL_ROSTER_COUNT, POOL_FILE_VERSION, SPANISH_ROSTER, pool_json_path,
-    pool_trusted_agent_logins,
+    DEFAULT_POOL_ROSTER_COUNT, POOL_FILE_VERSION, PoolFile, SPANISH_ROSTER, pool_json_path,
+    pool_trusted_agent_logins, shell_quote,
 };
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
-use fabrica_github::gh::GhClient;
+use fabrica_github::gh::{GhClient, SystemGhExecutor};
 use fabrica_github::init::onboard::{
     BODY, BRANCH, Governance, RepositorySetup, TITLE, rules_read_error,
 };
 use fabrica_github::init::{OnboardingTarget, onboarding_target, preview_setup};
 use fabrica_github::pool::onboard::IdentityPlan;
 use fabrica_github::pool::{ProvisionOptions, load_pool_file};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 pub async fn handle_onboard(allow_stdin: bool) -> ExitCode {
-    println!("Preview only until each separate confirmation. Readiness is not verified.");
+    println!(
+        "Preview only until each separate confirmation. Readiness is not verified until online doctor passes for all selected agents."
+    );
     if !allow_stdin && !io::stdin().is_terminal() {
         eprintln!(
             "onboard requires a terminal; use --stdin for explicit answers or init --dry-run for automation"
@@ -342,7 +347,8 @@ async fn identities(
     let mut opts = ProvisionOptions::new(repo, dir);
     opts.per_repo = per_repo;
     opts.org = target.organization().map(str::to_owned);
-    opts.api_base_url = resolve_github_api_base_url().map_err(|_| "invalid GitHub API URL")?;
+    let api_base_url = resolve_github_api_base_url().map_err(|_| "invalid GitHub API URL")?;
+    opts.api_base_url.clone_from(&api_base_url);
     let roster = SPANISH_ROSTER
         .iter()
         .map(|r| r.name)
@@ -370,12 +376,201 @@ async fn identities(
         }
         check_checkout(root, repo)?;
         setup.check_target(gh, repo, target).await?;
-        plan.apply(cfg, redactor, |line| println!("{line}")).await?;
     }
+    let pool = plan.apply(cfg, redactor, |line| println!("{line}")).await?;
+    if resolve_onboarding_origin(root)? != repo {
+        return Err("origin changed since preview");
+    }
+    check_checkout(root, repo)?;
+    let report = setup.governance(gh, repo, target).await?;
+    show_governance(&report, redactor)?;
+    if report.plan.is_some() {
+        return Err("default-branch protection is no longer active; restore it before launch");
+    }
+    let backlog = gh
+        .discover_backlog_issue(repo, cfg.backlog.issue, &cfg.backlog.label)
+        .await
+        .map_err(|_| "check the configured Backlog Issue and its label")?;
+    if !gh
+        .is_issue_pinned(repo, backlog)
+        .await
+        .map_err(|_| "cannot verify the Backlog Issue pin")?
+    {
+        return Err("restore the Backlog Issue pin before launch");
+    }
+    let blocks = verify_agents(
+        root,
+        setup,
+        &target.default_branch,
+        &pool,
+        backlog,
+        &api_base_url,
+        redactor,
+    )
+    .await?;
+    setup.check_target(gh, repo, target).await?;
     println!(
-        "Selected write identities and read-only context verified for {repo}. Configure trusted peers and isolated Copilot sign-in, then run `fabrica doctor` separately. Launch readiness is not verified."
+        "\nLaunch ready: online doctor passed for every selected agent on {repo}.\n\
+         Pinned Backlog: https://github.com/{repo}/issues/{backlog}\n\
+         To queue the first issue, open a work item, triage it and remove needs-triage. Under the Backlog lock, insert a row in priority order. For example, for unblocked issue 42:\n\
+         | 42 | #42 Update CLI help | cli | | Ready for implementation | None |\n\
+         Nothing queued or started. Run each block in a separate shell on this host.\n{blocks}"
     );
     Ok(())
+}
+
+fn launch_block(
+    repo: &str,
+    name: &str,
+    env: &BTreeMap<&str, &str>,
+    redactor: &SecretRedactor,
+) -> Result<String, &'static str> {
+    if redactor.redact(name) != name {
+        return Err("remove secrets from the selected name");
+    }
+    let mut block = format!(
+        "\n{name}\n```sh\n(\n  set -eu\n  unset GH_TOKEN GITHUB_TOKEN FABRICA_GITHUB_READ_TOKEN\n"
+    );
+    if !env.contains_key("COPILOT_HOME") {
+        block.push_str("  unset COPILOT_HOME\n  : \"${COPILOT_GITHUB_TOKEN:?Supply a separate Copilot token in this shell}\"\n  export COPILOT_GITHUB_TOKEN\n");
+    }
+    for (key, value) in env {
+        if value.contains(char::is_control)
+            || value.contains("```")
+            || redactor.redact(value) != *value
+        {
+            return Err("remove secrets or unsupported characters from launch paths");
+        }
+        let _ = writeln!(block, "  export {key}={}", shell_quote(value));
+    }
+    let template = format!("fabrica-{}-{name}.XXXXXXXX", repo.replace('/', "-"));
+    let _ = writeln!(
+        block,
+        "  checkout=$(mktemp -d \"$HOME\"/{}) &&\n  git clone -- {} \"$checkout\" &&\n  cd \"$checkout\" &&\n  fabrica run --repo {}\n)\n```",
+        shell_quote(&template),
+        shell_quote(&format!("https://github.com/{repo}.git")),
+        shell_quote(repo)
+    );
+    Ok(block)
+}
+
+async fn verify_agents(
+    root: &Path,
+    setup: &RepositorySetup,
+    branch: &str,
+    pool: &PoolFile,
+    backlog: u64,
+    api_base_url: &str,
+    redactor: &SecretRedactor,
+) -> Result<String, &'static str> {
+    let opts = DoctorOptions {
+        repo_dir: root.into(),
+        explicit_config: None,
+        cli_overrides: CliOverrides::default(),
+        prefer_origin_main: false,
+        refresh_remote: false,
+        offline: false,
+    };
+    let yaml = setup
+        .existing
+        .get(CONFIG)
+        .ok_or("merge .fabrica/config.yml first")?;
+    let context = pool
+        .read_only_app
+        .as_ref()
+        .ok_or("restore the read-only App")?;
+    let home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut blocks = String::new();
+    let mut failed = false;
+    for (name, agent) in &pool.agents {
+        let peers = pool
+            .agents
+            .iter()
+            .filter(|(key, _)| *key != name)
+            .map(|(_, app)| format!("{}[bot]", app.app_slug))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut env = BTreeMap::from([
+            ("FABRICA_REPO", pool.repo.as_str()),
+            ("FABRICA_AGENT_APP_ID", agent.app_id.as_str()),
+            ("FABRICA_AGENT_APP_KEY_FILE", agent.key_file.as_str()),
+            ("FABRICA_GITHUB_READ_APP_ID", context.app_id.as_str()),
+            (
+                "FABRICA_GITHUB_READ_APP_KEY_FILE",
+                context.key_file.as_str(),
+            ),
+            ("FABRICA_TRUSTED_AGENT_LOGINS", peers.as_str()),
+        ]);
+        if let Some(home) = home.as_deref() {
+            env.insert("COPILOT_HOME", home);
+        }
+        let lookup = |key: &str| match key {
+            "COPILOT_GITHUB_TOKEN" => std::env::var(key).ok(),
+            _ => env.get(key).map(|v| (*v).to_owned()),
+        };
+        let config = load_yaml(
+            Some(yaml),
+            ConfigSource::GitHubCommit(setup.base.clone()),
+            &EnvOverrides::from_lookup(lookup).map_err(|_| "check selected peer logins")?,
+            &opts.cli_overrides,
+        )
+        .map_err(|_| "check merged config and selected peer logins")?;
+        let outcome =
+            run_doctor_with_inputs(&opts, SystemGhExecutor, lookup, Some(config), api_base_url)
+                .await;
+        let report = outcome.report;
+        let login = format!("{}[bot]", agent.app_slug);
+        if !report.ok {
+            for check in report
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckStatus::Fail)
+            {
+                let detail = redactor.redact(&outcome.redactor.redact(&check.detail));
+                eprintln!(
+                    "doctor failed for {name} ({}): {}",
+                    check.name,
+                    detail.escape_debug()
+                );
+            }
+            failed = true;
+        } else if !report
+            .actor_login
+            .as_ref()
+            .is_some_and(|actor| actor.eq_ignore_ascii_case(&login))
+            || report.default_branch.as_deref() != Some(branch)
+            || report.backlog_issue != Some(backlog)
+        {
+            eprintln!(
+                "doctor for {name} disagrees with the selected App, default branch or pinned Backlog"
+            );
+            failed = true;
+        } else if [&agent.key_file, &context.key_file]
+            .into_iter()
+            .chain(home.iter())
+            .any(|p| !Path::new(p).is_absolute() || p.trim() != p)
+        {
+            eprintln!("Use absolute App key and COPILOT_HOME paths for {name}");
+            failed = true;
+        } else {
+            match launch_block(&pool.repo, name, &env, redactor) {
+                Ok(block) => blocks.push_str(&block),
+                Err(reason) => {
+                    eprintln!(
+                        "Cannot prepare launch for {}: {reason}",
+                        redactor.redact(name)
+                    );
+                    failed = true;
+                }
+            }
+        }
+    }
+    if failed {
+        return Err("fix the reported preflight checks and select the same pool and names");
+    }
+    Ok(blocks)
 }
 
 async fn onboard() -> Result<(), &'static str> {
@@ -480,7 +675,7 @@ async fn onboard() -> Result<(), &'static str> {
         approvals + 1
     );
     println!(
-        "  Select identities after governance verification. Configure isolated Copilot authentication and run fabrica doctor before launch."
+        "  Select identities after governance verification. Configure isolated Copilot authentication for online doctor."
     );
     if files == repo_setup.existing
         && setup.iter().all(|item| {

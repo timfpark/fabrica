@@ -1342,7 +1342,8 @@ pub fn resolve_pool_telemetry_env(
     }
 }
 
-fn shell_quote(value: &str) -> String {
+/// Quote a literal as a single POSIX shell word, including embedded apostrophes.
+pub fn shell_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('\'');
     for ch in value.chars() {
