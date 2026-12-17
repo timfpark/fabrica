@@ -893,9 +893,18 @@ impl HttpGitHubTimelineClient {
         }
         let numbers: Vec<_> = candidates.keys().copied().collect();
         let results = read_closing_issues(repo.trim(), &numbers, |payload| async move {
-            self.query_graphql(repo, &payload).await
+            match self.query_graphql(repo, &payload).await {
+                Err(err @ GitHubTimelineClientError::RateLimited(_)) => Err(err),
+                Ok(batch) if batch.is_rate_limited() => {
+                    Err(GitHubTimelineClientError::RateLimited(
+                        "GraphQL closingIssuesReferences query returned RATE_LIMITED".into(),
+                    ))
+                }
+                Ok(batch) => Ok(Some(batch)),
+                Err(_) => Ok(None),
+            }
         })
-        .await;
+        .await?;
         let mut provenance = HashMap::with_capacity(numbers.len());
         for ((number, traces), result) in candidates.into_iter().zip(results) {
             let closing_issues = result.ok();
@@ -2470,6 +2479,102 @@ mod tests {
         assert_eq!(cap_calls.load(Ordering::SeqCst), 2);
     }
 
+    fn xref(number: u64, body: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "event": "cross-referenced", "created_at": "2026-12-11T10:00:00Z",
+            "source": {"issue": {
+                "number": number, "body": body, "pull_request": {},
+                "repository": {"full_name": "octo/demo"}
+            }}
+        })
+    }
+
+    async fn timeline_with_first_batch_response(
+        status: &'static str,
+        body: &'static str,
+    ) -> (HttpGitHubTimelineClient, Arc<AtomicUsize>) {
+        let timeline: Vec<_> = (1..=21).map(|n| xref(n, Some("Closes #45"))).collect();
+        let timeline = serde_json::to_string(&timeline).unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&queries);
+        let base_url = spawn_mock_server(move |req| {
+            if req.starts_with("GET /repos/octo/demo/issues/45/timeline") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"new\"\r\nContent-Length: {}\r\n\r\n{timeline}",
+                    timeline.len()
+                );
+            }
+            assert!(req.starts_with("POST /graphql "));
+            let (status, body) = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                (status, body)
+            } else {
+                (
+                    "200 OK",
+                    r#"{"data":{"repository":{"pr21":{"closingIssuesReferences":{"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
+                )
+            };
+            format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_linkage"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        (client, queries)
+    }
+
+    #[tokio::test]
+    async fn timeline_hydration_stops_at_first_rate_limited_batch() {
+        for (status, body) in [
+            ("429 Too Many Requests", "{}"),
+            ("403 Forbidden", r#"{"message":"secondary rate limit"}"#),
+            ("200 OK", r#"{"errors":[{"type":"RATE_LIMITED"}]}"#),
+            (
+                "200 OK",
+                r#"{"data":{"repository":{"pr2":null}},"errors":[{"type":"NOT_FOUND","path":["repository","pr1"]},{"type":"RATE_LIMITED","path":["repository","pr2"]}]}"#,
+            ),
+        ] {
+            let (client, queries) = timeline_with_first_batch_response(status, body).await;
+            let result = client
+                .fetch_issue_timeline("octo/demo", 45, Some("\"old\""))
+                .await;
+            assert_eq!(queries.load(Ordering::SeqCst), 1, "{status}: {body}");
+            assert!(matches!(
+                result,
+                Err(GitHubTimelineClientError::RateLimited(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn timeline_hydration_retries_unavailable_references_without_skipping_later_batches() {
+        for (status, body) in [
+            ("503 Service Unavailable", ""),
+            ("403 Forbidden", r#"{"message":"Resource not accessible"}"#),
+        ] {
+            let (client, queries) = timeline_with_first_batch_response(status, body).await;
+            let ConditionalResponse::Modified { value, etag } = client
+                .fetch_issue_timeline("octo/demo", 45, None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected modified timeline");
+            };
+            assert_eq!(queries.load(Ordering::SeqCst), 2);
+            assert_eq!(etag, None, "retry unavailable references on the next poll");
+            assert_eq!(value.events[0].pr_number, Some(1), "Markdown fallback");
+            assert_eq!(
+                value.events[20].pr_number, None,
+                "complete empty connection"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn synthetic_cross_reference_repair_excludes_duplicates_and_native_keys() {
         use serde_json::json;
@@ -2527,15 +2632,6 @@ mod tests {
     async fn timeline_batches_distinct_local_prs_and_prefers_complete_closing_references() {
         use serde_json::json;
 
-        let xref = |number: u64, body: Option<&str>| {
-            json!({
-                "event": "cross-referenced", "created_at": "2026-12-11T10:00:00Z",
-                "source": {"issue": {
-                    "number": number, "body": body, "pull_request": {},
-                    "repository": {"full_name": "octo/demo"}
-                }}
-            })
-        };
         let mut foreign = xref(80, Some("Closes #45"));
         foreign["source"]["issue"]["repository"]["full_name"] = json!("other/demo");
         let trace_id = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);

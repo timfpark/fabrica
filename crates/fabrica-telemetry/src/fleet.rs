@@ -1,6 +1,6 @@
 use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Utc};
-use fabrica_core::escalations::FleetEscalations;
+use fabrica_core::escalations::{FleetEscalationSummary, FleetEscalations};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, TelemetryStore,
     TelemetryStoreError, compute_fleet_liveness,
@@ -10,6 +10,10 @@ pub use fabrica_core::telemetry_api::{
     project_fleet_states, sort_fleet_events, unknown_host_profile,
 };
 use std::{collections::BTreeMap, sync::Arc};
+
+// A published absence is distinct from an agent the hub has never published.
+type PublishedAgents = BTreeMap<String, Option<(FleetEscalationSummary, u64)>>;
+pub(crate) type PublishedFleet = BTreeMap<String, PublishedAgents>;
 
 fn project_view(
     state: &AgentFleetStateRecord,
@@ -75,31 +79,53 @@ impl FleetChanges {
             let before = changes.before.as_ref();
             // Read committed snapshots under the hub lock so concurrent publishers
             // cannot send a previously read, stale view after a newer one.
-            let _guard = hub.fleet_publish.lock().await;
+            let mut published = hub.fleet_publish.lock().await;
+            if hub.subscriber_count() == 0 {
+                // A later subscriber starts from REST, not the previous audience's views.
+                published.clear();
+                return Ok(());
+            }
             let agent = if updates.len() == 1 && before.is_none() {
                 updates.keys().next().map(String::as_str)
             } else {
                 None
             };
             let mut current = store.list_fleet_escalations(Some(&repo), agent).await?;
-            if updates.is_empty() && before == Some(&current) {
+            // Even if the write restored `before`, an overlapping watch or
+            // heartbeat may have shown subscribers a different projection.
+            let latest = published.entry(repo.clone()).or_default();
+            if updates.is_empty()
+                && before == Some(&current)
+                && latest.iter().all(|(agent, last)| {
+                    last.as_ref() == current.get(&(repo.clone(), agent.clone()))
+                })
+            {
                 continue;
             }
             let now = Utc::now();
             for state in store.list_fleet_agents(Some(&repo), agent).await? {
                 let key = (repo.clone(), state.agent.clone());
-                let changed = before.is_some_and(|old| old.get(&key) != current.get(&key));
+                let changed = before.is_some_and(|old| {
+                    let baseline = latest
+                        .get(&state.agent)
+                        .map_or_else(|| old.get(&key), Option::as_ref);
+                    baseline != current.get(&key)
+                });
                 let heartbeat = updates.get(&state.agent).copied();
-                if changed || heartbeat.is_some() {
-                    hub.publish_fleet_updated(
-                        if changed {
-                            changes.seq.max(heartbeat.flatten())
-                        } else {
-                            heartbeat.flatten()
-                        },
-                        project_view(&state, now, &mut current),
-                    );
+                if !changed && heartbeat.is_none() {
+                    continue;
                 }
+                let seq = if changed {
+                    changes.seq.max(heartbeat.flatten())
+                } else {
+                    heartbeat.flatten()
+                };
+                let projection = current.get(&key).cloned();
+                if !hub.publish_fleet_updated(seq, project_view(&state, now, &mut current)) {
+                    published.clear();
+                    return Ok(());
+                }
+                latest.insert(state.agent, projection);
             }
         }
         Ok(())
@@ -158,6 +184,53 @@ mod tests {
     use fabrica_core::telemetry::RunnerState;
     use fabrica_core::telemetry_api::IngestEventsRequest;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn failed_fleet_read_leaves_the_change_pending_for_retry() {
+        use crate::stream::StreamNotification;
+        use crate::test_support::sample_log_record;
+        use fabrica_core::telemetry::events;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let mut rx = hub.subscribe();
+        let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+        let now = dt("2026-12-11T12:00:00Z");
+        let trigger = sample_log_record("trigger", events::ESCALATION_TRIGGERED, now);
+        let heartbeat = sample_heartbeat_event(
+            "initial",
+            &trigger.repo,
+            &trigger.agent,
+            "run",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            now,
+        );
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![heartbeat],
+            })
+            .await
+            .unwrap();
+        let request = IngestEventsRequest {
+            events: vec![trigger],
+        };
+        store.fail_next_fleet_agents("read failed");
+        assert!(ingestion.ingest_events(request.clone()).await.is_err());
+        assert_eq!(
+            ingestion.ingest_events(request).await.unwrap().duplicates,
+            1
+        );
+        let mut frames = Vec::new();
+        while let Ok(notification) = rx.try_recv() {
+            if let StreamNotification::FleetUpdated { view, .. } = notification {
+                frames.push(view.escalation.map(|e| e.event_id));
+            }
+        }
+        assert_eq!(frames, [None, Some("trigger".into())]);
+    }
 
     #[tokio::test]
     async fn projects_all_five_fleet_liveness_states_and_transitions() {

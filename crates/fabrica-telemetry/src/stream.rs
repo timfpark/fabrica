@@ -197,7 +197,7 @@ pub enum StreamNotification {
 #[derive(Debug, Clone)]
 pub struct TelemetryEventHub {
     tx: broadcast::Sender<StreamNotification>,
-    pub(crate) fleet_publish: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) fleet_publish: Arc<tokio::sync::Mutex<crate::fleet::PublishedFleet>>,
 }
 
 impl Default for TelemetryEventHub {
@@ -231,8 +231,11 @@ impl TelemetryEventHub {
         let _ = self.tx.send(StreamNotification::TelemetryEvent(event));
     }
 
-    pub fn publish_fleet_updated(&self, seq: Option<i64>, view: FleetAgentView) {
-        let _ = self.tx.send(StreamNotification::FleetUpdated { seq, view });
+    /// Returns false if the last subscriber disconnected before the broadcast.
+    pub fn publish_fleet_updated(&self, seq: Option<i64>, view: FleetAgentView) -> bool {
+        self.tx
+            .send(StreamNotification::FleetUpdated { seq, view })
+            .is_ok()
     }
 
     pub fn publish_lifecycle_updated(&self, seq: Option<i64>, lifecycle: IssueLifecycleSummary) {
