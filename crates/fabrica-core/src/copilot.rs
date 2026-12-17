@@ -774,6 +774,20 @@ pub fn classify_nonzero_exit(
 pub struct IssueCreditBudget {
     limit: Option<f64>,
     spent: f64,
+    // A missing measurement makes the run total unknown, not zero.
+    decomposition_spent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PlanningCreditError {
+    #[error(
+        "credit_exceeded: decomposition credit usage unavailable; cannot determine remaining allowance"
+    )]
+    Unavailable,
+    #[error("credit_exceeded: decomposition credit budget exhausted")]
+    Exhausted,
+    #[error("credit_exceeded: decomposition credit budget exceeded")]
+    Exceeded,
 }
 
 impl IssueCreditBudget {
@@ -781,6 +795,7 @@ impl IssueCreditBudget {
         Self {
             limit,
             spent: prior_spent.max(0.0),
+            decomposition_spent: Some(0.0),
         }
     }
 
@@ -795,6 +810,48 @@ impl IssueCreditBudget {
     pub fn record_spend(&mut self, credits: f64) {
         if credits.is_finite() && credits > 0.0 {
             self.spent += credits;
+        }
+    }
+
+    pub fn start_decomposition(&mut self) {
+        self.decomposition_spent = Some(0.0);
+    }
+
+    /// Charge each process separately, before merging primary and repair telemetry.
+    pub fn record_invocation(&mut self, stage: ReasoningStage, credits: Option<f64>) {
+        let measured = credits.filter(|c| c.is_finite() && *c >= 0.0);
+        if let Some(cost) = measured {
+            self.record_spend(cost);
+        }
+        if !matches!(stage, ReasoningStage::Delivery(_)) {
+            self.decomposition_spent = self
+                .decomposition_spent
+                .zip(measured)
+                .map(|(sum, cost)| sum + cost);
+        }
+    }
+
+    /// Planning calls must fit both the issue and the current decomposition run.
+    pub fn planning_credits(
+        &self,
+        stage: ReasoningStage,
+        run_limit: Option<f64>,
+    ) -> Result<Option<f64>, PlanningCreditError> {
+        if matches!(stage, ReasoningStage::Delivery(_)) {
+            return Ok(None);
+        }
+        let mut remaining = self.limit.map(|limit| limit - self.spent);
+        if let Some(limit) = run_limit {
+            let run = limit
+                - self
+                    .decomposition_spent
+                    .ok_or(PlanningCreditError::Unavailable)?;
+            remaining = Some(remaining.map_or(run, |issue| issue.min(run)));
+        }
+        match remaining {
+            Some(credits) if credits < 0.0 => Err(PlanningCreditError::Exceeded),
+            Some(0.0) => Err(PlanningCreditError::Exhausted),
+            _ => Ok(remaining),
         }
     }
 

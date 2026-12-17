@@ -5,8 +5,8 @@ use fabrica_core::config::{FabricaConfig, LogLevel};
 use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
     GitCommitExpectation, GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals,
-    ObservedCommandEvent, ReadOnlyCredentialProvider, ReadOnlyTokenLease, StageOutcome,
-    StreamObservation, ThrashingAlert, bound_git_violation, build_copilot_args,
+    ObservedCommandEvent, PlanningCreditError, ReadOnlyCredentialProvider, ReadOnlyTokenLease,
+    StageOutcome, StreamObservation, ThrashingAlert, bound_git_violation, build_copilot_args,
     build_copilot_child_env, check_git_post_conditions, classify_nonzero_exit,
     is_otel_enabled_from_env,
 };
@@ -54,6 +54,9 @@ pub enum HarnessError {
 
     #[error("cumulative issue credit budget exceeded ({spent:.2} > {limit:.2})")]
     IssueBudgetExceeded { spent: f64, limit: f64 },
+
+    #[error(transparent)]
+    PlanningCredits(#[from] PlanningCreditError),
 
     #[error("stage execution cancelled by shutdown signal")]
     Cancelled,
@@ -188,7 +191,7 @@ impl CopilotStageHarness {
         }
 
         // Pre-stage cumulative per-issue credit check (ADR 0003 Section 2).
-        if issue_budget.is_exceeded() || planning_budget_exhausted(req.stage, issue_budget) {
+        if issue_budget.is_exceeded() {
             let limit = issue_budget.limit().unwrap_or(0.0);
             self.emit_budget_exceeded(&corr, "issue", issue_budget.spent(), limit);
             return Err(HarnessError::IssueBudgetExceeded {
@@ -196,6 +199,8 @@ impl CopilotStageHarness {
                 limit,
             });
         }
+        let planning_credits =
+            issue_budget.planning_credits(req.stage, config.decomposition.max_credits)?;
 
         let ephemeral = EphemeralStageDir::create()?;
         ephemeral.write_prompt(&req.rendered_prompt)?;
@@ -254,7 +259,7 @@ impl CopilotStageHarness {
             lease.is_some(),
             false,
         );
-        cap_planning_credits(&mut spec, issue_budget);
+        cap_planning_credits(&mut spec, planning_credits);
 
         // The primary process and its optional repair share one invocation.
         let invoked_at = Utc::now();
@@ -314,11 +319,7 @@ impl CopilotStageHarness {
         let mut terminal_exit_code = raw.exit_code;
         let mut repair_failure = None;
 
-        if let Some(ref usage) = total_usage
-            && let Some(credits) = usage.ai_credits
-        {
-            issue_budget.record_spend(credits);
-        }
+        issue_budget.record_invocation(req.stage, total_usage.as_ref().and_then(|u| u.ai_credits));
 
         // Determine initial outcome & run optional bounded single repair pass on schema_error.
         let mut repaired = false;
@@ -353,10 +354,6 @@ impl CopilotStageHarness {
                     parsed_output = Some(parsed);
                     outcome = StageOutcome::Success;
                 }
-                Err(_) if planning_budget_exhausted(req.stage, issue_budget) => {
-                    outcome = StageOutcome::SchemaError;
-                    detail = Some("Decomposition credits exhausted before repair".into());
-                }
                 Err(first_err) => {
                     let validation_errors = first_err.error_messages();
                     let repair_res = self
@@ -388,12 +385,11 @@ impl CopilotStageHarness {
                             }
                             terminal_exit_code = repair_out.exit_code;
                             repair_failure = repair_out.failure;
-                            if let Some(ref ru) = repair_out.usage {
-                                if let Some(c) = ru.ai_credits {
-                                    issue_budget.record_spend(c);
-                                }
-                                total_usage = merge_usage(total_usage, Some(ru.clone()));
-                            }
+                            issue_budget.record_invocation(
+                                req.stage,
+                                repair_out.usage.as_ref().and_then(|u| u.ai_credits),
+                            );
+                            total_usage = merge_usage(total_usage, repair_out.usage);
                             if let Some(repaired_parsed) = repair_out.parsed {
                                 repaired = true;
                                 if repaired_parsed.source == ExtractionSource::TrailingJsonFallback
@@ -408,6 +404,10 @@ impl CopilotStageHarness {
                                 outcome = StageOutcome::SchemaError;
                                 detail = Some(self.redact(&validation_errors.join("; ")));
                             }
+                        }
+                        Err(HarnessError::PlanningCredits(error)) => {
+                            outcome = StageOutcome::SchemaError;
+                            detail = Some(format!("{error} before repair"));
                         }
                         Err(repair_err) => {
                             terminal_exit_code = None;
@@ -528,6 +528,8 @@ impl CopilotStageHarness {
         timeout: Duration,
         shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RepairPassResult, HarnessError> {
+        let planning_credits =
+            issue_budget.planning_credits(req.stage, config.decomposition.max_credits)?;
         let repair_ephemeral = EphemeralStageDir::create()?;
         let repair_prompt = render_repair_prompt(req.stage, malformed_response, validation_errors);
         repair_ephemeral.write_prompt(&repair_prompt)?;
@@ -553,7 +555,7 @@ impl CopilotStageHarness {
             false, // Repair pass receives empty GH_CONFIG_DIR and no read credential
             true,
         );
-        cap_planning_credits(&mut repair_spec, issue_budget);
+        cap_planning_credits(&mut repair_spec, planning_credits);
 
         let raw = self
             .run_copilot_process(
@@ -1338,16 +1340,8 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
     }
 }
 
-fn planning_budget_exhausted(stage: ReasoningStage, budget: &IssueCreditBudget) -> bool {
-    !matches!(stage, ReasoningStage::Delivery(_))
-        && budget.limit().is_some_and(|limit| budget.spent() >= limit)
-}
-
-fn cap_planning_credits(spec: &mut CopilotInvocationSpec, budget: &IssueCreditBudget) {
-    if !matches!(spec.stage, ReasoningStage::Delivery(_))
-        && let Some(limit) = budget.limit()
-    {
-        let remaining = limit - budget.spent();
+fn cap_planning_credits(spec: &mut CopilotInvocationSpec, planning_credits: Option<f64>) {
+    if let Some(remaining) = planning_credits {
         spec.max_ai_credits = Some(
             spec.max_ai_credits
                 .map_or(remaining, |cap| cap.min(remaining)),
@@ -1757,6 +1751,129 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn decomposition_repair_shares_credits_with_the_next_critique() {
+        for (limit, global, primary, repair, expected) in [
+            (Some(5.0), None, Some(4.25), Some(0.25), "5\n0.75\n0.5\n"),
+            (Some(5.0), Some(1.0), Some(0.5), Some(0.25), "1\n1\n1\n"),
+            (Some(5.0), None, Some(0.0), Some(0.25), "5\n5\n4.75\n"),
+            (Some(5.0), None, Some(1.0), None, "5\n4\n"),
+            (None, Some(3.0), None, None, "3\n3\n3\n"),
+            (None, None, None, None, "unset\nunset\nunset\n"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = tmp.path().join("calls");
+            let message = |stage: &str, verdict: &str| {
+                let payload = json!({
+                    "schema_version":1, "stage":stage, "summary":"Plan", "verdict":verdict,
+                    "rationale":"One operation", "findings":[], "missing_decisions":[]
+                });
+                json!({"type":"assistant.message", "data":{"content":format!("<!-- fabrica:output:start -->\n{payload}\n<!-- fabrica:output:end -->")}})
+            };
+            let fake = write_exec_script(
+                tmp.path(),
+                "fake-planning",
+                &format!(
+                    r#"#!/bin/sh
+cap=unset
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage="$arg"; fi
+  if [ "$prev" = "--max-ai-credits" ]; then cap="$arg"; fi
+  prev="$arg"
+done
+if [ ! -f "{0}" ]; then
+  echo '{1}' > "$usage"
+else
+  case " $* " in
+    *" --deny-tool=shell "*) echo '{2}' > "$usage"; printf '%s\n' '{3}' ;;
+    *) printf '%s\n' '{4}' ;;
+  esac
+fi
+echo "$cap" >> "{0}"
+"#,
+                    calls.display(),
+                    json!({"ai_credits":primary}),
+                    json!({"ai_credits":repair}),
+                    message("decomposition", "already_atomic"),
+                    message("decomposition_critique", "approve"),
+                ),
+            );
+            let harness = interruption_harness(&fake, Arc::default());
+            let mut cfg = FabricaConfig::default();
+            cfg.decomposition.max_credits = limit;
+            cfg.copilot.max_ai_credits = global;
+            let mut budget = IssueCreditBudget::new(None, 7.0);
+            let mut req = base_request(tmp.path().into(), tmp.path().join("home"));
+            req.stage = ReasoningStage::Decomposition;
+            let draft = harness
+                .execute_stage(&cfg, &req, &mut budget)
+                .await
+                .unwrap();
+            assert!(draft.repaired, "{draft:?}");
+            req.stage = ReasoningStage::DecompositionCritique;
+            let critique = harness.execute_stage(&cfg, &req, &mut budget).await;
+            if limit.is_some() && repair.is_none() {
+                assert!(critique.unwrap_err().to_string().contains("unavailable"));
+            } else {
+                assert_eq!(critique.unwrap().outcome, StageOutcome::Success);
+            }
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), expected);
+            assert!(
+                (budget.spent() - 7.0 - primary.unwrap_or_default() - repair.unwrap_or_default())
+                    .abs()
+                    < 1e-9
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decomposition_skips_repair_on_exhausted_or_unknown_credits() {
+        for (usage, reason) in [
+            (r#"{"ai_credits":5}"#, "exhausted"),
+            (r#"{"ai_credits":-1}"#, "unavailable"),
+            (r#"{"input_tokens":4}"#, "unavailable"),
+            ("", "unavailable"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let calls = tmp.path().join("calls");
+            let fake = write_exec_script(
+                tmp.path(),
+                "fake-planning",
+                &format!(
+                    r#"#!/bin/sh
+echo call >> "{}"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ] && [ -n '{usage}' ]; then echo '{usage}' > "$arg"; fi
+  prev="$arg"
+done
+"#,
+                    calls.display()
+                ),
+            );
+            let harness = interruption_harness(&fake, Arc::default());
+            let mut cfg = FabricaConfig::default();
+            cfg.decomposition.max_credits = Some(5.0);
+            let mut req = base_request(tmp.path().into(), tmp.path().join("home"));
+            req.stage = ReasoningStage::DecompositionCritique;
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let result = harness
+                .execute_stage(&cfg, &req, &mut budget)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "call\n");
+            assert!(!result.issue_budget_exceeded);
+            let detail = result.detail.unwrap();
+            assert!(
+                detail.contains("credit_exceeded") && detail.contains(reason),
+                "{detail}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn harness_performs_single_non_mutating_repair_pass_on_malformed_output() {
         let tmp = tempfile::tempdir().unwrap();
         let copilot_home = tmp.path().join("copilot-home");
@@ -1805,7 +1922,8 @@ exit 0
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
 
-        let cfg = FabricaConfig::default();
+        let mut cfg = FabricaConfig::default();
+        cfg.decomposition.max_credits = Some(5.0);
         let req = base_request(tmp.path().to_path_buf(), copilot_home);
         let mut budget = IssueCreditBudget::new(None, 0.0);
 

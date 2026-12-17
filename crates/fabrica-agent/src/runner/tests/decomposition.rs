@@ -55,7 +55,7 @@ fn draft(manual: bool, revised: bool) -> StageCallback {
             "downstream_prerequisite_rewrites":[{"downstream_issue":12,"keep_parent":false,
                 "replace_parent_with_local":["c2"],"rationale":"Needs export"}]
         })).unwrap();
-        budget.record_spend(0.5);
+        budget.record_invocation(req.stage, Some(0.5));
         Ok(ok_stage_result(StageOutput::Decomposition(output), 0.5))
     })
 }
@@ -74,7 +74,7 @@ fn critique(verdict: &'static str) -> StageCallback {
                 "category":"scope_gap","target":"c2","message":"Include integration tests"}],
             "missing_decisions":[]
         })).unwrap();
-        budget.record_spend(0.5);
+        budget.record_invocation(req.stage, Some(0.5));
         Ok(ok_stage_result(
             StageOutput::DecompositionCritique(output),
             0.5,
@@ -485,6 +485,76 @@ async fn decomposition_binds_declines_to_trusted_proposals_issue_and_governing_b
                 .iter()
                 .any(|r| r.event == "marker.rejected")
         );
+    }
+}
+
+#[tokio::test]
+async fn decomposition_keeps_the_issue_limit_and_charges_repairs_across_revisions() {
+    let mut f = fixture(
+        DecompositionMode::Auto,
+        false,
+        vec![
+            readiness(),
+            Box::new(|cfg, req, budget| {
+                assert_eq!(budget.limit(), Some(12.0));
+                let mut result = draft(false, false)(cfg, req, budget)?;
+                budget.record_invocation(req.stage, Some(0.25));
+                result.repaired = true;
+                result.usage.as_mut().unwrap().ai_credits = Some(0.75);
+                Ok(result)
+            }),
+            Box::new(|cfg, req, budget| {
+                assert_eq!(
+                    budget.planning_credits(req.stage, cfg.decomposition.max_credits),
+                    Ok(Some(1.0))
+                );
+                critique("revise")(cfg, req, budget)
+            }),
+            draft(false, true),
+        ],
+    );
+    f.runner.config.limits.max_credits_per_issue = Some(12.0);
+    f.runner.config.decomposition.max_credits = Some(1.75);
+    f.runner.run_once().await.unwrap();
+    assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
+    assert_eq!(
+        f.telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == events::DECOMPOSITION_CRITIQUE_COMPLETED)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_handoff() {
+    for (outcome, require_critique) in [
+        (StageOutcome::Success, true),
+        (StageOutcome::Timeout, false),
+        (StageOutcome::Success, false),
+    ] {
+        let mut f = fixture(
+            DecompositionMode::Manual,
+            true,
+            vec![Box::new(move |cfg, req, budget| {
+                let mut result = draft(true, false)(cfg, req, budget)?;
+                budget.record_invocation(req.stage, None);
+                result.outcome = outcome;
+                result.repaired = outcome.is_success();
+                Ok(result)
+            })],
+        );
+        f.runner.config.decomposition.max_credits = Some(5.0);
+        f.runner.config.decomposition.require_critique = require_critique;
+        let cycle = f.runner.run_once().await.unwrap();
+        if outcome.is_success() && !require_critique {
+            assert!(matches!(cycle, CycleOutcome::DecompositionProposed { .. }));
+        } else {
+            assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
+            let state = f.github.0.lock().unwrap();
+            assert!(state.posted_comments[0].1.contains("usage unavailable"));
+        }
     }
 }
 
