@@ -4816,6 +4816,89 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
             .unwrap(),
         IssuesListResponse::default()
     );
+
+    // Deliver evidence and triggers in reverse replay order, then replay duplicates.
+    let completion = |id, n| {
+        make_event(
+            id,
+            events::ISSUE_COMPLETED,
+            repo,
+            "closer",
+            at(13),
+            Some(n),
+            None,
+        )
+    };
+    let mut boundary = [
+        trigger("b6", Some(6), None, 13),
+        completion("a6", 6),
+        completion("c7", 7),
+        trigger("b7", Some(7), None, 13),
+        trigger("b8", Some(8), None, 13),
+        trigger("b9", Some(9), None, 13),
+        trigger("b10", Some(10), None, 13),
+        trigger("a10", Some(10), None, 13),
+        trigger("first6", Some(6), None, 12),
+        trigger("first7", Some(7), None, 12),
+        trigger("first8", Some(8), None, 12),
+        trigger("first9", Some(9), None, 12),
+    ];
+    let mut labels = [
+        milestone("issue", 9, "c9", "unlabeled", 13),
+        milestone("issue", 10, "b10", "unlabeled", 13),
+        milestone("issue", 8, "a8", "unlabeled", 13),
+        milestone("issue", 8, "block8", "labeled", 11),
+        milestone("issue", 9, "block9", "labeled", 11),
+    ];
+    store
+        .upsert_github_timeline_events(&labels[..2])
+        .await
+        .unwrap();
+    store.ingest_events(&boundary).await.unwrap();
+    store
+        .upsert_github_timeline_events(&labels[2..])
+        .await
+        .unwrap();
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    let resolved = Resolved { at: at(13) };
+    for (n, before, after) in [
+        (6, resolved, Unknown),
+        (7, Unknown, resolved),
+        (8, resolved, Unknown),
+        (9, Outstanding, resolved),
+        (10, Unknown, resolved),
+    ] {
+        let history = &snapshot.items[&Issue(n)];
+        assert_eq!(history.previous.len(), 1);
+        assert_eq!(history.previous[0].status, before, "issue {n}");
+        assert_eq!(history.latest.status, after, "issue {n}");
+    }
+    boundary.reverse();
+    labels.reverse();
+    store.upsert_github_timeline_events(&labels).await.unwrap();
+    store.ingest_events(&boundary).await.unwrap();
+    assert_eq!(
+        query_escalations(store, repo, None).await.unwrap(),
+        snapshot
+    );
+    // Reconciliation can project the same completion without its event ID.
+    for n in [6, 7] {
+        let mut lifecycle = make_lifecycle(repo, n, IssueLifecycleStatus::Closed, None, at(13));
+        lifecycle.closed_at = Some(at(13));
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+    }
+    assert_eq!(
+        query_escalations(store, repo, None).await.unwrap(),
+        snapshot
+    );
+    let fleet = store
+        .list_fleet_escalations(Some(repo), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fleet[&(repo.into(), "original".into())],
+        (snapshot.items[&Issue(9)].latest.clone().into(), 0)
+    );
     snapshot
 }
 

@@ -186,6 +186,10 @@ impl Escalation {
             .into_iter()
             .chain(self.pr_number.map(DiagnosticTarget::Pr))
     }
+
+    fn replay_key(&self) -> ReplayKey<'_> {
+        (self.occurred_at, &self.event_id, Source::Runner)
+    }
 }
 
 fn blocker(label: &str) -> Option<&'static str> {
@@ -194,7 +198,16 @@ fn blocker(label: &str) -> Option<&'static str> {
         .find(|name| name.eq_ignore_ascii_case(label))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Runner,
+    Lifecycle,
+    GitHub(DiagnosticTarget),
+}
+
+type ReplayKey<'a> = (DateTime<Utc>, &'a str, Source);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
     Label(&'static str, bool),
     Closed,
@@ -203,14 +216,13 @@ enum Change {
     Conflict,
 }
 
-type Evidence<'a> = BTreeMap<DiagnosticTarget, Vec<(DateTime<Utc>, &'a str, Change)>>;
+type Evidence<'a> = BTreeMap<DiagnosticTarget, Vec<(ReplayKey<'a>, Change)>>;
 
 fn record_merge<'a>(
     evidence: &mut Evidence<'a>,
     issue: Option<u64>,
     pr: Option<u64>,
-    at: DateTime<Utc>,
-    id: &'a str,
+    key: ReplayKey<'a>,
 ) {
     for target in issue
         .map(DiagnosticTarget::Issue)
@@ -220,7 +232,7 @@ fn record_merge<'a>(
         evidence
             .entry(target)
             .or_default()
-            .push((at, id, Change::Merged(pr)));
+            .push((key, Change::Merged(pr)));
     }
 }
 
@@ -239,43 +251,20 @@ fn index_evidence<'a>(
         .map(|e| &e.record)
         .filter(|e| e.repo == repo && seen.insert(&e.event_id))
     {
+        let key = (e.ts, e.event_id.as_str(), Source::Runner);
         match e.event.as_str() {
             events::PR_MERGED | events::PR_MERGED_RECONCILED => {
-                record_merge(
-                    &mut evidence,
-                    e.issue_number,
-                    e.pr_number,
-                    e.ts,
-                    &e.event_id,
-                );
+                record_merge(&mut evidence, e.issue_number, e.pr_number, key);
             }
             events::ISSUE_COMPLETED | events::ISSUE_COMPLETED_RECONCILED => {
                 if let Some(n) = e.issue_number {
                     evidence
                         .entry(Issue(n))
                         .or_default()
-                        .push((e.ts, &e.event_id, Change::Closed));
+                        .push((key, Change::Closed));
                 }
             }
             _ => {}
-        }
-    }
-    for lc in lifecycles.values().filter(|lc| lc.repo == repo) {
-        let changes = evidence.entry(Issue(lc.issue_number)).or_default();
-        let consistent = match lc.status {
-            IssueLifecycleStatus::Closed => lc.closed_at.is_some(),
-            IssueLifecycleStatus::Merged => lc.merged_at.is_some(),
-            _ => lc.closed_at.is_none() && lc.merged_at.is_none(),
-        };
-        if !consistent {
-            changes.push((lc.updated_at, "lifecycle:unknown", Change::Conflict));
-            continue;
-        }
-        if let Some(at) = lc.closed_at {
-            changes.push((at, "lifecycle:closed", Change::Closed));
-        }
-        if let Some(at) = lc.merged_at {
-            changes.push((at, "lifecycle:merged", Change::Merged(lc.pr_number)));
         }
     }
     let mut seen = BTreeSet::new();
@@ -288,6 +277,11 @@ fn index_evidence<'a>(
         if !seen.insert((target, &e.github_event_id)) {
             continue;
         }
+        let key = (
+            e.occurred_at,
+            e.github_event_id.as_str(),
+            Source::GitHub(target),
+        );
         let change = match e.event_type.as_str() {
             "labeled" | "unlabeled" => {
                 let Some(label) = e.label_name.as_deref().and_then(blocker) else {
@@ -302,15 +296,44 @@ fn index_evidence<'a>(
                     Issue(n) => (Some(n), e.pr_number),
                     Pr(n) => (None, Some(n)),
                 };
-                record_merge(&mut evidence, issue, pr, e.occurred_at, &e.github_event_id);
+                record_merge(&mut evidence, issue, pr, key);
                 continue;
             }
             _ => continue,
         };
-        evidence
-            .entry(target)
-            .or_default()
-            .push((e.occurred_at, &e.github_event_id, change));
+        evidence.entry(target).or_default().push((key, change));
+    }
+    for lc in lifecycles.values().filter(|lc| lc.repo == repo) {
+        let changes = evidence.entry(Issue(lc.issue_number)).or_default();
+        let consistent = match lc.status {
+            IssueLifecycleStatus::Closed => lc.closed_at.is_some(),
+            IssueLifecycleStatus::Merged => lc.merged_at.is_some(),
+            _ => lc.closed_at.is_none() && lc.merged_at.is_none(),
+        };
+        if !consistent {
+            changes.push((
+                (lc.updated_at, "lifecycle:unknown", Source::Lifecycle),
+                Change::Conflict,
+            ));
+            continue;
+        }
+        // A projected milestone must not replay the same event across a trigger boundary.
+        for (at, id, change) in [
+            (lc.closed_at, "lifecycle:closed", Change::Closed),
+            (
+                lc.merged_at,
+                "lifecycle:merged",
+                Change::Merged(lc.pr_number),
+            ),
+        ] {
+            if let Some(at) = at
+                && !changes
+                    .iter()
+                    .any(|((ts, _, _), c)| *ts == at && *c == change)
+            {
+                changes.push(((at, id, Source::Lifecycle), change));
+            }
+        }
     }
     evidence
 }
@@ -319,8 +342,9 @@ fn status(
     key: DiagnosticTarget,
     escalation: &Escalation,
     evidence: &Evidence<'_>,
-    until: Option<DateTime<Utc>>,
+    until: Option<ReplayKey<'_>>,
 ) -> EscalationStatus {
+    let start = escalation.replay_key();
     let original = escalation.label.as_deref().and_then(blocker);
     let mut active = BTreeSet::new();
     // The runner labels before emitting. The trigger alone proves neither that the
@@ -336,15 +360,16 @@ fn status(
                 .get(&target)
                 .into_iter()
                 .flatten()
-                .map(move |&(at, id, change)| (at, id, target, change))
+                .map(move |&(position, change)| (position, target, change))
         })
         .collect();
-    changes.sort_by_key(|&(at, id, target, _)| (at, id, target));
-    for (at, _, target, change) in changes {
-        if until.is_some_and(|end| at >= end) {
+    changes.sort_by_key(|&(position, target, _)| (position, target));
+    for (position, target, change) in changes {
+        if until.is_some_and(|end| position >= end) {
             break;
         }
-        let after = at > escalation.occurred_at;
+        let after = position > start;
+        let at = position.0;
         match change {
             Change::Label(label, true) => {
                 active.insert((target, label));
@@ -429,14 +454,13 @@ pub fn derive_escalations(
     let items = grouped
         .into_iter()
         .map(|(key, mut previous)| {
-            previous
-                .sort_by(|a, b| (a.occurred_at, &a.event_id).cmp(&(b.occurred_at, &b.event_id)));
+            previous.sort_by(|a, b| a.replay_key().cmp(&b.replay_key()));
             let mut latest = previous.pop().expect("each work item has a trigger");
             latest.status = status(key, &latest, &evidence, None);
-            let mut until = latest.occurred_at;
+            let mut until = latest.replay_key();
             for event in previous.iter_mut().rev() {
                 event.status = status(key, event, &evidence, Some(until));
-                until = event.occurred_at;
+                until = event.replay_key();
             }
             (key, EscalationHistory { latest, previous })
         })
