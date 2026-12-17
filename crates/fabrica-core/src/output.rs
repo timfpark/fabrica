@@ -1,3 +1,4 @@
+use crate::convergence::{DiffLineMap, ReviewTarget};
 pub use crate::decomposition::{DecompositionCritiqueOutput, DecompositionOutput};
 use crate::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
 use crate::stage::{ReasoningStage, ReasoningStage::Delivery, Stage};
@@ -43,6 +44,7 @@ impl StageOutputError {
 /// Optional contextual data needed for cross-field validation (e.g., Stage 5a unresolved thread IDs).
 #[derive(Debug, Clone, Default)]
 pub struct OutputValidationContext {
+    pub review: Option<ReviewVerificationScope>,
     pub expected_unresolved_thread_ids: Vec<String>,
     pub decomposition: Option<crate::decomposition::DecompositionRequest>,
     pub critique_targets: BTreeSet<String>,
@@ -240,8 +242,112 @@ pub struct ReviewOutput {
     pub summary: String,
     pub verdict: ReviewVerdict,
     pub review_body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Box<ReviewVerification>>,
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewVerificationScope {
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub targets: Vec<ReviewTarget>,
+    pub diff: DiffLineMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewVerification {
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub items: Vec<FindingVerification>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Addressed,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindingVerification {
+    pub review_id: u64,
+    pub finding_id: String,
+    pub outcome: VerificationOutcome,
+    pub path: String,
+    pub line: u32,
+    pub side: DiffSide,
+    pub explanation: String,
+    pub regression_check: String,
+    pub blocking_finding_index: Option<usize>,
+}
+
+impl ReviewOutput {
+    pub fn validate_verification(
+        &self,
+        scope: Option<&ReviewVerificationScope>,
+    ) -> Result<(), &'static str> {
+        let (scope, verification) = match (scope, self.verification.as_deref()) {
+            (None, None) => return Ok(()),
+            (Some(scope), Some(verification)) => (scope, verification),
+            (Some(_), None) => return Err("Missing required prior finding verification."),
+            (None, Some(_)) => return Err("Unexpected prior finding verification."),
+        };
+        if verification.repo != scope.repo
+            || verification.pr_number != scope.pr_number
+            || verification.head_sha != scope.head_sha
+            || scope.targets.is_empty()
+        {
+            return Err("Verification must match the repository, PR and exact current head.");
+        }
+        let mut remaining: BTreeSet<_> = scope
+            .targets
+            .iter()
+            .map(|t| (t.review_id, t.finding_id.as_str()))
+            .collect();
+        let mut explanations = BTreeSet::new();
+        for item in &verification.items {
+            if !remaining.remove(&(item.review_id, item.finding_id.as_str())) {
+                return Err("Duplicate or unexpected review/finding pair.");
+            }
+            if item.line == 0
+                || !scope.diff.contains_line(&item.path, item.side, item.line)
+                || item.explanation.split_whitespace().count() < 5
+                || item.regression_check.split_whitespace().count() < 5
+                || item.explanation.trim() == item.regression_check.trim()
+                || !explanations.insert(item.explanation.trim())
+            {
+                return Err(
+                    "Each verification needs a diff location, distinct explanation and regression check.",
+                );
+            }
+            match (item.outcome, item.blocking_finding_index) {
+                (VerificationOutcome::Addressed, None) => {}
+                (VerificationOutcome::Unresolved, Some(index))
+                    if self.verdict == ReviewVerdict::RequestChanges
+                        && self.findings.get(index).is_some_and(|f| {
+                            f.severity == FindingSeverity::Blocking
+                                && f.path == item.path
+                                && f.side == item.side
+                                && (f.line..=f.end_line.unwrap_or(f.line)).contains(&item.line)
+                        }) => {}
+                _ => {
+                    return Err(
+                        "Each unresolved item must reference a blocking finding and request changes; addressed items cannot reference blockers.",
+                    );
+                }
+            }
+        }
+        if !remaining.is_empty() {
+            return Err("Verification must cover every prior review/finding pair.");
+        }
+        Ok(())
+    }
 }
 
 // ---------- Stage 5a: feedback ----------
@@ -436,6 +542,11 @@ pub fn parse_and_validate_stage_output(
         Delivery(Stage::Review) => {
             let parsed: ReviewOutput = parse_json(&json_payload)?;
             validate_review(&parsed)?;
+            parsed
+                .validate_verification(ctx.review.as_ref())
+                .map_err(|error| StageOutputError::ValidationFailed {
+                    errors: vec![error.into()],
+                })?;
             StageOutput::Review(parsed)
         }
         Delivery(Stage::Feedback) => {
@@ -1027,6 +1138,77 @@ mod tests {
         } else {
             panic!("expected review output");
         }
+    }
+
+    #[test]
+    fn stage4_verification_requires_exact_coverage_and_keeps_unfixed_items_blocking() {
+        use serde_json::json;
+        let mut ctx = OutputValidationContext::default();
+        let head = "a".repeat(40);
+        ctx.review = Some(ReviewVerificationScope {
+            repo: "org/repo".into(),
+            pr_number: 10,
+            head_sha: head.clone(),
+            targets: [(3, "comment:4"), (3, "body:1"), (5, "body:3")]
+                .map(|(review_id, id)| ReviewTarget {
+                    review_id,
+                    finding_id: id.into(),
+                    source: String::new(),
+                })
+                .to_vec(),
+            diff: crate::convergence::parse_diff_commentable_lines(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            ),
+        });
+        let item = |review, id, explanation| {
+            json!({
+                "review_id":review, "finding_id":id, "outcome":"addressed", "path":"a.rs",
+                "line":1, "side":"RIGHT", "explanation":explanation,
+                "regression_check":"Valid rows still pass through the filter."
+            })
+        };
+        let mut output = json!({
+            "schema_version":1,"stage":"review","summary":"Fixed","review_body":"Confirmed.",
+            "verdict":"approve","findings":[],
+            "verification":{"repo":"org/repo","pr_number":10,"head_sha":head,"items":[
+                item(3,"comment:4","Invalid documents now yield an empty list."),
+                item(3,"body:1","The fallible parser no longer aborts discovery."),
+                item(5,"body:3","Filtering preserves the original ordering of candidates.")
+            ]}
+        });
+        let valid = |out: &serde_json::Value| {
+            parse_and_validate_stage_output(Stage::Review, &wrap_sentinels(&out.to_string()), &ctx)
+                .is_ok()
+        };
+        assert!(valid(&output));
+        for (pointer, value) in [
+            ("/verification/repo", json!("org/other")),
+            ("/verification/pr_number", json!(11)),
+            ("/verification/head_sha", json!("b".repeat(40))),
+            ("/verification/items/0/review_id", json!(5)),
+            ("/verification/items/1/finding_id", json!("comment:4")),
+            ("/verification/items/1/explanation", json!("LGTM")),
+            ("/verification/items/1/line", json!(100)),
+            ("/verification/items/1/regression_check", json!("")),
+        ] {
+            let mut wrong = output.clone();
+            *wrong.pointer_mut(pointer).unwrap() = value;
+            assert!(!valid(&wrong), "{pointer}");
+        }
+        let mut omitted = output.clone();
+        omitted["verification"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert!(!valid(&omitted));
+        output["verification"]["items"][1]["outcome"] = json!("unresolved");
+        assert!(!valid(&output));
+        output["verdict"] = json!("request_changes");
+        output["findings"] =
+            json!([{"severity":"blocking","path":"a.rs","line":1,"comment":"Still aborts."}]);
+        assert!(!valid(&output));
+        output["verification"]["items"][1]["blocking_finding_index"] = json!(0);
+        assert!(valid(&output));
     }
 
     fn parse_addressed_feedback(

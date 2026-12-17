@@ -27,12 +27,14 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 mod suggestions;
+mod verification;
 use suggestions::render_review_prose;
 pub use suggestions::{
     GitHubSuggestionBlock, LineSuggestion, LineSuggestionError, ValidatedReviewSuggestion,
     apply_line_suggestions, extract_github_suggestion_blocks, format_github_suggestion_block,
     sanitize_review_prose,
 };
+pub use verification::{ReviewCommentSource, ReviewTarget, build_review_targets};
 
 static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid diff hunk regex")
@@ -1960,6 +1962,31 @@ pub fn build_review_submission_with_suggestions(
         output.review_body.trim()
     });
 
+    if let Some(verification) = &output.verification {
+        let _ = write!(
+            body,
+            "\n\n## Prior finding verification\n\nPR #{} at `{}`",
+            verification.pr_number, verification.head_sha
+        );
+        for item in &verification.items {
+            let _ = write!(
+                body,
+                "\n\n* Review `{}`, `{}` ({}),{}:{}: {} Regression check: {}",
+                item.review_id,
+                item.finding_id,
+                if item.blocking_finding_index.is_some() {
+                    "unresolved"
+                } else {
+                    "addressed"
+                },
+                render_review_prose(&item.path),
+                item.line,
+                sanitize_review_prose(&item.explanation),
+                sanitize_review_prose(&item.regression_check)
+            );
+        }
+    }
+
     if !folded_findings.is_empty() {
         let heading = if fold_for_approve {
             "## Non-blocking notes"
@@ -3594,6 +3621,7 @@ index 1111111..2222222 100644
         assert!(!diff_map.contains_line("src/lib.rs", DiffSide::Right, 99));
 
         let review = ReviewOutput {
+            verification: None,
             schema_version: 1,
             stage: Stage::Review,
             summary: "Found one blocking bug and one out-of-diff note.".to_string(),
@@ -3643,6 +3671,7 @@ index 1111111..2222222 100644
         // On APPROVE, even in-diff non-blocking findings are folded into `## Non-blocking notes`
         // with zero inline comments so approvals never create unresolved inline review threads.
         let approve_review = ReviewOutput {
+            verification: None,
             schema_version: 1,
             stage: Stage::Review,
             summary: "Looks good with one informational note.".to_string(),

@@ -19,7 +19,7 @@ use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiReadMode, PrReview, PrReviewThread,
-    ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::marker::ActorUserType;
@@ -554,6 +554,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .get_pr_review_threads(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_pr_review_comments<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<ReviewCommentSource>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_pr_review_comments(repo, pr_number)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

@@ -12,16 +12,18 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType, PrConversationComment};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, DiffLineMap, ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome,
-    ValidatedReviewSuggestion, active_pr_assignment_since,
-    build_review_submission_with_suggestions, build_stage4_review_context_entries,
-    evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
-    format_review_escalation_comment, format_review_failure_comment,
+    CiCheckStatus, DiffLineMap, PrReview, PrReviewThread, ReviewClaimMarker, ReviewClaimState,
+    ReviewSubmissionOutcome, ReviewTarget, ValidatedReviewSuggestion,
+    active_changes_requested_reviews, active_pr_assignment_since,
+    build_review_submission_with_suggestions, build_review_targets,
+    build_stage4_review_context_entries, evaluate_post_approval_needs_review,
+    find_timed_out_pr_assignees, format_review_escalation_comment, format_review_failure_comment,
     is_peer_pr_candidate_for_tier2, parse_diff_commentable_lines, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
-    FindingSeverity, OutputValidationContext, ReviewOutput, ReviewVerdict, StageOutput,
+    FindingSeverity, OutputValidationContext, ReviewOutput, ReviewVerdict, ReviewVerificationScope,
+    StageOutput,
 };
 use fabrica_core::prompt::{CommentEntry, PromptContext};
 use fabrica_core::stage::Stage;
@@ -46,6 +48,13 @@ struct ReviewProgress {
 enum ReviewRun {
     Attempt(StageAttemptOutcome),
     Stale(CycleOutcome),
+}
+
+#[derive(PartialEq, Eq)]
+struct ReviewHistory {
+    reviews: Vec<PrReview>,
+    threads: Vec<PrReviewThread>,
+    targets: Vec<ReviewTarget>,
 }
 
 fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Option<String> {
@@ -78,6 +87,39 @@ fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Optio
 }
 
 impl IssueAgentRunner {
+    async fn review_history(&self, pr: &AgentPullRequest) -> Result<ReviewHistory, AgentError> {
+        let github = &self.ports.github;
+        let repo = &self.ctx.repo;
+        let author = pr.author.as_deref().unwrap_or_default();
+        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
+        let reviews = github.get_pr_reviews(repo, pr.number).await?;
+        let threads = github.get_pr_review_threads(repo, pr.number).await?;
+        let active: Vec<_> = active_changes_requested_reviews(author, &reviews)
+            .into_iter()
+            .filter(|r| !policy.is_self(&r.author) && policy.is_in_trusted_pool(&r.author))
+            .collect();
+        let targets = if active.is_empty() {
+            Vec::new()
+        } else {
+            if author.trim().is_empty()
+                || policy.is_self(author)
+                || !policy.trusted_logins().contains(policy.self_login())
+            {
+                return Err(AgentError::Prompt(
+                    "Verification requires an independent peer.".into(),
+                ));
+            }
+            let sources = github.get_pr_review_comments(repo, pr.number).await?;
+            build_review_targets(&active, &threads, &sources, &pr.head_sha)
+                .map_err(|reason| AgentError::Prompt(reason.into()))?
+        };
+        Ok(ReviewHistory {
+            reviews,
+            threads,
+            targets,
+        })
+    }
+
     pub(crate) fn pr_corr(
         &self,
         issue_number: Option<u64>,
@@ -228,6 +270,9 @@ impl IssueAgentRunner {
             .await?
             .pr;
         if is_peer_pr_candidate_for_tier2(&live, &self.ctx.agent_login)
+            && live.number == pr.number
+            && live.author == pr.author
+            && live.base_ref == pr.base_ref
             && live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
             && (!check_ci
                 || !self.config.review.wait_for_ci
@@ -443,18 +488,25 @@ impl IssueAgentRunner {
             .git
             .load_scoped_guides(&diff_snapshot.changed_files)
             .ok();
-        let prior_threads = self
-            .ports
-            .github
-            .get_pr_review_threads(&self.ctx.repo, pr.number)
-            .await
-            .unwrap_or_default();
-        let prior_reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr.number)
-            .await
-            .unwrap_or_default();
+        let history = match self.review_history(pr).await {
+            Ok(history) => history,
+            Err(err) => {
+                let _ = review_wt.cleanup();
+                if let AgentError::Prompt(reason) = err {
+                    return self
+                        .handle_stage4_terminal_failure(
+                            pr,
+                            corr,
+                            progress,
+                            "incomplete_review_context",
+                            &reason,
+                            None,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         let prior_comments = match self
             .ports
             .github
@@ -479,8 +531,8 @@ impl IssueAgentRunner {
             .await;
         let review_thread_entries = build_stage4_review_context_entries(
             &pr_author,
-            &prior_threads,
-            &prior_reviews,
+            &history.threads,
+            &history.reviews,
             &prior_comments,
             &comment_policy,
         );
@@ -505,6 +557,7 @@ impl IssueAgentRunner {
             head_sha: Some(reviewed_head_sha.clone()),
             scoped_guide_sources,
             review_threads: review_thread_entries,
+            review_targets: history.targets.clone(),
             ..Default::default()
         };
 
@@ -532,7 +585,16 @@ impl IssueAgentRunner {
             base_sha: reviewed_head_sha.clone(),
             rendered_prompt,
             correlation: corr.clone(),
-            validation_ctx: OutputValidationContext::default(),
+            validation_ctx: OutputValidationContext {
+                review: (!history.targets.is_empty()).then(|| ReviewVerificationScope {
+                    repo: self.ctx.repo.clone(),
+                    pr_number: pr.number,
+                    head_sha: reviewed_head_sha.clone(),
+                    targets: history.targets.clone(),
+                    diff: diff_map.clone(),
+                }),
+                ..Default::default()
+            },
             host_profile: self.ctx.host_profile.clone(),
             copilot_home: self.ctx.copilot_home.clone(),
             timeout_override: None,
@@ -596,6 +658,19 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
+            // The format-only repair pass does not receive the source evidence.
+            StageAttemptOutcome::Completed(res) if res.repaired && !history.targets.is_empty() => {
+                return self
+                    .handle_stage4_terminal_failure(
+                        pr,
+                        corr,
+                        progress,
+                        "schema_error",
+                        "A repair pass cannot supply prior finding verification.",
+                        stage_credits,
+                    )
+                    .await;
+            }
             StageAttemptOutcome::Completed(res) => match res.parsed_output.map(|p| p.output) {
                 Some(StageOutput::Review(out)) => out,
                 _ => {
@@ -613,6 +688,20 @@ impl IssueAgentRunner {
             },
         };
 
+        if let Err(reason) = review_output.validate_verification(req.validation_ctx.review.as_ref())
+        {
+            return self
+                .handle_stage4_terminal_failure(
+                    pr,
+                    corr,
+                    progress,
+                    "schema_error",
+                    reason,
+                    stage_credits,
+                )
+                .await;
+        }
+
         // 4. Recheck freshness before each commit-pinned submission, including the 422 retry.
         let mut inline_error = None;
         let review_id = loop {
@@ -627,10 +716,36 @@ impl IssueAgentRunner {
             for comment in &mut request.comments {
                 comment.body = self.redact(&comment.body);
             }
-            if let ControlFlow::Break(stale) =
-                self.check_review_freshness(pr, true, progress).await?
+            let history_changed = if self.config.agents.trusted_logins.is_empty() {
+                false
+            } else {
+                match self.review_history(pr).await {
+                    Ok(live) => {
+                        (!history.targets.is_empty() || !live.targets.is_empty()) && live != history
+                    }
+                    Err(AgentError::Prompt(_)) => true,
+                    Err(err) => return Err(err),
+                }
+            };
+            let comments = match self.check_review_freshness(pr, true, progress).await? {
+                ControlFlow::Break(stale) => return Ok(stale),
+                ControlFlow::Continue(comments) => comments,
+            };
+            if history_changed
+                || (!history.targets.is_empty()
+                    && build_stage4_review_context_entries(
+                        &pr_author,
+                        &history.threads,
+                        &history.reviews,
+                        &comments,
+                        &comment_policy,
+                    ) != prompt_ctx.review_threads)
             {
-                return Ok(stale);
+                return Ok(CycleOutcome::PeerReviewDiscardedStale {
+                    pr_number: pr.number,
+                    reviewed_head_sha: reviewed_head_sha.clone(),
+                    live_head_sha: pr.head_sha.clone(),
+                });
             }
             match self
                 .ports

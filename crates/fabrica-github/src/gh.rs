@@ -12,7 +12,8 @@ use fabrica_core::check_run::{CheckAnnotation, CheckRunRequest, CheckRunResult, 
 use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     CheckRunInfo, CiCheckKind, CiReadMode, PrReview, PrReviewThread, PrReviewThreadComment,
-    ReviewSubmissionOutcome, ReviewSubmissionRequest, is_check_passing_conclusion,
+    ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    is_check_passing_conclusion,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::governance::{
@@ -3111,6 +3112,16 @@ impl<E: GhExecutor> GhClient<E> {
             .collect())
     }
 
+    pub async fn get_pr_review_comments(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ReviewCommentSource>, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/comments?per_page=100");
+        let (comments, _) = self.get_paginated_list(&endpoint, false).await?;
+        Ok(comments)
+    }
+
     /// Submits a `commit_id`-pinned pull request review via
     /// `POST /repos/{owner}/{repo}/pulls/{pr}/reviews` (never `gh pr review`), returning
     /// `ReviewSubmissionOutcome::UnprocessableEntity` on HTTP `422` so callers can fold inline
@@ -5475,6 +5486,31 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(calls.len(), 2);
         assert!(calls[0].args.contains(&"/graphql".to_string()));
         assert!(calls[1].args.contains(&"/graphql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stage4_verification_paginates_review_sources_with_64_bit_review_ids() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/repo/pulls/1/comments?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"id":1,"node_id":"C1","pull_request_review_id":5000000001,"path":"a.rs","original_line":4,"original_commit_id":"abc","body":"request"}]"#,
+        );
+        let second = http_200_with_headers(
+            "",
+            r#"[{"id":2,"node_id":"C2","pull_request_review_id":5000000002,"path":"a.rs","original_line":4,"original_commit_id":"abc","body":"reply","in_reply_to_id":1}]"#,
+        );
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![first, second]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let sources = client
+            .get_pr_review_comments("example/repo", 1)
+            .await
+            .unwrap();
+        assert_eq!(sources[0].pull_request_review_id, 5_000_000_001);
+        assert_eq!(sources[1].in_reply_to_id, Some(sources[0].id));
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
