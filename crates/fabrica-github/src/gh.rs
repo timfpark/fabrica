@@ -11,7 +11,7 @@ use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilit
 use fabrica_core::check_run::{CheckAnnotation, CheckRunRequest, CheckRunResult, PreparedCheckRun};
 use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
-    CheckRunInfo, CiCheckKind, PrReview, PrReviewThread, PrReviewThreadComment,
+    CheckRunInfo, CiCheckKind, CiReadMode, PrReview, PrReviewThread, PrReviewThreadComment,
     ReviewSubmissionOutcome, ReviewSubmissionRequest, is_check_passing_conclusion,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
@@ -2617,9 +2617,23 @@ impl<E: GhExecutor> GhClient<E> {
         repo: &str,
         head_sha: &str,
     ) -> Result<Vec<GhCheckRun>, GhError> {
+        self.get_pr_checks_with_mode(repo, head_sha, CiReadMode::Poll)
+            .await
+    }
+
+    async fn get_pr_checks_with_mode(
+        &self,
+        repo: &str,
+        head_sha: &str,
+        mode: CiReadMode,
+    ) -> Result<Vec<GhCheckRun>, GhError> {
         let endpoint = format!("/repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
         let (check_runs, _) = self
-            .get_paginated::<CheckRunsEnvelope, GhCheckRun>(&endpoint, true, |env| env.check_runs)
+            .get_paginated::<CheckRunsEnvelope, GhCheckRun>(
+                &endpoint,
+                mode == CiReadMode::Poll,
+                |env| env.check_runs,
+            )
             .await?;
         Ok(check_runs)
     }
@@ -3087,7 +3101,7 @@ impl<E: GhExecutor> GhClient<E> {
             .into_iter()
             .map(|r| PrReview {
                 id: r.id,
-                author: r.user.map_or_else(|| "unknown".to_string(), |u| u.login),
+                author: r.user.map_or_else(String::new, |u| u.login),
                 author_association: parse_author_association(r.author_association.as_deref()),
                 state: r.state,
                 commit_id: r.commit_id,
@@ -3439,7 +3453,7 @@ mutation($threadId: ID!) {
         let encoded = url_encode_query_component(username);
         let endpoint = format!("/repos/{repo}/collaborators/{encoded}/permission");
         let resp = self
-            .api_request_allowing_statuses("GET", &endpoint, None, true, &[403, 404])
+            .api_request_allowing_statuses("GET", &endpoint, None, false, &[403, 404])
             .await?;
         if resp.status_code == 403 || resp.status_code == 404 {
             return Ok(false);
@@ -3588,9 +3602,20 @@ mutation($threadId: ID!) {
         git_ref: &str,
         include_commit_statuses: bool,
     ) -> Result<Vec<CheckRunInfo>, GhError> {
+        self.get_check_runs_info_with_mode(repo, git_ref, include_commit_statuses, CiReadMode::Poll)
+            .await
+    }
+
+    pub(crate) async fn get_check_runs_info_with_mode(
+        &self,
+        repo: &str,
+        git_ref: &str,
+        include_commit_statuses: bool,
+        mode: CiReadMode,
+    ) -> Result<Vec<CheckRunInfo>, GhError> {
         let encoded = url_encode_query_component(git_ref);
         let mut checks: Vec<_> = self
-            .get_pr_checks(repo, &encoded)
+            .get_pr_checks_with_mode(repo, &encoded, mode)
             .await?
             .into_iter()
             .map(GhCheckRun::into_check_run_info)
@@ -3613,13 +3638,15 @@ mutation($threadId: ID!) {
             GhAuth::StaticToken(_) => 0,
             GhAuth::AgentApp(provider) => provider.token_generation().await,
         };
-        if *denied_generation == Some(generation) {
+        if mode == CiReadMode::Poll && *denied_generation == Some(generation) {
             return Ok(checks);
         }
 
         let endpoint = format!("/repos/{repo}/commits/{encoded}/status?per_page=100");
         match self
-            .get_paginated::<CombinedCommitStatus, _>(&endpoint, true, |env| env.statuses)
+            .get_paginated::<CombinedCommitStatus, _>(&endpoint, mode == CiReadMode::Poll, |env| {
+                env.statuses
+            })
             .await
         {
             Ok((statuses, _)) => checks.extend(
@@ -6500,6 +6527,94 @@ X-RateLimit-Remaining: 4990\r\n\
                 .any(|arg| arg == "/repos/octo/demo/commits/release%2Fv1/status?per_page=100")
         );
         assert!(calls[2].args.iter().any(|arg| arg.ends_with("&page=2")));
+    }
+
+    #[tokio::test]
+    async fn merge_reads_bypass_polling_etags_and_refresh_permissions() {
+        let mut responses = Vec::new();
+        for permission in ["write", "read"] {
+            responses.extend([
+                http_200_with_headers("ETag: \"runs\"\r\n", r#"{"check_runs":[]}"#),
+                http_200_with_headers("ETag: \"statuses\"\r\n", r#"{"statuses":[]}"#),
+                http_200_with_headers(
+                    "ETag: \"permission\"\r\n",
+                    &format!(r#"{{"permission":"{permission}"}}"#),
+                ),
+            ]);
+        }
+        let client = check_client(responses);
+        for mode in [CiReadMode::Poll, CiReadMode::Uncached] {
+            client
+                .get_check_runs_info_with_mode("octo/demo", "abc", true, mode)
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .user_has_write_permission("octo/demo", "reviewer")
+                    .await
+                    .unwrap(),
+                mode == CiReadMode::Poll
+            );
+        }
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[3..].iter().all(|call| {
+            !call
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("If-None-Match:"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn merge_reads_reprobe_commit_statuses_and_only_fall_back_on_missing_access() {
+        let runs = http_200_with_headers(
+            "",
+            r#"{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
+        );
+        let saml = r#"{"message":"Resource protected by organization SAML enforcement."}"#;
+        let telemetry = Arc::new(Recorder::default());
+        let client = check_client(vec![
+            runs.clone(),
+            forbidden_response(
+                "",
+                r#"{"message":"Resource not accessible by integration"}"#,
+            ),
+            runs.clone(),
+            runs.clone(),
+            forbidden_response("", saml),
+            runs,
+            http_200_with_headers(
+                "",
+                r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+            ),
+        ])
+        .with_telemetry(telemetry.clone(), CorrelationContext::default());
+        let read =
+            || client.get_check_runs_info_with_mode("octo/demo", "abc", true, CiReadMode::Uncached);
+
+        let checks = read().await.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "ci");
+        assert_eq!(
+            telemetry.0.lock().unwrap()[0].event,
+            events::CI_STATUSES_PERMISSION_MISSING
+        );
+        assert_eq!(
+            client
+                .get_check_runs_info("octo/demo", "abc", true)
+                .await
+                .unwrap(),
+            checks
+        );
+        assert_eq!(client.executor.status_requests(), 1);
+        assert!(matches!(
+            read().await,
+            Err(GhError::ApiStatus { status_code: 403, message }) if message == saml
+        ));
+        let restored = read().await.unwrap();
+        assert_eq!(restored[1].kind, CiCheckKind::CommitStatus);
+        assert_eq!(restored[1].conclusion.as_deref(), Some("failure"));
     }
 
     #[tokio::test]

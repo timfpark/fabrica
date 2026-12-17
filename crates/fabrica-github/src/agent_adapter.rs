@@ -18,8 +18,8 @@ use fabrica_core::backlog::{
 use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CheckRunInfo, PrReview, PrReviewThread, ReviewSubmissionOutcome,
-    ReviewSubmissionRequest,
+    AgentPullRequestDetail, CheckRunInfo, CiReadMode, PrReview, PrReviewThread,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest,
 };
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::marker::ActorUserType;
@@ -665,10 +665,11 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         repo: &'a str,
         git_ref: &'a str,
         include_commit_statuses: bool,
+        mode: CiReadMode,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .get_check_runs_info(repo, git_ref, include_commit_statuses)
+                .get_check_runs_info_with_mode(repo, git_ref, include_commit_statuses, mode)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

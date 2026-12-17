@@ -5,7 +5,7 @@ use chrono::SecondsFormat;
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
     LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease,
-    extract_subsystems_from_issue_body,
+    extract_subsystems_from_issue_body, has_any_label_ci,
 };
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
@@ -19,8 +19,10 @@ use fabrica_core::completion::{
 };
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CiCheckStatus, PrReview, PrReviewThread, are_required_approvals_met,
-    build_stage7_followup_review_entries, count_distinct_peer_approvals, summarize_check_runs,
+    AgentPullRequestDetail, CiCheckKind, CiReadMode, PrReview, PrReviewThread,
+    are_required_approvals_met, build_stage7_followup_review_entries,
+    count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
+    is_check_passing_conclusion, latest_check_runs_by_name,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
@@ -61,6 +63,18 @@ pub(crate) struct Stage6RetryState {
 pub(crate) enum Stage6Outcome {
     Completed(CycleOutcome),
     RetryConvergence(Box<Stage6RetryState>),
+}
+
+struct MergeEvidence {
+    reviews: Vec<PrReview>,
+    checks: BTreeSet<(CiCheckKind, String)>,
+    gate: HumanMergeGateDecision,
+    approver: Option<String>,
+}
+
+enum Stage6a {
+    Stop(CycleOutcome),
+    Checked(MergeEvidence),
 }
 
 impl IssueAgentRunner {
@@ -254,8 +268,113 @@ impl IssueAgentRunner {
         ))
     }
 
-    /// Executes Stage 6 (Merge, Human Reserved-Path Gate, and Backlog Completion) followed
-    /// unconditionally by Stage 7 (Follow-up Discovery and Cleanup) per ADRs 0002–0004.
+    /// Reuse only the pinned Git paths; every mutable input comes from GitHub again.
+    async fn read_stage6a(
+        &self,
+        s6: &mut Stage6Context,
+        paths: &[String],
+        previous: Option<&MergeEvidence>,
+    ) -> Result<Stage6a, AgentError> {
+        let expected = &s6.merge_detail.pr;
+        let pr_number = expected.number;
+        let issue_number = s6.issue.number;
+        let github = &self.ports.github;
+        let repo = &self.ctx.repo;
+        let detail = github.get_pr_uncached(repo, pr_number).await?;
+        let pr = &detail.pr;
+        let awaiting_review = || {
+            Stage6a::Stop(CycleOutcome::PrAwaitingReview {
+                issue_number,
+                pr_number,
+                head_sha: pr.head_sha.clone(),
+            })
+        };
+        if !self.can_advance_owned_pr(pr)
+            || pr.number != pr_number
+            || pr.head_sha.is_empty()
+            || !pr.head_sha.eq_ignore_ascii_case(&expected.head_sha)
+            || pr.head_ref != expected.head_ref
+            || pr.base_ref != self.ctx.default_branch
+            || pr.base_ref != expected.base_ref
+            || (pr.is_draft && (previous.is_some() || !expected.is_draft))
+            || !self.pr_links_issue_verified(pr, issue_number, None).await
+        {
+            return Ok(awaiting_review());
+        }
+        let issue = github.get_issue_uncached(repo, issue_number).await?;
+        if issue.number != issue_number
+            || !issue.is_open()
+            || issue.is_pull_request
+            || issue.has_any_label(&[LABEL_NEEDS_HUMAN])
+        {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
+        if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
+            return Ok(awaiting_review());
+        }
+        let reviews = github.get_pr_reviews(repo, pr_number).await?;
+        let author = &self.ctx.agent_login;
+        if !are_required_approvals_met(
+            author,
+            &pr.head_sha,
+            self.config.review.required_approvals,
+            detail.review_decision.as_deref(),
+            &reviews,
+        ) {
+            // Leave new change requests actionable for Stage 5a, not the peer queue.
+            if has_active_changes_requested(author, &reviews) {
+                return Ok(Stage6a::Stop(CycleOutcome::Idle));
+            }
+            github
+                .add_issue_labels(repo, pr_number, &[LABEL_NEEDS_REVIEW.into()])
+                .await?;
+            return Ok(awaiting_review());
+        }
+        let runs = github
+            .get_check_runs(
+                repo,
+                &pr.head_sha,
+                self.config.checks.include_commit_statuses,
+                CiReadMode::Uncached,
+            )
+            .await?;
+        let mut checks = BTreeSet::new();
+        for check in latest_check_runs_by_name(&runs) {
+            if check.name.trim().is_empty()
+                || !is_check_completed(check)
+                || !is_check_passing_conclusion(check.conclusion.as_deref())
+            {
+                return Ok(Stage6a::Stop(CycleOutcome::Idle));
+            }
+            checks.insert((check.kind, check.name.trim().to_ascii_lowercase()));
+        }
+        // Without a review label Tier 1c resumes the CI watch on the next cycle.
+        if checks.is_empty() || previous.is_some_and(|prior| !prior.checks.is_subset(&checks)) {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
+        let gate = evaluate_human_merge_gate(
+            paths,
+            &self.config.merge.require_human_paths,
+            &pr.labels,
+            &issue.labels,
+        );
+        let approver = if gate.requires_human_merge {
+            self.resolve_authorized_human_merge_approver(author, &pr.head_sha, &reviews)
+                .await?
+        } else {
+            None
+        };
+        s6.issue = issue;
+        s6.merge_detail = detail;
+        Ok(Stage6a::Checked(MergeEvidence {
+            reviews,
+            checks,
+            gate,
+            approver,
+        }))
+    }
+
+    /// Executes Stage 6 and, after a confirmed merge, Stage 7.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn execute_stage6_and_stage7(
         &self,
@@ -269,96 +388,28 @@ impl IssueAgentRunner {
         merge_corr.head_sha = Some(head_sha.clone());
         merge_corr.stage = Some(StageId::merge());
         let eligibility = self.stage_phase(&merge_corr, "eligibility");
-        let head_branch = s6.merge_detail.pr.head_ref.clone();
-        let base_branch = s6.merge_detail.pr.base_ref.clone();
-        // Labels and manual issue links can change during CI without a push.
-        s6.merge_detail = self
-            .ports
-            .github
-            .get_pr_uncached(&self.ctx.repo, pr_number)
-            .await?;
-        let live_pr = &s6.merge_detail.pr;
-        if !live_pr.state.eq_ignore_ascii_case("open")
-            || !live_pr.head_sha.eq_ignore_ascii_case(&head_sha)
-            || live_pr.base_ref != base_branch
-            || !self
-                .pr_links_issue_verified(live_pr, s6.issue.number, None)
-                .await
-        {
-            let _ = s6.feature_worktree.cleanup();
-            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
-                issue_number: s6.issue.number,
-                pr_number,
-                head_sha: live_pr.head_sha.clone(),
-            }));
-        }
-        let live_issue = self
-            .ports
-            .github
-            .get_issue_uncached(&self.ctx.repo, s6.issue.number)
-            .await?;
-
-        let pr_author = live_pr.author.as_deref().map_or("", str::trim).to_string();
-        if pr_author.is_empty() {
-            let _ = s6.feature_worktree.cleanup();
-            drop(eligibility);
-            return Ok(Stage6Outcome::Completed(
-                self.escalate_pr_to_human(
-                    live_issue.number,
-                    live_pr,
-                    Stage::Feedback,
-                    "missing_pr_author",
-                    &format!(
-                        "PR #{pr_number} has no GitHub author login; refusing to merge without verified PR authorship."
-                    ),
-                    &s6.issue_budget,
-                )
-                .await?,
-            ));
-        }
-
-        // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
-        let reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr_number)
-            .await?;
-        let live_checks = self.get_ci_checks(&head_sha).await?;
-        let live_ci_summary = summarize_check_runs(&live_checks);
-        let approvals_met = are_required_approvals_met(
-            &pr_author,
+        let diff_snapshot = self.ports.git.compute_pr_diff(
+            s6.feature_worktree.path(),
+            &self.ctx.default_branch,
             &head_sha,
-            self.config.review.required_approvals,
-            s6.merge_detail.review_decision.as_deref(),
-            &reviews,
-        );
-        if live_ci_summary.status != CiCheckStatus::Passed || !approvals_met {
+        )?;
+        let paths = &diff_snapshot.changed_files;
+        if paths.is_empty() || paths.iter().any(|path| path.trim().is_empty()) {
             let _ = s6.feature_worktree.cleanup();
-            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
-                issue_number: live_issue.number,
-                pr_number,
-                head_sha,
-            }));
+            return Err(AgentPortError::Git("Missing PR changed-path evidence".into()).into());
         }
-
-        // Compute PR diff and changed files from the feature worktree before merging/cleaning up.
-        let diff_snapshot =
-            self.ports
-                .git
-                .compute_pr_diff(s6.feature_worktree.path(), &base_branch, &head_sha)?;
-
-        // ---------- Stage 6a: Human Reserved-Path & Label Merge Gate (ADR 0002) ----------
-        let gate_decision = evaluate_human_merge_gate(
-            &diff_snapshot.changed_files,
-            &self.config.merge.require_human_paths,
-            &live_pr.labels,
-            &live_issue.labels,
-        );
-
+        let workflows = touches_github_workflows(paths);
+        let mut evidence = match self.read_stage6a(&mut s6, paths, None).await? {
+            Stage6a::Stop(outcome) => {
+                let _ = s6.feature_worktree.cleanup();
+                return Ok(Stage6Outcome::Completed(outcome));
+            }
+            Stage6a::Checked(evidence) => evidence,
+        };
         let issue_timeline = self
             .ports
             .github
-            .get_issue_assignment_timeline(&self.ctx.repo, live_issue.number)
+            .get_issue_assignment_timeline(&self.ctx.repo, s6.issue.number)
             .await
             .unwrap_or_default();
         let verified_trace = self.verify_pr_trace_anchor(&s6.merge_detail.pr, None).await;
@@ -368,12 +419,6 @@ impl IssueAgentRunner {
             s6.merge_detail.created_at,
         );
 
-        let human_merge_approver = if gate_decision.requires_human_merge {
-            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &reviews)
-                .await?
-        } else {
-            None
-        };
         self.change_draft_state(
             &mut s6.merge_detail.pr,
             DraftChange::Stage6Entry,
@@ -386,7 +431,7 @@ impl IssueAgentRunner {
             drop(eligibility);
             return self
                 .escalate_pr_to_human(
-                    live_issue.number,
+                    s6.issue.number,
                     live_pr,
                     Stage::ConflictResolution,
                     "pr_still_draft",
@@ -398,13 +443,11 @@ impl IssueAgentRunner {
                 .await
                 .map(Stage6Outcome::Completed);
         }
-        let author_owned = pr_author.eq_ignore_ascii_case(&self.ctx.agent_login);
-        let workflows = touches_github_workflows(&diff_snapshot.changed_files);
-        let publish_gate = async |manual_merge| match self
+        let publish_gate = async |evidence: &MergeEvidence, manual_merge| match self
             .publish_human_gate(
                 &merge_corr,
-                &gate_decision,
-                human_merge_approver.as_deref(),
+                &evidence.gate,
+                evidence.approver.as_deref(),
                 manual_merge,
             )
             .await
@@ -417,54 +460,39 @@ impl IssueAgentRunner {
             }
             Err(err) => Err(err),
         };
-        if author_owned
-            && let Some(detail) = publish_gate(workflows && human_merge_approver.is_some()).await?
-        {
-            let _ = s6.feature_worktree.cleanup();
-            drop(eligibility);
-            return self
-                .escalate_pr_to_human(
-                    live_issue.number,
-                    live_pr,
-                    Stage::ConflictResolution,
-                    "check_run_publish_failed",
-                    &format!("Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"),
-                    &s6.issue_budget,
-                )
-                .await
-                .map(Stage6Outcome::Completed);
-        }
-        drop(eligibility);
-
-        if gate_decision.requires_human_merge {
-            if human_merge_approver.is_none() {
+        loop {
+            if let Some(detail) =
+                publish_gate(&evidence, workflows && evidence.approver.is_some()).await?
+            {
+                let _ = s6.feature_worktree.cleanup();
+                drop(eligibility);
                 return self
-                    .handoff_for_human_merge(
-                        live_issue.number,
-                        live_pr,
-                        &base_sha,
-                        &reviews,
-                        live_ci_summary.total_checks,
-                        first_claimed_at,
-                        gate_decision,
-                        s6.feature_worktree,
-                        None,
+                    .escalate_pr_to_human(
+                        s6.issue.number,
+                        &s6.merge_detail.pr,
+                        Stage::ConflictResolution,
+                        "check_run_publish_failed",
+                        &format!(
+                            "Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"
+                        ),
+                        &s6.issue_budget,
                     )
-                    .await;
+                    .await
+                    .map(Stage6Outcome::Completed);
             }
-
-            if workflows {
+            if workflows || (evidence.gate.requires_human_merge && evidence.approver.is_none()) {
+                drop(eligibility);
                 return self
                     .handoff_for_human_merge(
-                        live_issue.number,
-                        live_pr,
+                        s6.issue.number,
+                        &s6.merge_detail.pr,
                         &base_sha,
-                        &reviews,
-                        live_ci_summary.total_checks,
+                        &evidence.reviews,
+                        evidence.checks.len(),
                         first_claimed_at,
-                        gate_decision,
+                        evidence.gate,
                         s6.feature_worktree,
-                        Some(
+                        workflows.then_some(
                             "PR modifies `.github/workflows/**`, which requires manual merge \
                              because GitHub App tokens without `workflows: write` cannot merge \
                              workflow file changes.",
@@ -472,7 +500,28 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
+            let refreshed = match self.read_stage6a(&mut s6, paths, Some(&evidence)).await? {
+                Stage6a::Stop(outcome) => {
+                    let _ = s6.feature_worktree.cleanup();
+                    return Ok(Stage6Outcome::Completed(outcome));
+                }
+                Stage6a::Checked(snapshot) => snapshot,
+            };
+            let unchanged =
+                refreshed.gate == evidence.gate && refreshed.approver == evidence.approver;
+            evidence = refreshed;
+            if unchanged {
+                break;
+            }
+            if evidence.approver.is_some() || !evidence.gate.requires_human_merge {
+                let _ = s6.feature_worktree.cleanup();
+                return Ok(Stage6Outcome::Completed(CycleOutcome::Idle));
+            }
+            // A new gate or revoked permission needs an updated check and handoff.
         }
+        drop(eligibility);
+        let live_issue = s6.issue;
+        let live_pr = &s6.merge_detail.pr;
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
         let merge = self.stage_phase(&merge_corr, "merge");
@@ -484,7 +533,7 @@ impl IssueAgentRunner {
                 pr_number,
                 self.config.merge.strategy,
                 &head_sha,
-                &head_branch,
+                &live_pr.head_ref,
                 self.config.merge.delete_branch,
             )
             .await;
@@ -496,9 +545,8 @@ impl IssueAgentRunner {
                     "GitHub rejected automated merge due to missing `workflows` \
                      permission on the agent token; manual merge is required.",
                 );
-                if author_owned
-                    && human_merge_approver.is_some()
-                    && let Some(detail) = publish_gate(true).await?
+                if evidence.approver.is_some()
+                    && let Some(detail) = publish_gate(&evidence, true).await?
                 {
                     reason
                         .push_str("\n- **Check Run update failed** (`check_run_publish_failed`): ");
@@ -509,10 +557,10 @@ impl IssueAgentRunner {
                         live_issue.number,
                         live_pr,
                         &base_sha,
-                        &reviews,
-                        live_ci_summary.total_checks,
+                        &evidence.reviews,
+                        evidence.checks.len(),
                         first_claimed_at,
-                        gate_decision,
+                        evidence.gate,
                         s6.feature_worktree,
                         Some(&reason),
                     )
@@ -594,7 +642,7 @@ impl IssueAgentRunner {
             "pr_open_to_merge_ms".to_string(),
             json!(pr_open_to_merge_ms),
         );
-        if let Some(approver) = &human_merge_approver {
+        if let Some(approver) = &evidence.approver {
             merged_fields.insert("human_merge_approver".to_string(), json!(approver));
         }
         self.ports.telemetry.emit(LogRecord::new(
@@ -727,7 +775,7 @@ impl IssueAgentRunner {
                 &diff_snapshot.diff_stat,
                 &diff_snapshot.changed_files,
                 &s6.issue_comment_entries,
-                &reviews,
+                &evidence.reviews,
                 &s6.threads,
                 &s6.pr_comments,
                 &mut s6.issue_budget,

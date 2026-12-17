@@ -195,6 +195,12 @@ pub enum MergeOriginMainResult {
 
 // ---------- CI Check Summarization & Failure Attribution ----------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiReadMode {
+    Poll,
+    Uncached,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CiCheckStatus {
@@ -587,7 +593,6 @@ pub fn is_decisive_review_state(state: &str) -> bool {
 
 fn latest_decisive_peer_reviews<'a>(
     pr_author: &str,
-    head_sha: Option<&str>,
     reviews: &'a [PrReview],
 ) -> BTreeMap<String, &'a PrReview> {
     let pr_author_trimmed = pr_author.trim();
@@ -595,13 +600,6 @@ fn latest_decisive_peer_reviews<'a>(
         .iter()
         .filter(|r| !r.author.trim().eq_ignore_ascii_case(pr_author_trimmed))
         .filter(|r| is_decisive_review_state(&r.state))
-        .filter(|r| match head_sha {
-            Some(sha) => r
-                .commit_id
-                .as_deref()
-                .is_some_and(|cid| cid.eq_ignore_ascii_case(sha)),
-            None => true,
-        })
         .collect();
     ordered.sort_by_key(|r| (r.submitted_at, r.id));
 
@@ -612,28 +610,22 @@ fn latest_decisive_peer_reviews<'a>(
     latest
 }
 
-/// Counts distinct non-author peer logins whose latest decisive review on `head_sha` is `APPROVED`.
+/// Counts peers whose latest decisive review is an approval of `head_sha`.
 pub fn count_distinct_peer_approvals(
     pr_author: &str,
     head_sha: &str,
     reviews: &[PrReview],
 ) -> BTreeSet<String> {
-    latest_decisive_peer_reviews(pr_author, Some(head_sha), reviews)
+    latest_decisive_peer_reviews(pr_author, reviews)
         .into_iter()
-        .filter(|(_, r)| r.state.eq_ignore_ascii_case("APPROVED"))
-        .map(|(login, _)| login)
-        .collect()
-}
-
-/// Counts distinct non-author peer logins whose latest decisive review (regardless of SHA,
-/// excluding dismissed/superseded reviews) is `APPROVED`.
-pub fn count_active_non_dismissed_peer_approvals(
-    pr_author: &str,
-    reviews: &[PrReview],
-) -> BTreeSet<String> {
-    latest_decisive_peer_reviews(pr_author, None, reviews)
-        .into_iter()
-        .filter(|(_, r)| r.state.eq_ignore_ascii_case("APPROVED"))
+        .filter(|(login, r)| {
+            !login.is_empty()
+                && !head_sha.is_empty()
+                && r.state.eq_ignore_ascii_case("APPROVED")
+                && r.commit_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(head_sha))
+        })
         .map(|(login, _)| login)
         .collect()
 }
@@ -659,7 +651,7 @@ pub fn active_changes_requested_reviews<'a>(
     pr_author: &str,
     reviews: &'a [PrReview],
 ) -> Vec<&'a PrReview> {
-    let mut active: Vec<&'a PrReview> = latest_decisive_peer_reviews(pr_author, None, reviews)
+    let mut active: Vec<&'a PrReview> = latest_decisive_peer_reviews(pr_author, reviews)
         .into_values()
         .filter(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
         .collect();
@@ -941,23 +933,10 @@ pub fn are_required_approvals_met(
     review_decision: Option<&str>,
     reviews: &[PrReview],
 ) -> bool {
-    let required = usize::from(required_approvals);
-    if required == 0 {
-        return true;
-    }
-    if has_active_changes_requested(pr_author, reviews) {
-        return false;
-    }
-    let on_head = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
-    if on_head >= required {
-        return true;
-    }
-    // If branch protection did not dismiss stale reviews on push and GitHub explicitly reports
-    // APPROVED, accept non-dismissed distinct peer approvals meeting `required_approvals`.
-    if review_decision.is_some_and(|d| d.eq_ignore_ascii_case("APPROVED")) {
-        return count_active_non_dismissed_peer_approvals(pr_author, reviews).len() >= required;
-    }
-    false
+    !review_decision.is_some_and(|d| d.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        && !has_active_changes_requested(pr_author, reviews)
+        && count_distinct_peer_approvals(pr_author, head_sha, reviews).len()
+            >= usize::from(required_approvals)
 }
 
 fn author_matches_pr_author(comment_author: &str, pr_author: &str) -> bool {
@@ -2783,6 +2762,34 @@ mod tests {
 
         let approvals = count_distinct_peer_approvals("agent-author", SHA_2, &reviews);
         assert_eq!(approvals.len(), 2);
+        assert!(are_required_approvals_met(
+            "agent-author",
+            SHA_2,
+            2,
+            None,
+            &reviews
+        ));
+        assert!(!are_required_approvals_met(
+            "agent-author",
+            SHA_1,
+            2,
+            Some("APPROVED"),
+            &reviews
+        ));
+        let mut dismissed = reviews.clone();
+        dismissed.push(PrReview {
+            id: 6,
+            state: "DISMISSED".into(),
+            commit_id: None,
+            ..reviews[4].clone()
+        });
+        assert!(!are_required_approvals_met(
+            "agent-author",
+            SHA_2,
+            2,
+            Some("APPROVED"),
+            &dismissed
+        ));
         assert!(has_peer_active_approval(
             "agent-peer-1",
             "agent-author",

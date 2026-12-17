@@ -1219,6 +1219,41 @@ async fn stage5c_merges_clean_peer_approved_head_without_sync_when_main_advances
     converge_after_main_advances(false).await;
 }
 
+async fn review_synced_head(
+    author: &mut IssueAgentRunner,
+    peer: &mut IssueAgentRunner,
+    github: &Mutex<SharedGitHubState>,
+) {
+    let CycleOutcome::PrAwaitingReview { head_sha, .. } = author.run_once().await.unwrap() else {
+        panic!("a clean sync requires fresh review");
+    };
+    {
+        let mut state = github.lock().unwrap();
+        assert_eq!(state.merged_prs, []);
+        assert!(state.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert_eq!(state.prs[0].review_decision.as_deref(), Some("APPROVED"));
+        assert_ne!(state.reviews[&100].last().unwrap()["commit_id"], head_sha);
+        state.check_runs_by_sha.insert(
+            head_sha.clone(),
+            vec![json!({
+                "id": 5, "name": "CI", "status": "completed", "conclusion": "success"
+            })],
+        );
+    }
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+    assert_eq!(
+        github.lock().unwrap().reviews[&100].last().unwrap()["commit_id"],
+        head_sha
+    );
+}
+
 async fn converge_after_main_advances(require_up_to_date: bool) {
     let (repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
@@ -1538,6 +1573,7 @@ fi
     run_git(&advancer, &["push", "origin", "main"]);
     if require_up_to_date {
         gh_state.lock().unwrap().prs[0].behind_head = Some(sha_v2.clone());
+        review_synced_head(&mut author, &mut peer, &gh_state).await;
     }
 
     // 7. Author resumes PR #100, syncs only if required and completes Stages 6 and 7.
@@ -1557,10 +1593,10 @@ fi
     // and Stage 7 needs-triage follow-up creation without inserting into Backlog!
     {
         let st = gh_state.lock().unwrap();
-        // The peer approval still points at the pre-sync SHA, even after convergence.
+        // Only the exact commit approved by the peer can be merged.
         let approval = st.reviews[&100].last().unwrap();
         assert_eq!(approval["state"], "APPROVED");
-        assert_eq!(approval["commit_id"], sha_v2);
+        assert_eq!(approval["commit_id"], merge_commit_sha);
         assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
         if require_up_to_date {
@@ -2235,6 +2271,7 @@ fi
     run_git(&advancer, &["commit", "-m", "chore: advance master"]);
     run_git(&advancer, &["push", "origin", "master"]);
     gh_state.lock().unwrap().prs[0].behind_head = Some(head_sha);
+    review_synced_head(&mut author, &mut peer, &gh_state).await;
 
     let final_outcome = author.run_once().await.unwrap();
     assert!(

@@ -23,7 +23,7 @@ use fabrica_core::config::{
     CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
-    ActiveReviewClaim, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
+    ActiveReviewClaim, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary, CiReadMode,
     PeerReviewRoutingDecision, PrReview, ReviewClaimMarker, ReviewClaimState,
     active_bot_changes_requested_reviews, evaluate_active_review_claims,
     evaluate_peer_review_routing, filter_external_ci_checks, find_timed_out_pr_assignees,
@@ -1224,8 +1224,8 @@ impl IssueAgentRunner {
                 .github
                 .get_pr_uncached(&self.ctx.repo, linked_pr.number)
                 .await?;
-            if !self.is_own_pr(&live_detail.pr)
-                || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+            if !self.can_advance_owned_pr(&live_detail.pr)
+                || live_issue.has_any_label(&[LABEL_NEEDS_HUMAN])
                 || !self
                     .pr_links_issue_verified(&live_detail.pr, issue_number, None)
                     .await
@@ -2386,6 +2386,7 @@ impl IssueAgentRunner {
                 &self.ctx.repo,
                 git_ref,
                 self.config.checks.include_commit_statuses,
+                CiReadMode::Poll,
             )
             .await?;
         Ok(filter_external_ci_checks(&checks)
@@ -4663,6 +4664,7 @@ mod tests {
         merge_pr_attempts: u32,
         write_permission_users: HashSet<String>,
         permission_checks: Vec<String>,
+        after_gate_publication: Option<fn(&mut FakeGitHubState)>,
         created_issues: Vec<CreatedIssueRecord>,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
@@ -5366,6 +5368,9 @@ mod tests {
                 state.published.extend(plan.payloads);
                 let (check_run_id, gate_error) = match request.gate {
                     fabrica_core::check_run::CheckGate::HumanMergeGate => {
+                        if let Some(change) = state.after_gate_publication.take() {
+                            change(&mut state);
+                        }
                         (456, state.human_gate_publish_error)
                     }
                     _ => (123, None),
@@ -5396,6 +5401,7 @@ mod tests {
             _repo: &'a str,
             git_ref: &'a str,
             _include_commit_statuses: bool,
+            _mode: CiReadMode,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
@@ -7800,8 +7806,10 @@ mod tests {
             r: &'a str,
             g: &'a str,
             include_commit_statuses: bool,
+            mode: CiReadMode,
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
-            self.inner.get_check_runs(r, g, include_commit_statuses)
+            self.inner
+                .get_check_runs(r, g, include_commit_statuses, mode)
         }
         fn get_failed_run_logs<'a>(
             &'a self,
@@ -19154,7 +19162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage5_preserves_setup_and_excludes_ci_mergeability_and_approval_waits() {
+    async fn stage5_preserves_setup_and_excludes_ci_and_mergeability_waits() {
         let old = "e".repeat(40);
         let synced = "f".repeat(40);
         let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
@@ -19230,7 +19238,7 @@ mod tests {
         assert!(matches!(outcome, CycleOutcome::PrAwaitingReview { .. }));
         assert_eq!(
             *runtime.sleeps.lock().unwrap(),
-            [30, 30, 2, 2, 1].map(Duration::from_secs)
+            [30, 30, 2, 2].map(Duration::from_secs)
         );
         let events = telemetry.events();
         let phases = assert_pr_phases(
@@ -19244,7 +19252,6 @@ mod tests {
                 (None, "convergence"),
                 (Some("conflict_resolution"), "setup"),
                 (Some("conflict_resolution"), "push"),
-                (Some("conflict_resolution"), "convergence"),
                 (Some("conflict_resolution"), "convergence"),
             ],
         );
@@ -19264,11 +19271,11 @@ mod tests {
         assert!(start(2) - phases[1].ts >= chrono::Duration::seconds(2));
         assert!(start(3) - phases[2].ts >= chrono::Duration::seconds(2));
         assert_eq!(phases[5].head_sha.as_ref(), Some(&synced));
-        assert!(start(7) - phases[6].ts >= chrono::Duration::seconds(1));
+        assert_eq!(phases[6].head_sha.as_ref(), Some(&synced));
     }
 
     #[tokio::test]
-    async fn stage5c_rechecks_only_preserved_off_head_approvals_before_resuming_ci() {
+    async fn stage5c_routes_preserved_off_head_approvals_back_to_review() {
         let old = "e".repeat(40);
         let synced = "f".repeat(40);
         let review = |state: &str| PrReview {
@@ -19280,12 +19287,12 @@ mod tests {
             body: String::new(),
             submitted_at: None,
         };
-        for (decision, state, recheck) in [
-            (Some("REVIEW_REQUIRED"), "APPROVED", false),
-            (None, "APPROVED", false),
-            (Some("APPROVED"), "DISMISSED", false),
-            (Some("APPROVED"), "CHANGES_REQUESTED", false),
-            (Some("APPROVED"), "APPROVED", true),
+        for (decision, state) in [
+            (Some("REVIEW_REQUIRED"), "APPROVED"),
+            (None, "APPROVED"),
+            (Some("APPROVED"), "DISMISSED"),
+            (Some("APPROVED"), "CHANGES_REQUESTED"),
+            (Some("APPROVED"), "APPROVED"),
         ] {
             let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
             let mut gh = FakeGitHubState::default();
@@ -19299,7 +19306,6 @@ mod tests {
                 VecDeque::from([
                     state_meta("behind", Some("APPROVED".to_string())),
                     state_meta("clean", decision.map(str::to_string)),
-                    state_meta("clean", Some("REVIEW_REQUIRED".to_string())),
                 ]),
             );
             let mut post_push = vec![review(state)];
@@ -19310,15 +19316,8 @@ mod tests {
                     ..review("APPROVED")
                 });
             }
-            gh.pr_reviews_on_get.insert(
-                90,
-                VecDeque::from([
-                    vec![review("APPROVED")],
-                    post_push,
-                    // The decision can change before the REST review reflects dismissal.
-                    vec![review("APPROVED")],
-                ]),
-            );
+            gh.pr_reviews_on_get
+                .insert(90, VecDeque::from([vec![review("APPROVED")], post_push]));
             gh.check_runs.insert(
                 old.clone(),
                 vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
@@ -19369,8 +19368,9 @@ mod tests {
                 g.added_labels,
                 vec![(90, vec![LABEL_NEEDS_REVIEW.to_string()])]
             );
-            assert_eq!(g.pr_reviews_calls, 2 + u32::from(recheck));
-            assert_eq!(runtime.sleeps.lock().unwrap().len(), usize::from(recheck));
+            assert_eq!(g.merge_pr_attempts, 0);
+            assert_eq!(g.pr_reviews_calls, 2);
+            assert!(runtime.sleeps.lock().unwrap().is_empty());
         }
     }
 
@@ -19380,7 +19380,7 @@ mod tests {
         let sha_2 = "f".repeat(40);
 
         // Case A: behind/conflicted PR resolves conflicts, passes local check, pushes, posts sync marker,
-        // loops back to 5b with green CI + preserved approval -> ReadyForMerge!
+        // loops back to 5b with green CI and a fresh approval.
         {
             let mut gh_state = FakeGitHubState::default();
             gh_state
@@ -19446,6 +19446,12 @@ mod tests {
                     if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
                         p.head_sha = sha_2_cb.clone();
                     }
+                    let reviews = g.pr_reviews.get_mut(&90).unwrap();
+                    reviews.push(PrReview {
+                        id: 2,
+                        commit_id: Some(sha_2_cb.clone()),
+                        ..reviews[0].clone()
+                    });
                     g.pr_mergeable.insert(
                         90,
                         (
@@ -20267,6 +20273,12 @@ mod tests {
                 if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
                     p.head_sha = sha_2_cb.clone();
                 }
+                let reviews = g.pr_reviews.get_mut(&75).unwrap();
+                reviews.push(PrReview {
+                    id: 2,
+                    commit_id: Some(sha_2_cb.clone()),
+                    ..reviews[0].clone()
+                });
                 g.pr_mergeable.insert(
                     75,
                     (
@@ -20744,11 +20756,28 @@ mod tests {
         );
         // 1st get_pr_uncached (Tier 1c): sha_1
         // 2nd get_pr_uncached (Stage 5 iter 0): sha_1
-        // 3rd get_pr_uncached (Stage 6 label refresh): sha_1
-        // 4th get_pr_uncached (Stage 5 iter 1 after 409): sha_2
+        // 3rd and 4th reads (Stage 6 eligibility and dispatch): sha_1
+        // 5th read (Stage 5 iter 1 after 409): sha_2, with a new approval.
+        let mut first = gh_state.pr_reviews[&75].clone();
+        first[0].commit_id = Some(sha_1.clone());
+        gh_state.pr_reviews_on_get.insert(
+            75,
+            VecDeque::from([
+                first.clone(),
+                first.clone(),
+                first,
+                gh_state.pr_reviews[&75].clone(),
+            ]),
+        );
         gh_state.pr_head_sha_on_get.insert(
             75,
-            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_1, sha_2.clone()]),
+            VecDeque::from([
+                sha_1.clone(),
+                sha_1.clone(),
+                sha_1.clone(),
+                sha_1,
+                sha_2.clone(),
+            ]),
         );
         gh_state.merge_pr_errors = VecDeque::from([
             Some(
@@ -21423,7 +21452,7 @@ mod tests {
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].0, 105);
         assert_eq!(g.merged_prs[0].2, sha_1);
-        assert_eq!(g.permission_checks, vec!["maintainer-alice".to_string()]);
+        assert_eq!(g.permission_checks, ["maintainer-alice"; 2]);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
             vec![BacklogMutation::complete(13)]
@@ -21553,9 +21582,8 @@ mod tests {
         assert_eq!(g.merged_prs[0].0, 111);
         assert_eq!(g.merged_prs[0].2, sha_1);
         assert_eq!(
-            g.permission_checks,
-            vec!["maintainer-alice".to_string()],
-            "only Stage 6a should check the human approver's permission"
+            g.permission_checks, ["maintainer-alice"; 2],
+            "Stage 6a should check permission at eligibility and dispatch"
         );
         assert!(
             !g.posted_comments
@@ -21843,7 +21871,7 @@ mod tests {
             vec![
                 PrReview {
                     id: 1,
-                    author: "agent-beta[bot]".to_string(),
+                    author: "agent-gamma[bot]".to_string(),
                     author_association: AuthorAssociation::Member,
                     state: "APPROVED".to_string(),
                     commit_id: Some(sha_unapproved.clone()),
@@ -22341,8 +22369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage1_and_stage6_user_actor_resumes_after_human_merge_handoff_and_clears_issue_needs_human()
-     {
+    async fn stage1_and_stage6_user_actor_resumes_only_after_both_human_holds_clear() {
         let sha_1 = "d".repeat(40);
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
@@ -22468,8 +22495,17 @@ mod tests {
             });
         }
 
-        // Cycle 2: user-actor `agent-alpha` rediscovers PR #109 in Stage 1 Tier 1c, merges it in
-        // Stage 6b, clears stale `needs-human` from issue #13, and completes Stage 7.
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        {
+            let mut g = github.0.lock().unwrap();
+            assert_eq!(g.merge_pr_attempts, 0);
+            g.issues
+                .get_mut(&13)
+                .unwrap()
+                .labels
+                .retain(|l| l != LABEL_NEEDS_HUMAN);
+        }
+        // Tier 1c rediscovers the authored PR even though the issue is now assigned to the human.
         let resume_outcome = runner.run_once().await.unwrap();
         assert_eq!(
             resume_outcome,
@@ -22485,16 +22521,7 @@ mod tests {
         let g = github.0.lock().unwrap();
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].0, 109);
-        assert_eq!(g.permission_checks, ["maintainer-alice"]);
-        assert!(
-            !g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
-            "stale needs-human label should be removed from merged issue #13"
-        );
-        assert!(
-            g.removed_labels
-                .contains(&(13, LABEL_NEEDS_HUMAN.to_string())),
-            "Stage 6b should explicitly remove needs-human from linked issue #13"
-        );
+        assert_eq!(g.permission_checks, ["maintainer-alice"; 2]);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
             vec![
