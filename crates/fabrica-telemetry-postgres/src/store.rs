@@ -24,11 +24,11 @@ use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch, IngestEventsOutcome,
+    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
+    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
 };
 use serde_json::Value;
@@ -822,11 +822,12 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
-    fn upsert_github_timeline_events<'a>(
-        &'a self,
-        events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+    fn apply_github_timeline(
+        &self,
+        batch: GitHubTimelineBatch,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
+            let events = &batch.events;
             if events.is_empty() {
                 return Ok(0);
             }
@@ -847,6 +848,39 @@ impl TelemetryStore for PostgresTelemetryStore {
                     .pr_number
                     .map(|n| u64_to_i64(n, "pr_number"))
                     .transpose()?;
+
+                if let Some(link) = batch.legacy_links.get(&ev.github_event_id) {
+                    let source = u64_to_i64(link.source_pr, "pr_number")?;
+                    let removed = sqlx_core::query::query(
+                        "DELETE FROM github_timeline_events
+                         WHERE repo = $1 AND entity_type = $2 AND entity_number = $3
+                           AND github_event_id = $4 AND event_type = 'connected'
+                           AND occurred_at = $5 AND actor IS NOT DISTINCT FROM $6 AND pr_number = $7
+                           AND label_name IS NOT DISTINCT FROM $8
+                           AND merge_commit_sha IS NOT DISTINCT FROM $9
+                           AND state_reason IS NOT DISTINCT FROM $10",
+                    )
+                    .bind(&ev.repo)
+                    .bind(&ev.entity_type)
+                    .bind(entity_number)
+                    .bind(&link.github_event_id)
+                    .bind(ev.occurred_at)
+                    .bind(&ev.actor)
+                    .bind(source)
+                    .bind(&ev.label_name)
+                    .bind(&ev.merge_commit_sha)
+                    .bind(&ev.state_reason)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        TelemetryStoreError::Query(format!(
+                            "failed retiring legacy timeline connection: {e}"
+                        ))
+                    })?;
+                    if removed.rows_affected() > 0 {
+                        affected.insert((&ev.repo, entity_number, Some(source)));
+                    }
+                }
 
                 sqlx_core::query::query(
                     "INSERT INTO github_timeline_events (

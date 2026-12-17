@@ -5200,6 +5200,154 @@ async fn fleet_escalation_delivery() {
 }
 
 #[tokio::test]
+async fn synthetic_cross_reference_store_conformance() {
+    check_cross_reference_replay(Arc::new(InMemoryTelemetryStore::default())).await;
+    check_cross_reference_replay(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check_cross_reference_replay(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+}
+
+async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_github::timeline::HttpGitHubTimelineClient;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let repo = "octo/demo";
+    let at = dt("2026-12-11T10:00:00Z");
+    let legacy = StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "issue".into(),
+        entity_number: 45,
+        github_event_id: format!("synthetic:connected:{}:author", at.timestamp_millis()),
+        event_type: "connected".into(),
+        actor: Some("author".into()),
+        label_name: None,
+        pr_number: Some(71),
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: at,
+    };
+    let other = StoredGitHubTimelineEvent {
+        entity_number: 46,
+        ..legacy.clone()
+    };
+    store
+        .upsert_github_timeline_events(&[legacy.clone(), other.clone()])
+        .await
+        .unwrap();
+
+    let complete = Arc::new(AtomicBool::new(false));
+    let available = Arc::clone(&complete);
+    let app = Router::new()
+        .route(
+            "/repos/octo/demo/issues/45",
+            get(move || async move {
+                Json(json!({"number":45,"state":"open","created_at":at,"updated_at":at}))
+            }),
+        )
+        .route(
+            "/repos/octo/demo/issues/45/timeline",
+            get(move || async move {
+                let xref = |number| {
+                    json!({
+                        "event":"cross-referenced", "created_at":at, "actor":{"login":"author"},
+                        "source":{"issue":{"number":number,"body":"Closes #45","pull_request":{},
+                            "repository":{"full_name":"octo/demo"}}}
+                    })
+                };
+                Json(json!([xref(71), xref(72)]))
+            }),
+        )
+        .route(
+            "/graphql",
+            post(move || async move {
+                let empty = json!({"closingIssuesReferences":{
+                    "totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]
+                }});
+                let second = available.load(Ordering::SeqCst).then_some(&empty);
+                Json(json!({"data":{"repository":{"pr71":empty,"pr72":second}}}))
+            }),
+        )
+        .route(
+            "/repos/octo/demo/pulls/{number}",
+            get(
+                move |axum::extract::Path(number): axum::extract::Path<u64>| async move {
+                    Json(json!({"number":number,"state":"open","created_at":at,"updated_at":at}))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpGitHubTimelineClient::from_read_only_token(
+        SecretString::new("github_pat_readonly_test_123"),
+        SecretRedactor::new(),
+    )
+    .unwrap()
+    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::new(client),
+        ReconcilerConfig::default(),
+    );
+    let poll = || reconciler.reconcile_issue(repo, 45, None, at);
+    let timeline = || store.get_issue_github_timeline(repo, 45);
+    poll().await.unwrap();
+    let partial = timeline().await.unwrap();
+    assert!(
+        partial.contains(&legacy),
+        "partial lookup must not repair old keys"
+    );
+    assert!(partial.iter().any(|row| row.pr_number == Some(72)));
+
+    complete.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let lifecycle = poll().await.unwrap().unwrap().lifecycle;
+        assert_eq!(lifecycle.pr_number, None);
+        assert_eq!(lifecycle.pr_opened_at, None);
+        let events = timeline().await.unwrap();
+        assert_eq!(events.len(), 3, "creation and two distinct references");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "cross-referenced")
+                .count(),
+            2
+        );
+        assert!(events.iter().all(|e| e.pr_number.is_none()));
+    }
+    assert_eq!(
+        store.get_issue_github_timeline(repo, 46).await.unwrap(),
+        [other]
+    );
+
+    // A matching former key alone cannot invalidate another PR or a native link.
+    let collision = StoredGitHubTimelineEvent {
+        pr_number: Some(73),
+        ..legacy.clone()
+    };
+    let native = StoredGitHubTimelineEvent {
+        github_event_id: "CE_native".into(),
+        ..legacy
+    };
+    store
+        .upsert_github_timeline_events(&[collision.clone(), native.clone()])
+        .await
+        .unwrap();
+    poll().await.unwrap();
+    let preserved = timeline().await.unwrap();
+    assert!(preserved.contains(&collision));
+    assert!(preserved.contains(&native));
+    server.abort();
+}
+
+#[tokio::test]
 async fn escalation_store_conformance() {
     let expected = escalation_conformance(Arc::new(InMemoryTelemetryStore::default())).await;
     let dir = tempfile::tempdir().unwrap();

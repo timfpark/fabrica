@@ -11,8 +11,8 @@ use fabrica_core::marker::{
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
-    BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
-    GitHubTimelineClientError, StoredGitHubTimelineEvent,
+    BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
+    GitHubTimelineClient, GitHubTimelineClientError, LegacyTimelineLink, StoredGitHubTimelineEvent,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
@@ -1053,7 +1053,8 @@ fn normalize_timeline_event(
     provenance: Option<&TimelinePrProvenance>,
     backlog_issue: Option<u64>,
     policy: &TrustedActorPolicy,
-) -> Option<StoredGitHubTimelineEvent> {
+) -> Option<(StoredGitHubTimelineEvent, Option<LegacyTimelineLink>)> {
+    let cross_reference = raw.cross_referenced_pr(repo).map(|pr| pr.number);
     let event_type = raw.event?.trim().to_string();
     if event_type.is_empty() {
         return None;
@@ -1072,7 +1073,7 @@ fn normalize_timeline_event(
         .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo));
     let (event_type, pr_number) = if event_type.eq_ignore_ascii_case("connected") {
         (event_type, source_pr.map(|i| i.number))
-    } else if event_type.eq_ignore_ascii_case("cross-referenced") {
+    } else if cross_reference.is_some() {
         let verified_pr = source_pr
             .filter(|i| {
                 let closing_issues = provenance.and_then(|p| p.closing_issues.as_deref());
@@ -1108,35 +1109,53 @@ fn normalize_timeline_event(
     };
     let merge_commit_sha = raw.commit_id;
 
-    let github_event_id = raw
+    let supplied_id = raw
         .id
         .map(|id| id.to_string())
-        .or_else(|| raw.node_id.filter(|n| !n.trim().is_empty()))
-        .unwrap_or_else(|| {
-            let discriminator = label_name
-                .as_deref()
-                .or(merge_commit_sha.as_deref())
-                .or(actor.as_deref())
-                .unwrap_or("-");
+        .or_else(|| raw.node_id.filter(|n| !n.trim().is_empty()));
+    let synthetic_id = |kind: &str| {
+        let discriminator = label_name
+            .as_deref()
+            .or(merge_commit_sha.as_deref())
+            .or(actor.as_deref())
+            .unwrap_or("-");
+        format!(
+            "synthetic:{kind}:{}:{discriminator}",
+            occurred_at.timestamp_millis()
+        )
+    };
+    let (github_event_id, legacy_link) = match (supplied_id, cross_reference) {
+        (Some(id), _) => (id, None),
+        (None, Some(source_pr)) => (
             format!(
-                "synthetic:{event_type}:{}:{discriminator}",
-                occurred_at.timestamp_millis()
-            )
-        });
+                "synthetic:cross-referenced:pr:{source_pr}:{}:{}",
+                occurred_at.to_rfc3339(),
+                actor.as_deref().unwrap_or("-")
+            ),
+            Some(LegacyTimelineLink {
+                github_event_id: synthetic_id("connected"),
+                source_pr,
+            }),
+        ),
+        (None, None) => (synthetic_id(&event_type), None),
+    };
 
-    Some(StoredGitHubTimelineEvent {
-        repo: repo.to_string(),
-        entity_type: "issue".to_string(),
-        entity_number: issue_number,
-        github_event_id,
-        event_type,
-        actor,
-        label_name,
-        pr_number,
-        merge_commit_sha,
-        state_reason: raw.state_reason,
-        occurred_at,
-    })
+    Some((
+        StoredGitHubTimelineEvent {
+            repo: repo.to_string(),
+            entity_type: "issue".to_string(),
+            entity_number: issue_number,
+            github_event_id,
+            event_type,
+            actor,
+            label_name,
+            pr_number,
+            merge_commit_sha,
+            state_reason: raw.state_reason,
+            occurred_at,
+        },
+        legacy_link,
+    ))
 }
 
 impl GitHubTimelineClient for HttpGitHubTimelineClient {
@@ -1145,10 +1164,8 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
         repo: &'a str,
         issue_number: u64,
         etag: Option<&'a str>,
-    ) -> BoxFuture<
-        'a,
-        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
-    > {
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
+    {
         Box::pin(async move {
             let (owner, name) = validate_repo_slug(repo)?;
             let url = format!(
@@ -1167,19 +1184,20 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                         .fetch_pr_provenance(repo, owner, name, issue_number, &value)
                         .await?;
                     // A REST 304 would prevent retrying unavailable GraphQL connections.
-                    let etag = etag.filter(|_| {
-                        provenance_cache
-                            .values()
-                            .all(|p| p.closing_issues.is_some())
-                    });
-                    let mut normalized = Vec::with_capacity(value.len());
-
+                    let complete = provenance_cache
+                        .values()
+                        .all(|p| p.closing_issues.is_some());
+                    let etag = etag.filter(|_| complete);
+                    let mut batch = GitHubTimelineBatch {
+                        events: Vec::with_capacity(value.len()),
+                        ..Default::default()
+                    };
                     for raw in value {
                         let provenance = raw
                             .cross_referenced_pr(repo)
                             .and_then(|pr| provenance_cache.get(&pr.number));
 
-                        if let Some(ev) = normalize_timeline_event(
+                        if let Some((ev, legacy)) = normalize_timeline_event(
                             repo,
                             issue_number,
                             raw,
@@ -1187,14 +1205,28 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                             backlog_issue,
                             &self.trusted_actor_policy,
                         ) {
-                            normalized.push(ev);
+                            if complete && let Some(link) = legacy {
+                                batch.legacy_links.insert(ev.github_event_id.clone(), link);
+                            }
+                            batch.events.push(ev);
                         }
                     }
+                    if !batch.legacy_links.is_empty() {
+                        // Duplicates are ambiguous, and a native connection can
+                        // still own the former synthetic key.
+                        let mut seen = HashSet::new();
+                        for event in &batch.events {
+                            let id = event.github_event_id.as_str();
+                            if !seen.insert(id) {
+                                batch.legacy_links.remove(id);
+                            }
+                        }
+                        batch
+                            .legacy_links
+                            .retain(|_, link| !seen.contains(link.github_event_id.as_str()));
+                    }
 
-                    Ok(ConditionalResponse::Modified {
-                        value: normalized,
-                        etag,
-                    })
+                    Ok(ConditionalResponse::Modified { value: batch, etag })
                 }
             }
         })
@@ -1458,6 +1490,7 @@ mod tests {
         // Multi-page timeline omits page 1's ETag so subsequent polls do not miss
         // chronological events appended to later pages.
         assert_eq!(etag, None);
+        let value = value.events;
         assert_eq!(value.len(), 4);
         assert_eq!(value[0].github_event_id, "2001");
         assert_eq!(value[0].event_type, "labeled");
@@ -1744,6 +1777,52 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_cross_reference_identity_survives_linkage_changes() {
+        let observe =
+            |number, body: &str, closing_issues, id: Option<u64>, node_id: Option<&str>| {
+                let raw = serde_json::from_value(serde_json::json!({
+                    "event":"cross-referenced", "created_at":"2026-12-11T10:00:00Z",
+                    "actor":{"login":"author"}, "id":id, "node_id":node_id,
+                    "source":{"issue":{"number":number,"body":body,"pull_request":{},
+                        "repository":{"full_name":"octo/demo"}}}
+                }))
+                .unwrap();
+                normalize_timeline_event(
+                    "octo/demo",
+                    45,
+                    raw,
+                    Some(&TimelinePrProvenance {
+                        closing_issues,
+                        trace: None,
+                    }),
+                    None,
+                    &TrustedActorPolicy::default(),
+                )
+                .unwrap()
+                .0
+            };
+        let fallback = observe(71, "Closes #45", None, None, None);
+        let rejected = observe(71, "Closes #45", Some(vec![]), None, None);
+        let incidental = observe(72, "Related", None, None, None);
+        let linked = observe(72, "Related", Some(vec![45]), None, None);
+        assert_eq!(fallback.pr_number, Some(71));
+        assert_eq!(rejected.pr_number, None);
+        assert_eq!(incidental.pr_number, None);
+        assert_eq!(linked.pr_number, Some(72));
+        assert_eq!(fallback.github_event_id, rejected.github_event_id);
+        assert_eq!(incidental.github_event_id, linked.github_event_id);
+        assert_ne!(fallback.github_event_id, linked.github_event_id);
+        assert_eq!(
+            observe(71, "", None, Some(7), Some("node")).github_event_id,
+            "7"
+        );
+        assert_eq!(
+            observe(71, "", None, None, Some("node")).github_event_id,
+            "node"
+        );
+    }
+
+    #[test]
     fn normalize_timeline_event_only_links_authoritative_same_repo_prs() {
         let occurred_at = DateTime::parse_from_rfc3339("2026-12-11T10:30:00Z")
             .unwrap()
@@ -1782,7 +1861,7 @@ mod tests {
         let empty_policy = TrustedActorPolicy::default();
 
         // Native `connected` event links the PR even without a body.
-        let connected = normalize_timeline_event(
+        let (connected, _) = normalize_timeline_event(
             "octo/demo",
             45,
             make_raw("connected", 77, None, Some("octo/demo"), true),
@@ -1795,7 +1874,7 @@ mod tests {
         assert_eq!(connected.pr_number, Some(77));
 
         // `cross-referenced` with verified closing keyword promotes to `connected` with `pr_number`.
-        let verified_xref = normalize_timeline_event(
+        let (verified_xref, _) = normalize_timeline_event(
             "octo/demo",
             45,
             make_raw(
@@ -1814,7 +1893,7 @@ mod tests {
         assert_eq!(verified_xref.pr_number, Some(78));
 
         // Incidental `cross-referenced` mention does not link `pr_number`.
-        let incidental_xref = normalize_timeline_event(
+        let (incidental_xref, _) = normalize_timeline_event(
             "octo/demo",
             157,
             make_raw(
@@ -1833,7 +1912,7 @@ mod tests {
         assert_eq!(incidental_xref.pr_number, None);
 
         // Cross-repo PR `cross-referenced` does not link a foreign PR number into `octo/demo`.
-        let cross_repo_xref = normalize_timeline_event(
+        let (cross_repo_xref, _) = normalize_timeline_event(
             "octo/demo",
             45,
             make_raw(
@@ -1852,7 +1931,7 @@ mod tests {
         assert_eq!(cross_repo_xref.pr_number, None);
 
         // Issue-to-issue `cross-referenced` (not a PR) does not link `pr_number`.
-        let issue_xref = normalize_timeline_event(
+        let (issue_xref, _) = normalize_timeline_event(
             "octo/demo",
             45,
             make_raw(
@@ -2030,7 +2109,7 @@ mod tests {
         else {
             panic!("expected Modified for 99-item timeline");
         };
-        assert_eq!(evs_99.len(), 99);
+        assert_eq!(evs_99.events.len(), 99);
         assert_eq!(etag_99.as_deref(), Some("W/\"tl-99\""));
 
         // Poll 2: 99 events unchanged -> 304 Not Modified.
@@ -2053,7 +2132,7 @@ mod tests {
         else {
             panic!("expected Modified for 100-item timeline");
         };
-        assert_eq!(evs_100.len(), 100);
+        assert_eq!(evs_100.events.len(), 100);
         assert_eq!(etag_100, None);
 
         // Poll 4: event 101 arrives on page 2 -> reconciler polls with `etag_100` (`None`) and sees it.
@@ -2068,8 +2147,8 @@ mod tests {
         else {
             panic!("expected Modified for 101-item timeline");
         };
-        assert_eq!(evs_101.len(), 101);
-        assert_eq!(evs_101[100].github_event_id, "101");
+        assert_eq!(evs_101.events.len(), 101);
+        assert_eq!(evs_101.events[100].github_event_id, "101");
         assert_eq!(etag_101, None);
 
         // Full 100-item raw `/issues` page (50 issues + 50 filtered PRs) also suppresses ETag.
@@ -2138,6 +2217,7 @@ mod tests {
         else {
             panic!("expected Modified after 304 carrying rel=next");
         };
+        let value = value.events;
         assert_eq!(value.len(), 101);
         assert_eq!(value[100].github_event_id, "101");
         assert_eq!(etag, None);
@@ -2189,7 +2269,11 @@ mod tests {
             panic!("expected Modified response across 3 pages");
         };
         assert_eq!(etag, None);
-        let ids: Vec<&str> = value.iter().map(|e| e.github_event_id.as_str()).collect();
+        let ids: Vec<&str> = value
+            .events
+            .iter()
+            .map(|e| e.github_event_id.as_str())
+            .collect();
         assert_eq!(ids, vec!["1", "2", "3"]);
     }
 
@@ -2328,6 +2412,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn synthetic_cross_reference_repair_excludes_duplicates_and_native_keys() {
+        use serde_json::json;
+
+        let reference = |event: &str, actor: &str| {
+            json!({
+                "event":event,"actor":{"login":actor},"created_at":"2026-12-11T10:00:00Z",
+                "source":{"issue":{"number":71,"pull_request":{},"repository":{"full_name":"octo/demo"}}}
+            })
+        };
+        let timeline = json!([
+            reference("cross-referenced", "duplicate"),
+            reference("cross-referenced", "duplicate"),
+            reference("cross-referenced", "native"),
+            reference("connected", "native"),
+            reference("cross-referenced", "unique"),
+        ]);
+        let base_url = spawn_mock_server(move |req| {
+            let body = if req.starts_with("POST /graphql ") {
+                json!({"data":{"repository":{"pr71":{"closingIssuesReferences":{
+                    "totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]
+                }}}}})
+                .to_string()
+            } else {
+                timeline.to_string()
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_linkage"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let ConditionalResponse::Modified { value, .. } = client
+            .fetch_issue_timeline("octo/demo", 45, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected modified timeline");
+        };
+        assert_eq!(value.legacy_links.len(), 1);
+        assert!(
+            value
+                .legacy_links
+                .contains_key(&value.events[4].github_event_id)
+        );
+    }
+
+    #[tokio::test]
     async fn timeline_batches_distinct_local_prs_and_prefers_complete_closing_references() {
         use serde_json::json;
 
@@ -2414,6 +2551,8 @@ mod tests {
             panic!("expected modified timeline");
         };
         assert_eq!(etag, None, "retry unavailable references on the next poll");
+        assert!(value.legacy_links.is_empty());
+        let value = value.events;
         assert_eq!(
             value
                 .iter()
@@ -2604,6 +2743,7 @@ mod tests {
             panic!("expected Modified response");
         };
 
+        let value = value.events;
         assert_eq!(value.len(), 5);
         // 71: Non-fork PR with valid trace -> promoted to `connected`.
         assert_eq!(value[0].event_type, "connected");
@@ -2632,6 +2772,7 @@ mod tests {
         else {
             panic!("expected Modified response for issue #1");
         };
+        let backlog_events = backlog_events.events;
         assert_eq!(backlog_events.len(), 1);
         assert_eq!(backlog_events[0].event_type, "cross-referenced");
         assert_eq!(backlog_events[0].pr_number, None);
@@ -2892,6 +3033,7 @@ mod tests {
         else {
             panic!("expected Modified response after transient failure recovery");
         };
+        let value = value.events;
         assert_eq!(value.len(), 2);
         assert_eq!(value[0].event_type, "connected");
         assert_eq!(value[0].pr_number, Some(91));
