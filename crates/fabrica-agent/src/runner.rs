@@ -716,6 +716,12 @@ impl IssueAgentRunner {
         None
     }
 
+    fn is_own_pr(&self, pr: &AgentPullRequest) -> bool {
+        pr.author
+            .as_deref()
+            .is_some_and(|author| author.eq_ignore_ascii_case(&self.ctx.agent_login))
+    }
+
     /// Ensures ADR 0019 host work-graph capabilities are probed whenever `dependency_source`
     /// requires native GraphQL hydration (`merged` or `native`), and enforces them: fails fast
     /// with [`AgentError::UnsupportedCapability`] when `native` is requested on an unsupported
@@ -1078,11 +1084,7 @@ impl IssueAgentRunner {
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
         let mut draft_checks = BTreeMap::new();
-        for pr in open_prs.iter().filter(|pr| {
-            pr.author
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
-        }) {
+        for pr in open_prs.iter().filter(|pr| self.is_own_pr(pr)) {
             let issue = self.resolve_pr_issue_number(pr, None).await;
             if let Some(issue_num) = issue
                 && !authored_candidates.contains(&issue_num)
@@ -1126,7 +1128,7 @@ impl IssueAgentRunner {
         let _ = &mut owned_issues;
         for issue_number in authored_candidates {
             let mut linked_pr = None;
-            for pr in &open_prs {
+            for pr in open_prs.iter().filter(|pr| self.is_own_pr(pr)) {
                 if pr.state.eq_ignore_ascii_case("open")
                     && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
                     && self.pr_links_issue_verified(pr, issue_number, None).await
@@ -1177,7 +1179,9 @@ impl IssueAgentRunner {
                 .github
                 .get_pr_uncached(&self.ctx.repo, linked_pr.number)
                 .await?;
-            if has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN]) {
+            if !self.is_own_pr(&live_detail.pr)
+                || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+            {
                 continue;
             }
 
@@ -2064,7 +2068,8 @@ impl IssueAgentRunner {
             .github
             .get_pr_uncached(&self.ctx.repo, linked_pr.number)
             .await?;
-        if !live_detail.pr.state.eq_ignore_ascii_case("open")
+        if !self.is_own_pr(&live_detail.pr)
+            || !live_detail.pr.state.eq_ignore_ascii_case("open")
             || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
             || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
             || !live_detail
@@ -4459,6 +4464,7 @@ mod tests {
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
+        pr_author_on_get: HashMap<u64, Option<String>>,
         /// Optional override: updates PR mergeability metadata on each `get_pr_uncached` call.
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
         pr_reviews_on_get: HashMap<u64, VecDeque<Vec<PrReview>>>,
@@ -4905,12 +4911,15 @@ mod tests {
                 {
                     guard.pr_mergeable.insert(pr_number, next_mergeable);
                 }
-                let pr = guard
+                let mut pr = guard
                     .open_prs
                     .iter()
                     .find(|p| p.number == pr_number)
                     .cloned()
                     .ok_or_else(|| AgentPortError::GitHub(format!("PR #{pr_number} not found")))?;
+                if let Some(author) = guard.pr_author_on_get.get(&pr_number) {
+                    pr.author.clone_from(author);
+                }
                 let (mergeable, mergeable_state, review_decision) = guard
                     .pr_mergeable
                     .get(&pr_number)
@@ -27844,7 +27853,21 @@ mod tests {
             FakeRuntime::new(),
             telemetry_stage5.clone(),
         );
-        let stage5_outcome = runner_stage5.run_once().await.unwrap();
+        assert_eq!(runner_stage5.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        // Tier 1c skips unknown authors. Exercise Stage 5's defensive marker checks directly.
+        let detail = runner_stage5
+            .ports
+            .github
+            .get_pr_uncached(&runner_stage5.ctx.repo, 351)
+            .await
+            .unwrap();
+        let stage5_outcome = Box::pin(
+            runner_stage5
+                .execute_stage5_convergence(base_issue(350, &["agent-alpha"], &[]), detail),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             stage5_outcome,
             CycleOutcome::Escalated {
