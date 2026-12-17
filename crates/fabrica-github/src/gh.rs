@@ -47,6 +47,11 @@ pub const DEFAULT_MAX_PAGINATION_PAGES: usize = 50;
 /// Maximum number of issue/PR aliases requested in a single GraphQL batch query.
 pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
 
+const CLOSING_ISSUES_BATCH_SIZE: usize = 20;
+const CLOSING_ISSUES_FIELD: &str = "closingIssuesReferences(first: 100) {
+    totalCount pageInfo { hasNextPage } nodes { number repository { nameWithOwner } }
+}";
+
 /// Page size for GraphQL `Issue.blockedBy(first: ...)` hydration (ADR 0019 Section 3).
 pub const BLOCKED_BY_PAGE_SIZE: usize = 25;
 
@@ -340,6 +345,8 @@ pub struct GhPullRequest {
     // Only GraphQL exposes this field; REST list and detail responses omit it.
     #[serde(skip)]
     pub review_decision: Option<String>,
+    #[serde(skip)]
+    pub closing_issues: Option<Vec<u64>>,
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
 }
@@ -545,6 +552,8 @@ struct GraphqlPrData<T> {
 struct GraphqlReviewDecision {
     head_ref_oid: String,
     review_decision: Option<String>,
+    #[serde(default)]
+    closing_issues_references: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -634,8 +643,27 @@ struct GraphqlErrorItem {
     path: Vec<serde_json::Value>,
 }
 
+impl GraphqlErrorItem {
+    fn repository_alias(&self) -> Option<&str> {
+        match self.path.as_slice() {
+            [root, alias, ..] if root == "repository" => alias.as_str(),
+            _ => None,
+        }
+    }
+
+    fn is_closing_issues_error(&self) -> bool {
+        (self.repository_alias() == Some("pullRequest")
+            && self
+                .path
+                .get(2)
+                .is_some_and(|field| field == "closingIssuesReferences"))
+            || (self.repository_alias().is_none()
+                && self.message.contains("closingIssuesReferences"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
-struct GraphqlMutationResponse {
+struct GraphqlResponse {
     #[serde(default)]
     data: serde_json::Value,
     #[serde(default)]
@@ -2484,14 +2512,92 @@ impl<E: GhExecutor> GhClient<E> {
     }
 
     /// Lists open pull requests in `repo` using conditional `ETag` polling on single-page
-    /// responses and following all `Link` `rel="next"` pages.
+    /// responses and following all `Link` `rel="next"` pages. Refresh closing references
+    /// once per discovery pass, even when REST returned a cached list.
     pub async fn list_open_pull_requests(
         &self,
         repo: &str,
     ) -> Result<(Vec<GhPullRequest>, GhApiResponse), GhError> {
         let endpoint = format!("/repos/{repo}/pulls?state=open&per_page=100");
-        self.get_paginated_list::<GhPullRequest>(&endpoint, true)
-            .await
+        let (mut prs, response) = self
+            .get_paginated_list::<GhPullRequest>(&endpoint, true)
+            .await?;
+        for chunk in prs.chunks_mut(CLOSING_ISSUES_BATCH_SIZE) {
+            let response = self.query_closing_issues(repo, chunk).await;
+            for pr in chunk {
+                let alias = format!("pr{}", pr.number);
+                let result = response
+                    .as_ref()
+                    .map_err(|_| "request_failed")
+                    .and_then(|batch| {
+                        // An error without a path cannot be isolated to a single PR.
+                        if batch
+                            .errors
+                            .iter()
+                            .any(|err| err.repository_alias().is_none_or(|a| a == alias))
+                        {
+                            return Err("graphql_error");
+                        }
+                        parse_closing_issues(
+                            repo,
+                            &batch.data["repository"][&alias]["closingIssuesReferences"],
+                        )
+                    });
+                self.set_closing_issues(repo, pr, result);
+            }
+        }
+        Ok((prs, response))
+    }
+
+    async fn query_closing_issues(
+        &self,
+        repo: &str,
+        prs: &[GhPullRequest],
+    ) -> Result<GraphqlResponse, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json("expected owner/name".into()))?;
+        let mut fields = String::new();
+        for pr in prs {
+            let _ = writeln!(
+                fields,
+                "pr{0}: pullRequest(number: {0}) {{ {CLOSING_ISSUES_FIELD} }}",
+                pr.number
+            );
+        }
+        let payload = serde_json::json!({
+            "query": format!("query($owner: String!, $name: String!) {{
+                repository(owner: $owner, name: $name) {{ {fields} }}
+            }}"),
+            "variables": { "owner": owner, "name": name }
+        });
+        self.query_graphql(&payload).await
+    }
+
+    fn set_closing_issues(
+        &self,
+        repo: &str,
+        pr: &mut GhPullRequest,
+        result: Result<Vec<u64>, &'static str>,
+    ) {
+        if let Err(reason) = &result
+            && let Some((sink, corr)) = &self.telemetry
+        {
+            let mut corr = corr.clone();
+            corr.repo = repo.to_string();
+            corr.pr_number = Some(pr.number);
+            let mut fields = serde_json::Map::new();
+            fields.insert("reason_code".into(), (*reason).into());
+            fields.insert("fallback".into(), "markdown".into());
+            sink.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::PR_CLOSING_ISSUES_UNAVAILABLE,
+                &corr,
+                Utc::now(),
+                fields,
+            ));
+        }
+        pr.closing_issues = result.ok();
     }
 
     /// Fetches all issue conversation comments in chronological order across all pages.
@@ -2626,7 +2732,7 @@ impl<E: GhExecutor> GhClient<E> {
         let resp = self
             .api_request("POST", "/graphql", Some(&payload), false)
             .await?;
-        let parsed: GraphqlMutationResponse = serde_json::from_str(&resp.body)
+        let parsed: GraphqlResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         if !parsed.errors.is_empty() {
             if parsed
@@ -2710,16 +2816,22 @@ impl<E: GhExecutor> GhClient<E> {
         }
     }
 
+    async fn query_graphql<T: serde::de::DeserializeOwned>(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<T, GhError> {
+        let resp = self
+            .api_request("POST", "/graphql", Some(payload), false)
+            .await?;
+        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
     async fn query_pull_request<T: serde::de::DeserializeOwned>(
         &self,
         payload: &serde_json::Value,
         field: &str,
     ) -> Result<Option<T>, GhError> {
-        let resp = self
-            .api_request("POST", "/graphql", Some(payload), false)
-            .await?;
-        let parsed: GraphqlPullRequestResponse<T> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let parsed: GraphqlPullRequestResponse<T> = self.query_graphql(payload).await?;
         if !parsed.errors.is_empty() {
             return Err(self.graphql_error(&parsed.errors, &format!("{field} query")));
         }
@@ -2729,7 +2841,7 @@ impl<E: GhExecutor> GhClient<E> {
             .and_then(|r| r.pull_request))
     }
 
-    /// Fetches uncached REST mergeability and the GraphQL review decision for the same head.
+    /// Fetches uncached REST mergeability and GraphQL review and closing data for the same head.
     pub async fn get_pr_uncached(
         &self,
         repo: &str,
@@ -2742,23 +2854,50 @@ impl<E: GhExecutor> GhClient<E> {
         let resp = self.api_request("GET", &endpoint, None, false).await?;
         let mut pr: GhPullRequest = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-        let payload = serde_json::json!({
-            "query": "query($owner: String!, $name: String!, $number: Int!) {
-                repository(owner: $owner, name: $name) {
-                    pullRequest(number: $number) { headRefOid reviewDecision }
-                }
-            }",
-            "variables": { "owner": owner, "name": name, "number": pr_number }
-        });
-        let decision = self
-            .query_pull_request::<GraphqlReviewDecision>(&payload, "reviewDecision")
-            .await?
-            .ok_or_else(|| {
-                GhError::Json(format!("missing GraphQL pull request '{repo}#{pr_number}'"))
-            })?;
-        if decision.head_ref_oid.eq_ignore_ascii_case(&pr.head.sha) {
-            pr.review_decision = decision.review_decision;
+        let payload = |extra: &str| {
+            serde_json::json!({
+                "query": format!("query($owner: String!, $name: String!, $number: Int!) {{
+                    repository(owner: $owner, name: $name) {{
+                        pullRequest(number: $number) {{ headRefOid reviewDecision {extra} }}
+                    }}
+                }}"),
+                "variables": { "owner": owner, "name": name, "number": pr_number }
+            })
+        };
+        let parsed: GraphqlPullRequestResponse<GraphqlReviewDecision> =
+            self.query_graphql(&payload(CLOSING_ISSUES_FIELD)).await?;
+        if !parsed
+            .errors
+            .iter()
+            .all(GraphqlErrorItem::is_closing_issues_error)
+        {
+            return Err(self.graphql_error(&parsed.errors, "reviewDecision query"));
         }
+        let linkage_error = !parsed.errors.is_empty();
+        let mut decision = parsed
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request);
+        // Older schemas can reject the entire query before returning any PR data.
+        if linkage_error && decision.is_none() {
+            decision = self
+                .query_pull_request(&payload(""), "reviewDecision")
+                .await?;
+        }
+        let decision = decision.ok_or_else(|| {
+            GhError::Json(format!("missing GraphQL pull request '{repo}#{pr_number}'"))
+        })?;
+        let linkage = if decision.head_ref_oid.eq_ignore_ascii_case(&pr.head.sha) {
+            pr.review_decision = decision.review_decision;
+            if linkage_error {
+                Err("graphql_error")
+            } else {
+                parse_closing_issues(repo, &decision.closing_issues_references)
+            }
+        } else {
+            Err("head_mismatch")
+        };
+        self.set_closing_issues(repo, &mut pr, linkage);
         Ok(pr)
     }
 
@@ -3047,7 +3186,7 @@ mutation($threadId: ID!) {
         let resp = self
             .api_request("POST", "/graphql", Some(&payload), false)
             .await?;
-        if let Ok(envelope) = serde_json::from_str::<GraphqlMutationResponse>(&resp.body)
+        if let Ok(envelope) = serde_json::from_str::<GraphqlResponse>(&resp.body)
             && !envelope.errors.is_empty()
         {
             return Err(self.graphql_error(&envelope.errors, "resolveReviewThread"));
@@ -3665,6 +3804,34 @@ pub(crate) fn url_encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+fn parse_closing_issues(
+    repo: &str,
+    connection: &serde_json::Value,
+) -> Result<Vec<u64>, &'static str> {
+    let nodes = connection["nodes"].as_array().ok_or("unavailable")?;
+    if connection["pageInfo"]["hasNextPage"] != false
+        || connection["totalCount"] != nodes.len()
+        || nodes.len() > 100
+    {
+        return Err("incomplete");
+    }
+    let mut local = BTreeSet::new();
+    for node in nodes {
+        let number = node["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid_node")?;
+        let full_name = node["repository"]["nameWithOwner"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid_node")?;
+        if full_name.eq_ignore_ascii_case(repo) {
+            local.insert(number);
+        }
+    }
+    Ok(local.into_iter().collect())
 }
 
 fn parse_repo_owner_type(raw: &str) -> Option<RepoOwnerType> {
@@ -4837,6 +5004,108 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn closing_linkage_batches_once_per_list_and_isolates_incomplete_connections() {
+        use serde_json::json;
+
+        let prs: Vec<_> = (1..=21)
+            .map(|number| {
+                json!({
+                    "number": number, "title": "Topic", "state": "open", "body": "Fixes #88",
+                    "head": {"ref":"topic","sha":"abc"}, "base": {"ref":"main","sha":"def"}
+                })
+            })
+            .collect();
+        let local = json!({"number":42,"repository":{"nameWithOwner":"OCTO/Demo"}});
+        let foreign = json!({"number":43,"repository":{"nameWithOwner":"other/demo"}});
+        let connection = |nodes: Vec<serde_json::Value>| {
+            json!({
+                "closingIssuesReferences": {
+                    "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+                }
+            })
+        };
+        let mut repo = json!({});
+        for n in 1..=20 {
+            repo[format!("pr{n}")] = connection(vec![]);
+        }
+        repo["pr1"] = connection(vec![local.clone(), foreign.clone(), local.clone()]);
+        repo["pr2"] = connection(vec![foreign]);
+        repo["pr3"] = connection(vec![local.clone()]);
+        repo["pr3"]["closingIssuesReferences"]["pageInfo"]["hasNextPage"] = json!(true);
+        repo["pr4"] = connection(vec![local.clone()]);
+        repo["pr5"] = connection(vec![local.clone(), json!(null)]);
+        repo["pr6"]["closingIssuesReferences"]["totalCount"] = json!(1);
+        repo["pr7"] = json!(null);
+        let first = json!({
+            "data": {"repository": repo},
+            "errors": [{"path":["repository","pr4","closingIssuesReferences","nodes",0],
+                        "message":"private diagnostic"}]
+        });
+        let second = json!({"data":{"repository":{"pr21":connection(vec![local])}}});
+        let telemetry = Arc::new(Recorder::default());
+        let client = check_client(vec![
+            http_200_with_headers("", &json!(prs).to_string()),
+            http_200_with_headers("", &first.to_string()),
+            http_200_with_headers("", &second.to_string()),
+        ])
+        .with_telemetry(telemetry.clone(), CorrelationContext::default());
+        let (prs, _) = client.list_open_pull_requests("octo/demo").await.unwrap();
+        let prs: Vec<_> = prs.into_iter().map(crate::agent_adapter::map_pr).collect();
+        assert_eq!(prs[0].closing_issues, Some(vec![42]));
+        assert_eq!(prs[1].closing_issues, Some(vec![]));
+        assert!(prs[2..7].iter().all(|p| p.closing_issues.is_none()));
+        assert_eq!(prs[7].closing_issues, Some(vec![]));
+        assert_eq!(prs[20].closing_issues, Some(vec![42]));
+        let policy = fabrica_core::marker::TrustedActorPolicy::new("agent", Vec::<&str>::new());
+        for (issue, expected) in [(42, Some(1)), (43, None), (88, Some(3))] {
+            let found =
+                fabrica_core::agent::find_open_linked_pr(&prs, issue, "octo/demo", None, &policy);
+            assert_eq!(found.map(|pr| pr.number), expected);
+        }
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (call, count) in calls[1..].iter().zip([20, 1]) {
+            let payload = check_body(call);
+            assert_eq!(payload["variables"], json!({"owner":"octo","name":"demo"}));
+            let query = payload["query"].as_str().unwrap();
+            assert_eq!(query.matches("pullRequest(number:").count(), count);
+            assert!(query.contains("closingIssuesReferences(first: 100)"));
+        }
+        let warnings = telemetry.0.lock().unwrap();
+        assert_eq!(warnings.len(), 5);
+        assert!(!format!("{warnings:?}").contains("private diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn closing_linkage_unsupported_on_detail_retries_only_required_review_fields() {
+        let client = check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"number":7,"title":"Topic","state":"open",
+                "head":{"ref":"topic","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Unknown field closingIssuesReferences"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"data":{"repository":{"pullRequest":{
+                "headRefOid":"abc","reviewDecision":"CHANGES_REQUESTED"
+            }}}}"#,
+            ),
+        ]);
+        let pr = client.get_pr_uncached("octo/demo", 7).await.unwrap();
+        assert_eq!(pr.review_decision.as_deref(), Some("CHANGES_REQUESTED"));
+        assert_eq!(pr.closing_issues, None);
+        let calls = client.executor.calls.lock().unwrap();
+        let retry = check_body(&calls[2]);
+        let query = retry["query"].as_str().unwrap();
+        assert!(query.contains("reviewDecision"));
+        assert!(!query.contains("closingIssuesReferences"));
+    }
+
+    #[tokio::test]
     async fn get_pr_uncached_combines_rest_mergeability_with_graphql_decision_for_same_head() {
         let rest = || {
             http_200_with_headers(
@@ -4850,7 +5119,9 @@ X-RateLimit-Remaining: 4990\r\n\
             http_200_with_headers(
                 "",
                 &serde_json::json!({"data":{"repository":{"pullRequest":{
-                    "headRefOid":head,"reviewDecision":decision
+                    "headRefOid":head,"reviewDecision":decision,
+                    "closingIssuesReferences":{"totalCount":1,"pageInfo":{"hasNextPage":false},
+                        "nodes":[{"number":7,"repository":{"nameWithOwner":"example-org/example-repo"}}]}
                 }}}})
                 .to_string(),
             )
@@ -4865,6 +5136,14 @@ X-RateLimit-Remaining: 4990\r\n\
             rest(),
             http_200_with_headers(
                 "",
+                r#"{
+                "data":{"repository":{"pullRequest":{"headRefOid":"abc","reviewDecision":"APPROVED"}}},
+                "errors":[{"path":["repository","pullRequest","closingIssuesReferences"],"message":"Denied"}]
+            }"#,
+            ),
+            rest(),
+            http_200_with_headers(
+                "",
                 r#"{"errors":[{"type":"FORBIDDEN","message":"Denied"}]}"#,
             ),
         ]);
@@ -4874,18 +5153,18 @@ X-RateLimit-Remaining: 4990\r\n\
         assert!(pr.draft);
         assert_eq!(pr.node_id.as_deref(), Some("PR_42"));
         assert_eq!(pr.review_decision.as_deref(), Some("APPROVED"));
+        assert_eq!(pr.closing_issues, Some(vec![7]));
         assert_eq!(pr.mergeable, Some(true));
         assert_eq!(pr.mergeable_state.as_deref(), Some("behind"));
-        for _ in 0..2 {
-            assert_eq!(
-                client
-                    .get_pr_uncached(repo, 42)
-                    .await
-                    .unwrap()
-                    .review_decision,
-                None
-            );
-        }
+        let undecided = client.get_pr_uncached(repo, 42).await.unwrap();
+        assert_eq!(undecided.review_decision, None);
+        assert_eq!(undecided.closing_issues, Some(vec![7]));
+        let stale = client.get_pr_uncached(repo, 42).await.unwrap();
+        assert_eq!(stale.review_decision, None);
+        assert_eq!(stale.closing_issues, None);
+        let partial = client.get_pr_uncached(repo, 42).await.unwrap();
+        assert_eq!(partial.review_decision.as_deref(), Some("APPROVED"));
+        assert_eq!(partial.closing_issues, None);
         assert!(matches!(
             client.get_pr_uncached(repo, 42).await,
             Err(GhError::ApiStatus {
@@ -4903,6 +5182,7 @@ X-RateLimit-Remaining: 4990\r\n\
         );
         let query = payload["query"].as_str().unwrap();
         assert!(query.contains("reviewDecision") && query.contains("headRefOid"));
+        assert!(query.contains("closingIssuesReferences(first: 100)"));
     }
 
     #[tokio::test]
@@ -5832,6 +6112,7 @@ X-RateLimit-Remaining: 4990\r\n\
             assigned_p2,
             prs_p1,
             prs_p2,
+            http_200_with_headers("", r#"{"errors":[{"message":"unsupported"}]}"#),
             labels_p1,
             labels_p2,
         ]);
@@ -6037,15 +6318,16 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(checks[0].conclusion.as_deref(), Some("failure"));
     }
 
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<LogRecord>>);
+    impl TelemetrySink for Recorder {
+        fn emit(&self, record: LogRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
     #[tokio::test]
     async fn commit_status_forbidden_warns_once_per_client_and_only_for_statuses() {
-        #[derive(Default)]
-        struct Recorder(Mutex<Vec<LogRecord>>);
-        impl TelemetrySink for Recorder {
-            fn emit(&self, record: LogRecord) {
-                self.0.lock().unwrap().push(record);
-            }
-        }
         let telemetry = Arc::new(Recorder::default());
         let corr = CorrelationContext {
             repo: "octo/demo".into(),
@@ -6506,13 +6788,23 @@ X-RateLimit-Remaining: 4990\r\n\
             r#"[{"number":2,"title":"PR 2","state":"open","head":{"ref":"b2","sha":"2222222222222222222222222222222222222222"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}},{"number":3,"title":"PR 3","state":"open","head":{"ref":"b3","sha":"3333333333333333333333333333333333333333"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
         );
 
+        let empty_links = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pr1":{
+            "closingIssuesReferences":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}
+        }}}}"#,
+        );
         let mock = MockGhExecutor::new(vec![
             single_p1,
+            empty_links.clone(),
             single_304,
+            forbidden_response("", r#"{"message":"unavailable"}"#),
             multi_p1,
             multi_p2,
+            empty_links.clone(),
             multi_next_p1,
             multi_next_p2,
+            empty_links,
         ]);
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
@@ -6523,6 +6815,7 @@ X-RateLimit-Remaining: 4990\r\n\
             .unwrap();
         assert_eq!(prs1.len(), 1);
         assert!(!r1.from_cache);
+        assert_eq!(prs1[0].closing_issues, Some(vec![]));
 
         // Call 2: hits 304 cache cleanly.
         let (prs2, r2) = client
@@ -6531,6 +6824,7 @@ X-RateLimit-Remaining: 4990\r\n\
             .unwrap();
         assert_eq!(prs2.len(), 1);
         assert!(r2.from_cache);
+        assert_eq!(prs2[0].closing_issues, None);
 
         // Call 3: grows to 2 pages -> returns both pages and evicts ETag cache.
         let (prs3, r3) = client
@@ -6548,6 +6842,10 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(prs4.len(), 3);
 
         let calls = client.executor.calls.lock().unwrap();
+        let calls: Vec<_> = calls
+            .iter()
+            .filter(|c| !c.args.contains(&"/graphql".to_string()))
+            .collect();
         assert_eq!(calls.len(), 6);
         assert!(
             calls[1]

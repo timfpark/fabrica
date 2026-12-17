@@ -209,6 +209,14 @@ struct MockPrRecord {
 }
 
 impl MockPrRecord {
+    fn closing_issues(&self) -> Value {
+        let nodes: Vec<_> = self.body.lines().filter_map(|line| {
+            let number = line.strip_prefix("Closes #")?.parse::<u64>().ok()?;
+            Some(json!({"number":number,"repository":{"nameWithOwner":"example-org/example-repo"}}))
+        }).collect();
+        json!({"totalCount": nodes.len(), "pageInfo": {"hasNextPage":false}, "nodes":nodes})
+    }
+
     fn mergeable_state_for(&self, head_sha: &str) -> &str {
         if self.behind_head.as_deref() == Some(head_sha) {
             "behind"
@@ -355,9 +363,18 @@ impl GhExecutor for MultiAgentMockGh {
                 return Ok(http_ok(json!({
                     "data": { "repository": { "pullRequest": {
                         "headRefOid": st.resolve_branch_sha(&pr.head_ref),
-                        "reviewDecision": pr.review_decision
+                        "reviewDecision": pr.review_decision,
+                        "closingIssuesReferences": pr.closing_issues()
                     }}}
                 })));
+            }
+            if query.contains("closingIssuesReferences") {
+                let mut repo = json!({});
+                for pr in &st.prs {
+                    repo[format!("pr{}", pr.number)] =
+                        json!({"closingIssuesReferences": pr.closing_issues()});
+                }
+                return Ok(http_ok(json!({"data":{"repository":repo}})));
             }
             if query.contains("reviewThreads") {
                 let pr_num = payload["variables"]["number"].as_u64().unwrap_or(0);

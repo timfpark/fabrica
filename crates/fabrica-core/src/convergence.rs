@@ -4544,6 +4544,7 @@ index 1111111..2222222 100644
         AgentPullRequestDetail {
             pr: AgentPullRequest {
                 number: 411,
+                closing_issues: None,
                 node_id: None,
                 is_draft: false,
                 title: "chore(config): update config".to_string(),

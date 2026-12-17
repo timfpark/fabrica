@@ -996,6 +996,7 @@ pub mod events {
     pub const STAGE_OUTPUT_FALLBACK_USED: &str = "stage.output_fallback_used";
     pub const STAGE_OUTPUT_REPAIRED: &str = "stage.output_repaired";
     pub const PR_OPENED: &str = "pr.opened";
+    pub const PR_CLOSING_ISSUES_UNAVAILABLE: &str = "pr.closing_issues_unavailable";
     pub const PR_DRAFT_STATE_CHANGED: &str = "pr.draft_state_changed";
     pub const PR_DRAFT_UNSUPPORTED: &str = "pr.draft_unsupported";
     pub const PR_REVIEW_REQUESTED: &str = "pr.review_requested";

@@ -961,7 +961,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             if !pr.state.eq_ignore_ascii_case("open") {
                 continue;
             }
-            if extract_pr_linked_issues_without_trace(pr).contains(&issue_number) {
+            if extract_pr_linked_issues_without_trace(pr, &self.repo).contains(&issue_number) {
                 return Some(pr);
             }
             if !pr.body.contains("fabrica:") {
@@ -1851,6 +1851,30 @@ mod tests {
     fn open_prs_resp(prs: &[serde_json::Value]) -> GhCommandOutput {
         let json_body = serde_json::Value::Array(prs.to_vec()).to_string();
         http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
+    }
+
+    fn closing_issues_resp(links: &[(u64, Option<u64>)]) -> GhCommandOutput {
+        let mut repository = json!({});
+        for (pr, issue) in links {
+            let nodes: Vec<_> = issue
+                .iter()
+                .map(|n| {
+                    json!({
+                        "number": n, "repository": {"nameWithOwner": "example-org/example-repo"}
+                    })
+                })
+                .collect();
+            repository[format!("pr{pr}")] = json!({"closingIssuesReferences": {
+                "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+            }});
+        }
+        let body = json!({"data": {"repository": repository}});
+        http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            &body.to_string(),
+        )
     }
 
     fn pr_json(
@@ -3681,6 +3705,7 @@ mod tests {
             "agent-alejandro[bot]",
             &[],
         )]));
+        responses.push(closing_issues_resp(&[(402, None)]));
         responses.extend(release_sequence("lock-sha-1"));
 
         let exec = QueueExecutor::new(responses);
@@ -3745,10 +3770,11 @@ mod tests {
             405,
             "open",
             "feat/human-fix",
-            "Fixes #328",
+            "Manually linked",
             "human-contributor",
             &["needs-human"],
         )]));
+        responses.push(closing_issues_resp(&[(405, Some(328))]));
         // Rollback assignee DELETE /repos/.../issues/328/assignees
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
         responses.extend(release_sequence("lock-sha-1"));
@@ -3825,11 +3851,12 @@ mod tests {
                 401,
                 "open",
                 "issue/999-other",
-                "Closes #999",
+                "Closes #328",
                 "agent-beatriz[bot]",
                 &[],
             ),
         ]));
+        responses.push(closing_issues_resp(&[(400, Some(328)), (401, None)]));
         responses.push(http_resp(
             200,
             "OK",
@@ -3907,6 +3934,7 @@ mod tests {
             "agent-beatriz[bot]",
             &[],
         )]));
+        responses.push(closing_issues_resp(&[(50, None)]));
         // Rollback non-bot assignee
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
         responses.extend(release_sequence("lock-sha-1"));
@@ -5045,6 +5073,7 @@ mod tests {
         responses.push(issue_resp(1, initial_body));
         responses.push(live_issue_resp(9, &[], &[]));
         responses.push(open_prs_resp(&[forged_hash_pr, untrusted_fork_pr]));
+        responses.push(closing_issues_resp(&[(51, None), (52, None)]));
         // Collaborator permission check for explicit non-bot fork author returns read-only.
         responses.push(http_resp(
             200,
