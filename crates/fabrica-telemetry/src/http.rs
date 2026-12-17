@@ -3,7 +3,7 @@ use crate::baselines::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
 };
 use crate::fleet::FleetLivenessService;
-use crate::ingestion::TelemetryIngestionService;
+use crate::ingestion::{RejectionCounts, RejectionReason, TelemetryIngestionService};
 use crate::issues::IssuesQueryService;
 use crate::kpis::KpisQueryService;
 use crate::locks::LocksHealthQueryService;
@@ -38,9 +38,10 @@ use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Vis
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use utoipa::{IntoParams, ToSchema};
 
@@ -270,6 +271,8 @@ where
 pub(crate) struct ApiStateInner {
     store: Arc<dyn TelemetryStore>,
     ingestion: TelemetryIngestionService<dyn TelemetryStore>,
+    rejection_windows: Mutex<BTreeMap<IngestEndpoint, RejectionWindow>>,
+    warning_sink: Box<dyn Fn(serde_json::Value) + Send + Sync>,
     fleet: FleetLivenessService<dyn TelemetryStore>,
     agents: AgentAnalyticsService<dyn TelemetryStore>,
     issues: IssuesQueryService<dyn TelemetryStore>,
@@ -547,6 +550,18 @@ pub fn build_telemetry_router(
     redactor: SecretRedactor,
     config: TelemetryServerConfig,
 ) -> Router {
+    build_router_with_warning_sink(store, repo_sync, redactor, config, |warning| {
+        eprintln!("{warning}");
+    })
+}
+
+fn build_router_with_warning_sink(
+    store: Arc<dyn TelemetryStore>,
+    repo_sync: Arc<dyn RepoSyncStatusProvider>,
+    redactor: SecretRedactor,
+    config: TelemetryServerConfig,
+    warning_sink: impl Fn(serde_json::Value) + Send + Sync + 'static,
+) -> Router {
     let event_hub = config.event_hub.unwrap_or_default();
     let ingestion = TelemetryIngestionService::new(Arc::clone(&store))
         .with_redactor(redactor.clone())
@@ -562,6 +577,8 @@ pub fn build_telemetry_router(
     let state = Arc::new(ApiStateInner {
         store,
         ingestion,
+        rejection_windows: Mutex::default(),
+        warning_sink: Box::new(warning_sink),
         fleet,
         agents,
         issues,
@@ -912,13 +929,77 @@ impl<'de> Deserialize<'de> for RawIngestMetricsRequest {
     }
 }
 
-fn deserialize_batch_items<T: DeserializeOwned>(items: Vec<Box<RawValue>>) -> (Vec<T>, usize) {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IngestEndpoint {
+    Events,
+    Metrics,
+    Ndjson,
+}
+
+#[derive(Default)]
+struct RejectionWindow {
+    last_warning: Option<Instant>,
+    pending: RejectionCounts,
+}
+
+impl RejectionWindow {
+    fn record(&mut self, now: Instant, counts: RejectionCounts) -> Option<RejectionCounts> {
+        if counts.is_empty() {
+            return None;
+        }
+        self.pending.merge(counts);
+        if self
+            .last_warning
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.last_warning = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+impl ApiStateInner {
+    fn ingest_response(
+        &self,
+        endpoint: IngestEndpoint,
+        counts: RejectionCounts,
+        result: Result<IngestResponse, TelemetryStoreError>,
+    ) -> Response {
+        if !counts.is_empty() {
+            let summary = self
+                .rejection_windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(endpoint)
+                .or_default()
+                .record(Instant::now(), counts);
+            if let Some(reasons) = summary {
+                (self.warning_sink)(serde_json::json!({
+                    "level": "warn",
+                    "event": "telemetry.ingest_rejected",
+                    "endpoint": endpoint,
+                    "reasons": reasons,
+                }));
+            }
+        }
+        match result {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(err) => store_error_response(&self.redactor, &err),
+        }
+    }
+}
+
+fn deserialize_batch_items<T: DeserializeOwned>(
+    items: Vec<Box<RawValue>>,
+) -> (Vec<T>, RejectionCounts) {
     let mut parsed = Vec::with_capacity(items.len());
-    let mut rejected = 0usize;
+    let mut rejected = RejectionCounts::default();
     for item in items {
         match serde_json::from_str::<T>(item.get()) {
             Ok(record) => parsed.push(record),
-            Err(_) => rejected += 1,
+            Err(_) => rejected.add(RejectionReason::Deserialization, 1),
         }
     }
     (parsed, rejected)
@@ -945,18 +1026,12 @@ pub(crate) async fn ingest_events_handler(
     State(state): State<ApiState>,
     ApiJson(payload): ApiJson<RawIngestEventsRequest>,
 ) -> Response {
-    let (events, deserialization_rejected) = deserialize_batch_items(payload.events);
-    match state
+    let (events, mut rejected) = deserialize_batch_items(payload.events);
+    let result = state
         .ingestion
-        .ingest_events(IngestEventsRequest { events })
-        .await
-    {
-        Ok(mut res) => {
-            res.rejected = res.rejected.saturating_add(deserialization_rejected);
-            (StatusCode::OK, Json(res)).into_response()
-        }
-        Err(err) => store_error_response(&state.redactor, &err),
-    }
+        .ingest_events_counted(IngestEventsRequest { events }, &mut rejected)
+        .await;
+    state.ingest_response(IngestEndpoint::Events, rejected, result)
 }
 
 /// Ingests a batch of Fabrica metric samples idempotently by `event_id`.
@@ -980,18 +1055,12 @@ pub(crate) async fn ingest_metrics_handler(
     State(state): State<ApiState>,
     ApiJson(payload): ApiJson<RawIngestMetricsRequest>,
 ) -> Response {
-    let (metrics, deserialization_rejected) = deserialize_batch_items(payload.metrics);
-    match state
+    let (metrics, mut rejected) = deserialize_batch_items(payload.metrics);
+    let result = state
         .ingestion
-        .ingest_metrics(IngestMetricsRequest { metrics })
-        .await
-    {
-        Ok(mut res) => {
-            res.rejected = res.rejected.saturating_add(deserialization_rejected);
-            (StatusCode::OK, Json(res)).into_response()
-        }
-        Err(err) => store_error_response(&state.redactor, &err),
-    }
+        .ingest_metrics_counted(IngestMetricsRequest { metrics }, &mut rejected)
+        .await;
+    state.ingest_response(IngestEndpoint::Metrics, rejected, result)
 }
 
 /// Ingests newline-delimited JSON (`stderr` NDJSON) runner events idempotently by `event_id`.
@@ -1013,10 +1082,12 @@ pub(crate) async fn ingest_ndjson_handler(
     State(state): State<ApiState>,
     ApiText(body): ApiText,
 ) -> Response {
-    match state.ingestion.ingest_ndjson(&body).await {
-        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
-        Err(err) => store_error_response(&state.redactor, &err),
-    }
+    let mut rejected = RejectionCounts::default();
+    let result = state
+        .ingestion
+        .ingest_ndjson_counted(&body, &mut rejected)
+        .await;
+    state.ingest_response(IngestEndpoint::Ndjson, rejected, result)
 }
 
 /// Lists live agent fleet liveness snapshots across one or all repositories.
@@ -2866,6 +2937,155 @@ mod tests {
             let err_body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let err: ApiErrorResponse = serde_json::from_slice(&err_body).unwrap();
             assert_eq!(err.error, expected_code, "unexpected error code for {uri}");
+        }
+    }
+
+    #[test]
+    fn rejection_window_rolls_suppressed_counts_into_next_rejection_only() {
+        let mut window = RejectionWindow::default();
+        let start = Instant::now();
+        let mut malformed = RejectionCounts::default();
+        malformed.add(RejectionReason::Deserialization, 2);
+        let mut oversized = RejectionCounts::default();
+        oversized.add(RejectionReason::PayloadTooLarge, 1);
+
+        assert_eq!(
+            window.record(start, malformed.clone()),
+            Some(malformed.clone())
+        );
+        assert!(window.record(start, malformed.clone()).is_none());
+        assert!(
+            window
+                .record(start + Duration::from_secs(59), oversized.clone())
+                .is_none()
+        );
+        let boundary = start + Duration::from_secs(60);
+        assert!(
+            window
+                .record(boundary, RejectionCounts::default())
+                .is_none()
+        );
+        let summary = window.record(boundary, malformed).unwrap();
+        assert_eq!(
+            serde_json::to_value(summary).unwrap(),
+            serde_json::json!({"deserialization": 4, "payload_too_large": 1})
+        );
+        assert_eq!(
+            window.record(boundary + Duration::from_secs(60), oversized.clone()),
+            Some(oversized)
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_rejection_warnings_only_include_counts_for_the_outer_endpoint() {
+        use crate::ingestion::MAX_EVENT_PAYLOAD_BYTES;
+        use crate::test_support::{sample_log_record, sample_metric};
+        use serde_json::json;
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let captured = warnings.clone();
+        let app = build_router_with_warning_sink(
+            Arc::new(InMemoryTelemetryStore::new()),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig::default(),
+            move |warning| captured.lock().unwrap().push(warning),
+        );
+        let now = Utc::now();
+        let valid = sample_log_record("valid", "runner.test", now);
+        let mut invalid = sample_log_record("private-id", " ", now);
+        invalid.telemetry_schema_version = 99;
+        let mut metric = sample_metric("private-metric", 1.0, BTreeMap::new(), now);
+        metric.name.clear();
+        let mut oversized = valid.clone();
+        oversized.fields.insert(
+            "private-field".into(),
+            json!("x".repeat(MAX_EVENT_PAYLOAD_BYTES)),
+        );
+        let ndjson = format!(
+            "\nsynthetic-secret\n{}\n{}\n{}\n",
+            "x".repeat(2 * MAX_EVENT_PAYLOAD_BYTES + 1),
+            serde_json::to_string(&oversized).unwrap(),
+            serde_json::to_string(&invalid).unwrap(),
+        );
+        for (endpoint, body, expected) in [
+            (
+                "events",
+                json!({"events": []}).to_string(),
+                json!({"accepted": 0, "duplicates": 0, "rejected": 0}),
+            ),
+            (
+                "ndjson",
+                ndjson,
+                json!({"accepted": 0, "duplicates": 0, "rejected": 4}),
+            ),
+            (
+                "events",
+                json!({"events": [valid, valid, invalid, "synthetic-secret"]}).to_string(),
+                json!({"accepted": 1, "duplicates": 1, "rejected": 2}),
+            ),
+            (
+                "metrics",
+                json!({"metrics": [metric, {"labels": {"token": "synthetic-secret"}}]}).to_string(),
+                json!({"accepted": 0, "duplicates": 0, "rejected": 2}),
+            ),
+            (
+                "events",
+                json!({"events": [null]}).to_string(),
+                json!({"accepted": 0, "duplicates": 0, "rejected": 1}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v1/ingest/{endpoint}"))
+                        .header(
+                            header::CONTENT_TYPE,
+                            if endpoint == "ndjson" {
+                                "application/x-ndjson"
+                            } else {
+                                "application/json"
+                            },
+                        )
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected
+            );
+        }
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 3);
+        for (warning, (endpoint, reasons)) in warnings.iter().zip([
+            (
+                "ndjson",
+                json!({
+                    "deserialization": 1, "payload_too_large": 2, "unsupported_schema_version": 1
+                }),
+            ),
+            (
+                "events",
+                json!({"deserialization": 1, "unsupported_schema_version": 1}),
+            ),
+            (
+                "metrics",
+                json!({"deserialization": 1, "empty_required_field": 1}),
+            ),
+        ]) {
+            assert_eq!(
+                *warning,
+                json!({
+                    "level": "warn",
+                    "event": "telemetry.ingest_rejected",
+                    "endpoint": endpoint,
+                    "reasons": reasons,
+                })
+            );
         }
     }
 
