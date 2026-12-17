@@ -9,6 +9,9 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
         ("author", |g| g.open_prs[0].author = Some("other".into())),
         ("base", |g| g.open_prs[0].base_ref = "release".into()),
         ("closed", |g| g.open_prs[0].state = "closed".into()),
+        ("closed issue", |g| {
+            g.issues.get_mut(&13).unwrap().state = "closed".into();
+        }),
         ("draft", |g| g.open_prs[0].is_draft = true),
         ("pr hold", |g| {
             g.open_prs[0].labels.push(LABEL_NEEDS_HUMAN.into());

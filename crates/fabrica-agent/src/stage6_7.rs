@@ -302,11 +302,7 @@ impl IssueAgentRunner {
             return Ok(awaiting_review());
         }
         let issue = github.get_issue_uncached(repo, issue_number).await?;
-        if issue.number != issue_number
-            || !issue.is_open()
-            || issue.is_pull_request
-            || issue.has_any_label(&[LABEL_NEEDS_HUMAN])
-        {
+        if !Self::can_advance_linked_issue(&issue, issue_number) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
         if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
