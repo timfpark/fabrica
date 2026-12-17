@@ -3951,6 +3951,27 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
         .await
         .unwrap();
 
+    // Match complete (repo, issue) pairs, not reviewers or a cross-product of the keys.
+    let authors = store
+        .list_issue_authors_for_keys(&BTreeSet::from([
+            ("octo/tp-a".to_string(), 102),
+            ("octo/tp-a".to_string(), 103),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(authors.len(), 1);
+    assert_eq!(authors[0].issue_number, 103);
+    assert_eq!(authors[0].agent, "octo-agent-beatriz[bot]");
+    assert_eq!(authors[0].last_seen_at, dt("2026-12-09T11:00:00Z"));
+    let unmatched = store
+        .list_issue_authors_for_keys(&BTreeSet::from([
+            ("octo/tp-a".to_string(), 102),
+            ("octo/tp-b".to_string(), 103),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(unmatched.len(), 0);
+
     let ev_103 = make_event(
         "tp-ev-103-merged",
         events::PR_MERGED,
