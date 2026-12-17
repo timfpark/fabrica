@@ -170,7 +170,9 @@ ARGS="$*"
 hdr() {{
   printf 'HTTP/2.0 %s\r\nDate: Tue, 15 Dec 2026 11:00:00 GMT\r\n\r\n' "$1"
 }}
-if [[ "$ARGS" == *"/user"* ]]; then
+if [[ "$ARGS" == "repo view --json nameWithOwner --jq .nameWithOwner" ]]; then
+  echo acme/demo
+elif [[ "$ARGS" == *"/user"* ]]; then
   if [[ -n "${{TEST_NO_AUTH:-}}" ]]; then echo 'private-auth-error' >&2; exit 1; fi
   hdr "200 OK"
   cat <<'JSON'
@@ -239,6 +241,12 @@ elif [[ "$ARGS" == *"POST /repos/acme/demo/issues "* ]]; then
   hdr "201 Created"; echo '{{"number":7,"html_url":"https://github.com/acme/demo/issues/7"}}'
 elif [[ "$ARGS" == "issue pin 7 --repo acme/demo" ]]; then
   touch "$HOME/pinned"
+elif [[ "$ARGS" == *"/repos/acme/demo/issues/9"* ]]; then
+  hdr "200 OK"; echo '{{"number":9,"title":"Closed","state":"closed"}}'
+elif [[ "$ARGS" == *"/repos/acme/demo/issues/404"* || "$ARGS" == *"labels=unreadable&"* ]]; then
+  hdr "404 Not Found"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"labels=ambiguous&"* ]]; then
+  hdr "200 OK"; echo '[{{"number":7,"title":"First","state":"open"}},{{"number":8,"title":"Second","state":"open"}}]'
 elif [[ "$ARGS" == *"/repos/acme/demo/issues/10"* ]]; then
   hdr "200 OK"
   cat <<'JSON'
@@ -1235,6 +1243,175 @@ fn rulesets_audit_enforces_active_rules_but_allows_limited_visibility_and_offlin
     assert!(out.status.success());
     assert!(!log.exists());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("rulesets_audit"));
+}
+
+#[cfg(unix)]
+mod init_backlog {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn checkout(dir: &Path, origin: &str, backlog: Option<&str>) -> Command {
+        install_fake_cli_tools(dir, true, &dir.join("calls"));
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "remote.origin.url", origin],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        if let Some(backlog) = backlog {
+            fs::create_dir(root.join(".fabrica")).unwrap();
+            fs::write(
+                root.join(".fabrica/config.yml"),
+                format!("version: 1\nbacklog: {backlog}\n"),
+            )
+            .unwrap();
+        }
+        let mut cmd = fabrica_bin();
+        cmd.args(["init", "--json"])
+            .current_dir(root.join("src"))
+            .env_clear()
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            );
+        cmd
+    }
+
+    const ORIGIN: &str = "https://github.com/ACME/DEMO.git";
+
+    #[test]
+    fn init_previews_and_applies_only_the_configured_backlog() {
+        for (config, query, target) in [
+            ("{issue: 8, label: ignored}", "/issues/8", "#8"),
+            ("{label: 'team:queue'}", "labels=team%3Aqueue", "#7"),
+            ("{backend: project_v2, project_v2: {number: 3}}", "", ""),
+        ] {
+            for dry in [true, false] {
+                let dir = tempdir().unwrap();
+                let path = dir.path();
+                let mut cmd = checkout(path, ORIGIN, Some(config));
+                if target == "#7" {
+                    fs::write(path.join("backlog"), "").unwrap();
+                }
+                let out = cmd
+                    .current_dir(path)
+                    .args(["--repo", "acme/demo", "--dir", "repo"])
+                    .args(dry.then_some("--dry-run"))
+                    .output()
+                    .unwrap();
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert!(out.status.success(), "{report}");
+                let items = report["items"].as_array().unwrap();
+                let calls = fs::read_to_string(path.join("calls")).unwrap();
+                assert!(!calls.contains("POST /repos/acme/demo/issues"));
+                assert!(!calls.contains("labels=fabrica") && !calls.contains("labels=ignored"));
+                if target.is_empty() {
+                    assert!(
+                        items
+                            .iter()
+                            .any(|i| i["category"] == "backlog" && i["status"] == "skipped")
+                    );
+                    assert!(!calls.contains("/issues") && !calls.contains("isPinned"));
+                } else {
+                    assert!(calls.contains(query), "{calls}");
+                    assert!(items.iter().any(|i| i["category"] == "backlog_issue"
+                        && i["target"] == target
+                        && i["status"] == "already_exists"));
+                    if target == "#7" {
+                        let status = if dry { "would_update" } else { "updated" };
+                        assert!(items.iter().any(|i| i["category"] == "backlog_pin"
+                            && i["target"] == target
+                            && i["status"] == status));
+                    }
+                }
+                assert_eq!(calls.contains("issue pin "), !dry && target == "#7");
+            }
+        }
+    }
+
+    #[test]
+    fn init_reports_the_failed_lookup_without_creating_or_pinning_a_replacement() {
+        for (config, target, reason) in [
+            ("{issue: 9, label: ignored}", "#9", "no open issue"),
+            ("{issue: 404}", "#404", "failed to query"),
+            ("{label: missing}", "missing", "no open issue"),
+            ("{label: ambiguous}", "ambiguous", "#7, #8"),
+            ("{label: unreadable}", "unreadable", "failed to query"),
+        ] {
+            let dir = tempdir().unwrap();
+            let out = checkout(dir.path(), ORIGIN, Some(config))
+                .env("TEST_FRESH", "1")
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(!out.status.success(), "{report}");
+            let item = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["category"] == "backlog_issue")
+                .unwrap();
+            assert_eq!(item["status"], "failed");
+            assert_eq!(item["target"], target);
+            let message = item["message"].as_str().unwrap();
+            assert!(
+                message.contains(target) && message.contains(reason),
+                "{message}"
+            );
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            assert!(!calls.contains("POST /repos/acme/demo/issues"));
+            assert!(!calls.contains("isPinned") && !calls.contains("issue pin "));
+        }
+    }
+
+    #[test]
+    fn init_rejects_invalid_matching_config_before_writes() {
+        let dir = tempdir().unwrap();
+        let out = checkout(dir.path(), ORIGIN, Some("{issue: 0}"))
+            .env("FABRICA_REPO", " acme/demo ")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("backlog.issue"));
+        assert!(!dir.path().join("calls").exists());
+        assert!(!dir.path().join("repo/.github").exists());
+    }
+
+    #[test]
+    fn init_creates_and_pins_the_default_on_fresh_or_unrelated_checkouts() {
+        for (origin, config) in [
+            (ORIGIN, None),
+            ("https://github.com/other/repo.git", Some("{issue: 0}")),
+        ] {
+            let dir = tempdir().unwrap();
+            let out = checkout(dir.path(), origin, config)
+                .args(["--repo", "acme/demo"])
+                .env("TEST_FRESH", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            assert!(calls.contains("labels=fabrica%3Abacklog"));
+            assert_eq!(calls.matches("POST /repos/acme/demo/issues ").count(), 1);
+            assert_eq!(calls.matches("issue pin 7 --repo acme/demo").count(), 1);
+        }
+    }
 }
 
 #[cfg(unix)]

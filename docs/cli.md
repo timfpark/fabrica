@@ -2,7 +2,7 @@
 title: Fabrica CLI Reference
 description: Canonical reference for the fabrica CLI subcommands, configuration precedence, environment overrides, and exit codes
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-17
 ms.topic: reference
 keywords:
   - cli
@@ -118,7 +118,7 @@ Redirected input requires `--stdin`, with one answer per prompt, skipping existi
 
 ### `fabrica init`
 
-Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the pinned central Backlog Issue (`fabrica:backlog`), `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.
+Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run
@@ -133,9 +133,15 @@ fabrica init --repo <owner>/<repo>
 | `--skip-github`         | Scaffold local starter files only; skip GitHub label and Backlog Issue creation    |
 | `--json`                | Emit machine-readable JSON output                                                  |
 
-Ruleset options are opt-in. Both modes use `merge.strategy` and `review.required_approvals` from the target directory's `.fabrica/config.yml` (built-in defaults if absent). Choose **one** mode:
+For GitHub setup, both preview and apply read the local `.fabrica/config.yml` from the checkout selected by `--dir` or the current Git root. Its `origin` must match the target repository (case-insensitive). A missing file or unmatched checkout uses defaults. Invalid matching configuration stops initialization before any writes.
 
-* `--print-ruleset` writes only the canonical `fabrica-default-branch` JSON to stdout and exits without GitHub requests or file writes.
+* With `backlog.backend: project_v2`, init skips the Markdown Backlog Issue. Verify the project separately.
+* Otherwise, `backlog.issue` takes precedence over `backlog.label`. Init pins the matching open issue if needed. A configured number or custom label must identify exactly one open issue; failed or ambiguous lookups never create a replacement.
+* Without a configured number or custom label, init looks for `fabrica:backlog`. Only an empty result creates and pins a new Backlog Issue.
+
+Ruleset options are opt-in. Both modes use `merge.strategy` and `review.required_approvals` (built-in defaults if absent). Choose **one** mode:
+
+* `--print-ruleset` reads the target directory's `.fabrica/config.yml` directly, writes only the canonical `fabrica-default-branch` JSON to stdout and exits without GitHub requests or file writes.
 * `--provision-ruleset` adds a human-admin step to normal initialization. It creates or replaces only the exact repository-level `fabrica-default-branch` Ruleset, never an inherited policy. Requires `administration: write` and conflicts with `--skip-github`. With `--dry-run --json`, the `ruleset` item reports `would_create` or `would_update`.
 
 | Modifier                                   | Effect                                                                                                      |

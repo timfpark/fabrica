@@ -87,7 +87,7 @@ pub async fn onboarding_target<E: GhExecutor>(
     Ok(target)
 }
 
-/// Idempotently provisions ADR 0002 coordination labels and the pinned central Backlog Issue
+/// Idempotently provisions ADR 0002 coordination labels and the configured backlog
 /// on `repo` via [`GhClient`] (ADR 0005 `fabrica init`).
 ///
 /// Returns `(ok, items)` so the caller can combine GitHub provisioning results with local
@@ -96,6 +96,7 @@ pub async fn provision_github_repository<E: GhExecutor>(
     gh: &GhClient<E>,
     repo: &str,
     dry_run: bool,
+    backlog: &BacklogConfig,
 ) -> (bool, Vec<InitItemReport>) {
     let mut items = Vec::new();
 
@@ -121,7 +122,7 @@ pub async fn provision_github_repository<E: GhExecutor>(
         }
     }
 
-    provision_setup(gh, repo, dry_run, &BacklogConfig::default(), None).await
+    provision_setup(gh, repo, dry_run, backlog, None).await
 }
 
 /// Preview setup after `onboarding_target` has checked Issues. Never propose a second
@@ -254,19 +255,22 @@ async fn provision_setup<E: GhExecutor>(
             .await
             .map(|(issues, _)| issues)
     };
+    let target = backlog
+        .issue
+        .map_or_else(|| backlog.label.clone(), |number| format!("#{number}"));
     match issues {
         Ok(issues) if issues.len() > 1 => {
             ok = false;
             let nums: Vec<String> = issues.iter().map(|i| format!("#{}", i.number)).collect();
             items.push(InitItemReport {
                 category: "backlog_issue".to_string(),
-                target: BACKLOG_ISSUE_LABEL.to_string(),
                 status: InitActionStatus::Failed,
                 message: format!(
-                    "found {} open issues labeled '{BACKLOG_ISSUE_LABEL}' ({}); expected at most 1",
+                    "found {} open issues labeled '{target}' ({}); expected at most 1",
                     issues.len(),
                     nums.join(", ")
                 ),
+                target,
             });
         }
         Ok(issues) if issues.len() == 1 => {
@@ -322,9 +326,9 @@ async fn provision_setup<E: GhExecutor>(
             ok = false;
             items.push(InitItemReport {
                 category: "backlog_issue".into(),
-                target: "configured backlog".into(),
                 status: InitActionStatus::Failed,
-                message: "no open issue matches the configured backlog".into(),
+                message: format!("no open issue matches the configured backlog '{target}'"),
+                target,
             });
         }
         Ok(_) => {
@@ -395,9 +399,9 @@ async fn provision_setup<E: GhExecutor>(
             ok = false;
             items.push(InitItemReport {
                 category: "backlog_issue".to_string(),
-                target: BACKLOG_ISSUE_LABEL.to_string(),
                 status: InitActionStatus::Failed,
-                message: format!("failed to query Backlog Issue: {err}"),
+                message: format!("failed to query Backlog Issue for '{target}': {err}"),
+                target,
             });
         }
     }
@@ -464,7 +468,8 @@ mod tests {
         ]);
         let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
-        let (ok, items) = provision_github_repository(&gh, "acme/demo", true).await;
+        let (ok, items) =
+            provision_github_repository(&gh, "acme/demo", true, &BacklogConfig::default()).await;
         assert!(ok);
         assert_eq!(gh.executor_calls_len_for_test(&items), 8);
         assert_eq!(
@@ -520,7 +525,8 @@ mod tests {
         ]);
         let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
-        let (ok, items) = provision_github_repository(&gh, "acme/demo", false).await;
+        let (ok, items) =
+            provision_github_repository(&gh, "acme/demo", false, &BacklogConfig::default()).await;
         assert!(ok);
         assert!(items.iter().any(|i| {
             i.category == "label" && i.target == "blocked" && i.status == InitActionStatus::Created
@@ -548,7 +554,8 @@ mod tests {
         ]);
         let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
-        let (ok, items) = provision_github_repository(&gh, "acme/demo", true).await;
+        let (ok, items) =
+            provision_github_repository(&gh, "acme/demo", true, &BacklogConfig::default()).await;
         assert!(!ok);
         assert!(items.iter().any(|i| {
             i.category == "backlog_issue"
