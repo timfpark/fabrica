@@ -3,8 +3,9 @@ use crate::review_requests::HumanReviewRequest;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
-    AgentIssue, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
-    LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
+    AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
+    LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease,
+    extract_subsystems_from_issue_body,
 };
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
@@ -16,7 +17,7 @@ use fabrica_core::completion::{
     human_merge_approval_candidates, is_missing_workflows_permission_error,
     non_negative_duration_ms, resolve_first_claimed_at_with_trace, touches_github_workflows,
 };
-use fabrica_core::config::LogLevel;
+use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CiCheckStatus, PrReview, PrReviewThread, are_required_approvals_met,
     build_stage7_followup_review_entries, count_distinct_peer_approvals, summarize_check_runs,
@@ -396,14 +397,39 @@ impl IssueAgentRunner {
         }
         let author_owned = pr_author.eq_ignore_ascii_case(&self.ctx.agent_login);
         let workflows = touches_github_workflows(&diff_snapshot.changed_files);
-        if author_owned {
-            self.publish_human_gate(
+        let publish_gate = async |manual_merge| match self
+            .publish_human_gate(
                 &merge_corr,
                 &gate_decision,
                 human_merge_approver.as_deref(),
-                workflows && human_merge_approver.is_some(),
+                manual_merge,
             )
-            .await?;
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+                if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
+            {
+                Ok(Some(detail))
+            }
+            Err(err) => Err(err),
+        };
+        if author_owned
+            && let Some(detail) = publish_gate(workflows && human_merge_approver.is_some()).await?
+        {
+            let _ = s6.feature_worktree.cleanup();
+            drop(eligibility);
+            return self
+                .escalate_pr_to_human(
+                    live_issue.number,
+                    live_pr,
+                    Stage::ConflictResolution,
+                    "check_run_publish_failed",
+                    &format!("Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"),
+                    &s6.issue_budget,
+                )
+                .await
+                .map(Stage6Outcome::Completed);
         }
         drop(eligibility);
 
@@ -463,14 +489,17 @@ impl IssueAgentRunner {
         let merge_result = match merge_result {
             Ok(res) => res,
             Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
-                if author_owned && human_merge_approver.is_some() {
-                    self.publish_human_gate(
-                        &merge_corr,
-                        &gate_decision,
-                        human_merge_approver.as_deref(),
-                        true,
-                    )
-                    .await?;
+                let mut reason = String::from(
+                    "GitHub rejected automated merge due to missing `workflows` \
+                     permission on the agent token; manual merge is required.",
+                );
+                if author_owned
+                    && human_merge_approver.is_some()
+                    && let Some(detail) = publish_gate(true).await?
+                {
+                    reason
+                        .push_str("\n- **Check Run update failed** (`check_run_publish_failed`): ");
+                    reason.push_str(&detail);
                 }
                 return self
                     .handoff_for_human_merge(
@@ -482,10 +511,7 @@ impl IssueAgentRunner {
                         first_claimed_at,
                         gate_decision,
                         s6.feature_worktree,
-                        Some(
-                            "GitHub rejected automated merge due to missing `workflows` \
-                             permission on the agent token; manual merge is required.",
-                        ),
+                        Some(&reason),
                     )
                     .await;
             }
