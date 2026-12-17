@@ -1145,17 +1145,30 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
-    fn list_issue_lifecycles<'a>(
+    fn list_issue_lifecycles_scoped<'a>(
         &'a self,
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
+        keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
         Box::pin(async move {
             let limit = normalize_page_limit(pagination.limit);
             let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
             let cursor = decode_issues_cursor(pagination)?;
 
-            let mut qb = build_list_issue_lifecycles_query(query, cursor.as_ref(), fetch_limit);
+            let key_columns = if let Some(keys) = keys {
+                let mut repos = Vec::with_capacity(keys.len());
+                let mut numbers = Vec::with_capacity(keys.len());
+                for (repo, number) in keys {
+                    repos.push(repo.clone());
+                    numbers.push(u64_to_i64(*number, "issue_number")?);
+                }
+                Some((repos, numbers))
+            } else {
+                None
+            };
+            let mut qb =
+                build_list_issue_lifecycles_query(query, cursor.as_ref(), fetch_limit, key_columns);
             let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
                 TelemetryStoreError::Query(format!("failed to list_issue_lifecycles: {e}"))
             })?;

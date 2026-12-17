@@ -1,14 +1,17 @@
+use crate::escalations::query_escalations;
 use chrono::{DateTime, Utc};
+use fabrica_core::escalations::EscalationStatus;
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{LogRecord, event_fields, events};
+use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
-    IssueTimelineResponse, IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
-    decompose_issue_timeline, normalize_issue_lifecycle_statuses,
+    IssueEscalationFilter, IssueLifecycleKey, IssueTimelineResponse, IssuesListResponse,
+    IssuesQuery, PaginationQuery, StageBreakdownItem, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    TimelineDecompositionInput, TimelineEntry, TimelineEntrySource, decompose_issue_timeline,
+    normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Read-only query service for `GET /v1/issues` and `GET /v1/issues/{issue_number}/timeline`
@@ -29,6 +32,16 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
         &self,
         query: &IssuesQuery,
         pagination: &PaginationQuery,
+    ) -> Result<IssuesListResponse, TelemetryStoreError> {
+        self.list_issues_with_escalation(query, pagination, None)
+            .await
+    }
+
+    pub async fn list_issues_with_escalation(
+        &self,
+        query: &IssuesQuery,
+        pagination: &PaginationQuery,
+        escalation: Option<IssueEscalationFilter>,
     ) -> Result<IssuesListResponse, TelemetryStoreError> {
         if let (Some(from), Some(to)) = (query.range.from, query.range.to)
             && from > to
@@ -53,9 +66,48 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             cursor: normalize_opt_string(pagination.cursor.as_deref()),
         };
 
-        self.store
-            .list_issue_lifecycles(&normalized_query, &normalized_pagination)
-            .await
+        match escalation {
+            None => {
+                self.store
+                    .list_issue_lifecycles(&normalized_query, &normalized_pagination)
+                    .await
+            }
+            Some(IssueEscalationFilter::Outstanding) => {
+                let keys = self
+                    .outstanding_issue_keys(normalized_query.range.repo.as_deref())
+                    .await?;
+                self.store
+                    .list_issue_lifecycles_scoped(
+                        &normalized_query,
+                        &normalized_pagination,
+                        Some(&keys),
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn outstanding_issue_keys(
+        &self,
+        repo: Option<&str>,
+    ) -> Result<BTreeSet<IssueLifecycleKey>, TelemetryStoreError> {
+        let repos = match repo {
+            Some(repo) => vec![repo.to_owned()],
+            None => self.store.list_known_repos().await?,
+        };
+        let mut keys = BTreeSet::new();
+        for repo in repos {
+            // Agent/role and recency scope the lifecycle, not its trigger or resolution evidence.
+            let snapshot = query_escalations(self.store.as_ref(), &repo, None).await?;
+            for (target, history) in snapshot.items {
+                if let DiagnosticTarget::Issue(number) = target
+                    && history.latest.status == EscalationStatus::Outstanding
+                {
+                    keys.insert((repo.clone(), number));
+                }
+            }
+        }
+        Ok(keys)
     }
 
     /// Reconstructs the unified chronological runner + GitHub timeline, wall-clock phase spans,

@@ -2121,6 +2121,38 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         store.upsert_issue_lifecycle(lc).await.unwrap();
     }
 
+    let mut trigger = LogRecord::new(
+        LogLevel::Info,
+        events::ESCALATION_TRIGGERED,
+        &CorrelationContext {
+            agent: "former-agent".into(),
+            repo: lc2.repo.clone(),
+            issue_number: Some(lc2.issue_number),
+            issue_trace_id: Some(lc2.issue_trace_id.clone()),
+            ..Default::default()
+        },
+        dt(10, 30),
+        Map::new(),
+    );
+    trigger.event_id = "beta-trigger".into();
+    store.ingest_events(&[trigger]).await.unwrap();
+    store
+        .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+            repo: lc2.repo.clone(),
+            entity_type: "issue".into(),
+            entity_number: lc2.issue_number,
+            github_event_id: "beta-label".into(),
+            event_type: "labeled".into(),
+            actor: None,
+            label_name: Some("needs-human".into()),
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: dt(10, 29),
+        }])
+        .await
+        .unwrap();
+
     store
         .upsert_issue_participants(&[
             IssueParticipantRecord {
@@ -2456,8 +2488,31 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
     assert_eq!(combined_multi.issues.len(), 1);
     assert_eq!(combined_multi.issues[0].issue_number, 10);
 
-    // Empty or unknown status tokens return 400 Bad Request
+    let outstanding = format!("{base_url}/v1/issues?escalation=outstanding&limit=1");
+    assert_eq!(
+        client.get(&outstanding).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let filtered: IssuesListResponse = client
+        .get(&outstanding)
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered.issues, vec![lc2]);
+    assert_eq!(filtered.next_cursor, None);
+
+    // Empty, repeated or unsupported filter values return 400 Bad Request.
     for bad_query in [
+        "escalation=",
+        "escalation=resolved",
+        "escalation=outstanding,unknown",
+        "escalation=outstanding&escalation=outstanding",
         "status=",
         "status=in_progress,",
         "status=,escalated",

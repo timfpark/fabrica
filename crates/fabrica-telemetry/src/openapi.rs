@@ -21,13 +21,14 @@ use fabrica_core::telemetry_api::{
     AgentsSummaryResponse, CiBaselineGroup, CiBaselineSample, CiBaselinesResponse,
     CommandBaselineGroup, CommandBaselineSample, CommandBaselinesResponse, ConwipCapacitySummary,
     DurationDistribution, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse,
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssueLoopSummary, IssueTimelineResponse, IssuesListResponse,
-    KpisSummaryResponse, LocksHealthResponse, PhaseBreakdownSummary, PhaseBucket, PhaseSpan,
-    RepoConwipCapacity, RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse,
-    SpanPassKind, StageBreakdownItem, StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit,
-    ThroughputSeriesResponse, TimelineEntry, TimelineEntrySource, TopologyEdgeKind,
-    TopologyLoopKind, WorkflowLoopCycleItem, WorkflowTransitionItem,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueEscalationFilter,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueLoopSummary, IssueTimelineResponse,
+    IssuesListResponse, KpisSummaryResponse, LocksHealthResponse, PhaseBreakdownSummary,
+    PhaseBucket, PhaseSpan, RepoConwipCapacity, RepoSyncStatus, ReviewEffectivenessGroup,
+    ReviewsEffectivenessResponse, SpanPassKind, StageBreakdownItem, StoredTelemetryEvent,
+    ThroughputBucket, ThroughputBucketUnit, ThroughputSeriesResponse, TimelineEntry,
+    TimelineEntrySource, TopologyEdgeKind, TopologyLoopKind, WorkflowLoopCycleItem,
+    WorkflowTransitionItem,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -109,6 +110,7 @@ impl Modify for SecurityAddon {
             IngestEventsRequest,
             IngestMetricsRequest,
             IngestResponse,
+            IssueEscalationFilter,
             IssueLifecycleStatus,
             IssueLifecycleSummary,
             IssueLoopSummary,
@@ -196,6 +198,21 @@ mod tests {
         assert!(parsed["paths"]["/v1/agents"]["get"].is_object());
         assert!(parsed["paths"]["/v1/agents/{agent}/activity"]["get"].is_object());
         assert!(parsed["paths"]["/v1/issues"]["get"].is_object());
+        let escalation = parsed["paths"]["/v1/issues"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|param| param["name"] == "escalation")
+            .expect("Issues escalation filter");
+        assert_eq!(escalation["required"], false);
+        assert_eq!(
+            escalation["schema"]["$ref"],
+            "#/components/schemas/IssueEscalationFilter"
+        );
+        assert_eq!(
+            parsed["components"]["schemas"]["IssueEscalationFilter"]["enum"],
+            serde_json::json!(["outstanding"])
+        );
         assert!(parsed["paths"]["/v1/issues/{issue_number}/timeline"]["get"].is_object());
         assert!(parsed["paths"]["/v1/kpis/summary"]["get"].is_object());
         assert!(parsed["paths"]["/v1/kpis/throughput"]["get"].is_object());

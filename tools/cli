@@ -28,13 +28,20 @@ main() {
     exit 1
   fi
 
-  cargo build \
-    --release \
-    --manifest-path "${REPO_ROOT}/Cargo.toml" \
-    --package fabrica-runner \
-    --bin fabrica
-
   local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  (
+    if [[ "$target_dir" != /* ]]; then
+      export CARGO_TARGET_DIR="${PWD}/${target_dir}"
+    fi
+    # Rustup selects the toolchain from the working directory, not --manifest-path.
+    cd "$REPO_ROOT"
+    cargo build \
+      --release \
+      --manifest-path "${REPO_ROOT}/Cargo.toml" \
+      --package fabrica-runner \
+      --bin fabrica
+  )
+
   local bin_path
   if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
     bin_path="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica"

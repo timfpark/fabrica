@@ -904,7 +904,7 @@
         "tags": [
           "issues"
         ],
-        "summary": "Lists tracked issue lifecycles across one or all repositories with optional status,\nagent/role, time-range, and cursor pagination filters.",
+        "summary": "Lists tracked issue lifecycles across one or all repositories with optional status,\nescalation, agent/role, time-range, and cursor pagination filters.",
         "operationId": "list_issues_handler",
         "parameters": [
           {
@@ -926,6 +926,15 @@
               "type": "string"
             },
             "example": "in_progress,awaiting_review"
+          },
+          {
+            "name": "escalation",
+            "in": "query",
+            "description": "Restrict to issues with a confirmed outstanding escalation before pagination.\nIndependent of lifecycle status and agent liveness. Other values return 400.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/IssueEscalationFilter"
+            }
           },
           {
             "name": "agent",
@@ -2748,6 +2757,13 @@
             "minimum": 0
           }
         }
+      },
+      "IssueEscalationFilter": {
+        "type": "string",
+        "description": "Work-level filter independent of lifecycle status and current fleet assignment.",
+        "enum": [
+          "outstanding"
+        ]
       },
       "IssueLifecycleStatus": {
         "type": "string",

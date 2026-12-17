@@ -700,11 +700,20 @@ fn build_list_issue_lifecycles_sql(
     query: &IssuesQuery,
     cursor: Option<&(String, String, i64)>,
     fetch_limit: i64,
+    keys_json: Option<String>,
 ) -> (String, Vec<SqlValue>) {
     let mut sql = issue_lifecycle_select_sql(Some("l"));
     sql.push_str(" WHERE 1 = 1");
     let mut values: Vec<SqlValue> = Vec::new();
 
+    if let Some(keys) = keys_json {
+        values.push(SqlValue::Text(keys));
+        sql.push_str(
+            " AND (l.repo, l.issue_number) IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1)
+            )",
+        );
+    }
     if let Some(r) = query.range.repo.as_deref() {
         values.push(SqlValue::Text(r.to_owned()));
         let _ = write!(sql, " AND l.repo = ?{}", values.len());
@@ -1777,10 +1786,11 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
-    fn list_issue_lifecycles<'a>(
+    fn list_issue_lifecycles_scoped<'a>(
         &'a self,
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
+        keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
         let query = query.clone();
         let pagination = pagination.clone();
@@ -1794,11 +1804,19 @@ impl TelemetryStore for SqliteTelemetryStore {
                 .map(decode_lifecycle_cursor)
                 .transpose()?;
             let limit = effective_page_limit(pagination.limit);
+            let keys_json = keys
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| TelemetryStoreError::Query(format!("encoding issue keys: {e}")))?;
 
             self.with_conn(move |conn| {
                 let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-                let (sql, values) =
-                    build_list_issue_lifecycles_sql(&query, cursor.as_ref(), fetch_limit);
+                let (sql, values) = build_list_issue_lifecycles_sql(
+                    &query,
+                    cursor.as_ref(),
+                    fetch_limit,
+                    keys_json,
+                );
 
                 let mut stmt = conn.prepare(&sql).map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -2903,7 +2921,8 @@ mod tests {
             ISSUE_LIFECYCLE_SELECT.as_str(),
             issue_lifecycle_select_sql(None)
         );
-        let (list_sql, _) = build_list_issue_lifecycles_sql(&IssuesQuery::default(), None, 50);
+        let (list_sql, _) =
+            build_list_issue_lifecycles_sql(&IssuesQuery::default(), None, 50, None);
         let expected_list_prefix = format!("{} WHERE 1 = 1", issue_lifecycle_select_sql(Some("l")));
         assert!(
             list_sql.starts_with(&expected_list_prefix),
@@ -3162,7 +3181,7 @@ mod tests {
         ];
 
         for case in cases {
-            let (sql, values) = build_list_issue_lifecycles_sql(&case.query, case.cursor, 51);
+            let (sql, values) = build_list_issue_lifecycles_sql(&case.query, case.cursor, 51, None);
             let plan = explain_plan(&conn, &sql, &values);
             let joined = plan.join(" | ");
             assert!(

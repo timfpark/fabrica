@@ -17,19 +17,20 @@ use fabrica_core::telemetry::{
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
-    EventWorkItemFilter, ExecutionBaselineRecord, IngestEventsRequest, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssueLoopSummary, IssueParticipantRecord, IssuesQuery, PaginationQuery,
-    RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity, SpanPassKind, StoredGitHubTimelineEvent,
-    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyEdgeKind,
-    TopologyLoopKind, TopologyQuery, TopologyStatus, UNKNOWN_RUNNER_VERSION,
-    UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
-    WorkflowTransitionItem, compute_host_profile_hash, project_execution_baselines,
-    project_fleet_states, unknown_host_profile,
+    EventWorkItemFilter, ExecutionBaselineRecord, IngestEventsRequest, IssueEscalationFilter,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueLoopSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS,
+    RepoConwipCapacity, SpanPassKind, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyEdgeKind, TopologyLoopKind,
+    TopologyQuery, TopologyStatus, UNKNOWN_RUNNER_VERSION, UnitTopologyProjection,
+    WorkflowLoopCycleItem, WorkflowStageExecutionRecord, WorkflowTransitionItem,
+    compute_host_profile_hash, project_execution_baselines, project_fleet_states,
+    unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
-    FleetLivenessService, InMemoryTelemetryStore, KpisQueryService, StreamNotification,
-    TelemetryEventHub, TelemetryIngestionService, query_escalations,
+    FleetLivenessService, InMemoryTelemetryStore, IssuesQueryService, KpisQueryService,
+    StreamNotification, TelemetryEventHub, TelemetryIngestionService, query_escalations,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -4462,10 +4463,12 @@ async fn run_event_conformance(store: &dyn TelemetryStore) {
     assert_eq!(pending[1].unit_key, "r2");
 }
 
-async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapshot {
+async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSnapshot {
     use DiagnosticTarget::{Issue, Pr};
     use EscalationStatus::{Outstanding, Resolved, Unknown};
 
+    let service = IssuesQueryService::new(Arc::clone(&store));
+    let store = store.as_ref();
     let repo = "test/escalations";
     let at = |minute| dt("2026-12-14T12:00:00Z") + Duration::minutes(minute);
     let trigger = |id: &str, issue, pr, minute| {
@@ -4527,6 +4530,36 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
         make_fleet_state(repo, "original", "stopped", RunnerState::Idle, None, at(10));
     stopped.stopped_at = Some(at(10));
     store.upsert_fleet_state(&stopped).await.unwrap();
+    for (scope, number, minute) in [
+        (repo, 1, 10),
+        (repo, 2, 12),
+        (repo, 12, 13),
+        ("test/other", 1, 9),
+        ("test/other", 2, 14),
+    ] {
+        store
+            .upsert_issue_lifecycle(&make_lifecycle(
+                scope,
+                number,
+                IssueLifecycleStatus::InProgress,
+                Some("replacement"),
+                at(minute),
+            ))
+            .await
+            .unwrap();
+    }
+    store
+        .upsert_issue_participants(&[IssueParticipantRecord {
+            repo: repo.into(),
+            issue_number: 1,
+            issue_trace_id: compute_issue_trace_id(repo, 1),
+            agent: "peer".into(),
+            role: AgentIssueRole::Reviewer,
+            first_seen_at: at(1),
+            last_seen_at: at(2),
+        }])
+        .await
+        .unwrap();
     store
         .upsert_issue_lifecycle(&make_lifecycle(
             repo,
@@ -4543,6 +4576,10 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
         milestone("pr", 12, "block-review", "labeled", 2),
         milestone("issue", 2, "clear", "unlabeled", 4),
         milestone("issue", 3, "old", "unlabeled", 1),
+        StoredGitHubTimelineEvent {
+            repo: "test/other".into(),
+            ..milestone("issue", 1, "other-block", "labeled", 7)
+        },
         StoredGitHubTimelineEvent {
             repo: "test/other".into(),
             ..milestone("issue", 3, "wrong-repo", "closed", 6)
@@ -4579,6 +4616,48 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
         Resolved { at: at(4) }
     );
     assert_eq!(snapshot.items[&Issue(3)].latest.status, Unknown);
+
+    // Newer resolved, unknown, PR-only and unrelated work must not consume a page.
+    let outstanding = Some(IssueEscalationFilter::Outstanding);
+    let mut page = PaginationQuery {
+        limit: Some(1),
+        cursor: None,
+    };
+    for scope in [repo, "test/other"] {
+        let result = service
+            .list_issues_with_escalation(&IssuesQuery::default(), &page, outstanding)
+            .await
+            .unwrap();
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.issues[0].repo, scope);
+        assert_eq!(result.issues[0].issue_number, 1);
+        assert_eq!(result.next_cursor.is_some(), scope == repo);
+        page.cursor = result.next_cursor;
+    }
+    let mut scoped = IssuesQuery {
+        range: TimeRangeQuery {
+            repo: Some(repo.into()),
+            agent: Some("peer".into()),
+            from: Some(at(10)),
+            to: Some(at(10)),
+        },
+        statuses: vec![IssueLifecycleStatus::InProgress, IssueLifecycleStatus::Open],
+        role: Some(AgentRoleFilter::Reviewer),
+    };
+    let reviewed = service
+        .list_issues_with_escalation(&scoped, &page, outstanding)
+        .await
+        .unwrap();
+    assert_eq!(reviewed.issues.len(), 1);
+    assert_eq!(reviewed.issues[0].issue_number, 1);
+    scoped.role = Some(AgentRoleFilter::Author);
+    assert_eq!(
+        service
+            .list_issues_with_escalation(&scoped, &page, outstanding)
+            .await
+            .unwrap(),
+        IssuesListResponse::default()
+    );
 
     let mut later = trigger("again", Some(2), None, 7);
     later.agent = "second".into();
@@ -4619,6 +4698,20 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
     assert_eq!(recurring.previous.len(), 1);
     assert_eq!(recurring.previous[0].status, Resolved { at: at(4) });
     assert_eq!(recurring.previous[0].agent, "original");
+    let query = IssuesQuery {
+        range: TimeRangeQuery {
+            repo: Some(repo.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let recurring_page = service
+        .list_issues_with_escalation(&query, &page, outstanding)
+        .await
+        .unwrap();
+    assert_eq!(recurring_page.issues.len(), 1);
+    assert_eq!(recurring_page.issues[0].issue_number, 2);
+    assert_eq!(recurring_page.next_cursor, None);
     let original = query_escalations(store, repo, Some("original"))
         .await
         .unwrap();
@@ -4699,6 +4792,13 @@ async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapsho
         Resolved { at: at(11) }
     );
     assert_eq!(snapshot.outstanding_count(), 0);
+    assert_eq!(
+        service
+            .list_issues_with_escalation(&query, &page, outstanding)
+            .await
+            .unwrap(),
+        IssuesListResponse::default()
+    );
     snapshot
 }
 
@@ -4898,11 +4998,11 @@ async fn fleet_escalation_delivery() {
 
 #[tokio::test]
 async fn escalation_store_conformance() {
-    let expected = escalation_conformance(&InMemoryTelemetryStore::default()).await;
+    let expected = escalation_conformance(Arc::new(InMemoryTelemetryStore::default())).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("escalations.db");
     assert_eq!(
-        escalation_conformance(&SqliteTelemetryStore::open(&path).unwrap()).await,
+        escalation_conformance(Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await,
         expected
     );
     let reopened = SqliteTelemetryStore::open(&path).unwrap();
@@ -4913,7 +5013,10 @@ async fn escalation_store_conformance() {
         expected
     );
     if let Some(env) = IsolatedPostgresSchema::setup().await {
-        assert_eq!(escalation_conformance(&env.store).await, expected);
+        assert_eq!(
+            escalation_conformance(Arc::new(env.store.clone())).await,
+            expected
+        );
         env.teardown().await;
     }
 }
