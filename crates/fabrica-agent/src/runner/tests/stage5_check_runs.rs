@@ -87,6 +87,13 @@ async fn assert_push_escalated(
     assert!(diagnostic.contains(&pushed));
     assert!(diagnostic.contains("publication denied: [REDACTED]"));
     assert!(!diagnostic.contains("synthetic-private-value"));
+    let escalation = super::escalation_telemetry::only_escalation(&telemetry);
+    assert_eq!(escalation.head_sha.as_ref(), Some(&pushed));
+    assert_eq!(
+        escalation.fields["diagnostic_comment"]["comment_id"].to_string(),
+        comments.last().unwrap().id
+    );
+    assert!(!escalation.fields.contains_key("checks"));
     if kind == AttemptType::Feedback {
         assert_eq!(state.thread_replies.len(), 1);
         assert!(state.thread_replies[0].2.contains(&pushed));

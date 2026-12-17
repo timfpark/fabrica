@@ -49,10 +49,11 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CiBranchContext,
-    CiRunOutcome, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
-    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
-    METRIC_REVIEW_QUEUE_WAIT_MS, MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort,
-    NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
+    CiRunOutcome, CommandSource, CorrelationContext, DiagnosticComment, DiagnosticTarget,
+    EscalationCheck, HeartbeatRuntimeConfig, HeartbeatStatePort, HostProfile, LogRecord,
+    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS,
+    MarkerRejectionDeduplicator, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
+    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log,
     build_marker_rejected_record, compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
@@ -3404,9 +3405,8 @@ impl IssueAgentRunner {
     ) -> Result<(), AgentError> {
         let corr = self.issue_corr(issue_number, Some(Stage::Readiness));
 
-        self.ports
-            .github
-            .comment_issue(&self.ctx.repo, issue_number, comment)
+        let diagnostic = self
+            .post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), comment)
             .await?;
         self.ports
             .github
@@ -3445,7 +3445,14 @@ impl IssueAgentRunner {
             .await?;
 
         drop(active_phase);
-        self.emit_escalation_triggered(&corr, label, reason_code, human.assignee.as_deref());
+        self.emit_escalation_triggered(
+            &corr,
+            label,
+            reason_code,
+            human.assignee.as_deref(),
+            diagnostic,
+            &[],
+        );
         Ok(())
     }
 
@@ -3470,9 +3477,8 @@ impl IssueAgentRunner {
             issue_budget.limit(),
         ));
 
-        self.ports
-            .github
-            .comment_issue(&self.ctx.repo, issue_number, &comment)
+        let diagnostic = self
+            .post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), &comment)
             .await?;
         self.ports
             .github
@@ -3522,6 +3528,8 @@ impl IssueAgentRunner {
             LABEL_NEEDS_HUMAN,
             reason_code,
             human.assignee.as_deref(),
+            diagnostic,
+            &[],
         );
 
         Ok(CycleOutcome::Escalated {
@@ -4090,18 +4098,40 @@ impl IssueAgentRunner {
             .await
     }
 
+    pub(crate) async fn post_diagnostic_comment(
+        &self,
+        target: DiagnosticTarget,
+        body: &str,
+    ) -> Result<Option<DiagnosticComment>, AgentPortError> {
+        let (DiagnosticTarget::Issue(number) | DiagnosticTarget::Pr(number)) = target;
+        let id = self
+            .ports
+            .github
+            .comment_issue_with_id(&self.ctx.repo, number, body)
+            .await?;
+        Ok(id.map(|comment_id| DiagnosticComment { target, comment_id }))
+    }
+
     pub(crate) fn emit_escalation_triggered(
         &self,
         corr: &CorrelationContext,
         label: &str,
         reason_code: &str,
         assigned_to: Option<&str>,
+        diagnostic_comment: Option<DiagnosticComment>,
+        checks: &[EscalationCheck],
     ) {
         let now = self.ports.runtime.now_utc();
         let mut fields = Map::new();
         fields.insert("label".to_string(), json!(label));
         fields.insert("reason_code".to_string(), json!(reason_code));
         fields.insert("assigned_to".to_string(), json!(assigned_to));
+        if let Some(comment) = diagnostic_comment {
+            fields.insert("diagnostic_comment".into(), json!(comment));
+        }
+        if !checks.is_empty() {
+            fields.insert("checks".into(), json!(checks));
+        }
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Warn,
             events::ESCALATION_TRIGGERED,
@@ -4177,6 +4207,7 @@ mod tests {
 
     mod backlog_reconciliation;
     mod ci_run_intervals;
+    mod escalation_telemetry;
     mod human_owner;
     mod stage3_remote_branch;
     mod stage4_check_runs;
@@ -4337,6 +4368,7 @@ mod tests {
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
+        issue_comment_calls: usize,
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
         open_prs: Vec<AgentPullRequest>,
         pr_mergeable: HashMap<u64, PrMergeableMeta>,
@@ -4371,6 +4403,7 @@ mod tests {
         draft_transitions: Vec<(u64, bool)>,
         updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
+        missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
         add_label_error: HashMap<u64, String>,
@@ -4476,10 +4509,9 @@ mod tests {
             issue_number: u64,
         ) -> BoxFuture<'a, Result<Vec<AgentIssueComment>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut state = self.0.lock().unwrap();
+                state.issue_comment_calls += 1;
+                Ok(state
                     .comments
                     .get(&issue_number)
                     .cloned()
@@ -4629,17 +4661,26 @@ mod tests {
 
         fn comment_issue<'a>(
             &'a self,
-            _repo: &'a str,
+            repo: &'a str,
             issue_number: u64,
             body: &'a str,
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             Box::pin(async move {
+                self.comment_issue_with_id(repo, issue_number, body).await?;
+                Ok(())
+            })
+        }
+
+        fn comment_issue_with_id<'a>(
+            &'a self,
+            _repo: &'a str,
+            issue_number: u64,
+            body: &'a str,
+        ) -> BoxFuture<'a, Result<Option<std::num::NonZeroU64>, AgentPortError>> {
+            Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.posted_comments.push((issue_number, body.to_string()));
-                let next_id = guard
-                    .pr_conversation_comments
-                    .get(&issue_number)
-                    .map_or(1, |v| v.len() + 1);
+                let next_id = 1000 + guard.posted_comments.len() as u64;
                 let author = guard
                     .comment_author
                     .clone()
@@ -4656,14 +4697,18 @@ mod tests {
                     .entry(issue_number)
                     .or_default()
                     .push(PrConversationComment {
-                        id: format!("posted-{next_id}"),
+                        id: next_id.to_string(),
                         author_login: author,
                         author_user_type: None,
                         author_association: AuthorAssociation::Member,
                         created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap(),
                         body: body.to_string(),
                     });
-                Ok(())
+                Ok(if guard.missing_comment_ids.contains(&issue_number) {
+                    None
+                } else {
+                    std::num::NonZeroU64::new(next_id)
+                })
             })
         }
 
@@ -6841,6 +6886,10 @@ mod tests {
             assert_eq!(git.live_worktree_count(), 0);
             assert!(git.pushed_branches.lock().unwrap().is_empty());
 
+            github
+                .comment_issue(&runner.ctx.repo, 11, "later reply")
+                .await
+                .unwrap();
             let gh_guard = github.0.lock().unwrap();
             assert_eq!(gh_guard.closed_issues.len(), 0);
             assert!(
@@ -6853,7 +6902,8 @@ mod tests {
                 gh_guard.issues[&11].assignees,
                 vec!["maintainer-alice".to_string()]
             );
-            assert_eq!(gh_guard.posted_comments.len(), 1);
+            assert_eq!(gh_guard.posted_comments.len(), 2);
+            assert_eq!(gh_guard.posted_comments[1].1, "later reply");
             assert_eq!(
                 *backlog.recorded_mutations.lock().unwrap(),
                 vec![expected_mutation]
@@ -6877,6 +6927,10 @@ mod tests {
             assert!(
                 post < esc && records[post].ts <= records[esc].ts,
                 "readiness post_run stage.completed must precede escalation.triggered"
+            );
+            assert_eq!(
+                records[esc].fields["diagnostic_comment"],
+                json!({"target_kind": "issue", "target_number": 11, "comment_id": 1001})
             );
             let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
                 &fabrica_core::telemetry_api::TimelineDecompositionInput {
@@ -7770,6 +7824,10 @@ mod tests {
             assert!(
                 post < esc && records[post].ts <= records[esc].ts,
                 "implementation post_run stage.completed must precede escalation.triggered"
+            );
+            assert_eq!(
+                records[esc].fields["diagnostic_comment"],
+                json!({"target_kind": "issue", "target_number": 11, "comment_id": 1001})
             );
             let timeline = fabrica_core::telemetry_api::decompose_issue_timeline(
                 &fabrica_core::telemetry_api::TimelineDecompositionInput {
@@ -15427,6 +15485,7 @@ mod tests {
             let github = FakeGitHub::new(state);
             let mut cfg = FabricaConfig::default();
             cfg.polling.ci_timeout_seconds = 30;
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 cfg,
                 github.clone(),
@@ -15435,7 +15494,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             assert_eq!(
                 runner.run_once().await.unwrap(),
@@ -15443,6 +15502,10 @@ mod tests {
                     issue_number: 12,
                     reason_code: reason.into(),
                 }
+            );
+            assert_eq!(
+                escalation_telemetry::only_escalation(&telemetry).fields["checks"],
+                json!([{"check_kind": "commit_status", "check_id": 10}])
             );
             let state = github.0.lock().unwrap();
             assert_eq!(state.rerun_workflows.len(), 0);
@@ -15722,6 +15785,7 @@ mod tests {
             let github = FakeGitHub::new(gh_state);
             let mut cfg = FabricaConfig::default();
             cfg.limits.max_ci_infra_reruns = 2;
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 cfg,
                 github.clone(),
@@ -15739,7 +15803,7 @@ mod tests {
                 FakeStageRunner::new(vec![]), // MUST NOT invoke ci_fix!
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -15750,6 +15814,11 @@ mod tests {
                 }
             );
             assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![903, 903]);
+            let escalation = escalation_telemetry::only_escalation(&telemetry);
+            assert_eq!(
+                escalation.fields["checks"],
+                json!([{"check_kind": "check_run", "check_id": 32, "workflow_run_id": 903}])
+            );
         }
 
         // 4. unknown (no main baseline) -> never auto-merges, escalates cleanly
@@ -15849,6 +15918,10 @@ mod tests {
                 }
             );
             assert_ci_poll_wait(&telemetry, &sha_fail, "pr", true, 1, 0);
+            assert_eq!(
+                escalation_telemetry::only_escalation(&telemetry).fields["checks"],
+                json!([{"check_kind": "check_run", "check_id": 50, "workflow_run_id": 904}])
+            );
         }
     }
 
@@ -23819,6 +23892,8 @@ mod tests {
         assert!(evs.iter().any(|e| {
             e.event == events::ESCALATION_TRIGGERED
                 && e.fields["reason_code"] == json!("attempt_marker_format_failed")
+                && e.fields["diagnostic_comment"]
+                    == json!({"target_kind": "pr", "target_number": 61, "comment_id": 1001})
         }));
     }
 

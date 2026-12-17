@@ -23,8 +23,8 @@ use fabrica_core::output::{
 use fabrica_core::prompt::{CommentEntry, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, METRIC_REVIEW_FINDINGS_COUNT, MetricRecord,
-    compute_issue_trace_id, event_fields, events,
+    CorrelationContext, DiagnosticTarget, EscalationCheck, LogRecord, METRIC_REVIEW_FINDINGS_COUNT,
+    MetricRecord, compute_issue_trace_id, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -99,7 +99,10 @@ impl IssueAgentRunner {
             .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
             .await
         {
-            Ok(()) => self.review_claimed_pr(&pr, &corr, &mut submitted).await,
+            Ok(check) => {
+                self.review_claimed_pr(&pr, &corr, &mut submitted, check.as_slice())
+                    .await
+            }
             Err(err) => {
                 self.release_peer_review_claim(pr.number, &pr.head_sha)
                     .await;
@@ -109,6 +112,7 @@ impl IssueAgentRunner {
                     err,
                     &format!("Peer review did not start on `{}`.", pr.head_sha),
                     0.0,
+                    &[],
                 )
                 .await
             }
@@ -131,6 +135,7 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         corr: &CorrelationContext,
         submitted: &mut bool,
+        checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let linked_issue_number = corr.issue_number;
         let reviewed_head_sha = pr.head_sha.clone();
@@ -151,8 +156,8 @@ impl IssueAgentRunner {
                 return self
                     .handle_stage4_terminal_failure(
                         pr,
-                        linked_issue_number,
-                        &reviewed_head_sha,
+                        corr,
+                        checks,
                         "worktree_setup_failed",
                         &err.to_string(),
                         None,
@@ -174,8 +179,8 @@ impl IssueAgentRunner {
                     return self
                         .handle_stage4_terminal_failure(
                             pr,
-                            linked_issue_number,
-                            &reviewed_head_sha,
+                            corr,
+                            checks,
                             "pr_diff_failed",
                             &err.to_string(),
                             None,
@@ -292,8 +297,8 @@ impl IssueAgentRunner {
                     return self
                         .handle_stage4_terminal_failure(
                             pr,
-                            linked_issue_number,
-                            &reviewed_head_sha,
+                            corr,
+                            checks,
                             "prompt_render_failed",
                             &err.to_string(),
                             None,
@@ -345,8 +350,8 @@ impl IssueAgentRunner {
                 return self
                     .handle_stage4_terminal_failure(
                         pr,
-                        linked_issue_number,
-                        &reviewed_head_sha,
+                        corr,
+                        checks,
                         "budget_exceeded",
                         &format!(
                             "Cumulative issue AI credit budget exceeded during Stage 4 review ({spent:.2} > {limit:.2})."
@@ -362,8 +367,8 @@ impl IssueAgentRunner {
                 return self
                     .handle_stage4_terminal_failure(
                         pr,
-                        linked_issue_number,
-                        &reviewed_head_sha,
+                        corr,
+                        checks,
                         &reason_code,
                         &detail,
                         stage_credits,
@@ -376,8 +381,8 @@ impl IssueAgentRunner {
                     return self
                         .handle_stage4_terminal_failure(
                             pr,
-                            linked_issue_number,
-                            &reviewed_head_sha,
+                            corr,
+                            checks,
                             "schema_error",
                             "Review stage did not return a valid ReviewOutput payload.",
                             stage_credits,
@@ -451,8 +456,8 @@ impl IssueAgentRunner {
                         return self
                             .handle_stage4_terminal_failure(
                                 pr,
-                                linked_issue_number,
-                                &reviewed_head_sha,
+                                corr,
+                                checks,
                                 "review_submit_422",
                                 &detail,
                                 stage_credits,
@@ -565,7 +570,7 @@ impl IssueAgentRunner {
         }
 
         match publication {
-            Ok(()) => Ok(CycleOutcome::PeerReviewSubmitted {
+            Ok(_) => Ok(CycleOutcome::PeerReviewSubmitted {
                 pr_number: pr.number,
                 verdict: review_output.verdict,
                 needs_review_removed,
@@ -577,6 +582,7 @@ impl IssueAgentRunner {
                     err,
                     &format!("Submitted review {review_id} on `{reviewed_head_sha}`."),
                     issue_budget.spent(),
+                    checks,
                 )
                 .await
             }
@@ -590,6 +596,7 @@ impl IssueAgentRunner {
         err: AgentError,
         review_status: &str,
         credits_spent: f64,
+        checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let detail = match err {
             AgentError::Port(AgentPortError::GitHub(detail))
@@ -613,7 +620,7 @@ impl IssueAgentRunner {
             credits_spent,
             self.config.limits.max_credits_per_issue,
         );
-        self.notify_peer_review_escalation(pr, corr, reason, &comment)
+        self.notify_peer_review_escalation(pr, corr, reason, &comment, checks)
             .await?;
         Ok(CycleOutcome::PeerReviewFailed {
             pr_number: pr.number,
@@ -679,14 +686,13 @@ impl IssueAgentRunner {
     async fn handle_stage4_terminal_failure(
         &self,
         pr: &AgentPullRequest,
-        linked_issue_number: Option<u64>,
-        head_sha: &str,
+        corr: &CorrelationContext,
+        checks: &[EscalationCheck],
         reason_code: &str,
         detail: &str,
         credits: Option<f64>,
     ) -> Result<CycleOutcome, AgentError> {
-        let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
-        corr.head_sha = Some(head_sha.to_string());
+        let head_sha = pr.head_sha.as_str();
 
         let pr_author = pr.author.as_deref().unwrap_or("");
         let comments = self
@@ -703,7 +709,7 @@ impl IssueAgentRunner {
             .unwrap_or_default();
         let counts = self
             .evaluate_pr_attempt_counts_verified(
-                pr.number, pr_author, head_sha, &comments, &unlabels, &corr,
+                pr.number, pr_author, head_sha, &comments, &unlabels, corr,
             )
             .await;
         let next_failures = counts.review_failures.saturating_add(1);
@@ -720,7 +726,7 @@ impl IssueAgentRunner {
             at: Some(now),
             credits,
         };
-        let marker_line = match self.format_attempt_marker_or_log(&marker, &corr) {
+        let marker_line = match self.format_attempt_marker_or_log(&marker, corr) {
             Ok(line) => line,
             Err(marker_err_detail) => {
                 // Apply `needs-human` before releasing the peer review claim to avoid a reclaim race.
@@ -735,7 +741,7 @@ impl IssueAgentRunner {
                         .github
                         .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
                         .await;
-                    self.label_peer_review_issue(&corr).await;
+                    self.label_peer_review_issue(corr).await;
                 }
                 self.release_peer_review_claim(pr.number, head_sha).await;
                 label_res?;
@@ -756,16 +762,17 @@ impl IssueAgentRunner {
                     credits.unwrap_or(0.0),
                     self.config.limits.max_credits_per_issue,
                 ));
-                self.ports
-                    .github
-                    .comment_issue(&self.ctx.repo, pr.number, &esc_comment)
+                let diagnostic = self
+                    .post_diagnostic_comment(DiagnosticTarget::Pr(pr.number), &esc_comment)
                     .await?;
 
                 self.emit_escalation_triggered(
-                    &corr,
+                    corr,
                     LABEL_NEEDS_HUMAN,
                     ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                     None,
+                    diagnostic,
+                    checks,
                 );
 
                 return Ok(CycleOutcome::PeerReviewFailed {
@@ -789,7 +796,7 @@ impl IssueAgentRunner {
         self.release_peer_review_claim(pr.number, head_sha).await;
 
         let exceeded = next_failures >= limit;
-        self.emit_retry_checked(&corr, "review_failures", next_failures, limit, exceeded);
+        self.emit_retry_checked(corr, "review_failures", next_failures, limit, exceeded);
 
         if exceeded {
             self.ports
@@ -800,13 +807,14 @@ impl IssueAgentRunner {
                 .github
                 .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
                 .await?;
-            self.label_peer_review_issue(&corr).await;
+            self.label_peer_review_issue(corr).await;
 
             self.notify_peer_review_escalation(
                 pr,
-                &corr,
+                corr,
                 "max_review_failures_exceeded",
                 &format_review_escalation_comment(next_failures, limit, head_sha, detail),
+                checks,
             )
             .await?;
         }
@@ -852,10 +860,10 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         reason: &str,
         comment: &str,
+        checks: &[EscalationCheck],
     ) -> Result<(), AgentError> {
-        self.ports
-            .github
-            .comment_issue(&self.ctx.repo, pr.number, &self.redact(comment))
+        let diagnostic = self
+            .post_diagnostic_comment(DiagnosticTarget::Pr(pr.number), &self.redact(comment))
             .await?;
         if let Some(issue_number) = corr.issue_number {
             self.request_human_review(
@@ -865,7 +873,7 @@ impl IssueAgentRunner {
             )
             .await;
         }
-        self.emit_escalation_triggered(corr, LABEL_NEEDS_HUMAN, reason, None);
+        self.emit_escalation_triggered(corr, LABEL_NEEDS_HUMAN, reason, None, diagnostic, checks);
         Ok(())
     }
 }
