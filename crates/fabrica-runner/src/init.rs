@@ -1,6 +1,6 @@
 use crate::cli::{InitArgs, RulesetEnforcementArg};
-use crate::config_loader::load_config;
-use fabrica_core::config::CliOverrides;
+use crate::config_loader::{load_config, resolve_matching_repo_root};
+use fabrica_core::config::{CliOverrides, FabricaConfig};
 use fabrica_core::governance::{
     DEFAULT_BRANCH_RULESET_NAME, RulesetEnforcement, RulesetOptions, RulesetPayload,
     build_default_branch_ruleset,
@@ -72,36 +72,6 @@ pub async fn run_init(args: &InitArgs) -> Result<InitOutcome, String> {
         .clone()
         .unwrap_or_else(|| worktree::resolve_repo_root(&cwd).unwrap_or(cwd));
 
-    // Validate the entire recipe before even the ordinary init steps can mutate anything.
-    let ruleset = if args.print_ruleset || args.provision_ruleset {
-        let loaded = load_config(
-            Some(&target_dir),
-            None,
-            None,
-            false,
-            false,
-            &CliOverrides::default(),
-            None,
-        )
-        .map_err(|err| redactor.redact(&err.to_string()))?;
-        let options = RulesetOptions {
-            required_checks: args.required_check.clone(),
-            include_conventional_commits: args.include_conventional_commits,
-            enforcement: match args.ruleset_enforcement {
-                RulesetEnforcementArg::Active => RulesetEnforcement::Active,
-                RulesetEnforcementArg::Evaluate => RulesetEnforcement::Evaluate,
-            },
-        };
-        let payload = build_default_branch_ruleset(&loaded.config, &options)
-            .map_err(|err| err.to_string())?;
-        if args.print_ruleset {
-            return Ok(InitOutcome::Ruleset(payload));
-        }
-        Some(payload)
-    } else {
-        None
-    };
-
     let gh_token = std::env::var("GH_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -113,37 +83,81 @@ pub async fn run_init(args: &InitArgs) -> Result<InitOutcome, String> {
     let gh_client = GhClient::new(gh_token, redactor.clone());
     let mut items = Vec::new();
     let mut ok = true;
-
     let mut target_repo = args.repo.clone().or_else(|| {
         std::env::var("FABRICA_REPO")
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     });
 
-    if !args.skip_github {
-        if target_repo.is_none() {
-            match gh_client.resolve_repo_from_cwd(&target_dir).await {
-                Ok(resolved) => target_repo = Some(resolved),
-                Err(err) => {
-                    ok = false;
-                    items.push(InitItemReport {
-                        category: "repository".to_string(),
-                        target: target_dir.display().to_string(),
-                        status: InitActionStatus::Failed,
-                        message: format!(
-                            "could not resolve GitHub repository (pass --repo <owner>/<name> or --skip-github): {err}"
-                        ),
-                    });
-                }
+    if !args.skip_github && !args.print_ruleset && target_repo.is_none() {
+        match gh_client.resolve_repo_from_cwd(&target_dir).await {
+            Ok(resolved) => target_repo = Some(resolved),
+            Err(err) => {
+                ok = false;
+                items.push(InitItemReport {
+                    category: "repository".to_string(),
+                    target: target_dir.display().to_string(),
+                    status: InitActionStatus::Failed,
+                    message: format!(
+                        "could not resolve GitHub repository (pass --repo <owner>/<name> or --skip-github): {err}"
+                    ),
+                });
             }
         }
+    }
 
-        if let Some(repo) = &target_repo {
-            let (gh_ok, gh_items) =
-                provision_github_repository(&gh_client, repo, args.dry_run).await;
-            ok = ok && gh_ok;
-            items.extend(gh_items);
+    // Validate the entire recipe before even the ordinary init steps can mutate anything.
+    let config = if args.skip_github && !args.print_ruleset {
+        FabricaConfig::default()
+    } else {
+        let root = match &target_repo {
+            Some(repo) if !args.print_ruleset => {
+                resolve_matching_repo_root(&target_dir, None, repo)
+            }
+            _ => Some(target_dir.clone()),
+        };
+        load_config(
+            root.as_deref(),
+            None,
+            None,
+            false,
+            false,
+            &CliOverrides {
+                repo: args.repo.clone(),
+                ..Default::default()
+            },
+            None,
+        )
+        .map_err(|err| redactor.redact(&err.to_string()))?
+        .config
+    };
+    let ruleset = if args.print_ruleset || args.provision_ruleset {
+        let options = RulesetOptions {
+            required_checks: args.required_check.clone(),
+            include_conventional_commits: args.include_conventional_commits,
+            enforcement: match args.ruleset_enforcement {
+                RulesetEnforcementArg::Active => RulesetEnforcement::Active,
+                RulesetEnforcementArg::Evaluate => RulesetEnforcement::Evaluate,
+            },
+        };
+        let payload =
+            build_default_branch_ruleset(&config, &options).map_err(|err| err.to_string())?;
+        if args.print_ruleset {
+            return Ok(InitOutcome::Ruleset(payload));
         }
+        Some(payload)
+    } else {
+        None
+    };
+
+    if !args.skip_github
+        && let Some(repo) = &target_repo
+    {
+        let (gh_ok, gh_items) =
+            provision_github_repository(&gh_client, repo, args.dry_run, &config.backlog).await;
+        ok &= gh_ok;
+        items.extend(gh_items);
     }
 
     let files = scaffold_files(&target_dir, target_repo.as_deref(), args.dry_run);
