@@ -91,7 +91,9 @@ Planning overrides use the same precedence:
 
 ### `fabrica run`
 
-Runs startup preflight checks, acquires a same-host `(repo, agent)` OS advisory instance lock (exiting with code `78` if another runner holds it), reaps stale dead-PID Fabrica worktrees under `<workdir>/<sanitized-agent-login>/`, wires `SIGTERM`/`SIGINT` shutdown, and executes the deterministic Stages 1–7 Issue Agent loop.
+After preflight, `fabrica run` acquires a same-host advisory lock and a cross-host GitHub lease for `(repo, agent)` before reaping stale worktrees or starting the Stages 1–7 loop. A local duplicate or a confirmed live remote holder exits `78`. An unchanged remote lease can expire during startup, allowing automatic [crash recovery](./operations.md#5-multi-agent-container-deployment-and-egress-sandboxing).
+
+`locks.runner_lease_enabled` defaults to `true`. At startup, `locks.runner_lease_ttl_seconds` defaults to `180` and is clamped to 60–900 seconds. `locks.runner_lease_renew_interval_seconds` defaults to `60` and must be positive, strictly below half the effective TTL, and leave more than `locks.min_remaining_ttl_seconds` before expiry. Restart to apply changes. Losing the lease stops work and exits `1`. `SIGTERM` and `SIGINT` cancel work and release the lease after cleanup.
 
 To prioritize a decision in stage prompts, cite it as `ADR 0003` or link its indexed file in the issue. The runner resolves citations against accepted entries on `origin/<default>` even without matching subsystem tags. The index and complete decision summaries share `prompts.budgets.adrs_bytes` (default `32768`); a summary that does not fit is skipped so smaller ones can still appear. See [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md#context-injection-budgets-and-deterministic-truncation) for ordering and omission reporting.
 
@@ -343,6 +345,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `FABRICA_TELEMETRY_INGEST_TOKEN`   | Bearer token authenticating runner telemetry ingestion requests to `FABRICA_TELEMETRY_API_URL`                  |
 | `FABRICA_TELEMETRY_SPOOL_DIR`      | Override directory for bounded per-`(repo, agent)` on-shutdown NDJSON telemetry spool files                     |
 | `FABRICA_INSTANCE_LOCK_DIR`        | Override directory for same-host `(repo, agent)` advisory instance lock files                                   |
+| `FABRICA_RUNNER_LEASE_ENABLED`     | Override `locks.runner_lease_enabled` (`true` or `false`); disable only for isolated single-host testing        |
 | `FABRICA_GITHUB_API_BASE_URL`      | Override GitHub REST API base URL used by `fabrica pool` (default: `https://api.github.com`)                    |
 
 ## Exit codes

@@ -152,7 +152,7 @@ The wrapper honors `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR`. Relative target 
 2. When `origin/main` has not moved, the agent stays running continuously with zero restart overhead.
 3. When `origin/main` advances, the agent finishes its current phase, exits with code `75`, and `tools/run-agent` acquires a local atomic update lock (`<git-common-dir>/fabrica-run-agent-update.lock`), fast-forward pulls `main` (skipping safely if the checkout is dirty or on a feature branch), builds and caches an immutable per-SHA release binary (`target/fabrica-agent-bins/fabrica-<sha>`), and restarts cleanly.
 4. Multiple concurrent local agents (for example Alejandro and Beatriz) can safely share the same checkout without `git pull` races or overwriting each other's running binaries.
-5. Fails fast without retrying when `fabrica run` exits with code `78` (duplicate same-host `(repo, agent)` runner instance lock conflict).
+5. Fails fast without retrying when `fabrica run` exits with code `78` (another local or remote runner holds the `(repo, agent)` lock).
 6. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
 
 Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The agent runs in the caller's working directory. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths, including the per-SHA cache, from the caller's directory. If a build fails, the supervisor retries without caching or launching a stale binary.

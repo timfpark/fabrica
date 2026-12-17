@@ -14,6 +14,8 @@ use fabrica_core::secret::SecretString;
 use fabrica_core::stage::ReasoningStage;
 use fabrica_core::worktree::ReapedWorktree;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CONFIG_REL_PATH: &str = ".fabrica/config.yml";
 
@@ -53,6 +55,7 @@ pub struct GitWorkspaceAdapter {
     worktree_manager: WorktreeManager,
     prompt_loader: OriginMainPromptLoader,
     token_provider: Option<GitTokenProvider>,
+    lease_lost: Option<Arc<AtomicBool>>,
 }
 
 impl GitWorkspaceAdapter {
@@ -69,7 +72,14 @@ impl GitWorkspaceAdapter {
             worktree_manager,
             prompt_loader,
             token_provider,
+            lease_lost: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_lease_fence(mut self, lost: Arc<AtomicBool>) -> Self {
+        self.lease_lost = Some(lost);
+        self
     }
 
     /// Overrides the remote default branch for target-repository operations (worktrees,
@@ -331,6 +341,13 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         branch: &str,
         gh_token: Option<&SecretString>,
     ) -> Result<(), AgentPortError> {
+        if self
+            .lease_lost
+            .as_ref()
+            .is_some_and(|lost| lost.load(Ordering::Acquire))
+        {
+            return Err(AgentPortError::Git("runner lease ownership lost".into()));
+        }
         push_branch_with_token(workdir, branch, gh_token)
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }

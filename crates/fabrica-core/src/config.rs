@@ -863,7 +863,11 @@ impl Default for LimitsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LocksConfig {
+    pub runner_lease_enabled: bool,
+    pub runner_lease_ttl_seconds: u64,
+    pub runner_lease_renew_interval_seconds: u64,
     pub backlog_ttl_seconds: u64,
     pub max_acquire_attempts: u32,
     pub initial_backoff_ms: u64,
@@ -877,6 +881,10 @@ pub struct LocksConfig {
 impl Default for LocksConfig {
     fn default() -> Self {
         Self {
+            runner_lease_enabled: true,
+            runner_lease_ttl_seconds: crate::runner_lease::DEFAULT_TTL_SECONDS,
+            runner_lease_renew_interval_seconds:
+                crate::runner_lease::DEFAULT_RENEW_INTERVAL_SECONDS,
             backlog_ttl_seconds: 60,
             max_acquire_attempts: 5,
             initial_backoff_ms: 500,
@@ -1373,6 +1381,9 @@ struct RawLimitsConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawLocksConfig {
+    runner_lease_enabled: Option<bool>,
+    runner_lease_ttl_seconds: Option<u64>,
+    runner_lease_renew_interval_seconds: Option<u64>,
     backlog_ttl_seconds: Option<u64>,
     max_acquire_attempts: Option<u32>,
     initial_backoff_ms: Option<u64>,
@@ -1462,6 +1473,7 @@ struct RawObservabilityConfig {
 /// Environment overrides defined by ADRs 0002, 0003, 0007, 0016, and Issue #8.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EnvOverrides {
+    pub runner_lease_enabled: Option<bool>,
     pub repo: Option<String>,
     pub model: Option<String>,
     pub stage_models: BTreeMap<ReasoningStage, String>,
@@ -1519,6 +1531,7 @@ impl EnvOverrides {
                 overrides.stage_reasoning_efforts.insert(stage, parsed);
             }
         }
+        overrides.runner_lease_enabled = parse_env("FABRICA_RUNNER_LEASE_ENABLED", &mut lookup)?;
         overrides.decomposition_mode = parse_env("FABRICA_DECOMPOSITION_MODE", &mut lookup)?;
         overrides.decomposition_seconds = parse_env("FABRICA_DECOMPOSITION_SECONDS", &mut lookup)?;
         overrides.decomposition_critique_seconds =
@@ -1948,6 +1961,15 @@ impl FabricaConfig {
         }
 
         if let Some(locks) = raw.locks {
+            if let Some(v) = locks.runner_lease_enabled {
+                self.locks.runner_lease_enabled = v;
+            }
+            if let Some(v) = locks.runner_lease_ttl_seconds {
+                self.locks.runner_lease_ttl_seconds = crate::runner_lease::effective_ttl_seconds(v);
+            }
+            if let Some(v) = locks.runner_lease_renew_interval_seconds {
+                self.locks.runner_lease_renew_interval_seconds = v;
+            }
             if let Some(v) = locks.backlog_ttl_seconds {
                 self.locks.backlog_ttl_seconds = v;
             }
@@ -2114,6 +2136,9 @@ impl FabricaConfig {
     }
 
     fn apply_env(&mut self, env: &EnvOverrides) -> Result<(), ConfigError> {
+        if let Some(enabled) = env.runner_lease_enabled {
+            self.locks.runner_lease_enabled = enabled;
+        }
         if let Some(repo) = &env.repo {
             self.repo = Some(repo.clone());
         }
@@ -2401,6 +2426,23 @@ impl FabricaConfig {
             require_positive_f64("limits.max_credits_per_issue", credits)?;
         }
 
+        let interval = self.locks.runner_lease_renew_interval_seconds;
+        let ttl = crate::runner_lease::effective_ttl_seconds(self.locks.runner_lease_ttl_seconds);
+        require_positive_u64("locks.runner_lease_renew_interval_seconds", interval)?;
+        if interval.saturating_mul(2) >= ttl {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.runner_lease_renew_interval_seconds".to_string(),
+                message: format!(
+                    "must be strictly below half the effective runner lease TTL ({ttl}s)"
+                ),
+            });
+        }
+        if interval.saturating_add(self.locks.min_remaining_ttl_seconds) >= ttl {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.min_remaining_ttl_seconds".to_string(),
+                message: "must leave time for runner lease renewal before expiry".to_string(),
+            });
+        }
         require_positive_u64("locks.backlog_ttl_seconds", self.locks.backlog_ttl_seconds)?;
         require_positive_u32(
             "locks.max_acquire_attempts",
@@ -3049,6 +3091,49 @@ mod tests {
                 group_ci_covered,
             });
             assert!(merge.check_target(&target).is_err());
+        }
+    }
+
+    #[test]
+    fn runner_lease_can_be_disabled_in_yaml_or_overridden_by_the_environment() {
+        let yaml = "version: 1\nlocks:\n  runner_lease_enabled: false\n";
+        let load = |yaml, env| {
+            FabricaConfig::load_from_yaml_str(yaml, &env, &CliOverrides::default())
+                .unwrap()
+                .locks
+                .runner_lease_enabled
+        };
+        assert!(!load(Some(yaml), EnvOverrides::default()));
+        for enabled in [true, false] {
+            let env = EnvOverrides::from_lookup(|key| {
+                (key == "FABRICA_RUNNER_LEASE_ENABLED").then(|| enabled.to_string())
+            })
+            .unwrap();
+            assert_eq!(load(enabled.then_some(yaml), env), enabled);
+        }
+    }
+
+    #[test]
+    fn runner_lease_interval_must_be_positive_and_below_half_the_clamped_ttl() {
+        for (ttl, interval, valid) in [
+            (180, 0, false),
+            (180, 90, false),
+            (180, 91, false),
+            (181, 90, true),
+            (1, 29, true),
+            (1, 30, false),
+            (1000, 450, false),
+            (1000, u64::MAX, false),
+        ] {
+            let yaml = format!(
+                "version: 1\nlocks:\n  runner_lease_ttl_seconds: {ttl}\n  runner_lease_renew_interval_seconds: {interval}\n"
+            );
+            let result = FabricaConfig::load_from_yaml_str(
+                Some(&yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            );
+            assert_eq!(result.is_ok(), valid, "ttl={ttl}, interval={interval}");
         }
     }
 
