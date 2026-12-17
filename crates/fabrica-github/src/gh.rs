@@ -4013,7 +4013,8 @@ fn is_existing_sub_issue(message: &str) -> bool {
     let message = message
         .to_ascii_lowercase()
         .replace("sub-issue", "sub issue");
-    message.contains("already a sub issue of this parent")
+    message.contains("duplicate sub issue")
+        || message.contains("already a sub issue of this parent")
         || message.contains("already a sub issue of this issue")
         || message.contains("already attached to this parent")
         || message.contains("already has this sub issue")
