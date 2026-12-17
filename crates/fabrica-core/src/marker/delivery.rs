@@ -366,9 +366,10 @@ fn fold_history(
     // A no-op update can retire without changing the head. Only merge requests
     // consume that head for re-entry; the exact update key remains deduplicated.
     result.conflict |= records.values().any(|r| {
-        !r.checkpoint.phase.terminal()
+        r.checkpoint.phase != DeliveryPhase::Retired
             || (r.checkpoint.target.head_sha == expected.head_sha
-                && r.checkpoint.target.operation != DeliveryOperation::Update)
+                && r.checkpoint.target.operation != DeliveryOperation::Update
+                && expected.operation != DeliveryOperation::Update)
     });
     if !result.conflict {
         result.record = current;
