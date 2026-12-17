@@ -659,10 +659,11 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn list_issue_lifecycles<'a>(
+    fn list_issue_lifecycles_scoped<'a>(
         &'a self,
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
+        keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
         Box::pin(async move {
             if pagination.limit == Some(0) {
@@ -699,7 +700,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
             let mut matched: Vec<IssueLifecycleSummary> = state
                 .lifecycles
-                .values()
+                .iter()
+                .filter(|(key, _)| keys.is_none_or(|keys| keys.contains(*key)))
+                .map(|(_, item)| item)
                 .filter(|item| query.range.repo.as_deref().is_none_or(|r| item.repo == r))
                 .filter(|item| statuses.is_empty() || statuses.contains(&item.status))
                 .filter(|item| {

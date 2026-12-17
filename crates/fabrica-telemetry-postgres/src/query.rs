@@ -444,6 +444,7 @@ pub fn push_list_issue_lifecycles_query<'a>(
     query: &'a IssuesQuery,
     cursor: Option<&'a IssuesCursor>,
     fetch_limit: i64,
+    key_columns: Option<(Vec<String>, Vec<i64>)>,
 ) {
     qb.push(
         "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent, l.pr_number, \
@@ -458,6 +459,13 @@ pub fn push_list_issue_lifecycles_query<'a>(
          l.pre_claim_human_wait_ms, l.first_pass_ms, l.backward_loop_ms, l.intra_phase_loop_ms, \
          l.backward_loop_cycles, l.intra_phase_loop_cycles, l.loop_summary_json FROM issue_lifecycles l WHERE TRUE",
     );
+    if let Some((repos, numbers)) = key_columns {
+        qb.push(" AND (l.repo, l.issue_number) IN (SELECT * FROM UNNEST(")
+            .push_bind(repos)
+            .push("::text[], ")
+            .push_bind(numbers)
+            .push("::bigint[]))");
+    }
     if let Some(r) = query.range.repo.as_deref() {
         qb.push(" AND l.repo = ").push_bind(r);
     }
@@ -538,9 +546,10 @@ pub fn build_list_issue_lifecycles_query<'a>(
     query: &'a IssuesQuery,
     cursor: Option<&'a IssuesCursor>,
     fetch_limit: i64,
+    key_columns: Option<(Vec<String>, Vec<i64>)>,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new("");
-    push_list_issue_lifecycles_query(&mut qb, query, cursor, fetch_limit);
+    push_list_issue_lifecycles_query(&mut qb, query, cursor, fetch_limit, key_columns);
     qb
 }
 
@@ -1242,7 +1251,7 @@ mod tests {
             repo: "octo/alpha".to_string(),
             issue_number: 12,
         };
-        let qb = build_list_issue_lifecycles_query(&query, Some(&cursor), 51);
+        let qb = build_list_issue_lifecycles_query(&query, Some(&cursor), 51, None);
         let sql = qb.sql();
 
         assert!(!sql.contains("AND l.repo ="));
@@ -1268,7 +1277,7 @@ mod tests {
             statuses: Vec::new(),
             role: Some(AgentRoleFilter::Author),
         };
-        let author_qb = build_list_issue_lifecycles_query(&author_query, None, 50);
+        let author_qb = build_list_issue_lifecycles_query(&author_query, None, 50, None);
         let author_sql = author_qb.sql();
         assert!(author_sql.contains(
             "AND (l.owner_agent = $2 OR EXISTS (SELECT 1 FROM issue_participants p \
@@ -1286,7 +1295,7 @@ mod tests {
                 statuses: Vec::new(),
                 role,
             };
-            let any_qb = build_list_issue_lifecycles_query(&any_query, None, 25);
+            let any_qb = build_list_issue_lifecycles_query(&any_query, None, 25, None);
             let any_sql = any_qb.sql();
             assert!(any_sql.contains(
                 "AND (l.owner_agent = $1 OR EXISTS (SELECT 1 FROM issue_participants p \
@@ -1307,12 +1316,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let qb = build_list_issue_lifecycles_query(&multi, None, 25);
+        let qb = build_list_issue_lifecycles_query(&multi, None, 25, None);
         assert!(qb.sql().contains("AND l.status IN ($1, $2)"));
         assert!(qb.sql().contains("LIMIT $3"));
 
         let unfiltered = IssuesQuery::default();
-        let qb_unfiltered = build_list_issue_lifecycles_query(&unfiltered, None, 25);
+        let qb_unfiltered = build_list_issue_lifecycles_query(&unfiltered, None, 25, None);
         assert!(!qb_unfiltered.sql().contains("AND l.status"));
     }
 

@@ -8,7 +8,11 @@ import {
 } from "react";
 import { Link, useSearchParams } from "react-router";
 import { apiClient } from "../../api/client";
-import { SSE_EVENT_LIFECYCLE_UPDATED } from "../../api/stream";
+import type { components, paths } from "../../api/client";
+import {
+  SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
+} from "../../api/stream";
 import {
   DataTable,
   dataTableClasses,
@@ -70,6 +74,13 @@ interface IssuesPageState {
 }
 
 const EMPTY_ISSUES: ReadonlyArray<IssueLifecycleSummary> = [];
+const ESCALATION_EVENTS = new Set([
+  "escalation.triggered",
+  "issue.completed",
+  "issue.completed_reconciled",
+  "pr.merged",
+  "pr.merged_reconciled",
+]);
 
 function issuesErrorState(
   key: string,
@@ -102,32 +113,28 @@ const STATUS_BADGE_CLASSES: Readonly<
 async function fetchIssuesPage(params: {
   readonly repo: string | null;
   readonly status: string | null;
+  readonly escalation: components["schemas"]["IssueEscalationFilter"] | null;
   readonly agent: string | null;
   readonly role: AgentRoleFilter;
   readonly from: string;
   readonly to: string;
   readonly cursor: string | null;
 }): Promise<IssuesFetchResult> {
-  const query: {
-    repo?: string;
-    status?: string;
-    agent?: string;
-    role?: AgentRoleFilter;
-    from?: string;
-    to?: string;
-    limit?: number;
-    cursor?: string;
-  } = {
-    from: params.from,
-    to: params.to,
-    limit: DEFAULT_ISSUES_LIMIT,
-  };
+  const query: NonNullable<paths["/v1/issues"]["get"]["parameters"]["query"]> =
+    {
+      from: params.from,
+      to: params.to,
+      limit: DEFAULT_ISSUES_LIMIT,
+    };
 
   if (params.repo !== null) {
     query.repo = params.repo;
   }
   if (params.status !== null) {
     query.status = params.status;
+  }
+  if (params.escalation !== null) {
+    query.escalation = params.escalation;
   }
   if (params.agent !== null) {
     query.agent = params.agent;
@@ -174,9 +181,16 @@ export function IssuesPage() {
 
   const statusSelectId = useId();
   const roleSelectId = useId();
+  const escalationSelectId = useId();
 
+  const escalationFilter =
+    searchParams.get("escalation") === "outstanding" ? "outstanding" : null;
   const rawStatus = searchParams.get("status");
-  const statusFilter: string | null = resolveIssueStatusFilter(rawStatus);
+  // The usual implicit Merged scope would hide outstanding work.
+  const statusFilter =
+    escalationFilter !== null && rawStatus === null
+      ? null
+      : resolveIssueStatusFilter(rawStatus);
 
   const rawRole = searchParams.get("role");
   const roleFilter: AgentRoleFilter = isAgentRoleFilter(rawRole)
@@ -188,6 +202,7 @@ export function IssuesPage() {
       JSON.stringify([
         filters.repo,
         statusFilter,
+        escalationFilter,
         filters.agent,
         roleFilter,
         filters.window,
@@ -197,6 +212,7 @@ export function IssuesPage() {
     [
       filters.repo,
       statusFilter,
+      escalationFilter,
       filters.agent,
       roleFilter,
       filters.window,
@@ -271,6 +287,7 @@ export function IssuesPage() {
     return fetchIssuesPage({
       repo: filters.repo,
       status: statusFilter,
+      escalation: escalationFilter,
       agent: filters.agent,
       role: roleFilter,
       from: bounds.from,
@@ -283,6 +300,7 @@ export function IssuesPage() {
     currentScopeKey,
     filters.repo,
     statusFilter,
+    escalationFilter,
     filters.agent,
     roleFilter,
     getTimeBounds,
@@ -310,6 +328,35 @@ export function IssuesPage() {
   }, [subscribeToRefresh, loadIssues]);
 
   useEffect(() => {
+    if (escalationFilter !== null) {
+      // Neither an individual trigger nor a lifecycle frame proves membership.
+      // Coalesce bursts and re-query even for issues outside the visible page.
+      let timer: number | undefined;
+      const unsubscribe = subscribeToStream((frame) => {
+        const repo =
+          frame.type === SSE_EVENT_LIFECYCLE_UPDATED
+            ? frame.data.lifecycle.repo
+            : frame.type === SSE_EVENT_TELEMETRY_EVENT &&
+                ESCALATION_EVENTS.has(frame.data.record.event)
+              ? frame.data.record.repo
+              : null;
+        if (
+          repo === null ||
+          (filters.repo !== null && repo !== filters.repo) ||
+          timer !== undefined
+        ) {
+          return;
+        }
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          void loadIssues();
+        }, 250);
+      });
+      return () => {
+        unsubscribe();
+        window.clearTimeout(timer);
+      };
+    }
     const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type !== SSE_EVENT_LIFECYCLE_UPDATED) {
@@ -333,7 +380,13 @@ export function IssuesPage() {
         };
       });
     });
-  }, [subscribeToStream, filters.repo, currentScopeKey]);
+  }, [
+    subscribeToStream,
+    filters.repo,
+    currentScopeKey,
+    escalationFilter,
+    loadIssues,
+  ]);
 
   const handleStatusChange = useCallback(
     (nextValue: string): void => {
@@ -350,7 +403,10 @@ export function IssuesPage() {
             return next;
           }
           const normalized = serializeIssueStatusList(parsed);
-          if (normalized === DEFAULT_ISSUE_STATUS_FILTER) {
+          if (
+            normalized === DEFAULT_ISSUE_STATUS_FILTER &&
+            escalationFilter === null
+          ) {
             next.delete("status");
           } else {
             next.set("status", normalized);
@@ -360,8 +416,20 @@ export function IssuesPage() {
         { replace: false },
       );
     },
-    [setSearchParams],
+    [setSearchParams, escalationFilter],
   );
+
+  const handleEscalationChange = (value: string): void => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (value === "outstanding") {
+        next.set("escalation", value);
+      } else {
+        next.delete("escalation");
+      }
+      return next;
+    });
+  };
 
   const handleRoleChange = useCallback(
     (nextValue: string): void => {
@@ -387,6 +455,7 @@ export function IssuesPage() {
         const next = new URLSearchParams(prev);
         next.delete("status");
         next.delete("role");
+        next.delete("escalation");
         return next;
       },
       { replace: false },
@@ -426,6 +495,7 @@ export function IssuesPage() {
     void fetchIssuesPage({
       repo: filters.repo,
       status: statusFilter,
+      escalation: escalationFilter,
       agent: filters.agent,
       role: roleFilter,
       from: bounds.from,
@@ -477,6 +547,7 @@ export function IssuesPage() {
     activeSnapshotBounds,
     filters.repo,
     statusFilter,
+    escalationFilter,
     filters.agent,
     roleFilter,
     getTimeBounds,
@@ -494,7 +565,9 @@ export function IssuesPage() {
 
   const showRepoColumn = filters.repo === null;
   const hasLocalFilters =
-    statusFilter !== DEFAULT_ISSUE_STATUS_FILTER || roleFilter !== "any";
+    statusFilter !== DEFAULT_ISSUE_STATUS_FILTER ||
+    roleFilter !== "any" ||
+    escalationFilter !== null;
   const isCustomMultiStatus =
     statusFilter !== null && !isBuiltInIssueStatusFilter(statusFilter);
   const recencyColumnHeader = getIssueRecencyColumnHeader(statusFilter);
@@ -561,6 +634,21 @@ export function IssuesPage() {
           </select>
         </div>
 
+        <div className={styles["filterControl"]}>
+          <label htmlFor={escalationSelectId} className={styles["filterLabel"]}>
+            Escalation
+          </label>
+          <select
+            id={escalationSelectId}
+            className={styles["filterSelect"]}
+            value={escalationFilter ?? ""}
+            onChange={(event) => handleEscalationChange(event.target.value)}
+          >
+            <option value="">Any</option>
+            <option value="outstanding">Outstanding</option>
+          </select>
+        </div>
+
         {hasLocalFilters ? (
           <button
             type="button"
@@ -589,12 +677,16 @@ export function IssuesPage() {
         <StateNotice
           kind="empty"
           title="No issues match this scope"
-          description={formatIssuesEmptyDescription({
-            statusFilter,
-            roleFilter,
-            repo: filters.repo,
-            agent: filters.agent,
-          })}
+          description={
+            escalationFilter !== null
+              ? "No confirmed outstanding escalations match these filters. Try broadening the filters or time window."
+              : formatIssuesEmptyDescription({
+                  statusFilter,
+                  roleFilter,
+                  repo: filters.repo,
+                  agent: filters.agent,
+                })
+          }
           {...(statusFilter !== null
             ? {
                 onRetry: handleShowAllStatuses,

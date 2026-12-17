@@ -175,7 +175,7 @@ export interface paths {
         };
         /**
          * Lists tracked issue lifecycles across one or all repositories with optional status,
-         *     agent/role, time-range, and cursor pagination filters.
+         *     escalation, agent/role, time-range, and cursor pagination filters.
          */
         get: operations["list_issues_handler"];
         put?: never;
@@ -564,6 +564,11 @@ export interface components {
             duplicates: number;
             rejected: number;
         };
+        /**
+         * @description Work-level filter independent of lifecycle status and current fleet assignment.
+         * @enum {string}
+         */
+        IssueEscalationFilter: "outstanding";
         /** @enum {string} */
         IssueLifecycleStatus: "open" | "in_progress" | "awaiting_review" | "awaiting_human_merge" | "merged" | "closed" | "escalated";
         IssueLifecycleSummary: {
@@ -1684,6 +1689,11 @@ export interface operations {
                  * @example in_progress,awaiting_review
                  */
                 status?: string;
+                /**
+                 * @description Restrict to issues with a confirmed outstanding escalation before pagination.
+                 *     Independent of lifecycle status and agent liveness. Other values return 400.
+                 */
+                escalation?: components["schemas"]["IssueEscalationFilter"];
                 /**
                  * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
                  * @example octo-agent-alejandro[bot]

@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
 import {
@@ -15,6 +15,8 @@ import {
   EVENT_SOURCE_OPEN,
   SSE_EVENT_LIFECYCLE_UPDATED,
   SSE_EVENT_STREAM_HEARTBEAT,
+  SSE_EVENT_STREAM_RESYNC_REQUIRED,
+  SSE_EVENT_TELEMETRY_EVENT,
 } from "../../api/stream";
 import { App } from "../../App";
 
@@ -218,6 +220,17 @@ function stubIssuesFetch(handler: (url: URL) => Response | Promise<Response>) {
     });
 
   return { spy, requestedUrls };
+}
+
+function HistoryProbe() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="location">{location.search}</output>
+      <button onClick={() => void navigate(-1)}>Go back</button>
+    </>
+  );
 }
 
 describe("IssuesPage (/issues)", () => {
@@ -717,6 +730,121 @@ describe("IssuesPage (/issues)", () => {
       expect(last?.searchParams.get("status")).toBe("merged");
       expect(last?.searchParams.get("role")).toBeNull();
     });
+  });
+
+  it("shares outstanding scope across pages, history and reset without leaking cursors on failure", async () => {
+    const { requestedUrls } = stubIssuesFetch(({ searchParams }) => {
+      if (!searchParams.has("escalation")) {
+        return new Response("{}", { status: 500 });
+      }
+      const more = searchParams.has("cursor");
+      return Response.json({
+        issues: [
+          makeIssueSummary({
+            repo: "octo/demo",
+            issue_number: more ? 152 : 151,
+            issue_trace_id: more ? "trace-152" : "trace-151",
+          }),
+        ],
+        next_cursor: more ? null : "outstanding-page-2",
+      });
+    });
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/issues?repo=octo%2Fdemo&role=reviewer&status=in_progress",
+        ]}
+      >
+        <App />
+        <HistoryProbe />
+      </MemoryRouter>,
+    );
+    await screen.findByText("Unable to load issues");
+    const filter = screen.getByRole("combobox", { name: "Escalation" });
+    fireEvent.change(filter, { target: { value: "outstanding" } });
+    await screen.findByText("#151");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "escalation=outstanding",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+    await screen.findByText("#152");
+    const more = requestedUrls.at(-1)!.searchParams;
+    expect(more.get("escalation")).toBe("outstanding");
+    expect(more.get("status")).toBe("in_progress");
+    expect(more.get("role")).toBe("reviewer");
+    expect(more.get("repo")).toBe("octo/demo");
+    expect(more.get("cursor")).toBe("outstanding-page-2");
+    fireEvent.click(screen.getByText("Go back"));
+    await screen.findByText("Unable to load issues");
+    expect(screen.queryByText("#152")).not.toBeInTheDocument();
+    expect(requestedUrls.at(-1)!.searchParams.has("cursor")).toBe(false);
+    expect(filter).toHaveValue("");
+    fireEvent.change(filter, { target: { value: "outstanding" } });
+    await screen.findByText("#151");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await screen.findByText("Unable to load issues");
+    expect(screen.getByTestId("location").textContent).toBe(
+      "?repo=octo%2Fdemo",
+    );
+    expect(screen.queryByText("#151")).not.toBeInTheDocument();
+    expect(screen.queryByText("Load more issues")).not.toBeInTheDocument();
+    expect(requestedUrls.at(-1)!.searchParams.get("status")).toBe("merged");
+  });
+
+  it("loads an outstanding bookmark across statuses and refreshes membership on work events and reconnect", async () => {
+    let issues: IssueLifecycleSummary[] = [];
+    const { requestedUrls } = stubIssuesFetch(() => Response.json({ issues }));
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/issues?repo=octo%2Fdemo&agent=peer&escalation=outstanding",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+    await screen.findByText("No issues match this scope");
+    expect(screen.getByLabelText("Escalation")).toHaveValue("outstanding");
+    expect(screen.getByLabelText("Lifecycle status")).toHaveValue("all");
+    expect(requestedUrls[0]!.searchParams.has("status")).toBe(false);
+    expect(requestedUrls[0]!.searchParams.get("agent")).toBe("peer");
+    await waitFor(() => expect(StubEventSource.instances).toHaveLength(1));
+    const stream = StubEventSource.instances[0]!;
+    expect(stream.url).not.toContain("agent=");
+    const issue = makeIssueSummary({
+      repo: "octo/demo",
+      owner_agent: "replacement",
+    });
+    issues = [issue];
+    act(() => {
+      stream.emitNamedEvent(SSE_EVENT_TELEMETRY_EVENT, {
+        seq: 1,
+        record: {
+          repo: issue.repo,
+          event: "escalation.triggered",
+          agent: "original",
+        },
+      });
+    });
+    await screen.findByText("#150");
+    issues = [];
+    act(() =>
+      stream.emitNamedEvent(SSE_EVENT_LIFECYCLE_UPDATED, { lifecycle: issue }),
+    );
+    await screen.findByText("No issues match this scope");
+    issues = [issue];
+    act(() =>
+      stream.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+        reason: "projection_topic_reconnect",
+        replay_window: 1000,
+      }),
+    );
+    await screen.findByText("#150");
+    expect(
+      requestedUrls.every(
+        (url) => url.searchParams.get("escalation") === "outstanding",
+      ),
+    ).toBe(true);
   });
 
   it("applies live lifecycle.updated SSE events and renders untrusted payload strings safely as text", async () => {
