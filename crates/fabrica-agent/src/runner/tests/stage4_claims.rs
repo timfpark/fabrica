@@ -235,7 +235,7 @@ async fn stage4_restarted_native_reviewer_releases_renewal_when_pr_becomes_draft
 }
 
 #[tokio::test(start_paused = true)]
-async fn stage4_restarted_native_reviewer_releases_renewal_before_start_failure_escalation() {
+async fn stage4_restarted_native_reviewer_releases_renewal_after_start_failure_escalation() {
     let (github, restarted) = restart_after_native_renewal().await;
     github.0.lock().unwrap().publish_error = Some(503);
     let mut restarted = restarted.with_checks_write(true);
@@ -249,11 +249,15 @@ async fn stage4_restarted_native_reviewer_releases_renewal_before_start_failure_
     ));
     let state = github.0.lock().unwrap();
     assert_eq!(state.open_prs[0].assignees, Vec::<String>::new());
-    assert!(state.posted_comments[1].1.contains("state=released"));
     assert!(
-        state.posted_comments[2]
+        state.posted_comments[1]
             .1
             .contains("check_run_publish_failed")
+    );
+    assert!(state.posted_comments[2].1.contains("state=released"));
+    assert_eq!(
+        state.pr_labels_at_review_release.as_ref(),
+        Some(&state.open_prs[0].labels)
     );
 }
 

@@ -1,5 +1,16 @@
 use super::*;
 
+fn assert_single_release(state: &FakeGitHubState) {
+    let mut releases = state
+        .posted_comments
+        .iter()
+        .filter(|(_, body)| body.contains("state=released"));
+    let (number, marker) = releases.next().expect("missing peer review release");
+    assert_eq!(*number, 60);
+    assert!(marker.contains(&format!("sha={}", "a".repeat(40))));
+    assert!(releases.next().is_none(), "duplicate peer review release");
+}
+
 #[tokio::test]
 async fn stage4_start_failure_releases_claim_and_escalates_once_without_running_review() {
     let mut state = stage4_final_check_state();
@@ -42,9 +53,12 @@ async fn stage4_start_failure_releases_claim_and_escalates_once_without_running_
     let comments = &state.posted_comments;
     assert_eq!(comments.len(), 3);
     assert!(comments[0].1.contains("state=claimed"));
-    assert!(comments[1].1.contains("state=released"));
-    assert!(comments[1].1.contains(&state.open_prs[0].head_sha));
-    let (number, comment) = &comments[2];
+    assert_single_release(&state);
+    assert_eq!(
+        state.pr_labels_at_review_release.as_ref(),
+        Some(&state.open_prs[0].labels)
+    );
+    let (number, comment) = &comments[1];
     assert_eq!(*number, 60);
     assert!(comment.contains("check_run_publish_failed"));
     assert!(comment.contains("publication denied: [REDACTED]"));
@@ -59,6 +73,27 @@ async fn stage4_start_failure_releases_claim_and_escalates_once_without_running_
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn stage4_start_failure_releases_claim_even_when_escalation_fails() {
+    let mut state = stage4_final_check_state();
+    state.publish_error = Some(503);
+    state.add_label_error.insert(60, "label denied".into());
+    let github = FakeGitHub::new(state);
+    let mut runner = stage4_check_runner(
+        &github,
+        &RecordingTelemetry::new(),
+        ReviewVerdict::Approve,
+        1,
+    );
+    assert!(matches!(
+        runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "label denied"
+    ));
+    let state = github.0.lock().unwrap();
+    assert_single_release(&state);
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
 }
 
 #[tokio::test]
@@ -77,6 +112,7 @@ async fn stage4_cancel_failure_preserves_shutdown_and_reports_redacted_warning()
 
     assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Shutdown);
     let state = github.0.lock().unwrap();
+    assert_single_release(&state);
     assert_eq!(state.published[1]["conclusion"], "cancelled");
     assert!(
         state
@@ -120,6 +156,7 @@ async fn stage4_cancel_failure_preserves_stale_discard_on_original_head() {
     let state = github.0.lock().unwrap();
     assert_eq!(state.published[1]["conclusion"], "cancelled");
     assert_eq!(state.published[1]["head_sha"], "a".repeat(40));
+    assert_single_release(&state);
     assert_eq!(state.submitted_reviews.len(), 0);
     assert_eq!(state.added_labels.len(), 0);
 }
@@ -143,6 +180,7 @@ async fn stage4_cancel_failure_preserves_terminal_review_failure_and_retry_polic
             }
         );
         let state = github.0.lock().unwrap();
+        assert_single_release(&state);
         assert_eq!(state.published[1]["conclusion"], "cancelled");
         assert_eq!(
             state
@@ -178,12 +216,86 @@ async fn stage4_cancel_failure_does_not_mask_submission_error() {
         Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "review rejected"
     ));
     let state = github.0.lock().unwrap();
+    assert_single_release(&state);
     assert_eq!(state.published[1]["conclusion"], "cancelled");
     assert_eq!(state.added_labels.len(), 0);
     assert!(!telemetry.events().iter().any(|e| matches!(
         e.event.as_str(),
         events::REVIEW_SUBMITTED | events::ESCALATION_TRIGGERED
     )));
+}
+
+#[tokio::test]
+async fn stage4_freshness_errors_release_claim_and_preserve_error() {
+    for missing_pr in [true, false] {
+        let mut state = stage4_final_check_state();
+        let pr = state.open_prs[0].clone();
+        let expected = if missing_pr {
+            state.open_prs.clear();
+            "PR #60 not found"
+        } else {
+            state
+                .check_runs_error
+                .insert(pr.head_sha.clone(), "CI unavailable".into());
+            "CI unavailable"
+        };
+        let github = FakeGitHub::new(state);
+        let mut runner = stage4_check_runner(
+            &github,
+            &RecordingTelemetry::new(),
+            ReviewVerdict::Approve,
+            1,
+        );
+        runner.config.review.wait_for_ci = true;
+        // Direct Stage 4 entry bypasses the Tier 2 claim.
+        let claim = ReviewClaimMarker {
+            agent: runner.ctx.agent_login.clone(),
+            sha: pr.head_sha.clone(),
+            state: ReviewClaimState::Claimed,
+        };
+        github
+            .comment_issue(
+                &runner.ctx.repo,
+                pr.number,
+                &claim.format_comment_line().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            runner.execute_stage4_peer_review(pr).await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
+        ));
+        let state = github.0.lock().unwrap();
+        assert_single_release(&state);
+        assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.published[1]["conclusion"], "cancelled");
+    }
+}
+
+#[tokio::test]
+async fn stage4_folded_submission_error_releases_claim_and_preserves_error() {
+    let mut state = stage4_final_check_state();
+    state
+        .review_submit_outcomes
+        .push_back(ReviewSubmissionOutcome::UnprocessableEntity {
+            message: "Line not in diff".into(),
+        });
+    state.review_submit_error = Some("retry failed".into());
+    let github = FakeGitHub::new(state);
+    let mut runner = stage4_check_runner(
+        &github,
+        &RecordingTelemetry::new(),
+        ReviewVerdict::RequestChanges,
+        1,
+    );
+    assert!(matches!(
+        runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "retry failed"
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 2);
+    assert_single_release(&state);
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
 }
 
 #[tokio::test]

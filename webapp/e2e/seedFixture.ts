@@ -982,23 +982,74 @@ export function seedFixtureDatabase(
       null,
       JSON.stringify({ reason: "ci_failure" }),
     );
+    const escalation = {
+      event_id: "evt-alpha-103-escalation",
+      occurred_at: isoAt(anchorMs, -minutes(18)),
+      stage: "ci_fix",
+      issue_number: ISSUE_ALPHA_ESCALATED,
+      issue_trace_id: traceAlphaEscalated,
+      pr_number: PR_ALPHA_ESCALATED,
+    };
+    const diagnostic = {
+      reason_code: "max_ci_fix_attempts_exceeded",
+      assigned_to: "octo-maintainer",
+      label: "needs-human",
+      diagnostic_comment: {
+        target_kind: "pr",
+        target_number: PR_ALPHA_ESCALATED,
+        comment_id: 9876,
+      },
+      checks: [
+        { check_kind: "check_run", check_id: 123, workflow_run_id: 456 },
+      ],
+    };
     insertEvent.run(
-      "evt-alpha-103-escalation",
-      isoAt(anchorMs, -minutes(18)),
+      escalation.event_id,
+      escalation.occurred_at,
       "warn",
       "escalation.triggered",
       AGENT_CARLOS,
       REPO_ALPHA,
       "run-alpha-carlos-1",
-      "implementation",
+      escalation.stage,
+      escalation.issue_number,
+      escalation.issue_trace_id,
+      escalation.pr_number,
+      null,
+      null,
+      null,
+      null,
+      JSON.stringify(diagnostic),
+    );
+    insertGitHubEvent.run(
+      REPO_ALPHA,
+      "issue",
       ISSUE_ALPHA_ESCALATED,
-      traceAlphaEscalated,
+      "gh-alpha-103-labeled",
+      "labeled",
+      AGENT_CARLOS,
+      diagnostic.label,
+      null,
+      null,
+      null,
+      escalation.occurred_at,
+    );
+    // Direct fixture inserts bypass the ingestion-time Fleet projection.
+    db.prepare(
+      `
+      INSERT INTO fleet_escalations (
+        repo, work_key, issue_number, pr_number, agent, occurred_at, event_id, outstanding, summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `,
+    ).run(
+      REPO_ALPHA,
+      ISSUE_ALPHA_ESCALATED,
+      ISSUE_ALPHA_ESCALATED,
       PR_ALPHA_ESCALATED,
-      null,
-      null,
-      null,
-      null,
-      JSON.stringify({ reason: "local_check_failure" }),
+      AGENT_CARLOS,
+      escalation.occurred_at,
+      escalation.event_id,
+      JSON.stringify({ ...escalation, ...diagnostic, state: "outstanding" }),
     );
     insertEvent.run(
       "evt-beta-301-merged",

@@ -4239,6 +4239,7 @@ mod tests {
     mod stage4_check_runs;
     mod stage4_claims;
     mod stage5_check_runs;
+    mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
 
@@ -4434,6 +4435,7 @@ mod tests {
         draft_transitions: Vec<(u64, bool)>,
         updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
+        pr_labels_at_review_release: Option<Vec<String>>,
         missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -4710,6 +4712,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<std::num::NonZeroU64>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if body.contains("state=released") {
+                    guard.pr_labels_at_review_release = guard
+                        .open_prs
+                        .iter()
+                        .find(|pr| pr.number == issue_number)
+                        .map(|pr| pr.labels.clone());
+                }
                 guard.posted_comments.push((issue_number, body.to_string()));
                 let next_id = 1000 + guard.posted_comments.len() as u64;
                 let created_at = guard.comment_clock.as_ref().map_or_else(
@@ -4963,14 +4972,13 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.submitted_reviews.push((pr_number, request.clone()));
+                if let Some(outcome) = guard.review_submit_outcomes.pop_front() {
+                    return Ok(outcome);
+                }
                 if let Some(error) = &guard.review_submit_error {
                     return Err(AgentPortError::GitHub(error.clone()));
                 }
-                let outcome = guard
-                    .review_submit_outcomes
-                    .pop_front()
-                    .unwrap_or(ReviewSubmissionOutcome::Submitted { review_id: 1 });
-                Ok(outcome)
+                Ok(ReviewSubmissionOutcome::Submitted { review_id: 1 })
             })
         }
 
@@ -15834,9 +15842,12 @@ mod tests {
                 VecDeque::from([
                     // Stage 1 Tier 1 resume poll
                     vec![attempt_1.clone()],
-                    // Stage 5b initial poll + 2 post-rerun attempts
+                    // Each Stage 5b failure is refreshed before checking the rerun limit.
+                    vec![attempt_1.clone()],
                     vec![attempt_1],
+                    vec![attempt_2.clone()],
                     vec![attempt_2],
+                    vec![attempt_3.clone()],
                     vec![attempt_3],
                 ]),
             );
@@ -16619,7 +16630,8 @@ mod tests {
             VecDeque::from([
                 // Stage 1 Tier 1 resume poll
                 vec![startup_flake.clone(), log_flake.clone()],
-                // Stage 5b initial poll -> both checks are InfraFlake -> triggers reruns
+                // Stage 5b initial poll and pre-rerun refresh
+                vec![startup_flake.clone(), log_flake.clone()],
                 vec![startup_flake, log_flake],
                 // Post-rerun poll -> both checks pass on attempt 2
                 vec![rust_pass, webapp_pass],
@@ -17561,6 +17573,7 @@ mod tests {
                 VecDeque::from([
                     vec![webapp_pass.clone(), rust_flake.clone()],
                     vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone()], // Pre-rerun refresh
                     vec![webapp_pass.clone(), rust_flake.clone(), rust_rerun_running],
                     vec![webapp_pass, rust_flake, rust_rerun_pass],
                 ]),
@@ -17670,6 +17683,7 @@ mod tests {
                 VecDeque::from([
                     vec![webapp_pass.clone(), rust_flake.clone()],
                     vec![webapp_pass.clone(), rust_flake.clone()],
+                    vec![webapp_pass.clone(), rust_flake.clone()], // Pre-rerun refresh
                     vec![webapp_pass.clone(), rust_flake.clone(), rust_rerun_running],
                     vec![webapp_pass, rust_flake, rust_rerun_pass],
                 ]),
@@ -18497,7 +18511,8 @@ mod tests {
                 VecDeque::from([
                     // Stage 1 Tier 1 resume poll
                     vec![stale_flake.clone()],
-                    // Stage 5b initial poll -> InfraFlake -> triggers rerun #1
+                    // Stage 5b initial poll and pre-rerun refresh
+                    vec![stale_flake.clone()],
                     vec![stale_flake.clone()],
                     // Post-rerun polls 1-2: stale pre-rerun startup_failure still returned
                     vec![stale_flake.clone()],
@@ -25818,6 +25833,7 @@ mod tests {
                 VecDeque::from([
                     vec![fail_check.clone()], // Stage 1 Tier 1 resume check
                     vec![fail_check.clone()], // Stage 5b initial poll -> pr_regression -> ci_fix
+                    vec![fail_check.clone()], // Pre-rerun refresh
                     vec![fail_check],         // Stale pre-rerun snapshot ignored
                     vec![rerun_pass],         // Post-rerun green check
                 ]),
@@ -26273,6 +26289,7 @@ mod tests {
                 VecDeque::from([
                     vec![fail_check.clone()], // Stage 1 Tier 1 resume check
                     vec![fail_check.clone()], // Stage 5b initial poll -> pr_regression
+                    vec![fail_check.clone()], // Pre-rerun refresh
                     vec![fail_check],         // Stale pre-rerun snapshot ignored
                     vec![pass_check], // Post-rerun green check (new check ID, run_attempt=1)
                 ]),
@@ -26457,9 +26474,11 @@ mod tests {
                 VecDeque::from([
                     vec![initial_fail.clone()],    // Runner 1: Stage 1 Tier 1 resume
                     vec![initial_fail.clone()],    // Runner 1: Stage 5b poll -> ci_fix -> rerun #1
+                    vec![initial_fail.clone()],    // Runner 1: pre-rerun refresh
                     vec![initial_fail], // Runner 1: stale post-rerun poll -> sleep -> shutdown
                     vec![post_rerun_fail.clone()], // Runner 2 (fresh): Stage 1 Tier 1 resume
-                    vec![post_rerun_fail], // Runner 2 (fresh): Stage 5b poll -> exhausted!
+                    vec![post_rerun_fail.clone()], // Runner 2 (fresh): Stage 5b poll
+                    vec![post_rerun_fail], // Runner 2 (fresh): pre-rerun refresh -> exhausted!
                 ]),
             );
             gh_state.check_runs.insert(

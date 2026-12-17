@@ -81,10 +81,10 @@ export function buildIssuesStatusPath(
   return base;
 }
 
-export function buildTabHref(
+function tabParams(
   targetPath: string,
   currentSearchParams: URLSearchParams,
-): string {
+): URLSearchParams {
   const carried = new URLSearchParams();
   const keysToCarry = routeSupportsAgentFilter(targetPath)
     ? ["repo", "agent", "window", "from", "to"]
@@ -97,6 +97,25 @@ export function buildTabHref(
     }
   }
 
-  const query = carried.toString();
+  return carried;
+}
+
+export function buildOutstandingIssuesPath(
+  repo: string,
+  agent: string,
+  searchParams: URLSearchParams,
+): string {
+  const params = tabParams("/issues", searchParams);
+  params.set("repo", repo);
+  params.set("agent", agent);
+  params.set("escalation", "outstanding");
+  return `/issues?${params.toString()}`;
+}
+
+export function buildTabHref(
+  targetPath: string,
+  currentSearchParams: URLSearchParams,
+): string {
+  const query = tabParams(targetPath, currentSearchParams).toString();
   return query.length > 0 ? `${targetPath}?${query}` : targetPath;
 }

@@ -110,37 +110,29 @@ impl IssueAgentRunner {
         corr.head_sha = Some(pr.head_sha.clone());
         self.emit_stage_transition(&corr, None, Stage::Review);
         let mut progress = ReviewProgress::default();
-        let (outcome, release) = match self
+        let outcome = match self
             .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
             .await
         {
             Ok(check) => {
-                let outcome = self
-                    .review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
-                    .await;
-                let release = if progress.submitted {
-                    Ok(())
-                } else {
-                    self.release_stage4_claim(&pr, &progress).await
-                };
-                (outcome, release)
+                self.review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
+                    .await
             }
             Err(err) => {
-                let release = self.release_peer_review_claim(&pr).await;
-                let outcome = self
-                    .handle_peer_check_failure(
-                        &pr,
-                        &corr,
-                        err,
-                        &format!("Peer review did not start on `{}`.", pr.head_sha),
-                        0.0,
-                        &[],
-                    )
-                    .await;
-                (outcome, release)
+                self.handle_peer_check_failure(
+                    &pr,
+                    &corr,
+                    err,
+                    &format!("Peer review did not start on `{}`.", pr.head_sha),
+                    0.0,
+                    &[],
+                )
+                .await
             }
         };
         if !progress.submitted {
+            // Hold the claim through any needs-human escalation so another peer cannot reclaim it.
+            let release = self.release_stage4_claim(&pr, &progress).await;
             // Even a failed start may have created the run before the response was lost.
             self.publish_peer_review(
                 &corr,
@@ -149,8 +141,8 @@ impl IssueAgentRunner {
                 "Review aborted before submission.",
             )
             .await?;
+            release?;
         }
-        release?;
         outcome
     }
 
@@ -918,21 +910,16 @@ impl IssueAgentRunner {
         let marker_line = match self.format_attempt_marker_or_log(&marker, corr) {
             Ok(line) => line,
             Err(marker_err_detail) => {
-                // Apply `needs-human` before releasing the peer review claim to avoid a reclaim race.
-                let label_res = self
-                    .ports
+                self.ports
                     .github
                     .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+                    .await?;
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
                     .await;
-                if label_res.is_ok() {
-                    let _ = self
-                        .ports
-                        .github
-                        .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
-                        .await;
-                    self.label_peer_review_issue(corr).await;
-                }
-                label_res?;
+                self.label_peer_review_issue(corr).await;
 
                 let esc_detail = if detail.trim().is_empty() {
                     format!("{marker_err_detail}\n\nOriginal Stage 4 failure: `{reason_code}`.")
