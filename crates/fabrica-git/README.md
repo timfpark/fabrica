@@ -22,7 +22,7 @@ estimated_reading_time: 1
 * Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config, `.fabrica/prompts/` overrides, and Stage 4 `scoped_guides` loading (`origin_main`).
 * `worktree::resolve_onboarding_origin` requires one matching GitHub.com fetch and push destination without disclosing raw remote URLs.
 * `preview`: Read-only worktree guide and ADR inputs for `render-prompt --fixture` only. Shares ancestor guide discovery with `origin_main` but does not implement the production `OriginMainReader` port.
-* Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions.
+* Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions. The existing porcelain status read supplies a bounded, redacted summary with both status columns intact.
 * `GitWorkspacePort::is_working_tree_clean` checks porcelain status for staged, unstaged and untracked changes, propagating Git errors.
 * `GitWorkspacePort::remote_branch_sha` uses authenticated `git ls-remote` to check the exact `refs/heads/<branch>` on origin without fetching or changing refs. It ignores stale local tracking refs and reports lookup errors separately from missing branches.
 * `GitWorkspacePort::commit_tracked_paths` commits just the named tracked files for Stage 5a, using literal Git pathspecs and leaving publication to the runner.

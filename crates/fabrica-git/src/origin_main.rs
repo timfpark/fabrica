@@ -4,8 +4,10 @@ use crate::worktree::{
 };
 use fabrica_core::copilot::{
     GitPostConditionVerifier, GitVerifyError, GitWorktreeState, OriginMainReader,
+    summarize_git_status,
 };
 use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
+use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::Stage;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,9 @@ fn run_git_capture(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
 }
 
 fn run_git_status_ok(dir: &Path, args: &[&str]) -> Result<bool, std::io::Error> {
@@ -195,6 +199,7 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
         &self,
         workdir: &Path,
         base_sha: &str,
+        redactor: &SecretRedactor,
     ) -> Result<GitWorktreeState, GitVerifyError> {
         let status = run_git_capture(workdir, &["status", "--porcelain"])
             .map_err(|e| GitVerifyError::Command(e.to_string()))?;
@@ -231,6 +236,7 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
 
         Ok(GitWorktreeState {
             clean,
+            status_summary: summarize_git_status(&status, redactor),
             head_sha,
             commits_ahead_of_base,
             has_unmerged_paths,
@@ -366,8 +372,12 @@ mod tests {
         let verifier = GitWorktreeVerifier::default();
 
         // Feature branch has 1 commit ahead of main_sha and clean tree -> Implementation passes
-        let state = verifier.inspect_worktree(&clone, &main_sha).unwrap();
+        let redactor = SecretRedactor::new();
+        let state = verifier
+            .inspect_worktree(&clone, &main_sha, &redactor)
+            .unwrap();
         assert!(state.clean);
+        assert_eq!(state.status_summary, "");
         assert_eq!(state.commits_ahead_of_base, 1);
         assert!(state.origin_main_is_ancestor);
         assert!(
@@ -393,7 +403,9 @@ mod tests {
 
         // Untracked file makes worktree dirty -> fails both read-only and mutating checks
         std::fs::write(clone.join("dirty.txt"), "untracked").unwrap();
-        let dirty_state = verifier.inspect_worktree(&clone, &main_sha).unwrap();
+        let dirty_state = verifier
+            .inspect_worktree(&clone, &main_sha, &redactor)
+            .unwrap();
         assert!(!dirty_state.clean);
         assert!(
             check_git_post_conditions(
@@ -404,6 +416,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dirty_worktree_reports_porcelain_columns_and_omitted_count() {
+        let (_tmp, clone, base) = setup_repo_with_origin_main();
+        std::fs::write(clone.join("crates/core/src/lib.rs"), "not diagnostic text").unwrap();
+        std::fs::write(clone.join("staged.txt"), "new").unwrap();
+        git(&clone, &["add", "staged.txt"]);
+        for index in 0..21 {
+            std::fs::write(clone.join(format!("scratch-{index:02}")), "").unwrap();
+        }
+
+        let state = GitWorktreeVerifier::default()
+            .inspect_worktree(&clone, &base, &SecretRedactor::new())
+            .unwrap();
+        let detail = check_git_post_conditions(
+            Stage::Implementation,
+            &base,
+            &state,
+            GitCommitExpectation::RequireNewCommits,
+        )
+        .unwrap_err();
+        assert!(detail.contains(":  M crates/core/src/lib.rs; A  staged.txt; ?? scratch-00"));
+        assert!(detail.contains("?? scratch-17"));
+        assert!(!detail.contains("scratch-18"));
+        assert!(detail.ends_with("(3 of 23 omitted)"));
+        assert!(!detail.contains("not diagnostic text"));
     }
 
     #[test]
@@ -481,7 +520,9 @@ mod tests {
 
         // GitWorktreeVerifier configured for "master" sees origin/master as ancestor.
         let verifier = GitWorktreeVerifier::new("master");
-        let state = verifier.inspect_worktree(&clone, &master_sha).unwrap();
+        let state = verifier
+            .inspect_worktree(&clone, &master_sha, &SecretRedactor::new())
+            .unwrap();
         assert!(state.clean);
         assert_eq!(state.commits_ahead_of_base, 1);
         assert!(state.origin_main_is_ancestor);

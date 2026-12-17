@@ -1,6 +1,6 @@
 use crate::config::{ContextTier, CopilotLogLevel, FabricaConfig, ReasoningEffort};
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
-use crate::secret::SecretString;
+use crate::secret::{SecretRedactor, SecretString};
 use crate::stage::{Stage, WorkspaceMode};
 use crate::telemetry::{
     CacheState, CommandCategory, CommandClassifier, CopilotUsage, OtelCorrelationContext,
@@ -847,11 +847,72 @@ impl ReadOnlyCredentialProvider for NoReadOnlyCredentialProvider {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktreeState {
     pub clean: bool,
+    pub status_summary: String,
     pub head_sha: String,
     pub commits_ahead_of_base: u64,
     pub has_unmerged_paths: bool,
     pub has_merge_head: bool,
     pub origin_main_is_ancestor: bool,
+}
+
+const MAX_GIT_DIAGNOSTIC_BYTES: usize = 2 * 1024;
+
+fn bound_git_text(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        // Retain the end of the path and any omitted-entry count.
+        const TAIL_BYTES: usize = 64;
+        let reserve = format!("... ({} bytes omitted) ...", text.len()).len();
+        let start = text.floor_char_boundary(limit - TAIL_BYTES - reserve);
+        let end = text.ceil_char_boundary(text.len() - TAIL_BYTES);
+        text.replace_range(
+            start..end,
+            &format!("... ({} bytes omitted) ...", end - start),
+        );
+    }
+    text
+}
+
+/// Enforce the final budget after redaction, which can expand short secrets.
+pub fn bound_git_violation(redacted: String) -> String {
+    bound_git_text(redacted, MAX_GIT_DIAGNOSTIC_BYTES)
+}
+
+/// Keep the porcelain XY columns intact and redact whole paths before any byte cutoff.
+pub fn summarize_git_status(porcelain: &str, redactor: &SecretRedactor) -> String {
+    const MAX_ENTRIES: usize = 20;
+    // Leave room for the stage-specific violation prefix within the 2 KiB diagnostic.
+    const MAX_BYTES: usize = MAX_GIT_DIAGNOSTIC_BYTES - 96;
+
+    let total = porcelain.lines().count();
+    let mut summary = String::new();
+    let mut suffix = String::new();
+    for (index, line) in porcelain.lines().take(MAX_ENTRIES).enumerate() {
+        let mut entry = String::new();
+        for ch in redactor.redact(line).chars() {
+            if ch.is_control() {
+                entry.extend(ch.escape_debug());
+            } else {
+                entry.push(ch);
+            }
+        }
+        let remaining = total - index - 1;
+        let next_suffix = if remaining == 0 {
+            String::new()
+        } else {
+            format!("; ... ({remaining} of {total} omitted)")
+        };
+        let separator = if index == 0 { "" } else { "; " };
+        if index > 0
+            && summary.len() + separator.len() + entry.len() + next_suffix.len() > MAX_BYTES
+        {
+            break;
+        }
+        summary.push_str(separator);
+        summary.push_str(&entry);
+        suffix = next_suffix;
+    }
+    summary.push_str(&suffix);
+    bound_git_text(summary, MAX_BYTES)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -866,6 +927,7 @@ pub trait GitPostConditionVerifier: Send + Sync {
         &self,
         workdir: &Path,
         base_sha: &str,
+        redactor: &SecretRedactor,
     ) -> Result<GitWorktreeState, GitVerifyError>;
 }
 
@@ -893,10 +955,15 @@ pub fn check_git_post_conditions(
     let discard = stage.workspace_mode() == WorkspaceMode::ReadWrite
         && commit_expectation == GitCommitExpectation::DiscardWorktree;
     if !worktree.clean && !discard {
-        return Err(format!(
+        let mut detail = format!(
             "stage '{}' left uncommitted or untracked changes in worktree",
             stage.as_str()
-        ));
+        );
+        if !worktree.status_summary.is_empty() {
+            detail.push_str(": ");
+            detail.push_str(&worktree.status_summary);
+        }
+        return Err(detail);
     }
 
     match stage.workspace_mode() {
@@ -1295,9 +1362,53 @@ mod tests {
     }
 
     #[test]
+    fn dirty_worktree_bounds_escaped_status_and_counts_byte_omissions() {
+        let redactor = SecretRedactor::new();
+        let status = format!(" M a\tb\u{1b}\n?? {}\n?? last\n", "\u{754c}".repeat(800));
+        let summary = summarize_git_status(&status, &redactor);
+        assert_eq!(summary, r" M a\tb\u{1b}; ... (2 of 3 omitted)");
+
+        let oversized = format!("?? {}\n?? extra\n", "\u{754c}".repeat(800));
+        let summary = summarize_git_status(&oversized, &redactor);
+        assert!(summary.starts_with("?? \u{754c}"));
+        assert!(summary.contains(" bytes omitted)"));
+        assert!(summary.ends_with("(1 of 2 omitted)"));
+        let dirty = GitWorktreeState {
+            clean: false,
+            status_summary: summary,
+            head_sha: "a".repeat(40),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        let detail = check_git_post_conditions(
+            Stage::ConflictResolution,
+            &dirty.head_sha,
+            &dirty,
+            GitCommitExpectation::AllowAny,
+        )
+        .unwrap_err();
+        assert!(detail.len() <= 2048);
+    }
+
+    #[test]
+    fn dirty_worktree_redacts_complete_entries_before_applying_byte_limit() {
+        let mut redactor = SecretRedactor::new();
+        let synthetic = "synthetic-value".repeat(150);
+        redactor.register_str(&synthetic);
+        let status = format!("?? {synthetic}.txt\n M file.rs\n");
+        assert_eq!(
+            summarize_git_status(&status, &redactor),
+            "?? [REDACTED].txt;  M file.rs"
+        );
+    }
+
+    #[test]
     fn dirty_worktree_is_allowed_only_for_discarded_writable_stages() {
         let dirty = GitWorktreeState {
             clean: false,
+            status_summary: "?? scratch.txt".to_string(),
             head_sha: "a".repeat(40),
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
@@ -1324,6 +1435,7 @@ mod tests {
 
         let unchanged_clean = GitWorktreeState {
             clean: true,
+            status_summary: String::new(),
             head_sha: base_sha.clone(),
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,

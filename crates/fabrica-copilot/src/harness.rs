@@ -6,8 +6,9 @@ use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
     GitCommitExpectation, GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals,
     ObservedCommandEvent, ReadOnlyCredentialProvider, ReadOnlyTokenLease, StageOutcome,
-    StreamObservation, ThrashingAlert, build_copilot_args, build_copilot_child_env,
-    check_git_post_conditions, classify_nonzero_exit, is_otel_enabled_from_env,
+    StreamObservation, ThrashingAlert, bound_git_violation, build_copilot_args,
+    build_copilot_child_env, check_git_post_conditions, classify_nonzero_exit,
+    is_otel_enabled_from_env,
 };
 use fabrica_core::output::{
     CiFixStatus, ConflictResolutionStatus, ExtractionSource, FeedbackStatus, ImplementationStatus,
@@ -420,10 +421,11 @@ impl CopilotStageHarness {
             && let Some(ref parsed) = parsed_output
         {
             let commit_expectation = output_commit_expectation(&parsed.output);
-            match self
-                .git_verifier
-                .inspect_worktree(&req.workdir, &req.base_sha)
-            {
+            match self.git_verifier.inspect_worktree(
+                &req.workdir,
+                &req.base_sha,
+                &self.redactor_snapshot(),
+            ) {
                 Ok(wt_state) => {
                     if let Err(violation) = check_git_post_conditions(
                         req.stage,
@@ -432,7 +434,7 @@ impl CopilotStageHarness {
                         commit_expectation,
                     ) {
                         outcome = StageOutcome::ContractViolation;
-                        detail = Some(violation);
+                        detail = Some(bound_git_violation(self.redact(&violation)));
                         parsed_output = None;
                     }
                 }
@@ -1431,6 +1433,7 @@ mod tests {
             &self,
             _workdir: &Path,
             _base_sha: &str,
+            _redactor: &SecretRedactor,
         ) -> Result<GitWorktreeState, GitVerifyError> {
             Ok(self.0.clone())
         }
@@ -1515,6 +1518,7 @@ exit 0
         let redactor = Arc::new(RwLock::new(SecretRedactor::new()));
         let verifier = Arc::new(StaticGitVerifier(GitWorktreeState {
             clean: true,
+            status_summary: String::new(),
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
@@ -1682,6 +1686,7 @@ exit 0
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -1752,6 +1757,7 @@ sleep 30
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -1811,6 +1817,7 @@ sleep 30
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -1993,6 +2000,7 @@ exit 0
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -2067,6 +2075,7 @@ exit 0
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -2169,6 +2178,7 @@ exit 0
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -2223,6 +2233,7 @@ exit 0
         let verifier = || {
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -2461,6 +2472,7 @@ exit 0
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: true,
+                status_summary: String::new(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
@@ -2518,13 +2530,20 @@ exit 0
             "fake-copilot",
             &format!("#!/bin/sh\nprintf '%s\\n' '{message}'\n"),
         );
+        let mut redactor = SecretRedactor::new();
+        redactor.register_str("synthetic-private-name");
+        redactor.register_str("tiny");
         let harness = CopilotStageHarness::new(
-            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(RwLock::new(redactor)),
             Arc::new(CapturingTelemetry::default()),
             Arc::new(CapturingMetrics::default()),
             Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
             Arc::new(StaticGitVerifier(GitWorktreeState {
                 clean: false,
+                status_summary: format!(
+                    "?? synthetic-private-name.txt;  M tracked.rs; ?? {}; ... (2 of 5 omitted)",
+                    "tiny-".repeat(210)
+                ),
                 head_sha: req.base_sha.clone(),
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: stage == Stage::ConflictResolution,
@@ -2541,6 +2560,19 @@ exit 0
             )
             .await
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dirty_worktree_redacts_verifier_detail_before_returning_it() {
+        let result =
+            run_with_dirty_worktree(Stage::Implementation, json!({"status": "completed"})).await;
+        let detail = result.detail.unwrap();
+        assert!(detail.contains("?? [REDACTED].txt;  M tracked.rs"));
+        assert!(!detail.contains("synthetic-private-name"));
+        assert!(!detail.contains("tiny"));
+        assert!(detail.len() <= 2048);
+        assert!(detail.ends_with("(2 of 5 omitted)"));
     }
 
     #[cfg(unix)]
@@ -2626,6 +2658,7 @@ exit 0
                 Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
                 Arc::new(StaticGitVerifier(GitWorktreeState {
                     clean: true,
+                    status_summary: String::new(),
                     head_sha: base_sha.clone(),
                     commits_ahead_of_base: 0,
                     has_unmerged_paths: false,
@@ -2657,6 +2690,7 @@ exit 0
                 Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
                 Arc::new(StaticGitVerifier(GitWorktreeState {
                     clean: true,
+                    status_summary: String::new(),
                     head_sha: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
                     commits_ahead_of_base: 1,
                     has_unmerged_paths: false,
@@ -2684,6 +2718,7 @@ exit 0
                 Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
                 Arc::new(StaticGitVerifier(GitWorktreeState {
                     clean: false,
+                    status_summary: " M tracked.rs".to_string(),
                     head_sha: base_sha.clone(),
                     commits_ahead_of_base: 0,
                     has_unmerged_paths: false,
