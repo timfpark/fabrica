@@ -167,7 +167,7 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         stage: Stage,
     ) -> Result<PromptOverrides, AgentPortError> {
         self.prompt_loader
-            .load_prompt_overrides(prompts_dir, stage)
+            .load_prompt_overrides(prompts_dir, stage.into())
             .map_err(AgentPortError::Git)
     }
 

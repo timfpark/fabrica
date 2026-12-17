@@ -187,6 +187,49 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
+    #[test]
+    fn decomposition_overrides_resolve_before_validation() {
+        use fabrica_core::config::{DecompositionMode, ReasoningEffort};
+        use fabrica_core::stage::ReasoningStage;
+        let env = EnvOverrides::from_lookup(|key| {
+            Some(
+                match key {
+                    "FABRICA_MODEL_DECOMPOSITION" => "draft",
+                    "FABRICA_REASONING_EFFORT_DECOMPOSITION_CRITIQUE" => "high",
+                    "FABRICA_DECOMPOSITION_MODE" => "manual",
+                    "FABRICA_DECOMPOSITION_SECONDS" => "450",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        })
+        .unwrap();
+        let load = |cli| {
+            load_yaml(Some("version: 1\ndecomposition: {mode: off}\nmodels: {decomposition: yaml}\ntimeouts: {decomposition_seconds: 700}"),
+            ConfigSource::BuiltInDefaults, &env, &cli).unwrap().config
+        };
+        let cfg = load(CliOverrides::default());
+        assert_eq!(cfg.decomposition.mode, DecompositionMode::Manual);
+        assert_eq!(cfg.resolved_model(ReasoningStage::Decomposition), "draft");
+        assert_eq!(
+            cfg.resolved_reasoning_effort(ReasoningStage::DecompositionCritique),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(cfg.timeouts.decomposition_seconds, 450);
+        let cfg = load(CliOverrides {
+            model: Some("cli".into()),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            decomposition_seconds: Some(120),
+            ..Default::default()
+        });
+        assert_eq!(cfg.resolved_model(ReasoningStage::Decomposition), "cli");
+        assert_eq!(
+            cfg.resolved_reasoning_effort(ReasoningStage::DecompositionCritique),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(cfg.timeouts.decomposition_seconds, 120);
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")

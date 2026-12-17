@@ -5,7 +5,7 @@ use fabrica_core::agent::{
     extract_decision_summary, extract_subsystems_from_issue_body, select_relevant_adr_paths,
 };
 use fabrica_core::prompt::{AdrSummaryEntry, ScopedGuideSources};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{ReasoningStage, Stage};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -19,7 +19,7 @@ pub struct PreviewGuides {
 
 pub fn load_preview_guides(
     root: &Path,
-    stage: Stage,
+    stage: impl Into<ReasoningStage>,
     issue_body: &str,
     changed_files: &[String],
 ) -> Result<PreviewGuides, String> {
@@ -51,7 +51,7 @@ pub fn load_preview_guides(
             });
         }
     }
-    let scoped = if stage == Stage::Review {
+    let scoped = if stage.into() == Stage::Review.into() {
         let mut sources = ScopedGuideSources {
             copilot_instructions: read_optional(root, ".github/copilot-instructions.md")?,
             ..Default::default()

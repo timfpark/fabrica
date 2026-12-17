@@ -1,7 +1,7 @@
 use crate::config::{ContextTier, CopilotLogLevel, FabricaConfig, ReasoningEffort};
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::secret::{SecretRedactor, SecretString};
-use crate::stage::{Stage, WorkspaceMode};
+use crate::stage::{ReasoningStage, Stage, WorkspaceMode};
 use crate::telemetry::{
     CacheState, CommandCategory, CommandClassifier, CopilotUsage, OtelCorrelationContext,
     bound_command_for_log, build_otel_resource_attributes, build_traceparent,
@@ -72,7 +72,7 @@ impl StageOutcome {
 /// Parameters required to construct deterministic `copilot` CLI flags for a stage or repair pass.
 #[derive(Debug, Clone)]
 pub struct CopilotInvocationSpec {
-    pub stage: Stage,
+    pub stage: ReasoningStage,
     pub workdir: String,
     pub ephemeral_dir: String,
     pub session_id: String,
@@ -90,13 +90,23 @@ pub struct CopilotInvocationSpec {
 impl CopilotInvocationSpec {
     pub fn from_config(
         config: &FabricaConfig,
-        stage: Stage,
+        stage: impl Into<ReasoningStage>,
         workdir: &Path,
         ephemeral_dir: &Path,
         session_id: String,
         has_read_only_gh_credential: bool,
         is_repair_pass: bool,
     ) -> Self {
+        let stage = stage.into();
+        let max_ai_credits = match (stage, config.decomposition.max_credits) {
+            (ReasoningStage::Delivery(_), _) | (_, None) => config.copilot.max_ai_credits,
+            (_, Some(limit)) => Some(
+                config
+                    .copilot
+                    .max_ai_credits
+                    .map_or(limit, |cap| cap.min(limit)),
+            ),
+        };
         Self {
             stage,
             workdir: workdir.display().to_string(),
@@ -105,8 +115,8 @@ impl CopilotInvocationSpec {
             model: config.resolved_model(stage).to_string(),
             reasoning_effort: config.resolved_reasoning_effort(stage),
             context_tier: config.resolved_context_tier(stage),
-            max_ai_credits: config.copilot.max_ai_credits,
-            sandbox: config.copilot.sandbox,
+            max_ai_credits,
+            sandbox: config.sandbox_for_stage(stage),
             copilot_log_level: config.observability.copilot_log_level,
             extra_secret_env_vars: config.observability.extra_secret_env_vars.clone(),
             has_read_only_gh_credential: if is_repair_pass {
@@ -175,8 +185,12 @@ pub fn build_copilot_args(spec: &CopilotInvocationSpec) -> Vec<String> {
         format!("--secret-env-vars={}", secret_vars.join(",")),
     ];
 
-    // Stage 4 review always passes --no-custom-instructions to prevent PR-branch tampering.
-    if spec.stage == Stage::Review {
+    if matches!(
+        spec.stage,
+        ReasoningStage::Delivery(Stage::Review)
+            | ReasoningStage::Decomposition
+            | ReasoningStage::DecompositionCritique
+    ) {
         args.push("--no-custom-instructions".to_string());
     }
 
@@ -947,11 +961,12 @@ pub enum GitCommitExpectation {
 
 /// Verifies ADR 0003 post-exit Git invariants against an inspected [`GitWorktreeState`].
 pub fn check_git_post_conditions(
-    stage: Stage,
+    stage: impl Into<ReasoningStage>,
     expected_base_sha: &str,
     worktree: &GitWorktreeState,
     commit_expectation: GitCommitExpectation,
 ) -> Result<(), String> {
+    let stage = stage.into();
     let discard = stage.workspace_mode() == WorkspaceMode::ReadWrite
         && commit_expectation == GitCommitExpectation::DiscardWorktree;
     if !worktree.clean && !discard {
@@ -1008,7 +1023,7 @@ pub fn check_git_post_conditions(
                 }
                 GitCommitExpectation::AllowAny | GitCommitExpectation::DiscardWorktree => {}
             }
-            if stage == Stage::ConflictResolution
+            if stage == Stage::ConflictResolution.into()
                 && commit_expectation == GitCommitExpectation::RequireNewCommits
             {
                 if worktree.has_unmerged_paths {
@@ -1036,7 +1051,7 @@ pub trait OriginMainReader: Send + Sync {
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,
-        stage: Stage,
+        stage: ReasoningStage,
     ) -> Result<PromptOverrides, String>;
 
     fn load_scoped_guides(&self, changed_files: &[String]) -> Result<ScopedGuideSources, String>;

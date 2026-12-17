@@ -93,6 +93,71 @@ impl FromStr for Stage {
     }
 }
 
+/// Copilot contracts include auxiliary read-only planners without extending the
+/// seven-stage feature-delivery state machine or its telemetry classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningStage {
+    Decomposition,
+    DecompositionCritique,
+    #[serde(untagged)]
+    Delivery(Stage),
+}
+
+impl ReasoningStage {
+    pub fn all() -> impl Iterator<Item = Self> {
+        Stage::ALL
+            .into_iter()
+            .map(Self::Delivery)
+            .chain([Self::Decomposition, Self::DecompositionCritique])
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivery(stage) => stage.as_str(),
+            Self::Decomposition => "decomposition",
+            Self::DecompositionCritique => "decomposition_critique",
+        }
+    }
+
+    pub const fn workspace_mode(self) -> WorkspaceMode {
+        match self {
+            Self::Delivery(stage) => stage.workspace_mode(),
+            Self::Decomposition | Self::DecompositionCritique => WorkspaceMode::ReadOnly,
+        }
+    }
+}
+
+impl From<Stage> for ReasoningStage {
+    fn from(stage: Stage) -> Self {
+        Self::Delivery(stage)
+    }
+}
+
+impl From<ReasoningStage> for StageId {
+    fn from(stage: ReasoningStage) -> Self {
+        Self(stage.as_str().to_owned())
+    }
+}
+
+impl FromStr for ReasoningStage {
+    type Err = ParseStageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "decomposition" => Ok(Self::Decomposition),
+            "decomposition_critique" => Ok(Self::DecompositionCritique),
+            _ => s.parse().map(Self::Delivery),
+        }
+    }
+}
+
+impl fmt::Display for ReasoningStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Validation error returned when constructing a [`StageId`] that does not match
 /// `^[a-z][a-z0-9_]*$`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

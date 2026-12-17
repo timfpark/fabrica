@@ -13,7 +13,9 @@
 //!    `verify_backlog_delimiters`).
 
 use crate::attempt::AuthorAssociation;
+use crate::backlog::is_valid_github_login;
 use crate::convergence::{PrReviewThread, extract_github_suggestion_blocks};
+use crate::decomposition::TriggerSource;
 use crate::diagnostics::is_bot_login;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::output::DiffSide;
@@ -914,6 +916,101 @@ pub fn format_kv_marker(
         });
     }
     Ok(formatted)
+}
+
+fn proposal_parent(id: &str) -> Option<u64> {
+    let (parent, suffix) = id.strip_prefix("dec-")?.split_once('-')?;
+    if !is_valid_lower_hex(suffix, 8) {
+        return None;
+    }
+    parse_positive_u64(parent)
+}
+
+fn check_marker_field(key: &str, value: &str, valid: bool) -> Result<(), MarkerFormatError> {
+    if !valid {
+        return Err(MarkerFormatError::InvalidValue {
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+    Ok(())
+}
+
+pub fn format_decomposition_marker(
+    id: &str,
+    hash: &str,
+    trigger: TriggerSource,
+    depth: u32,
+) -> Result<String, MarkerFormatError> {
+    check_marker_field("id", id, proposal_parent(id).is_some())?;
+    check_marker_field("hash", hash, is_valid_lower_hex(hash, 12))?;
+    check_marker_field("depth", &depth.to_string(), (1..=2).contains(&depth))?;
+    let trigger = match trigger {
+        TriggerSource::Stage2TooComplex => "stage2_too_complex",
+        TriggerSource::ManualLabel => "manual_label",
+        TriggerSource::ProactiveGrooming => "proactive_grooming",
+    };
+    format_kv_marker(
+        "decomposition",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("id", id),
+            ("hash", hash),
+            ("trigger", trigger),
+            ("state", "proposed"),
+            ("depth", &depth.to_string()),
+        ],
+    )
+}
+
+pub fn format_decomposition_declined_marker(
+    proposal: &str,
+    issue_hash: &str,
+    adr_hash: &str,
+    by: &str,
+    at: DateTime<Utc>,
+) -> Result<String, MarkerFormatError> {
+    check_marker_field("proposal", proposal, proposal_parent(proposal).is_some())?;
+    check_marker_field("issue_hash", issue_hash, is_valid_lower_hex(issue_hash, 12))?;
+    check_marker_field("adr_hash", adr_hash, is_valid_lower_hex(adr_hash, 12))?;
+    check_marker_field("by", by, is_valid_github_login(by) && !is_bot_login(by))?;
+    format_kv_marker(
+        "decomposition-declined",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("proposal", proposal),
+            ("issue_hash", issue_hash),
+            ("adr_hash", adr_hash),
+            ("by", by),
+            (
+                "at",
+                &at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
+        ],
+    )
+}
+
+pub fn format_lineage_marker(
+    parent: u64,
+    root: u64,
+    depth: u32,
+) -> Result<String, MarkerFormatError> {
+    check_marker_field("parent", &parent.to_string(), parent != 0)?;
+    check_marker_field("root", &root.to_string(), root != 0)?;
+    check_marker_field(
+        "depth",
+        &depth.to_string(),
+        matches!(depth, 1 | 2) && (depth == 1) == (parent == root),
+    )?;
+    format_kv_marker(
+        "lineage",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("parent", &format!("#{parent}")),
+            ("root", &format!("#{root}")),
+            ("depth", &depth.to_string()),
+        ],
+    )
 }
 
 /// Bind a runner-validated, LF-normalized replacement to the reviewed head and RIGHT range.
@@ -2187,21 +2284,16 @@ fn verify_decomposition_marker(
             "fabrica:decomposition 'hash' must be 12 lowercase hex characters",
         ));
     }
-    for field in ["trigger", "state"] {
-        let val = marker.field(field).ok_or_else(|| {
-            rejection_for(
-                marker,
-                MarkerRejectionReason::MissingRequiredField,
-                format!("fabrica:decomposition missing required '{field}' field"),
-            )
-        })?;
-        if !is_valid_snake_slug(val) {
-            return Err(rejection_for(
-                marker,
-                MarkerRejectionReason::MissingRequiredField,
-                format!("fabrica:decomposition '{field}' must be a valid snake_case identifier"),
-            ));
-        }
+    if !matches!(
+        marker.field("trigger"),
+        Some("stage2_too_complex" | "manual_label" | "proactive_grooming")
+    ) || marker.field("state") != Some("proposed")
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition requires a valid trigger and state=proposed",
+        ));
     }
     let raw_depth = marker.field("depth").ok_or_else(|| {
         rejection_for(
@@ -2225,13 +2317,11 @@ fn verify_decomposition_marker(
             "missing parent issue number for fabrica:decomposition verification",
         ));
     };
-    let expected_prefix = format!("dec-{parent}-");
-    let suffix = id.strip_prefix(&expected_prefix).unwrap_or_default();
-    if suffix.is_empty() {
+    if proposal_parent(id) != Some(parent) {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
-            format!("fabrica:decomposition 'id' must carry prefix '{expected_prefix}'"),
+            format!("fabrica:decomposition 'id' must match dec-{parent}-<8-hex>"),
         ));
     }
 
@@ -2270,11 +2360,14 @@ fn verify_decomposition_declined_marker(
             ));
         }
     }
-    if marker.field("by").is_none() {
+    if !marker
+        .field("by")
+        .is_some_and(|login| is_valid_github_login(login) && !is_bot_login(login))
+    {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::MissingRequiredField,
-            "fabrica:decomposition-declined missing required 'by' field",
+            "fabrica:decomposition-declined requires a human login in 'by'",
         ));
     }
     let raw_at = marker.field("at").ok_or_else(|| {
@@ -2299,15 +2392,11 @@ fn verify_decomposition_declined_marker(
             "missing parent issue number for fabrica:decomposition-declined verification",
         ));
     };
-    let expected_prefix = format!("dec-{parent}-");
-    let suffix = proposal.strip_prefix(&expected_prefix).unwrap_or_default();
-    if suffix.is_empty() {
+    if proposal_parent(proposal) != Some(parent) {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
-            format!(
-                "fabrica:decomposition-declined 'proposal' must carry prefix '{expected_prefix}'"
-            ),
+            format!("fabrica:decomposition-declined 'proposal' must match dec-{parent}-<8-hex>"),
         ));
     }
     let Some(trusted_ids) = ctx.trusted_proposal_ids else {
@@ -2357,13 +2446,13 @@ fn verify_lineage_marker(
             "fabrica:lineage missing required 'root' field",
         )
     })?;
-    if parse_local_issue_ref(raw_root).is_none() {
+    let Some(root) = parse_local_issue_ref(raw_root) else {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::MissingRequiredField,
             "fabrica:lineage 'root' must be a positive local issue reference (#<n>)",
         ));
-    }
+    };
 
     let raw_depth = marker.field("depth").ok_or_else(|| {
         rejection_for(
@@ -2387,11 +2476,11 @@ fn verify_lineage_marker(
             "missing issue number context for fabrica:lineage self-loop check",
         ));
     };
-    if parent_num == issue_num {
+    if parent_num == issue_num || root == issue_num {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
-            "fabrica:lineage 'parent' must not reference the child issue itself",
+            "fabrica:lineage 'parent' and 'root' must not reference the child issue itself",
         ));
     }
 
@@ -4713,6 +4802,76 @@ mod tests {
             extract_verified_markers(sec_body, MarkerSurface::SecurityAdvisory, &adv_ctx, &policy);
         assert_eq!(res.markers.len(), 2);
         assert_eq!(res.rejections, []);
+    }
+
+    #[test]
+    fn decomposition_markers_round_trip_only_for_trusted_executable_lines() {
+        let policy = TrustedActorPolicy::new("planner[bot]", ["peer[bot]"]);
+        let actor = MarkerActor::new("planner[bot]").with_user_type(ActorUserType::Bot);
+        let outsider = MarkerActor::new("other[bot]").with_user_type(ActorUserType::Bot);
+        let ids = ["dec-42-1234abcd".to_owned()];
+        let comment = MarkerVerificationContext::for_issue_comment(&actor, 42)
+            .with_trusted_proposal_ids(&ids);
+        let body = MarkerVerificationContext::for_issue_body(&actor, 55);
+        let proposal = format_decomposition_marker(
+            &ids[0],
+            "1234abcd5678",
+            TriggerSource::Stage2TooComplex,
+            1,
+        )
+        .unwrap();
+        let decline = format_decomposition_declined_marker(
+            &ids[0],
+            "abcdef012345",
+            "123456abcdef",
+            "owner",
+            "2026-01-02T03:04:05Z".parse().unwrap(),
+        )
+        .unwrap();
+        let lineage = format_lineage_marker(42, 42, 1).unwrap();
+        assert_eq!(
+            proposal,
+            "<!-- fabrica:decomposition v=1 id=dec-42-1234abcd hash=1234abcd5678 trigger=stage2_too_complex state=proposed depth=1 -->"
+        );
+        for (line, surface, ctx, field, expected) in [
+            (
+                &proposal,
+                MarkerSurface::IssueComment,
+                &comment,
+                "id",
+                ids[0].as_str(),
+            ),
+            (
+                &decline,
+                MarkerSurface::IssueComment,
+                &comment,
+                "adr_hash",
+                "123456abcdef",
+            ),
+            (&lineage, MarkerSurface::IssueBody, &body, "parent", "#42"),
+        ] {
+            let text = format!("~~~\n{line}\n~~~\n> {line}\n    {line}\n{line}");
+            let result = extract_verified_markers(&text, surface, ctx, &policy);
+            assert_eq!(result.markers.len(), 1);
+            assert_eq!(result.markers[0].field(field), Some(expected));
+            let spoof = MarkerVerificationContext {
+                actor: &outsider,
+                ..ctx.clone()
+            };
+            let rejected = extract_verified_markers(line, surface, &spoof, &policy);
+            assert_eq!(rejected.markers, []);
+            assert_eq!(rejected.rejections.len(), 1);
+        }
+        for invalid in [
+            proposal.replace("1234abcd ", "fake "),
+            proposal.replace("proposed", "approved"),
+            decline.replace("abcdef012345", "short"),
+        ] {
+            let rejected =
+                extract_verified_markers(&invalid, MarkerSurface::IssueComment, &comment, &policy);
+            assert_eq!(rejected.rejections.len(), 1);
+        }
+        assert!(format_lineage_marker(0, 42, 1).is_err());
     }
 
     #[test]

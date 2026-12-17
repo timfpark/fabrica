@@ -16,7 +16,7 @@ use fabrica_core::output::{
 };
 use fabrica_core::prompt::render_repair_prompt;
 use fabrica_core::secret::SecretRedactor;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{ReasoningStage, Stage};
 use fabrica_core::telemetry::{
     CommandClassifier, CommandSource, CopilotUsage, CorrelationContext, HostProfile, LogRecord,
     METRIC_COMMAND_DURATION_MS, METRIC_COPILOT_CREDITS, METRIC_COPILOT_TOKENS,
@@ -62,7 +62,7 @@ pub enum HarnessError {
 /// Request describing a single Copilot CLI stage execution.
 #[derive(Debug, Clone)]
 pub struct StageExecutionRequest {
-    pub stage: Stage,
+    pub stage: ReasoningStage,
     pub workdir: PathBuf,
     /// Exact base commit SHA recorded when the stage worktree was created.
     pub base_sha: String,
@@ -205,7 +205,7 @@ impl CopilotStageHarness {
             .as_deref()
             .unwrap_or_else(|| ephemeral.copilot_home_dir());
 
-        if config.copilot.sandbox {
+        if config.sandbox_for_stage(req.stage) {
             ensure_copilot_sandbox_settings(effective_copilot_home)?;
         }
 
@@ -257,8 +257,10 @@ impl CopilotStageHarness {
 
         // The primary process and its optional repair share one invocation.
         let invoked_at = Utc::now();
-        if matches!(spec.stage, Stage::Readiness | Stage::Implementation)
-            || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
+        if matches!(
+            spec.stage,
+            ReasoningStage::Delivery(Stage::Readiness | Stage::Implementation)
+        ) || (spec.stage == Stage::CiFix.into() && corr.pr_number.is_none())
         {
             self.telemetry.emit(LogRecord::stage_completed(
                 &corr,
@@ -527,7 +529,7 @@ impl CopilotStageHarness {
             .copilot_home
             .as_deref()
             .unwrap_or_else(|| repair_ephemeral.copilot_home_dir());
-        if config.copilot.sandbox {
+        if config.sandbox_for_stage(req.stage) {
             ensure_copilot_sandbox_settings(effective_copilot_home)?;
         }
 
@@ -1350,9 +1352,11 @@ const fn output_commit_expectation(output: &StageOutput) -> GitCommitExpectation
             ConflictResolutionStatus::Resolved => GitCommitExpectation::RequireNewCommits,
             ConflictResolutionStatus::Unresolvable => GitCommitExpectation::DiscardWorktree,
         },
-        StageOutput::Readiness(_) | StageOutput::Review(_) | StageOutput::Followup(_) => {
-            GitCommitExpectation::AllowAny
-        }
+        StageOutput::Readiness(_)
+        | StageOutput::Review(_)
+        | StageOutput::Followup(_)
+        | StageOutput::Decomposition(_)
+        | StageOutput::DecompositionCritique(_) => GitCommitExpectation::AllowAny,
     }
 }
 
@@ -1441,7 +1445,7 @@ mod tests {
 
     fn base_request(workdir: PathBuf, copilot_home: PathBuf) -> StageExecutionRequest {
         StageExecutionRequest {
-            stage: Stage::Readiness,
+            stage: Stage::Readiness.into(),
             workdir,
             base_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
             rendered_prompt: "Test stage prompt".to_string(),
@@ -1655,6 +1659,65 @@ exit 0
             assert_eq!(configured.labels["context_tier"], "long_context");
             assert!(!configured.labels.contains_key("reasoning_effort"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decomposition_critique_repairs_a_blocked_approval_once_in_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("calls");
+        let req = StageExecutionRequest {
+            stage: ReasoningStage::DecompositionCritique,
+            ..base_request(tmp.path().into(), tmp.path().join("home"))
+        };
+        let message = |verdict: &str| {
+            let payload = json!({
+                "schema_version":1, "stage":"decomposition_critique", "summary":"Resolve format",
+                "verdict":verdict, "missing_decisions":["Which format?"], "findings":[]
+            });
+            json!({"type":"assistant.message", "data":{"content":format!("<!-- fabrica:output:start -->\n{payload}\n<!-- fabrica:output:end -->")}})
+        };
+        let script = format!(
+            r#"#!/bin/sh
+echo call >> "{}"
+for flag in --deny-tool=write --no-custom-instructions --sandbox; do
+  case " $* " in *" $flag "*) ;; *) exit 2 ;; esac
+done
+case " $* " in
+  *" --deny-tool=shell "*) printf '%s\n' '{}' ;;
+  *) printf '%s\n' '{}' ;;
+esac
+"#,
+            counter.display(),
+            message("revise"),
+            message("approve")
+        );
+        let fake = write_exec_script(tmp.path(), "fake-critique", &script);
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CapturingTelemetry::default()),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                status_summary: String::new(),
+                head_sha: req.base_sha.clone(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake.display().to_string(), "gh");
+        let mut cfg = FabricaConfig::default();
+        cfg.copilot.sandbox = false;
+        let result = harness
+            .execute_stage(&cfg, &req, &mut IssueCreditBudget::new(None, 0.0))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, StageOutcome::Success);
+        assert!(result.repaired);
+        assert_eq!(std::fs::read_to_string(counter).unwrap(), "call\ncall\n");
     }
 
     #[cfg(unix)]
@@ -2536,7 +2599,7 @@ exit 0
     async fn run_with_dirty_worktree(stage: Stage, mut output: Value) -> StageExecutionResult {
         let tmp = tempfile::tempdir().unwrap();
         let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("copilot-home"));
-        req.stage = stage;
+        req.stage = stage.into();
         output["schema_version"] = json!(1);
         output["stage"] = json!(stage);
         output["summary"] = json!("Stage result");
@@ -2662,7 +2725,7 @@ exit 0
 
         let make_req = || {
             let mut req = base_request(tmp.path().to_path_buf(), copilot_home.clone());
-            req.stage = Stage::CiFix;
+            req.stage = Stage::CiFix.into();
             req.base_sha = base_sha.clone();
             req
         };

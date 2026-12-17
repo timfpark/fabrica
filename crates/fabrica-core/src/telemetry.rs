@@ -1,6 +1,7 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
 use crate::convergence::{CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary};
+use crate::decomposition::{CritiqueVerdict, DeliverySurface, ParentDisposition, TriggerSource};
 use crate::marker::{MarkerRejectedEvent, MarkerRejectionDedupKey};
 use crate::secret::SecretRedactor;
 use crate::stage::StageId;
@@ -972,6 +973,14 @@ pub fn fields_from_serialize<T: Serialize>(payload: &T) -> Map<String, Value> {
 
 /// Canonical ADR 0003 & ADR 0007 event catalog names.
 pub mod events {
+    pub const DECOMPOSITION_STARTED: &str = "decomposition.started";
+    pub const DECOMPOSITION_CRITIQUE_COMPLETED: &str = "decomposition.critique_completed";
+    pub const DECOMPOSITION_PROPOSED: &str = "decomposition.proposed";
+    pub const DECOMPOSITION_APPROVED: &str = "decomposition.approved";
+    pub const DECOMPOSITION_DECLINED: &str = "decomposition.declined";
+    pub const DECOMPOSITION_MATERIALIZED: &str = "decomposition.materialized";
+    pub const DECOMPOSITION_SKIPPED: &str = "decomposition.skipped";
+    pub const DECOMPOSITION_FAILED: &str = "decomposition.failed";
     pub const RUNNER_STARTED: &str = "runner.started";
     pub const RUNNER_HEARTBEAT: &str = "runner.heartbeat";
     pub const RUNNER_STOPPED: &str = "runner.stopped";
@@ -1118,6 +1127,123 @@ pub fn build_marker_rejected_record(
     let fields = fields_from_serialize(event);
     let record = LogRecord::new(LogLevel::Warn, events::MARKER_REJECTED, corr, ts, fields);
     redact_log_record(&record, redactor)
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecompositionSkip {
+    Disabled,
+    MaxDepthExceeded,
+    PreviouslyDeclined,
+    AlreadyProposed,
+    MaxProposalsReached,
+    AlreadyAtomic,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecompositionFailure {
+    SchemaInvalid,
+    CycleDetected,
+    CritiqueRejected,
+    CritiqueUnconverged,
+    CreditExceeded,
+    Timeout,
+    BacklogError,
+    IdempotencyMarkerUntrusted,
+}
+
+/// ADR 0011 payloads. The parent issue and trace belong to the shared envelope.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum DecompositionEvent<'a> {
+    Started {
+        trigger_source: TriggerSource,
+        delivery_surface: DeliverySurface,
+        depth: u32,
+        model: &'a str,
+    },
+    CritiqueCompleted {
+        proposal_id: &'a str,
+        round: u32,
+        critique_model: &'a str,
+        verdict: CritiqueVerdict,
+        blocking_findings: usize,
+        non_blocking_findings: usize,
+        duration_ms: u64,
+    },
+    Proposed {
+        proposal_id: &'a str,
+        trigger_source: TriggerSource,
+        delivery_surface: DeliverySurface,
+        child_count: usize,
+        open_decision_count: usize,
+        parent_disposition: ParentDisposition,
+        duration_ms: u64,
+    },
+    Approved {
+        proposal_id: &'a str,
+        approver: &'a str,
+        decision_overrides: &'a BTreeMap<String, String>,
+    },
+    Declined {
+        proposal_id: &'a str,
+        decliner: &'a str,
+        issue_hash: &'a str,
+        adr_hash: &'a str,
+    },
+    Materialized {
+        proposal_id: &'a str,
+        child_issues: &'a [u64],
+        rewritten_downstream_issues: &'a [u64],
+        parent_disposition: ParentDisposition,
+        duration_ms: u64,
+    },
+    Skipped {
+        trigger_source: TriggerSource,
+        reason_code: DecompositionSkip,
+    },
+    Failed {
+        trigger_source: TriggerSource,
+        reason_code: DecompositionFailure,
+        details: &'a str,
+    },
+}
+
+impl DecompositionEvent<'_> {
+    #[must_use]
+    pub fn record(
+        &self,
+        corr: &CorrelationContext,
+        parent: u64,
+        ts: DateTime<Utc>,
+        redactor: &SecretRedactor,
+    ) -> LogRecord {
+        let event = match self {
+            Self::Started { .. } => events::DECOMPOSITION_STARTED,
+            Self::CritiqueCompleted { .. } => events::DECOMPOSITION_CRITIQUE_COMPLETED,
+            Self::Proposed { .. } => events::DECOMPOSITION_PROPOSED,
+            Self::Approved { .. } => events::DECOMPOSITION_APPROVED,
+            Self::Declined { .. } => events::DECOMPOSITION_DECLINED,
+            Self::Materialized { .. } => events::DECOMPOSITION_MATERIALIZED,
+            Self::Skipped { .. } => events::DECOMPOSITION_SKIPPED,
+            Self::Failed { .. } => events::DECOMPOSITION_FAILED,
+        };
+        let level = if matches!(self, Self::Failed { .. }) {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        let ctx = CorrelationContext {
+            issue_number: Some(parent),
+            issue_trace_id: Some(compute_issue_trace_id(&corr.repo, parent)),
+            ..corr.clone()
+        };
+        redact_log_record(
+            &LogRecord::new(level, event, &ctx, ts, fields_from_serialize(self)),
+            redactor,
+        )
+    }
 }
 
 /// Canonical field names shared between telemetry event producers (`fabrica-agent`,
@@ -1568,6 +1694,48 @@ mod tests {
     use crate::secret::SecretString;
     use crate::stage::Stage;
 
+    #[test]
+    fn decomposition_events_preserve_parent_trace_and_redact_failure_details() {
+        let ctx = CorrelationContext {
+            repo: "example/project".into(),
+            agent: "planner".into(),
+            run_id: "run".into(),
+            ..Default::default()
+        };
+        let mut redactor = SecretRedactor::new();
+        redactor.register_str("private-diagnostic");
+        let event = DecompositionEvent::Materialized {
+            proposal_id: "dec-42-1234abcd",
+            child_issues: &[51, 52],
+            rewritten_downstream_issues: &[55],
+            parent_disposition: ParentDisposition::ReplaceWithChildren,
+            duration_ms: 120,
+        };
+        let record = event.record(&ctx, 42, DateTime::UNIX_EPOCH, &redactor);
+        let wire: Value = serde_json::from_str(&record.to_redacted_ndjson(&redactor)).unwrap();
+        assert_eq!(wire["event"], "decomposition.materialized");
+        assert_eq!(
+            wire["issue_trace_id"],
+            compute_issue_trace_id(&ctx.repo, 42)
+        );
+        assert_eq!(wire["issue_number"], 42);
+        assert_eq!(wire["child_issues"], serde_json::json!([51, 52]));
+        assert_eq!(wire["parent_disposition"], "replace_with_children");
+        let failed = DecompositionEvent::Failed {
+            trigger_source: TriggerSource::Stage2TooComplex,
+            reason_code: DecompositionFailure::SchemaInvalid,
+            details: "private-diagnostic",
+        }
+        .record(&ctx, 42, DateTime::UNIX_EPOCH, &redactor);
+        assert_eq!(failed.level, LogLevel::Warn);
+        assert_eq!(failed.fields["trigger_source"], "stage2_too_complex");
+        assert_eq!(failed.fields["reason_code"], "schema_invalid");
+        assert!(
+            !failed.fields["details"]
+                .to_string()
+                .contains("private-diagnostic")
+        );
+    }
     #[test]
     fn issue_trace_id_is_deterministic_case_insensitive_and_32_hex() {
         let a = compute_issue_trace_id("TimFPark/Fabrica", 10);

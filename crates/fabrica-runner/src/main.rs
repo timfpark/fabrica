@@ -211,6 +211,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     let mut ctx = PromptContext {
         repo: repo_name.clone(),
         issue_number: args.issue,
+        decomposition: loaded.config.decomposition.clone(),
         issue_title: format!("Dry-run issue #{}", args.issue),
         issue_body: "(dry-run preview body)".to_string(),
         pr_number: args.pr,
@@ -261,7 +262,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
             let ov = origin_reader
                 .load_prompt_overrides(&loaded.config.prompts.dir, args.stage)
                 .unwrap_or_default();
-            let guides = if args.stage == Stage::Review {
+            let guides = if args.stage == Stage::Review.into() {
                 origin_reader.load_scoped_guides(&args.changed_files).ok()
             } else {
                 None
@@ -358,7 +359,10 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     for check in outcome.report.checks.iter().filter(|c| {
         matches!(
             c.name.as_str(),
-            "trusted_agent_logins" | "agent_app_administration" | "rulesets_audit"
+            "trusted_agent_logins"
+                | "agent_app_administration"
+                | "rulesets_audit"
+                | "decomposition_model_diversity"
         ) && c.status == doctor::CheckStatus::Warn
     }) {
         eprintln!(

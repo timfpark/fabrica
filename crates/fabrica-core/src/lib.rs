@@ -7,6 +7,7 @@ pub mod completion;
 pub mod config;
 pub mod convergence;
 pub mod copilot;
+pub mod decomposition;
 pub mod diagnostics;
 pub mod escalations;
 pub mod governance;

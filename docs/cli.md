@@ -36,9 +36,11 @@ Stage-specific model, reasoning-effort, and context-tier settings follow the per
 * `CLI --context-tier` > `FABRICA_CONTEXT_TIER_<STAGE>` > `FABRICA_CONTEXT_TIER` > `context_tier.<stage>` > `context_tier.default`
 * `CLI --trusted-agent-login` > `FABRICA_TRUSTED_AGENT_LOGINS` > `agents.trusted_logins` > `[]` (with `self_login` always implicitly trusted per [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md))
 
-Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`.
+Delivery `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`. Model and reasoning-effort overrides also accept `DECOMPOSITION` and `DECOMPOSITION_CRITIQUE`.
 
 The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
+
+The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. The CLI validates these settings and previews both read-only prompts. Setting `manual` or `auto` alone does not schedule work or create issues.
 
 ## Shared override flags
 
@@ -55,6 +57,15 @@ The `run`, `doctor`, and `render-prompt` subcommands accept the following shared
 | `--max-credits-per-issue <n>`   | Override cumulative per-issue Copilot credit ceiling                                                                                |
 | `--log-format <json\|pretty>`   | Override structured log output format on `stderr` (default: `json`)                                                                 |
 | `--trusted-agent-login <login>` | Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`) |
+
+Planning overrides use the same precedence:
+
+| Flag                                   | Environment variable                     | Configuration key                                         |
+|----------------------------------------|------------------------------------------|-----------------------------------------------------------|
+| `--decomposition-mode <mode>`          | `FABRICA_DECOMPOSITION_MODE`             | `decomposition.mode` (`off`, `manual`, `auto`)            |
+| `--decomposition-seconds <n>`          | `FABRICA_DECOMPOSITION_SECONDS`          | `timeouts.decomposition_seconds` (default `600`)          |
+| `--decomposition-critique-seconds <n>` | `FABRICA_DECOMPOSITION_CRITIQUE_SECONDS` | `timeouts.decomposition_critique_seconds` (default `300`) |
+| `--decomposition-max-credits <n>`      | `FABRICA_DECOMPOSITION_MAX_CREDITS`      | `decomposition.max_credits` (default `null`)              |
 
 ## Subcommands
 
@@ -164,7 +175,7 @@ fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fa
 
 | Flag                      | Description                                                                                                                                                     |
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`)                                 |
+| `--stage <stage>`         | Required key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`, `decomposition`, `decomposition_critique`)      |
 | `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                                          |
 | `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                                               |
 | `--changed-file <path>`   | Repeatable path for Stage 4 scoped guides; in fixture mode, adds to `changed_files` for guide and ADR selection                                                 |

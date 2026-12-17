@@ -131,7 +131,7 @@ async fn composes_git_github_observability_and_copilot_for_stage4_review_and_det
     // Load overrides + scoped guides exclusively from origin/main via fabrica-git
     let loader = OriginMainPromptLoader::new(&clone);
     let overrides = loader
-        .load_prompt_overrides(".fabrica/prompts", Stage::Review)
+        .load_prompt_overrides(".fabrica/prompts", Stage::Review.into())
         .unwrap();
     let scoped_guides = loader
         .load_scoped_guides(&["src/lib.rs".to_string()])
@@ -216,7 +216,7 @@ exit 0
     );
 
     let req = StageExecutionRequest {
-        stage: Stage::Review,
+        stage: Stage::Review.into(),
         workdir: review_wt.path().to_path_buf(),
         base_sha: main_sha.clone(),
         rendered_prompt: rendered.content,
