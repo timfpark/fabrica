@@ -1,5 +1,5 @@
 ---
-title: "ADR 0023: GitHub App Webhooks for Runner Wakeups and Timeline Reconciliation"
+title: "ADR 0024: GitHub App Webhooks for Runner Wakeups and Timeline Reconciliation"
 description: Defines opt-in signed delivery to the telemetry API, durable deduplication, advisory SSE wakeups, direct timeline updates and polling recovery
 author: Tim Park
 ms.date: 2026-12-16
