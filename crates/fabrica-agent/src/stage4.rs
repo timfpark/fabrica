@@ -4,17 +4,20 @@ use crate::runner::{
     StageAttemptOutcome,
 };
 use fabrica_core::agent::{
-    AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
-    extract_subsystems_from_issue_body, format_escalation_comment,
+    AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, OwnershipVerification,
+    StageRunRequest, extract_subsystems_from_issue_body, format_escalation_comment,
+    verify_sole_ownership,
 };
-use fabrica_core::attempt::{AttemptMarker, AttemptType};
+use fabrica_core::attempt::{AttemptMarker, AttemptType, PrConversationComment};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, DiffLineMap, ReviewSubmissionOutcome, ValidatedReviewSuggestion,
+    CiCheckStatus, DiffLineMap, ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome,
+    ValidatedReviewSuggestion, active_pr_assignment_since,
     build_review_submission_with_suggestions, build_stage4_review_context_entries,
-    evaluate_post_approval_needs_review, format_review_escalation_comment,
-    format_review_failure_comment, parse_diff_commentable_lines, summarize_check_runs,
+    evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
+    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -30,6 +33,18 @@ use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path};
+use std::time::Duration;
+
+#[derive(Default)]
+struct ReviewProgress {
+    submitted: bool,
+    has_marker: Option<bool>,
+}
+
+enum ReviewRun {
+    Attempt(StageAttemptOutcome),
+    Stale(CycleOutcome),
+}
 
 fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Option<String> {
     if start == 0 || end < start {
@@ -83,7 +98,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Freshness re-check right before submitting (PR head and optional external CI gate)
+    /// - Renew the claim through retries and repair; re-check ownership, head and CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -94,13 +109,13 @@ impl IssueAgentRunner {
         let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
         corr.head_sha = Some(pr.head_sha.clone());
         self.emit_stage_transition(&corr, None, Stage::Review);
-        let mut submitted = false;
+        let mut progress = ReviewProgress::default();
         let outcome = match self
             .publish_peer_review(&corr, &pr, None, "Peer review in progress.")
             .await
         {
             Ok(check) => {
-                self.review_claimed_pr(&pr, &corr, &mut submitted, check.as_slice())
+                self.review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
                     .await
             }
             Err(err) => {
@@ -115,10 +130,9 @@ impl IssueAgentRunner {
                 .await
             }
         };
-        if !submitted {
+        if !progress.submitted {
             // Hold the claim through any needs-human escalation so another peer cannot reclaim it.
-            self.release_peer_review_claim(pr.number, &pr.head_sha)
-                .await;
+            let release = self.release_stage4_claim(&pr, &progress).await;
             // Even a failed start may have created the run before the response was lost.
             self.publish_peer_review(
                 &corr,
@@ -127,15 +141,204 @@ impl IssueAgentRunner {
                 "Review aborted before submission.",
             )
             .await?;
+            release?;
         }
         outcome
+    }
+
+    async fn release_stage4_claim(
+        &self,
+        pr: &AgentPullRequest,
+        progress: &ReviewProgress,
+    ) -> Result<(), AgentError> {
+        if let Some(has_marker) = progress.has_marker {
+            self.release_known_review_claim(pr, has_marker).await;
+            Ok(())
+        } else {
+            self.release_peer_review_claim(pr).await
+        }
+    }
+
+    async fn review_claim_age(
+        &self,
+        pr: &AgentPullRequest,
+        comments: &[PrConversationComment],
+        progress: &mut ReviewProgress,
+    ) -> Result<Option<Duration>, AgentError> {
+        let timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+        let timeline = if pr.assignees.is_empty() {
+            Vec::new()
+        } else {
+            self.ports
+                .github
+                .get_issue_assignment_timeline(&self.ctx.repo, pr.number)
+                .await?
+        };
+        let now = self.ports.runtime.now_utc();
+        let claims = self
+            .active_review_claims_verified(pr, comments, now, timeout, Some(Stage::Review))
+            .await;
+        let me = &self.ctx.agent_login;
+        progress.has_marker = Some(
+            self.is_bot_actor()
+                || progress.has_marker == Some(true)
+                || claims
+                    .iter()
+                    .any(|claim| claim.agent.eq_ignore_ascii_case(me)),
+        );
+        let winner = claims.first();
+        if winner.is_some_and(|claim| !claim.agent.eq_ignore_ascii_case(me)) {
+            return Ok(None);
+        }
+        let since = if self.is_bot_actor() {
+            if find_timed_out_pr_assignees(&pr.assignees, &timeline, now, timeout).is_none() {
+                return Ok(None);
+            }
+            winner.map(|claim| claim.renewed_at)
+        } else {
+            if verify_sole_ownership(me, &pr.assignees, &timeline)
+                != OwnershipVerification::SoleOwner
+            {
+                return Ok(None);
+            }
+            if progress.has_marker == Some(true) {
+                winner.map(|claim| claim.renewed_at)
+            } else {
+                // As in Tier 2, a missing assignment timestamp does not prove expiry.
+                Some(active_pr_assignment_since(me, &timeline).unwrap_or(now))
+            }
+        };
+        Ok(since
+            .map(|at| now.signed_duration_since(at).to_std().unwrap_or_default())
+            .filter(|age| *age < timeout))
+    }
+
+    async fn stale_review(
+        &self,
+        pr: &AgentPullRequest,
+        check_ci: bool,
+        progress: &mut ReviewProgress,
+    ) -> Result<Option<CycleOutcome>, AgentError> {
+        let live = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, pr.number)
+            .await?
+            .pr;
+        if live.state.eq_ignore_ascii_case("open")
+            && live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
+            && (!check_ci
+                || !self.config.review.wait_for_ci
+                || summarize_check_runs(&self.get_ci_checks(&pr.head_sha).await?).status
+                    == CiCheckStatus::Passed)
+        {
+            let comments = self
+                .ports
+                .github
+                .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+                .await?;
+            if self
+                .review_claim_age(&live, &comments, progress)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(CycleOutcome::PeerReviewDiscardedStale {
+            pr_number: pr.number,
+            reviewed_head_sha: pr.head_sha.clone(),
+            live_head_sha: live.head_sha,
+        }))
+    }
+
+    async fn renew_review_claim(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        progress: &mut ReviewProgress,
+    ) -> Result<Option<CycleOutcome>, AgentError> {
+        if let Some(stale) = self.stale_review(pr, false, progress).await? {
+            return Ok(Some(stale));
+        }
+        let marker = ReviewClaimMarker {
+            agent: self.ctx.agent_login.clone(),
+            sha: pr.head_sha.clone(),
+            state: ReviewClaimState::Claimed,
+        };
+        let body = self
+            .format_review_claim_marker_or_log(&marker, corr)
+            .map_err(AgentPortError::GitHub)?;
+        progress.has_marker = Some(true);
+        self.ports
+            .github
+            .comment_issue(&self.ctx.repo, pr.number, &body)
+            .await?;
+        Ok(None)
+    }
+
+    async fn run_claimed_review(
+        &self,
+        pr: &AgentPullRequest,
+        comments: &[PrConversationComment],
+        req: &StageRunRequest,
+        budget: &mut IssueCreditBudget,
+        progress: &mut ReviewProgress,
+    ) -> Result<ReviewRun, AgentError> {
+        let half = Duration::from_secs(self.config.polling.review_claim_timeout_seconds) / 2;
+        let age = self.review_claim_age(pr, comments, progress).await?;
+        let mut delay = half.saturating_sub(age.unwrap_or(half));
+        // A resumed claim may already be in its renewal window.
+        if delay.is_zero() {
+            if let Some(stale) = self
+                .renew_review_claim(pr, &req.correlation, progress)
+                .await?
+            {
+                return Ok(ReviewRun::Stale(stale));
+            }
+            delay = half;
+        }
+
+        // Keep polling the harness during GitHub I/O. Neither a running subprocess
+        // nor a renewal write should be abandoned by dropping its future. Closing
+        // the receiver on claim loss prevents the next attempt from starting.
+        let (done, mut finished) = tokio::sync::oneshot::channel();
+        let (attempt, renewal) = tokio::join!(
+            async {
+                let result = self
+                    .run_stage_with_retries_while(req, budget, || !done.is_closed())
+                    .await;
+                let _ = done.send(());
+                result
+            },
+            async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut finished => break Ok(None),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    match self
+                        .renew_review_claim(pr, &req.correlation, progress)
+                        .await
+                    {
+                        Ok(None) => delay = half,
+                        other => break other,
+                    }
+                }
+            }
+        );
+        match renewal? {
+            Some(stale) => Ok(ReviewRun::Stale(stale)),
+            None => Ok(ReviewRun::Attempt(attempt)),
+        }
     }
 
     async fn review_claimed_pr(
         &self,
         pr: &AgentPullRequest,
         corr: &CorrelationContext,
-        submitted: &mut bool,
+        progress: &mut ReviewProgress,
         checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let linked_issue_number = corr.issue_number;
@@ -243,12 +446,18 @@ impl IssueAgentRunner {
             .get_pr_reviews(&self.ctx.repo, pr.number)
             .await
             .unwrap_or_default();
-        let prior_comments = self
+        let prior_comments = match self
             .ports
             .github
             .get_pr_conversation_comments(&self.ctx.repo, pr.number)
             .await
-            .unwrap_or_default();
+        {
+            Ok(comments) => comments,
+            Err(err) => {
+                let _ = review_wt.cleanup();
+                return Err(err.into());
+            }
+        };
         let (_, comment_policy) = self
             .evaluate_pr_attempt_counts_with_policy(
                 pr.number,
@@ -321,10 +530,12 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
+        let stage_attempt = self
+            .run_claimed_review(pr, &prior_comments, &req, &mut issue_budget, progress)
+            .await;
         let post_run = self.stage_phase(corr, "post_run");
         let mut suggestions = BTreeMap::new();
-        if let StageAttemptOutcome::Completed(result) = &stage_attempt
+        if let Ok(ReviewRun::Attempt(StageAttemptOutcome::Completed(result))) = &stage_attempt
             && let Some(StageOutput::Review(review)) =
                 result.parsed_output.as_ref().map(|p| &p.output)
         {
@@ -337,6 +548,10 @@ impl IssueAgentRunner {
             );
         }
         let _ = review_wt.cleanup();
+        let stage_attempt = match stage_attempt? {
+            ReviewRun::Attempt(attempt) => attempt,
+            ReviewRun::Stale(outcome) => return Ok(outcome),
+        };
 
         let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
 
@@ -389,64 +604,34 @@ impl IssueAgentRunner {
             },
         };
 
-        // 4. CI can change independently of the reviewed SHA while Copilot is running.
-        let live_detail = self
-            .ports
-            .github
-            .get_pr_uncached(&self.ctx.repo, pr.number)
-            .await?;
-        if !live_detail.pr.state.eq_ignore_ascii_case("open")
-            || !live_detail
-                .pr
-                .head_sha
-                .eq_ignore_ascii_case(&reviewed_head_sha)
-            || (self.config.review.wait_for_ci
-                && summarize_check_runs(&self.get_ci_checks(&reviewed_head_sha).await?).status
-                    != CiCheckStatus::Passed)
-        {
-            return Ok(CycleOutcome::PeerReviewDiscardedStale {
-                pr_number: pr.number,
-                reviewed_head_sha,
-                live_head_sha: live_detail.pr.head_sha,
-            });
-        }
-
-        // 5. Submit review pinned to `commit_id` via Reviews API; fold all findings on HTTP 422.
-        let submission = |fold_all| {
+        // 4. Recheck freshness before each commit-pinned submission, including the 422 retry.
+        let mut inline_error = None;
+        let review_id = loop {
             let mut request = build_review_submission_with_suggestions(
                 &review_output,
                 &reviewed_head_sha,
                 Some(&diff_map),
-                fold_all,
+                inline_error.is_some(),
                 &suggestions,
             );
             request.body = self.redact(&request.body);
             for comment in &mut request.comments {
                 comment.body = self.redact(&comment.body);
             }
-            request
-        };
-        let initial_submission = submission(false);
-        let submit_result = self
-            .ports
-            .github
-            .submit_pr_review(&self.ctx.repo, pr.number, &initial_submission)
-            .await?;
-
-        let review_id = match submit_result {
-            ReviewSubmissionOutcome::Submitted { review_id } => review_id,
-            ReviewSubmissionOutcome::UnprocessableEntity { message } => {
-                let folded_submission = submission(true);
-                let retry_result = self
-                    .ports
-                    .github
-                    .submit_pr_review(&self.ctx.repo, pr.number, &folded_submission)
-                    .await?;
-                match retry_result {
-                    ReviewSubmissionOutcome::Submitted { review_id } => review_id,
-                    ReviewSubmissionOutcome::UnprocessableEntity { message: retry_msg } => {
+            if let Some(stale) = self.stale_review(pr, true, progress).await? {
+                return Ok(stale);
+            }
+            match self
+                .ports
+                .github
+                .submit_pr_review(&self.ctx.repo, pr.number, &request)
+                .await?
+            {
+                ReviewSubmissionOutcome::Submitted { review_id } => break review_id,
+                ReviewSubmissionOutcome::UnprocessableEntity { message } => {
+                    if let Some(first) = inline_error {
                         let detail = format!(
-                            "GitHub Reviews API rejected both inline ({message}) and folded ({retry_msg}) review payloads."
+                            "GitHub Reviews API rejected both inline ({first}) and folded ({message}) review payloads."
                         );
                         return self
                             .handle_stage4_terminal_failure(
@@ -459,11 +644,13 @@ impl IssueAgentRunner {
                             )
                             .await;
                     }
+                    inline_error = Some(message);
                 }
             }
         };
 
-        *submitted = true;
+        // 5. Record the submitted review before publishing its Check Run.
+        progress.submitted = true;
         let blocking_count = review_output
             .findings
             .iter()
@@ -486,8 +673,7 @@ impl IssueAgentRunner {
         );
 
         // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
-        self.release_peer_review_claim(pr.number, &reviewed_head_sha)
-            .await;
+        self.release_stage4_claim(pr, progress).await?;
         // The review is already on GitHub. Finish its bookkeeping before escalating a failed check.
         let publication = self
             .publish_peer_review(corr, pr, Some(conclusion), &summary)

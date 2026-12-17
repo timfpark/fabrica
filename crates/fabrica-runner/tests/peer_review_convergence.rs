@@ -945,7 +945,7 @@ impl GhExecutor for MultiAgentMockGh {
                     st.timelines.entry(num).or_default().push(json!({
                         "event": "assigned",
                         "assignee": { "login": a, "type": "User" },
-                        "created_at": "2026-12-10T21:00:00Z"
+                        "created_at": Utc::now()
                     }));
                 }
                 return Ok(http_ok(json!({})));
@@ -968,7 +968,7 @@ impl GhExecutor for MultiAgentMockGh {
                     st.timelines.entry(num).or_default().push(json!({
                         "event": "unassigned",
                         "assignee": { "login": a, "type": "User" },
-                        "created_at": "2026-12-10T21:00:01Z"
+                        "created_at": Utc::now()
                     }));
                 }
                 return Ok(http_ok(json!({})));

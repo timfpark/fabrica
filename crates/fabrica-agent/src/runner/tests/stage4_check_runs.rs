@@ -247,6 +247,20 @@ async fn stage4_freshness_errors_release_claim_and_preserve_error() {
             1,
         );
         runner.config.review.wait_for_ci = true;
+        // Direct Stage 4 entry bypasses the Tier 2 claim.
+        let claim = ReviewClaimMarker {
+            agent: runner.ctx.agent_login.clone(),
+            sha: pr.head_sha.clone(),
+            state: ReviewClaimState::Claimed,
+        };
+        github
+            .comment_issue(
+                &runner.ctx.repo,
+                pr.number,
+                &claim.format_comment_line().unwrap(),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             runner.execute_stage4_peer_review(pr).await,
             Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected

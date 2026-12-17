@@ -1922,7 +1922,16 @@ pub(crate) fn verify_attempt_marker(
     Ok(true)
 }
 
-pub(crate) fn verify_review_claim_marker(
+fn verify_review_claim_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_review_claim_scope(marker, ctx, policy)?;
+    verify_review_claim_freshness(marker, ctx)
+}
+
+pub(crate) fn verify_review_claim_scope(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
@@ -2008,7 +2017,23 @@ pub(crate) fn verify_review_claim_marker(
         ));
     }
 
-    if state == "claimed" {
+    Ok(())
+}
+
+pub(crate) fn review_claim_expired(
+    created_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    timeout_secs: u64,
+) -> bool {
+    now.signed_duration_since(created_at).num_seconds()
+        >= i64::try_from(timeout_secs).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn verify_review_claim_freshness(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+) -> Result<(), MarkerRejection> {
+    if marker.field("state") == Some("claimed") {
         let (Some(created_at), Some(now), Some(timeout_secs)) = (
             ctx.comment_created_at,
             ctx.now,
@@ -2020,8 +2045,7 @@ pub(crate) fn verify_review_claim_marker(
                 "missing freshness window context for active fabrica:review-claim",
             ));
         };
-        let timeout = chrono::Duration::seconds(i64::try_from(timeout_secs).unwrap_or(i64::MAX));
-        if now.signed_duration_since(created_at) >= timeout {
+        if review_claim_expired(created_at, now, timeout_secs) {
             return Err(rejection_for(
                 marker,
                 MarkerRejectionReason::ScopeMismatch,

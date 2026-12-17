@@ -949,15 +949,13 @@ impl IssueAgentRunner {
                         .await?;
                     if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                         if draft_peer(&live_detail.pr) {
-                            self.release_peer_review_claim(pr_number, &pr_head_sha)
-                                .await;
+                            self.release_peer_review_claim(&candidate).await?;
                         }
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
                     if !live_detail.pr.head_sha.eq_ignore_ascii_case(&pr_head_sha) {
-                        self.release_peer_review_claim(pr_number, &pr_head_sha)
-                            .await;
+                        self.release_peer_review_claim(&candidate).await?;
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
@@ -1019,11 +1017,7 @@ impl IssueAgentRunner {
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                     if assigned_draft(&live_detail.pr) {
-                        self.release_peer_review_claim(
-                            interrupted_pr.number,
-                            &interrupted_pr.head_sha,
-                        )
-                        .await;
+                        self.release_peer_review_claim(&live_detail.pr).await?;
                     }
                     tier1a_skipped_prs.insert(live_detail.pr.number);
                 }
@@ -1205,48 +1199,28 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
 
-            // Skip PRs actively claimed by another peer unless timed out beyond `review_claim_timeout_seconds`.
-            let stale_assignees = if is_bot {
-                let comments = self
-                    .ports
-                    .github
-                    .get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-                let now = self.ports.runtime.now_utc();
-                let active_bot_claims = self
-                    .active_review_claims_verified(
-                        candidate_pr,
-                        &comments,
-                        now,
-                        claim_timeout,
-                        Some(Stage::Review),
-                    )
-                    .await;
-                if active_bot_claims
-                    .iter()
-                    .any(|c| !c.agent.eq_ignore_ascii_case(&self.ctx.agent_login))
-                {
-                    continue;
-                }
-                if !candidate_pr.assignees.is_empty() {
-                    let timeline = self
-                        .ports
-                        .github
-                        .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
-                        .await?;
-                    if find_timed_out_pr_assignees(
-                        &candidate_pr.assignees,
-                        &timeline,
-                        now,
-                        claim_timeout,
-                    )
-                    .is_none()
-                    {
-                        continue;
-                    }
-                }
-                Vec::new()
-            } else if candidate_pr.assignees.is_empty() {
+            // Both identity types renew via comments: re-adding an existing assignee
+            // does not refresh its GitHub assignment timestamp.
+            let comments = self
+                .ports
+                .github
+                .get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number)
+                .await?;
+            if self
+                .active_review_claims_verified(
+                    candidate_pr,
+                    &comments,
+                    self.ports.runtime.now_utc(),
+                    claim_timeout,
+                    Some(Stage::Review),
+                )
+                .await
+                .iter()
+                .any(|c| !c.agent.eq_ignore_ascii_case(&self.ctx.agent_login))
+            {
+                continue;
+            }
+            let stale_assignees = if candidate_pr.assignees.is_empty() {
                 Vec::new()
             } else {
                 let timeline = self
@@ -1315,8 +1289,7 @@ impl IssueAgentRunner {
 
                 let jitter = self.ports.runtime.claim_jitter_duration();
                 if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     return Ok(CycleOutcome::Shutdown);
                 }
 
@@ -1331,8 +1304,7 @@ impl IssueAgentRunner {
                         .head_sha
                         .eq_ignore_ascii_case(&candidate_pr.head_sha)
                 {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 let comments = self
@@ -1351,8 +1323,7 @@ impl IssueAgentRunner {
                     )
                     .await
                 {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 detail
@@ -1380,8 +1351,7 @@ impl IssueAgentRunner {
 
                 let jitter = self.ports.runtime.claim_jitter_duration();
                 if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     return Ok(CycleOutcome::Shutdown);
                 }
 
@@ -1414,8 +1384,7 @@ impl IssueAgentRunner {
                 }
 
                 if !is_interrupted_peer_review(&detail.pr, &self.ctx.agent_login) {
-                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(candidate_pr).await?;
                     continue;
                 }
                 detail
@@ -1915,8 +1884,7 @@ impl IssueAgentRunner {
                     ));
                 }
                 if release_claim {
-                    self.release_peer_review_claim(pr.number, &pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(pr).await?;
                 }
                 Ok(true)
             }
@@ -1934,8 +1902,7 @@ impl IssueAgentRunner {
                     .await;
                 }
                 if release_claim {
-                    self.release_peer_review_claim(pr.number, &pr.head_sha)
-                        .await;
+                    self.release_peer_review_claim(pr).await?;
                 }
                 Ok(true)
             }
@@ -2243,34 +2210,59 @@ impl IssueAgentRunner {
         Ok(Some(outcome))
     }
 
-    pub(crate) async fn release_peer_review_claim(&self, pr_number: u64, head_sha: &str) {
-        if self.is_bot_actor() {
-            let release_marker = ReviewClaimMarker {
-                agent: self.ctx.agent_login.clone(),
-                sha: head_sha.to_string(),
-                state: ReviewClaimState::Released,
-            };
-            let mut corr = self.pr_corr(None, pr_number, Some(Stage::Review));
-            corr.head_sha = Some(self.redact(head_sha));
-            let Ok(release_comment) =
-                self.format_review_claim_marker_or_log(&release_marker, &corr)
-            else {
-                return;
-            };
-            let _ = self
-                .ports
-                .github
-                .comment_issue(&self.ctx.repo, pr_number, &release_comment)
-                .await;
+    pub(crate) async fn release_peer_review_claim(
+        &self,
+        pr: &AgentPullRequest,
+    ) -> Result<(), AgentError> {
+        // A resumed native assignment may already have a renewal from a previous run.
+        let has_marker = if self.is_bot_actor() {
+            true
         } else {
+            let comments = match self
+                .ports
+                .github
+                .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+                .await
+            {
+                Ok(comments) => comments,
+                Err(err) => {
+                    // A release is scoped to our own login and the reviewed head.
+                    self.release_known_review_claim(pr, true).await;
+                    return Err(err.into());
+                }
+            };
+            self.active_review_claims_verified(
+                pr,
+                &comments,
+                self.ports.runtime.now_utc(),
+                Duration::from_secs(self.config.polling.review_claim_timeout_seconds),
+                Some(Stage::Review),
+            )
+            .await
+            .iter()
+            .any(|claim| claim.agent.eq_ignore_ascii_case(&self.ctx.agent_login))
+        };
+        self.release_known_review_claim(pr, has_marker).await;
+        Ok(())
+    }
+
+    pub(crate) async fn release_known_review_claim(&self, pr: &AgentPullRequest, has_marker: bool) {
+        self.unassign_self_from_issue_if_user(pr.number).await;
+        if !has_marker {
+            return;
+        }
+        let marker = ReviewClaimMarker {
+            agent: self.ctx.agent_login.clone(),
+            sha: pr.head_sha.clone(),
+            state: ReviewClaimState::Released,
+        };
+        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(self.redact(&pr.head_sha));
+        if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr) {
             let _ = self
                 .ports
                 .github
-                .remove_issue_assignees(
-                    &self.ctx.repo,
-                    pr_number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
+                .comment_issue(&self.ctx.repo, pr.number, &comment)
                 .await;
         }
     }
@@ -3338,6 +3330,16 @@ impl IssueAgentRunner {
         req: &StageRunRequest,
         issue_budget: &mut IssueCreditBudget,
     ) -> StageAttemptOutcome {
+        self.run_stage_with_retries_while(req, issue_budget, || true)
+            .await
+    }
+
+    pub(crate) async fn run_stage_with_retries_while(
+        &self,
+        req: &StageRunRequest,
+        issue_budget: &mut IssueCreditBudget,
+        can_attempt: impl Fn() -> bool,
+    ) -> StageAttemptOutcome {
         let mut transient_retries: u32 = 0;
         let mut timeout_retries: u32 = 0;
         let is_readonly = matches!(
@@ -3346,7 +3348,7 @@ impl IssueAgentRunner {
         );
 
         loop {
-            if self.ports.runtime.is_shutdown() {
+            if self.ports.runtime.is_shutdown() || !can_attempt() {
                 return StageAttemptOutcome::Cancelled;
             }
 
@@ -4235,6 +4237,7 @@ mod tests {
     mod human_owner;
     mod stage3_remote_branch;
     mod stage4_check_runs;
+    mod stage4_claims;
     mod stage5_check_runs;
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
@@ -4403,6 +4406,7 @@ mod tests {
         pr_reviews: HashMap<u64, Vec<PrReview>>,
         pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
         pr_conversation_comments: HashMap<u64, Vec<PrConversationComment>>,
+        comment_clock: Option<Arc<dyn AgentRuntimePort>>,
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
         check_runs_sequence: HashMap<String, VecDeque<Vec<CheckRunInfo>>>,
@@ -4717,6 +4721,10 @@ mod tests {
                 }
                 guard.posted_comments.push((issue_number, body.to_string()));
                 let next_id = 1000 + guard.posted_comments.len() as u64;
+                let created_at = guard.comment_clock.as_ref().map_or_else(
+                    || Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap(),
+                    |clock| clock.now_utc(),
+                );
                 let author = guard
                     .comment_author
                     .clone()
@@ -4737,7 +4745,7 @@ mod tests {
                         author_login: author,
                         author_user_type: None,
                         author_association: AuthorAssociation::Member,
-                        created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap(),
+                        created_at,
                         body: body.to_string(),
                     });
                 Ok(if guard.missing_comment_ids.contains(&issue_number) {
@@ -11812,6 +11820,14 @@ mod tests {
         );
         carlos.ctx.agent_login = "agent-carlos[bot]".to_string();
         carlos = carlos.with_checks_write(true);
+        github
+            .comment_issue(
+                &carlos.ctx.repo,
+                pr.number,
+                &format!("<!-- fabrica:review-claim v=1 agent=agent-carlos[bot] sha={sha_2} state=claimed -->"),
+            )
+            .await
+            .unwrap();
 
         // Even under required_approvals == 1, Carlos approving must preserve needs-review while
         // Alejandro[bot] still holds an active CHANGES_REQUESTED review.
@@ -12114,7 +12130,14 @@ mod tests {
     #[tokio::test]
     async fn stage4_rejects_only_invalid_replacements_and_reports_each_reason() {
         let head = "a".repeat(40);
-        let pr = make_pr(53, 12, "agent-beta", &head, &[LABEL_NEEDS_REVIEW], &[]);
+        let pr = make_pr(
+            53,
+            12,
+            "agent-beta",
+            &head,
+            &[LABEL_NEEDS_REVIEW],
+            &["agent-alpha"],
+        );
         let mut state = FakeGitHubState::default();
         state.open_prs.push(pr.clone());
         state.check_runs.insert(
@@ -24712,7 +24735,8 @@ mod tests {
             },
         );
 
-        runner.release_peer_review_claim(55, &invalid_sha).await;
+        let pr = make_pr(55, 12, "author", &invalid_sha, &[LABEL_NEEDS_REVIEW], &[]);
+        runner.release_peer_review_claim(&pr).await.unwrap();
 
         assert!(
             github.0.lock().unwrap().posted_comments.is_empty(),
