@@ -1832,15 +1832,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn onboard_reuses_named_subset_and_rejects_write_access_for_context() {
-        use super::onboard::IdentityPlan;
-
-        let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("key.pem");
+    fn write_onboarding_pool(dir: &Path) -> PoolFile {
+        let key = dir.join("key.pem");
         generate_test_rsa_pem(&key);
-        write_test_pool(dir.path(), &key, &key);
-        let mut pool = load_pool_file(dir.path(), "octo/demo").unwrap();
+        write_test_pool(dir, &key, &key);
+        let mut pool = load_pool_file(dir, "octo/demo").unwrap();
         for (i, name) in ["Beatriz", "Carlos", "Daniela"].iter().enumerate() {
             let mut record = pool.agents["alejandro"].clone();
             record.display_name = name.to_string();
@@ -1851,7 +1847,82 @@ mod tests {
             pool.agents.insert(record.slug_key.clone(), record);
         }
         pool.repo = "octo/other".into();
-        save_pool_file(dir.path(), &pool).unwrap();
+        save_pool_file(dir, &pool).unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn onboard_blocks_suspended_write_and_read_only_apps_until_restored() {
+        use super::onboard::IdentityPlan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = write_onboarding_pool(dir.path());
+        let cfg = fabrica_core::config::FabricaConfig::default();
+        let redactor = SecretRedactor::new();
+        let mut opts = ProvisionOptions::new("octo/demo", dir.path());
+        for suspended in [Some("alejandro"), Some("readonly"), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mut responses = Vec::new();
+            for app in [
+                &pool.agents["alejandro"],
+                &pool.agents["beatriz"],
+                pool.read_only_app.as_ref().unwrap(),
+            ] {
+                let id = app.app_id.parse::<u64>().unwrap();
+                let info = serde_json::json!({"id": id, "slug": app.app_slug});
+                let manifest = if app.slug_key == "readonly" {
+                    build_read_only_app_manifest
+                } else {
+                    build_agent_app_manifest
+                };
+                let suspended_at =
+                    (suspended == Some(app.slug_key.as_str())).then_some("2026-12-11T00:00:00Z");
+                let installation = serde_json::json!({
+                    "id": id + 10,
+                    "permissions": manifest(&app.slug_key, &opts.repo, "").default_permissions,
+                    "suspended_at": suspended_at
+                });
+                responses.push(("GET /app ", 200, info.to_string()));
+                responses.push((
+                    "GET /repos/octo/demo/installation ",
+                    200,
+                    installation.to_string(),
+                ));
+            }
+            let server = tokio::spawn(serve_requests(listener, responses));
+            let plan = IdentityPlan::preview(opts.clone(), "Alejandro,Beatriz", &cfg, &redactor)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            if let Some(key) = suspended {
+                let reason = plan.needs_changes().unwrap_err();
+                assert!(reason.contains("suspended") && reason.contains("administrator"));
+                assert!(reason.contains("restore") && reason.contains("existing installation"));
+                let mut lines = Vec::new();
+                plan.describe(&redactor, |line| lines.push(line.to_owned()));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains(key) && line.contains(reason))
+                );
+            } else {
+                assert!(!plan.needs_changes().unwrap());
+            }
+            let result = plan
+                .apply(&cfg, &redactor, |_| panic!("no browser steps"))
+                .await;
+            assert_eq!(result.is_err(), suspended.is_some());
+        }
+        assert_eq!(load_pool_file(dir.path(), "octo/demo").unwrap(), pool);
+    }
+
+    #[tokio::test]
+    async fn onboard_reuses_named_subset_and_rejects_write_access_for_context() {
+        use super::onboard::IdentityPlan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = write_onboarding_pool(dir.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut opts = ProvisionOptions::new("octo/demo", dir.path());
         opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
