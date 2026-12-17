@@ -46,7 +46,7 @@ use fabrica_core::prompt::{
     AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, render_stage_prompt,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{ReasoningStage, Stage};
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CiBranchContext,
     CiRunOutcome, CommandSource, CorrelationContext, DiagnosticComment, DiagnosticTarget,
@@ -64,6 +64,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+
+mod decomposition;
 
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
@@ -186,6 +188,10 @@ impl Drop for StagePhase<'_> {
 pub enum CycleOutcome {
     Idle,
     Shutdown,
+    DecompositionProposed {
+        issue_number: u64,
+        proposal_id: String,
+    },
     ReadinessBounced {
         issue_number: u64,
         verdict: ReadinessVerdict,
@@ -2323,9 +2329,15 @@ impl IssueAgentRunner {
                 .await?;
             refreshed.backlog.dependency_source = effective_source;
 
-            if let Some(warn) = refreshed.check_model_diversity() {
+            for warn in [
+                refreshed.check_model_diversity().map(|w| w.to_string()),
+                refreshed.decomposition_diversity_warning(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let mut fields = Map::new();
-                fields.insert("warning".to_string(), json!(warn.to_string()));
+                fields.insert("warning".to_string(), json!(warn));
                 self.ports.telemetry.emit(LogRecord::new(
                     LogLevel::Warn,
                     "config.model_diversity_warning",
@@ -2357,6 +2369,14 @@ impl IssueAgentRunner {
     ) -> Result<CycleOutcome, AgentError> {
         let mut issue_budget =
             IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0);
+
+        if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off
+            && issue.has_any_label(&[decomposition::LABEL])
+        {
+            return self
+                .decompose_issue(&issue, &subsystems, None, &issue_budget)
+                .await;
+        }
 
         // ---------- Stage 2: Assess Readiness (clean detached origin/main worktree) ----------
         let stage2_corr = self.issue_corr(issue.number, Some(Stage::Readiness));
@@ -2426,7 +2446,7 @@ impl IssueAgentRunner {
         readiness_corr.head_sha = Some(readiness_wt.base_sha().to_string());
 
         let readiness_req = StageRunRequest {
-            stage: Stage::Readiness,
+            stage: Stage::Readiness.into(),
             workdir: readiness_wt.path().to_path_buf(),
             base_sha: readiness_wt.base_sha().to_string(),
             rendered_prompt: readiness_rendered,
@@ -2542,6 +2562,17 @@ impl IssueAgentRunner {
                 });
             }
             ReadinessVerdict::TooComplex => {
+                if self.config.decomposition.mode == fabrica_core::config::DecompositionMode::Auto {
+                    drop(post_run);
+                    return self
+                        .decompose_issue(
+                            &issue,
+                            &subsystems,
+                            Some(&readiness_output),
+                            &issue_budget,
+                        )
+                        .await;
+                }
                 let comment = self.redact(&format_readiness_too_complex_comment(&readiness_output));
                 self.bounce_readiness(
                     issue.number,
@@ -2655,7 +2686,7 @@ impl IssueAgentRunner {
         impl_corr.head_sha = Some(base_sha.clone());
 
         let impl_req = StageRunRequest {
-            stage: Stage::Implementation,
+            stage: Stage::Implementation.into(),
             workdir: feature_wt.path().to_path_buf(),
             base_sha: base_sha.clone(),
             rendered_prompt: impl_rendered,
@@ -3160,7 +3191,7 @@ impl IssueAgentRunner {
             stage_fix_corr.head_sha = Some(expected_head.clone());
 
             let ci_fix_req = StageRunRequest {
-                stage: Stage::CiFix,
+                stage: Stage::CiFix.into(),
                 workdir: workdir.to_path_buf(),
                 // Base SHA for post-exit Git checks (new commit for fixed; unchanged HEAD for transient_flake).
                 base_sha: expected_head.clone(),
@@ -3427,11 +3458,35 @@ impl IssueAgentRunner {
         backlog_mutation: &BacklogMutation,
         active_phase: Option<StagePhase<'_>>,
     ) -> Result<(), AgentError> {
-        let corr = self.issue_corr(issue_number, Some(Stage::Readiness));
+        self.handoff_issue(
+            &self.issue_corr(issue_number, Some(Stage::Readiness)),
+            label,
+            reason_code,
+            Some(comment),
+            backlog_mutation,
+            active_phase,
+        )
+        .await?;
+        Ok(())
+    }
 
-        let diagnostic = self
-            .post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), comment)
-            .await?;
+    async fn handoff_issue(
+        &self,
+        corr: &CorrelationContext,
+        label: &str,
+        reason_code: &str,
+        comment: Option<&str>,
+        backlog_mutation: &BacklogMutation,
+        active_phase: Option<StagePhase<'_>>,
+    ) -> Result<BacklogMutationStatus, AgentError> {
+        let issue_number = backlog_mutation.issue_number();
+
+        let diagnostic = if let Some(body) = comment {
+            self.post_diagnostic_comment(DiagnosticTarget::Issue(issue_number), body)
+                .await?
+        } else {
+            None
+        };
         self.ports
             .github
             .add_issue_labels(&self.ctx.repo, issue_number, &[label.to_string()])
@@ -3456,7 +3511,7 @@ impl IssueAgentRunner {
                 .await?;
         }
 
-        let _ = self
+        let status = self
             .ports
             .backlog
             .apply_mutation(
@@ -3464,20 +3519,20 @@ impl IssueAgentRunner {
                 &self.ctx.backlog_target,
                 &self.config,
                 backlog_mutation,
-                &corr,
+                corr,
             )
             .await?;
 
         drop(active_phase);
         self.emit_escalation_triggered(
-            &corr,
+            corr,
             label,
             reason_code,
             human.assignee.as_deref(),
             diagnostic,
             &[],
         );
-        Ok(())
+        Ok(status)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3621,10 +3676,11 @@ impl IssueAgentRunner {
 
     pub(crate) fn render_prompt_with_telemetry(
         &self,
-        stage: Stage,
+        stage: impl Into<ReasoningStage>,
         ctx: &PromptContext,
         corr: &CorrelationContext,
     ) -> Result<String, AgentError> {
+        let stage = stage.into();
         let overrides = self
             .ports
             .git
@@ -4239,6 +4295,7 @@ mod tests {
     mod backlog_reconciliation;
     mod ci_run_intervals;
     mod closing_linkage;
+    mod decomposition;
     mod escalation_telemetry;
     mod human_owner;
     mod stage3_remote_branch;
@@ -4397,6 +4454,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        parents: Vec<u64>,
+        label_actor: Option<Actor>,
+        label_actor_error: Option<AgentPortError>,
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
         publish_errors: VecDeque<Option<u16>>,
@@ -4502,6 +4562,29 @@ mod tests {
     }
 
     impl GitHubAgentPort for FakeGitHub {
+        fn get_parent_chain<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>> {
+            Box::pin(async { Ok(self.0.lock().unwrap().parents.clone()) })
+        }
+
+        fn latest_label_actor<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>> {
+            Box::pin(async {
+                let mut state = self.0.lock().unwrap();
+                if let Some(error) = state.label_actor_error.take() {
+                    return Err(error);
+                }
+                Ok(state.label_actor.clone())
+            })
+        }
+
         fn list_assigned_open_issues<'a>(
             &'a self,
             _repo: &'a str,
@@ -5398,6 +5481,14 @@ mod tests {
     }
 
     impl BacklogPort for FakeBacklog {
+        fn prerequisite_edges<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a BacklogTarget,
+        ) -> BoxFuture<'a, Result<BTreeMap<u64, Vec<u64>>, AgentPortError>> {
+            Box::pin(async { Ok(BTreeMap::from([(11, vec![]), (12, vec![11])])) })
+        }
+
         fn scan_backlog<'a>(
             &'a self,
             _repo: &'a str,
@@ -5477,6 +5568,7 @@ mod tests {
         reaped: Vec<fabrica_core::worktree::ReapedWorktree>,
         live_counter: Arc<AtomicUsize>,
         cleaned: AtomicBool,
+        fail_cleanup: bool,
     }
 
     impl FakeWorktreeLease {
@@ -5495,6 +5587,7 @@ mod tests {
                 reaped: Vec::new(),
                 live_counter,
                 cleaned: AtomicBool::new(false),
+                fail_cleanup: false,
             }
         }
 
@@ -5526,7 +5619,9 @@ mod tests {
             &self.reaped
         }
         fn cleanup(self: Box<Self>) -> Result<(), AgentPortError> {
-            drop(self);
+            if self.fail_cleanup {
+                return Err(AgentPortError::Git("cleanup failed".into()));
+            }
             Ok(())
         }
     }
@@ -5536,6 +5631,7 @@ mod tests {
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
+        fail_detached_cleanup: AtomicBool,
         branch_probes: Mutex<Vec<String>>,
         remote_branch: Mutex<Result<Option<String>, String>>,
         pushed_branches: Mutex<Vec<String>>,
@@ -5562,6 +5658,7 @@ mod tests {
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
+                fail_detached_cleanup: AtomicBool::new(false),
                 branch_probes: Mutex::new(Vec::new()),
                 remote_branch: Mutex::new(Ok(None)),
                 pushed_branches: Mutex::new(Vec::new()),
@@ -5608,9 +5705,16 @@ mod tests {
         fn load_prompt_overrides(
             &self,
             _prompts_dir: &str,
-            _stage: Stage,
+            _stage: ReasoningStage,
         ) -> Result<PromptOverrides, AgentPortError> {
             Ok(self.prompt_overrides.lock().unwrap().clone())
+        }
+
+        fn origin_adr_blobs(&self) -> Result<BTreeMap<String, String>, AgentPortError> {
+            Ok(BTreeMap::from([(
+                "docs/adrs/0002-life.md".into(),
+                "a".repeat(40),
+            )]))
         }
 
         fn load_scoped_guides(
@@ -5650,12 +5754,14 @@ mod tests {
             &self,
             label: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
-            Ok(Box::new(FakeWorktreeLease::new(
+            let mut lease = FakeWorktreeLease::new(
                 PathBuf::from(format!("/tmp/fake-wt/{label}")),
                 "a".repeat(40),
                 None,
                 self.live_worktrees.clone(),
-            )))
+            );
+            lease.fail_cleanup = self.fail_detached_cleanup.load(Ordering::SeqCst);
+            Ok(Box::new(lease))
         }
 
         fn create_detached_review_worktree(
@@ -5817,7 +5923,7 @@ mod tests {
 
     struct FakeStageRunner {
         queue: Mutex<VecDeque<StageCallback>>,
-        invoked_stages: Mutex<Vec<(Stage, Option<u64>)>>,
+        invoked_stages: Mutex<Vec<(ReasoningStage, Option<u64>)>>,
     }
 
     impl FakeStageRunner {
@@ -5899,6 +6005,7 @@ mod tests {
             state_reason: None,
             created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
             author: Some(Actor::human("maintainer-alice")),
+            author_user_type: Some(fabrica_core::marker::ActorUserType::User),
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
             assignees: assignees.iter().map(|s| (*s).to_string()).collect(),
             is_pull_request: false,
@@ -7290,6 +7397,22 @@ mod tests {
     }
 
     impl GitHubAgentPort for RacingGitHub {
+        fn get_parent_chain<'a>(
+            &'a self,
+            repo: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>> {
+            self.inner.get_parent_chain(repo, n)
+        }
+        fn latest_label_actor<'a>(
+            &'a self,
+            repo: &'a str,
+            n: u64,
+            label: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>> {
+            self.inner.latest_label_actor(repo, n, label)
+        }
+
         fn list_assigned_open_issues<'a>(
             &'a self,
             r: &'a str,
@@ -22791,6 +22914,18 @@ mod tests {
     }
 
     impl BacklogPort for SharedAtomicBacklog {
+        fn prerequisite_edges<'a>(
+            &'a self,
+            repo: &'a str,
+            _: &'a BacklogTarget,
+        ) -> BoxFuture<'a, Result<BTreeMap<u64, Vec<u64>>, AgentPortError>> {
+            Box::pin(async move {
+                fabrica_core::backlog::parse_backlog_document(&self.body(), Some(repo))
+                    .map(|doc| doc.prerequisite_edges())
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))
+            })
+        }
+
         fn scan_backlog<'a>(
             &'a self,
             _repo: &'a str,

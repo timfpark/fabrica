@@ -57,7 +57,7 @@ async fn stage3_collision_and_probe_failure_stop_before_implementation_and_check
         assert_eq!(*git.branch_probes.lock().unwrap(), [BRANCH]);
         assert_eq!(
             *stages.invoked_stages.lock().unwrap(),
-            [(Stage::Readiness, None)]
+            [(Stage::Readiness.into(), None)]
         );
         assert!(checks.calls.lock().unwrap().is_empty());
         assert!(git.pushed_branches.lock().unwrap().is_empty());
