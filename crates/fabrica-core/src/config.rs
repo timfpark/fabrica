@@ -419,6 +419,21 @@ impl Default for BacklogConfig {
     }
 }
 
+/// Native GitHub hierarchy settings for issue decomposition (ADR 0019 Section 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecompositionConfig {
+    pub native_sub_issues: bool,
+}
+
+impl Default for DecompositionConfig {
+    fn default() -> Self {
+        Self {
+            native_sub_issues: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsConfig {
     pub default: String,
@@ -922,6 +937,8 @@ pub struct FabricaConfig {
     #[serde(default)]
     pub agents: AgentsConfig,
     pub backlog: BacklogConfig,
+    #[serde(default)]
+    pub decomposition: DecompositionConfig,
     pub models: ModelsConfig,
     pub reasoning_effort: ReasoningEffortConfig,
     pub context_tier: ContextTierConfig,
@@ -945,6 +962,7 @@ impl Default for FabricaConfig {
             runner: RunnerConfig::default(),
             agents: AgentsConfig::default(),
             backlog: BacklogConfig::default(),
+            decomposition: DecompositionConfig::default(),
             models: ModelsConfig::default(),
             reasoning_effort: ReasoningEffortConfig::default(),
             context_tier: ContextTierConfig::default(),
@@ -971,6 +989,7 @@ struct RawFabricaConfig {
     runner: Option<RawRunnerConfig>,
     agents: Option<RawAgentsConfig>,
     backlog: Option<RawBacklogConfig>,
+    decomposition: Option<DecompositionConfig>,
     models: Option<RawModelsConfig>,
     reasoning_effort: Option<RawReasoningEffortConfig>,
     context_tier: Option<RawContextTierConfig>,
@@ -1518,6 +1537,10 @@ impl FabricaConfig {
                     self.backlog.issue_types.followup_map = v;
                 }
             }
+        }
+
+        if let Some(decomposition) = raw.decomposition {
+            self.decomposition = decomposition;
         }
 
         if let Some(models) = raw.models {
@@ -2435,6 +2458,22 @@ fn require_positive_f64(field: &str, value: f64) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn native_sub_issues_default_on_and_accept_a_boolean_override() {
+        let load = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .map(|cfg| cfg.decomposition.native_sub_issues)
+        };
+        assert!(load("version: 1").unwrap());
+        assert!(load("version: 1\ndecomposition: {}").unwrap());
+        assert!(!load("version: 1\ndecomposition:\n  native_sub_issues: false").unwrap());
+        assert!(load("version: 1\ndecomposition:\n  native_sub_issues: invalid").is_err());
+    }
 
     #[test]
     fn github_check_runs_default_and_validate_partial_overrides() {
