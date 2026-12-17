@@ -66,3 +66,9 @@ Assess and address every unresolved peer review thread below.
 ### Unresolved review threads
 
 {{review_threads}}
+
+### Prior review history (read-only)
+
+Use this history to recognize recurring findings, earlier dispositions, and proposed alternatives. Give dispositions only for IDs in `review_threads`, never for history alone.
+
+{{prior_review_history}}

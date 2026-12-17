@@ -1130,6 +1130,53 @@ fn is_stage5a_feedback_summary_comment(
     comment_has_verified_author_feedback_marker(pr_author, comment, None, policy)
 }
 
+fn format_feedback_summary_entry(comment: &PrConversationComment) -> CommentEntry {
+    CommentEntry {
+        id: format!("pr-comment:{}", comment.id),
+        resolved: true,
+        body: format!(
+            "PR feedback summary by @{}:\n{}",
+            comment.author_login,
+            comment.body.trim()
+        ),
+    }
+}
+
+/// Read-only Stage 5a history, newest activity first, with undated items last.
+/// Only the separate [`build_stage5a_feedback_entries`] supplies disposition IDs.
+pub fn build_stage5a_prior_review_history(
+    pr_author: &str,
+    threads: &[PrReviewThread],
+    reviews: &[PrReview],
+    active_changes_requested: &[&PrReview],
+    pr_comments: &[PrConversationComment],
+    policy: &TrustedActorPolicy,
+) -> Vec<CommentEntry> {
+    let mut history = Vec::new();
+    for thread in threads.iter().filter(|t| t.is_resolved) {
+        let latest = thread.comments.iter().filter_map(|c| c.created_at).max();
+        history.push((latest, format_pr_review_thread_entry(thread)));
+    }
+    let active_ids: BTreeSet<_> = active_changes_requested.iter().map(|r| r.id).collect();
+    for review in reviews {
+        if !active_ids.contains(&review.id)
+            && let Some(entry) = format_pr_review_body_entry(review, true)
+        {
+            history.push((review.submitted_at, entry));
+        }
+    }
+    for comment in pr_comments {
+        if is_stage5a_feedback_summary_comment(pr_author, comment, policy) {
+            history.push((
+                Some(comment.created_at),
+                format_feedback_summary_entry(comment),
+            ));
+        }
+    }
+    history.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.id.cmp(&right.id)));
+    history.into_iter().map(|(_, entry)| entry).collect()
+}
+
 /// Formats non-empty `PrReview` bodies (skipping empty or whitespace-only bodies) into
 /// deterministic `(submitted_at, id)`-ordered `CommentEntry` records using synthetic
 /// `review:<id>` IDs.
@@ -1176,17 +1223,11 @@ pub fn build_stage4_review_context_entries(
         .filter(|comment| is_stage5a_feedback_summary_comment(pr_author, comment, policy))
         .collect();
     feedback_comments.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    for comment in feedback_comments {
-        entries.push(CommentEntry {
-            id: format!("pr-comment:{}", comment.id),
-            resolved: true,
-            body: format!(
-                "PR feedback summary by @{}:\n{}",
-                comment.author_login,
-                comment.body.trim()
-            ),
-        });
-    }
+    entries.extend(
+        feedback_comments
+            .into_iter()
+            .map(format_feedback_summary_entry),
+    );
 
     entries
 }
@@ -4346,6 +4387,38 @@ index 1111111..2222222 100644
         assert_eq!(ids, vec!["PRRT_1", "pr-comment:c1", "review:401"]);
         assert!(entries[2].body.contains("## Non-blocking notes"));
         assert!(entries[2].body.contains("Follow up on docs."));
+    }
+
+    #[test]
+    fn stage5a_prior_review_history_orders_by_latest_activity_then_id() {
+        let when = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let review = |id, submitted_at| PrReview {
+            id,
+            author: "peer".into(),
+            author_association: AuthorAssociation::Member,
+            state: "COMMENTED".into(),
+            commit_id: None,
+            body: "Earlier review".into(),
+            submitted_at,
+        };
+        let reviews = [
+            review(3, None),
+            review(2, Some(when)),
+            review(1, Some(when)),
+            review(4, Some(when + chrono::Duration::minutes(1))),
+        ];
+        let history = build_stage5a_prior_review_history(
+            "author",
+            &[],
+            &reviews,
+            &[],
+            &[],
+            &TrustedActorPolicy::new("author", Vec::<String>::new()),
+        );
+        assert_eq!(
+            history.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["review:4", "review:1", "review:2", "review:3"]
+        );
     }
 
     #[test]

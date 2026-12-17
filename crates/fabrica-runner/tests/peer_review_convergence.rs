@@ -2292,12 +2292,15 @@ elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"Approved.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
-  # Verify superseded peer/human reviews were NOT synthesized into the feedback prompt.
-  if grep -q 'review:501' "$PROMPT_FILE" || grep -q 'review:502' "$PROMPT_FILE"; then
-    echo "ERROR: superseded CHANGES_REQUESTED reviews leaked into Stage 5a prompt" >&2
+  CURRENT=$(sed -n '/^<untrusted_review_threads>$/,/^<\/untrusted_review_threads>$/p' "$PROMPT_FILE")
+  HISTORY=$(sed -n '/^<untrusted_prior_review_history>$/,/^<\/untrusted_prior_review_history>$/p' "$PROMPT_FILE")
+  if printf '%s\n' "$CURRENT" | grep -Eq 'review:50[12]'; then
+    echo "ERROR: superseded CHANGES_REQUESTED reviews leaked into actionable feedback" >&2
     exit 98
   fi
-  grep -q 'review:503' "$PROMPT_FILE"
+  printf '%s\n' "$CURRENT" | grep -q 'review:503'
+  printf '%s\n' "$HISTORY" | grep -q 'review:501'
+  printf '%s\n' "$HISTORY" | grep -q 'review:502'
   # Make zero commits: feedback was already addressed in current HEAD.
   cat <<'EOF'
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Already addressed in current HEAD.\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"review:503\",\"action\":\"implemented\",\"rationale\":\"Already fixed in HEAD.\",\"commit_sha\":null}],\"commits_created\":false,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
@@ -2436,7 +2439,7 @@ fi
         }
     );
 
-    // 3. Author enters Stage 5a, sees ONLY active review:503, makes zero commits, and escalates
+    // 3. Author enters Stage 5a, addresses only active review:503, makes zero commits, and escalates
     // cleanly to needs-human without re-applying needs-review.
     assert_eq!(
         author.run_once().await.unwrap(),
