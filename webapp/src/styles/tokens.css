@@ -69,6 +69,10 @@
   --color-phase-human: #ef4444;
   --color-phase-gap: #94a3b8;
 
+  --color-backward-loop: #86154d;
+  --color-backward-loop-bg: #fce7f3;
+  --color-intra-phase-retry: #115e59;
+
   /* Semantic throughput bar chart tokens (autonomous vs human-merged) */
   --color-throughput-autonomous: #10b981;
   --color-throughput-human: #4f46e5;
@@ -198,6 +202,10 @@
     --color-phase-rework: #fb923c;
     --color-phase-human: #f87171;
     --color-phase-gap: #64748b;
+
+    --color-backward-loop: #f9a8d4;
+    --color-backward-loop-bg: #431830;
+    --color-intra-phase-retry: #5eead4;
 
     /* Semantic throughput bar chart tokens (dark mode) */
     --color-throughput-autonomous: #34d399;

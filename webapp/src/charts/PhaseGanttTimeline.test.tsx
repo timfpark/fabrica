@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   computePhaseGanttLayout,
   DEFAULT_GANTT_MIN_SPAN_WIDTH,
@@ -9,7 +9,11 @@ import {
   MINOR_UNATTRIBUTED_GAP_THRESHOLD_MS,
   summarizePhaseSpans,
 } from "./phaseGanttGeometry";
-import type { PhaseSpan, TimelineEntry } from "./phaseGanttGeometry";
+import type {
+  PhaseGanttSelection,
+  PhaseSpan,
+  TimelineEntry,
+} from "./phaseGanttGeometry";
 import { PhaseGanttTimeline } from "./PhaseGanttTimeline";
 
 function makeFullLifecycleSpans(): PhaseSpan[] {
@@ -91,7 +95,68 @@ function makeFullLifecycleEntries(): TimelineEntry[] {
   ];
 }
 
+function makeLoopSpans(): PhaseSpan[] {
+  const spans = makeFullLifecycleSpans();
+  const feedback = {
+    pass_kind: "backward_loop",
+    loop_id: "review_feedback",
+    loop_cycle: 1,
+  } as const;
+  return [
+    { ...spans[0]!, pass_kind: "pre_claim" },
+    { ...spans[1]!, pass_kind: "first_pass", stage: "implementation" },
+    { ...spans[2]!, ...feedback },
+    { ...spans[3]!, ...feedback, stage: "feedback" },
+    ...[
+      "ci_fix",
+      "conflict_resolution",
+      "review_feedback",
+      "local_check_retry",
+    ].map((loopId, index): PhaseSpan => ({
+      bucket: "active_agent_execution",
+      start_at: `2026-12-10T09:${35 + index}:05Z`,
+      end_at: `2026-12-10T09:${36 + index}:05Z`,
+      duration_ms: 60_000,
+      pass_kind:
+        loopId === "local_check_retry" ? "intra_phase_loop" : "backward_loop",
+      loop_id: loopId,
+      loop_cycle: loopId === "review_feedback" ? 2 : 1,
+      stage: index < 2 ? loopId : "feedback",
+    })),
+  ];
+}
+
 describe("computePhaseGanttLayout", () => {
+  it("groups split spans by both loop ID and cycle on the compressed time scale", () => {
+    const spans = makeLoopSpans();
+    const { bars, cycles, totalSpanDurationMs } = computePhaseGanttLayout(
+      spans.reverse(),
+    );
+    expect(bars.map((bar) => bar.passKind)).toEqual([
+      "pre_claim",
+      "first_pass",
+      "backward_loop",
+      "backward_loop",
+      "backward_loop",
+      "backward_loop",
+      "backward_loop",
+      "intra_phase_loop",
+    ]);
+    expect(bars[2]!.compressed).toBe(true);
+    expect(cycles.map(({ loopId, loopCycle }) => [loopId, loopCycle])).toEqual([
+      ["review_feedback", 1],
+      ["ci_fix", 1],
+      ["conflict_resolution", 1],
+      ["review_feedback", 2],
+      ["local_check_retry", 1],
+    ]);
+    expect(cycles[0]!.x).toBe(bars[2]!.x);
+    expect(cycles[0]!.width).toBeCloseTo(bars[2]!.width + bars[3]!.width);
+    expect(totalSpanDurationMs).toBe(
+      spans.reduce((sum, span) => sum + span.duration_ms, 0),
+    );
+  });
+
   it("returns an empty layout for 0 spans or invalid timestamps", () => {
     const empty = computePhaseGanttLayout([]);
     expect(empty.bars).toHaveLength(0);
@@ -716,6 +781,108 @@ describe("computePhaseGanttLayout", () => {
 });
 
 describe("PhaseGanttTimeline component", () => {
+  it("previews and pins loop brackets and lower retries without moving controls below the inspector", () => {
+    const onChange = vi.fn<(selection: PhaseGanttSelection | null) => void>();
+    const spans = makeLoopSpans();
+    const { container, rerender } = render(
+      <PhaseGanttTimeline
+        phaseSpans={spans}
+        entries={makeFullLifecycleEntries()}
+        traceId="first"
+        onActiveSelectionChange={onChange}
+      />,
+    );
+    const svg = screen.getByRole("group", { name: /Horizontal wall-clock/ });
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    expect(inspector).toHaveAttribute("aria-live", "polite");
+    expect(container.querySelector("[style], svg text")).toBeNull();
+    expect(svg.querySelectorAll("path[role=button]")).toHaveLength(4);
+    for (const control of within(svg).getAllByRole("button")) {
+      expect(control).toHaveAttribute("tabindex", "0");
+      expect(control).toHaveAttribute("aria-pressed", "false");
+      expect(control).toAppearBefore(inspector);
+    }
+    const feedback = within(svg).getByRole("button", {
+      name: /^Backward loop · Review feedback #1/,
+    });
+    const repair = within(svg).getByRole("button", {
+      name: /^Backward loop · CI repair/,
+    });
+    const conflict = within(svg).getByRole("button", {
+      name: /^Backward loop · Conflict resolution/,
+    });
+    const retry = within(svg).getByRole("button", {
+      name: /^Intra-phase retry · Local check retry/,
+    });
+    const retrySpan = screen.getByTestId("gantt-bar-7");
+    expect(Number(retry.getAttribute("y"))).toBeGreaterThan(
+      Number(retrySpan.getAttribute("y")) +
+        Number(retrySpan.getAttribute("height")),
+    );
+    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-0"));
+    expect(inspector).toHaveTextContent("Pre-claim");
+    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-1"));
+    expect(inspector).toHaveTextContent("First pass");
+    fireEvent.mouseLeave(screen.getByTestId("gantt-bar-1"));
+    fireEvent.focus(feedback);
+    expect(inspector).toHaveTextContent(
+      "Backward loop · Review feedback #1 (review_feedback)",
+    );
+    expect(inspector).toHaveTextContent("Stage 5 · Feedback");
+    expect(inspector).toHaveTextContent("octo-agent-beatriz[bot]");
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "cycle",
+        loopId: "review_feedback",
+        loopCycle: 1,
+        startAt: spans[2]!.start_at,
+        endAt: spans[3]!.end_at,
+      }),
+    );
+    fireEvent.keyDown(feedback, { key: "Enter" });
+    fireEvent.blur(feedback);
+    expect(feedback).toHaveAttribute("aria-pressed", "true");
+    fireEvent.mouseEnter(repair);
+    expect(inspector).toHaveTextContent("CI repair #1 (ci_fix)");
+    fireEvent.mouseLeave(repair);
+    expect(inspector).toHaveTextContent("Review feedback #1");
+    fireEvent.mouseEnter(conflict);
+    fireEvent.click(conflict);
+    fireEvent.mouseLeave(conflict);
+    expect(conflict).toHaveAttribute("aria-pressed", "true");
+    expect(feedback).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("Conflict resolution #1");
+    fireEvent.keyDown(conflict, { key: " " });
+    expect(conflict).toHaveAttribute("aria-pressed", "false");
+    expect(onChange).toHaveBeenLastCalledWith(null);
+    fireEvent.click(retry);
+    expect(inspector).toHaveTextContent(
+      "Local check retry #1 (local_check_retry)",
+    );
+    fireEvent.focus(retrySpan);
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "span",
+        passKind: "intra_phase_loop",
+        loopId: "local_check_retry",
+      }),
+    );
+    for (const row of screen.getAllByTestId(/^gantt-table-row-/)) {
+      expect(row).toAppearBefore(inspector);
+    }
+    rerender(
+      <PhaseGanttTimeline
+        phaseSpans={spans}
+        traceId="second"
+        onActiveSelectionChange={onChange}
+      />,
+    );
+    expect(onChange).toHaveBeenLastCalledWith(null);
+    expect(screen.getByTestId("phase-gantt-inspector")).toHaveTextContent(
+      "8 phase spans",
+    );
+  });
+
   it("renders strictly geometric SVG with zero inline styles, human-pause highlights, handoff markers, and companion table", () => {
     const { container } = render(
       <PhaseGanttTimeline
@@ -725,7 +892,7 @@ describe("PhaseGanttTimeline component", () => {
       />,
     );
 
-    const svg = screen.getByRole("img", {
+    const svg = screen.getByRole("group", {
       name: /Horizontal wall-clock phase-span timeline with 5 spans/,
     });
     expect(svg.tagName.toLowerCase()).toBe("svg");
@@ -763,7 +930,7 @@ describe("PhaseGanttTimeline component", () => {
     expect(within(table).getAllByRole("row")).toHaveLength(6); // 1 header + 5 data rows
   });
 
-  it("keeps role='img' SVG free of focusable descendants and exposes keyboard-accessible span controls in the companion table", () => {
+  it("synchronizes focusable SVG controls with keyboard-accessible span controls in the companion table", () => {
     render(
       <PhaseGanttTimeline
         phaseSpans={makeFullLifecycleSpans()}
@@ -772,21 +939,15 @@ describe("PhaseGanttTimeline component", () => {
       />,
     );
 
-    const svg = screen.getByRole("img", {
+    const svg = screen.getByRole("group", {
       name: /Horizontal wall-clock phase-span timeline with 5 spans/,
     });
 
-    // ARIA 1.2: role="img" makes descendants presentational, so no focusable or interactive descendants may sit inside <svg>.
-    expect(
-      svg.querySelectorAll(
-        "[tabindex], a[href], button, input, select, textarea, [contenteditable], [role='button']",
-      ),
-    ).toHaveLength(0);
-
+    expect(within(svg).getAllByRole("button")).toHaveLength(5);
     for (let index = 0; index < 5; index += 1) {
       const bar = screen.getByTestId(`gantt-bar-${index}`);
-      expect(bar).not.toHaveAttribute("tabindex");
-      expect(bar).not.toHaveAttribute("aria-label");
+      expect(bar).toHaveAttribute("tabindex", "0");
+      expect(bar).toHaveAccessibleName(new RegExp(`^Span #${index + 1}:`));
       expect(bar.querySelector("title")).not.toBeNull();
     }
 
@@ -804,6 +965,11 @@ describe("PhaseGanttTimeline component", () => {
     const humanButton = screen.getByRole("button", {
       name: "Inspect span #5: Human wait",
     });
+    const humanBar = screen.getByTestId("gantt-bar-4");
+    fireEvent.keyDown(humanBar, { key: " " });
+    expect(humanButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(humanBar, { key: "Enter" });
+    expect(humanButton).toHaveAttribute("aria-pressed", "false");
     fireEvent.focus(humanButton);
     expect(inspector).toHaveTextContent("Span #5 · Human wait");
     expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
@@ -985,7 +1151,7 @@ describe("PhaseGanttTimeline component", () => {
     const { container } = render(<PhaseGanttTimeline phaseSpans={spans} />);
 
     // Strictly geometric SVG with zero <text> and zero inline styles.
-    const svg = screen.getByRole("img", {
+    const svg = screen.getByRole("group", {
       name: /Horizontal wall-clock phase-span timeline with 4 spans/,
     });
     expect(svg.querySelectorAll("text")).toHaveLength(0);
@@ -1275,7 +1441,7 @@ describe("PhaseGanttTimeline component", () => {
     );
 
     // 3 minor gaps (36ms + 4.7s + 59.999s = 64_735ms = 1m 04s) are hidden; 6 spans remain visible.
-    const svg = screen.getByRole("img", {
+    const svg = screen.getByRole("group", {
       name: /Horizontal wall-clock phase-span timeline with 6 spans \(3 minor unattributed gaps under 1 minute hidden\)/,
     });
     expect(svg.querySelectorAll("text")).toHaveLength(0);
@@ -1398,7 +1564,7 @@ describe("PhaseGanttTimeline component", () => {
 
     // Timeline frame, legend totals, and toggle remain present and exact.
     expect(
-      screen.getByRole("img", {
+      screen.getByRole("group", {
         name: /Horizontal wall-clock phase-span timeline with 0 spans \(2 minor unattributed gaps under 1 minute hidden\)/,
       }),
     ).toBeInTheDocument();

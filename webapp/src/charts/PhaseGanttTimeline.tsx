@@ -1,15 +1,19 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { DataTable, dataTableClasses, StateNotice } from "../components";
 import { cx } from "../lib/cx";
 import {
   formatCompactUtc,
   formatDurationMs,
   formatPercent,
+  formatStageLabel,
 } from "../lib/format";
 import { computePhaseGanttLayout } from "./phaseGanttGeometry";
 import type {
+  LoopCycle,
   PhaseGanttBar,
   PhaseGanttGapContext,
+  PhaseGanttSelection,
   PhaseSpan,
   TimelineEntry,
 } from "./phaseGanttGeometry";
@@ -19,9 +23,55 @@ import styles from "./PhaseGanttTimeline.module.css";
 export interface PhaseGanttTimelineProps {
   readonly phaseSpans: ReadonlyArray<PhaseSpan>;
   readonly entries?: ReadonlyArray<TimelineEntry>;
+  readonly loopCycles?: readonly LoopCycle[];
+  readonly onActiveSelectionChange?: (
+    selection: PhaseGanttSelection | null,
+  ) => void;
   readonly traceId?: string;
   readonly showMinorGaps?: boolean;
   readonly onShowMinorGapsChange?: (show: boolean) => void;
+}
+
+const EMPTY_ENTRIES: readonly TimelineEntry[] = [];
+const EMPTY_CYCLES: readonly LoopCycle[] = [];
+const PASS_LABELS = {
+  pre_claim: "Pre-claim",
+  first_pass: "First pass",
+  backward_loop: "Backward loop",
+  intra_phase_loop: "Intra-phase retry",
+};
+
+function loopLabel(loopId: string): string {
+  switch (loopId) {
+    case "review_feedback":
+      return "Review feedback";
+    case "ci_fix":
+      return "CI repair";
+    case "conflict_resolution":
+      return "Conflict resolution";
+    case "local_check_retry":
+      return "Local check retry";
+    default:
+      return loopId;
+  }
+}
+
+function passLabel({
+  passKind,
+  loopId,
+  loopCycle,
+}: PhaseGanttSelection): string {
+  const pass = passKind === null ? "Pass not recorded" : PASS_LABELS[passKind];
+  if (loopId === null) return pass;
+  const name = loopLabel(loopId);
+  const number = loopCycle === null ? "" : ` #${loopCycle}`;
+  return `${pass} · ${name}${number}${name === loopId ? "" : ` (${loopId})`}`;
+}
+
+function loopClass(loopId: string): string | undefined {
+  if (loopId === "ci_fix") return styles["ciRepair"];
+  if (loopId === "conflict_resolution") return styles["conflict"];
+  return undefined;
 }
 
 const BUCKET_CLASS_MAP: Readonly<Record<PhaseBucket, string | undefined>> = {
@@ -58,6 +108,7 @@ function formatBarTitle(bar: PhaseGanttBar): string {
     bar.stageLabel !== null ? `${bar.label} (${bar.stageLabel})` : bar.label;
   const parts = [
     `Span #${bar.index + 1}: ${phaseSummary}`,
+    passLabel(bar),
     `${formatDurationMs(bar.durationMs)} (${formatPercent(bar.share)})`,
     `${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`,
   ];
@@ -76,71 +127,58 @@ function formatBarTitle(bar: PhaseGanttBar): string {
   return parts.join(" · ");
 }
 
-export function PhaseGanttTimeline({
+export function PhaseGanttTimeline(props: PhaseGanttTimelineProps) {
+  return <TraceTimeline key={props.traceId} {...props} />;
+}
+
+function TraceTimeline({
   phaseSpans,
-  entries = [],
+  entries = EMPTY_ENTRIES,
+  loopCycles = EMPTY_CYCLES,
+  onActiveSelectionChange,
   traceId,
   showMinorGaps,
   onShowMinorGapsChange,
 }: PhaseGanttTimelineProps) {
-  const scopeKey = traceId ?? "";
   const minorGapSummaryId = useId();
-
-  const [internalMinorGapsState, setInternalMinorGapsState] = useState<{
-    readonly scopeKey: string;
-    readonly show: boolean;
-  }>({ scopeKey, show: false });
-
-  const effectiveShowMinorGaps =
-    showMinorGaps ??
-    (internalMinorGapsState.scopeKey === scopeKey
-      ? internalMinorGapsState.show
-      : false);
+  const [internalShowMinorGaps, setInternalShowMinorGaps] = useState(false);
+  const effectiveShowMinorGaps = showMinorGaps ?? internalShowMinorGaps;
 
   const layout = useMemo(
     () =>
       computePhaseGanttLayout(phaseSpans, entries, {
+        loopCycles,
         hideMinorUnattributedGaps: !effectiveShowMinorGaps,
       }),
-    [phaseSpans, entries, effectiveShowMinorGaps],
+    [phaseSpans, entries, loopCycles, effectiveShowMinorGaps],
   );
 
-  const [hoveredSpanState, setHoveredSpanState] = useState<{
-    readonly scopeKey: string;
-    readonly spanId: string | null;
-  }>({ scopeKey, spanId: null });
-  const [pinnedSpanState, setPinnedSpanState] = useState<{
-    readonly scopeKey: string;
-    readonly spanId: string | null;
-  }>({ scopeKey, spanId: null });
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const targets = useMemo(
+    () =>
+      new Map(
+        [...layout.bars, ...layout.cycles].map((target) => [target.id, target]),
+      ),
+    [layout],
+  );
+  const active =
+    targets.get(previewId ?? "") ?? targets.get(pinnedId ?? "") ?? null;
+  const activeBar = active?.kind === "span" ? active : null;
+  const activeCycle = active?.kind === "cycle" ? active : null;
+  useEffect(() => {
+    onActiveSelectionChange?.(active);
+  }, [active, onActiveSelectionChange]);
 
-  const hoveredSpanId =
-    hoveredSpanState.scopeKey === scopeKey ? hoveredSpanState.spanId : null;
-  const pinnedSpanId =
-    pinnedSpanState.scopeKey === scopeKey ? pinnedSpanState.spanId : null;
-
-  function setHoveredSpanId(spanId: string | null): void {
-    setHoveredSpanState({ scopeKey, spanId });
+  function highlights(bar: PhaseGanttBar): boolean {
+    return (
+      activeBar?.id === bar.id ||
+      (activeCycle !== null &&
+        activeCycle.passKind === bar.passKind &&
+        activeCycle.loopId === bar.loopId &&
+        activeCycle.loopCycle === bar.loopCycle)
+    );
   }
-
-  function setPinnedSpanId(
-    updater: string | null | ((current: string | null) => string | null),
-  ): void {
-    setPinnedSpanState((prev) => {
-      const current = prev.scopeKey === scopeKey ? prev.spanId : null;
-      const next = typeof updater === "function" ? updater(current) : updater;
-      return { scopeKey, spanId: next };
-    });
-  }
-
-  const activeSpanId = hoveredSpanId ?? pinnedSpanId;
-  const activeBar =
-    activeSpanId !== null
-      ? (layout.bars.find((bar) => bar.id === activeSpanId) ?? null)
-      : null;
-
-  const isPinnedActive =
-    pinnedSpanId !== null && layout.bars.some((bar) => bar.id === pinnedSpanId);
 
   const svgAriaLabel = useMemo(() => {
     if (layout.totalSpanCount === 0) {
@@ -163,35 +201,39 @@ export function PhaseGanttTimeline({
     return `Horizontal wall-clock phase-span timeline with ${visibleCount} ${spanWord}${hiddenSummary} across ${formatDurationMs(layout.totalWallClockMs)}${pauseSummary}${handoffSummary}`;
   }, [layout]);
 
-  function handleTogglePin(spanId: string): void {
-    setPinnedSpanId((current) => (current === spanId ? null : spanId));
+  function handleTogglePin(id: string): void {
+    setPinnedId((current) => (current === id ? null : id));
+  }
+
+  function svgControl(id: string, label: string) {
+    return {
+      role: "button",
+      tabIndex: 0,
+      "aria-label": label,
+      "aria-pressed": pinnedId === id,
+      onMouseEnter: () => setPreviewId(id),
+      onMouseLeave: () => setPreviewId(null),
+      onFocus: () => setPreviewId(id),
+      onBlur: () => setPreviewId(null),
+      onClick: () => handleTogglePin(id),
+      onKeyDown: (event: KeyboardEvent<SVGElement>) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          if (!event.repeat) handleTogglePin(id);
+        }
+      },
+    };
   }
 
   function handleToggleMinorGaps(): void {
     const nextShow = !effectiveShowMinorGaps;
     if (!nextShow) {
-      setPinnedSpanId((current) => {
-        if (current === null) {
-          return null;
-        }
-        const pinnedBar = layout.bars.find((bar) => bar.id === current);
-        return pinnedBar !== undefined && pinnedBar.isMinorGap ? null : current;
-      });
-      setHoveredSpanState((prev) => {
-        const current = prev.scopeKey === scopeKey ? prev.spanId : null;
-        if (current === null) {
-          return { scopeKey, spanId: null };
-        }
-        const hoveredBar = layout.bars.find((bar) => bar.id === current);
-        return {
-          scopeKey,
-          spanId:
-            hoveredBar !== undefined && hoveredBar.isMinorGap ? null : current,
-        };
-      });
+      const pinned = targets.get(pinnedId ?? "");
+      if (pinned?.kind === "span" && pinned.isMinorGap) setPinnedId(null);
+      if (activeBar?.isMinorGap) setPreviewId(null);
     }
     if (showMinorGaps === undefined) {
-      setInternalMinorGapsState({ scopeKey, show: nextShow });
+      setInternalShowMinorGaps(nextShow);
     }
     onShowMinorGapsChange?.(nextShow);
   }
@@ -208,6 +250,20 @@ export function PhaseGanttTimeline({
 
   const startTick = layout.ticks[0];
   const endTick = layout.ticks[layout.ticks.length - 1];
+  const loopLegend = new Map(
+    layout.cycles.map((cycle) => [cycle.loopId, cycle.passKind]),
+  );
+  const retryY = layout.barY + layout.barHeight + 12;
+  const clearPin =
+    active !== null && pinnedId === active.id ? (
+      <button
+        type="button"
+        className={styles["clearPinButton"]}
+        onClick={() => setPinnedId(null)}
+      >
+        Clear selection
+      </button>
+    ) : null;
   const activeGapAdjacent =
     activeBar?.gapContext !== null && activeBar?.gapContext !== undefined
       ? formatGapAdjacentSummary(activeBar.gapContext)
@@ -227,7 +283,8 @@ export function PhaseGanttTimeline({
             className={styles["svg"]}
             viewBox={`0 0 ${layout.viewBoxWidth} ${layout.viewBoxHeight}`}
             preserveAspectRatio="none"
-            role="img"
+            // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- SVG needs group semantics to expose its focusable shapes (ADR 0009).
+            role="group"
             aria-label={svgAriaLabel}
           >
             {/* Background wall-clock track */}
@@ -260,9 +317,9 @@ export function PhaseGanttTimeline({
                 <rect
                   key={`pause-band-${bar.id}`}
                   x={bar.x}
-                  y={2}
+                  y={layout.barY - 10}
                   width={bar.width}
-                  height={layout.viewBoxHeight - 4}
+                  height={layout.barHeight + 20}
                   rx={3}
                   ry={3}
                   className={styles["humanPauseBand"]}
@@ -270,10 +327,35 @@ export function PhaseGanttTimeline({
                 />
               ))}
 
-            {/* Phase span bars */}
+            {layout.bars.map((bar) =>
+              bar.passKind === "backward_loop" ? (
+                <rect
+                  key={`backdrop-${bar.id}`}
+                  x={bar.x}
+                  y={layout.barY - 6}
+                  width={bar.width}
+                  height={layout.barHeight + 12}
+                  className={styles["loopBackdrop"]}
+                  aria-hidden="true"
+                />
+              ) : bar.passKind === "intra_phase_loop" &&
+                (bar.loopId === null || bar.loopCycle === null) ? (
+                <rect
+                  key={`retry-${bar.id}`}
+                  x={bar.x}
+                  y={retryY}
+                  width={bar.width}
+                  height={10}
+                  rx={2}
+                  className={styles["retryBand"]}
+                  aria-hidden="true"
+                />
+              ) : null,
+            )}
+
             {layout.bars.map((bar) => {
-              const isSelected = activeBar?.id === bar.id;
-              const isDimmed = activeBar !== null && activeBar.id !== bar.id;
+              const isSelected = highlights(bar);
+              const title = formatBarTitle(bar);
               return (
                 <rect
                   key={bar.id}
@@ -284,18 +366,18 @@ export function PhaseGanttTimeline({
                   rx={2}
                   ry={2}
                   data-testid={`gantt-bar-${bar.index}`}
+                  data-pass-kind={bar.passKind}
                   className={cx(
                     styles["bar"],
                     BUCKET_CLASS_MAP[bar.bucket],
                     bar.isHumanPause && styles["barHumanPause"],
-                    isDimmed && styles["barDimmed"],
+                    bar.passKind === "backward_loop" && styles["barBackward"],
+                    active !== null && !isSelected && styles["barDimmed"],
                     isSelected && styles["barActive"],
                   )}
-                  onMouseEnter={() => setHoveredSpanId(bar.id)}
-                  onMouseLeave={() => setHoveredSpanId(null)}
-                  onClick={() => handleTogglePin(bar.id)}
+                  {...svgControl(bar.id, title)}
                 >
-                  <title>{formatBarTitle(bar)}</title>
+                  <title>{title}</title>
                 </rect>
               );
             })}
@@ -318,7 +400,8 @@ export function PhaseGanttTimeline({
                 layout.viewBoxWidth - 4,
                 Math.max(4, handoff.x),
               );
-              const diamondPoints = `${clampedX},2 ${clampedX + 5},8 ${clampedX},14 ${clampedX - 5},8`;
+              const y = layout.barY - 10;
+              const diamondPoints = `${clampedX},${y - 6} ${clampedX + 5},${y} ${clampedX},${y + 6} ${clampedX - 5},${y}`;
               const handoffTitle = `${handoff.label}: ${handoff.fromAgent} → ${handoff.toAgent} (${handoff.event}) at ${formatCompactUtc(handoff.ts)}`;
               return (
                 <g
@@ -327,9 +410,9 @@ export function PhaseGanttTimeline({
                 >
                   <line
                     x1={clampedX}
-                    y1={14}
+                    y1={y + 6}
                     x2={clampedX}
-                    y2={layout.viewBoxHeight - 2}
+                    y2={layout.barY + layout.barHeight + 6}
                     className={styles["handoffLine"]}
                   />
                   <polygon
@@ -339,6 +422,34 @@ export function PhaseGanttTimeline({
                     <title>{handoffTitle}</title>
                   </polygon>
                 </g>
+              );
+            })}
+
+            {layout.cycles.map((cycle) => {
+              const label = passLabel(cycle);
+              const control = svgControl(cycle.id, label);
+              return cycle.passKind === "backward_loop" ? (
+                <path
+                  key={cycle.id}
+                  d={`M${cycle.x},16 V5 h${cycle.width} V16`}
+                  className={cx(styles["bracket"], loopClass(cycle.loopId))}
+                  {...control}
+                >
+                  <title>{label}</title>
+                </path>
+              ) : (
+                <rect
+                  key={cycle.id}
+                  x={cycle.x}
+                  y={retryY}
+                  width={cycle.width}
+                  height={10}
+                  rx={2}
+                  className={styles["retryBand"]}
+                  {...control}
+                >
+                  <title>{label}</title>
+                </rect>
               );
             })}
           </svg>
@@ -370,6 +481,19 @@ export function PhaseGanttTimeline({
               <span className={styles["legendValue"]}>
                 {formatDurationMs(entry.totalDurationMs)}
               </span>
+            </li>
+          ))}
+          {Array.from(loopLegend, ([loopId, passKind]) => (
+            <li key={`loop-${loopId}`} className={styles["legendItem"]}>
+              <span
+                className={
+                  passKind === "backward_loop"
+                    ? cx(styles["swatchBracket"], loopClass(loopId))
+                    : styles["swatchRetry"]
+                }
+                aria-hidden="true"
+              />
+              {loopLabel(loopId)}
             </li>
           ))}
           {layout.humanPauseCount > 0 ? (
@@ -466,13 +590,14 @@ export function PhaseGanttTimeline({
               <th scope="col" className={dataTableClasses.numeric}>
                 Share
               </th>
+              <th scope="col">Pass</th>
               <th scope="col">Signals</th>
             </tr>
           </thead>
           <tbody>
             {layout.bars.map((bar) => {
-              const isActive = activeBar?.id === bar.id;
-              const isPinned = pinnedSpanId === bar.id;
+              const isActive = highlights(bar);
+              const isPinned = pinnedId === bar.id;
               return (
                 <tr
                   key={bar.id}
@@ -481,8 +606,8 @@ export function PhaseGanttTimeline({
                     isActive && styles["spanRowActive"],
                   )}
                   data-testid={`gantt-table-row-${bar.index}`}
-                  onMouseEnter={() => setHoveredSpanId(bar.id)}
-                  onMouseLeave={() => setHoveredSpanId(null)}
+                  onMouseEnter={() => setPreviewId(bar.id)}
+                  onMouseLeave={() => setPreviewId(null)}
                   onClick={() => handleTogglePin(bar.id)}
                 >
                   <td className={dataTableClasses.numeric}>{bar.index + 1}</td>
@@ -496,8 +621,8 @@ export function PhaseGanttTimeline({
                           : `Inspect span #${bar.index + 1}: ${bar.label}`
                       }
                       aria-pressed={isPinned}
-                      onFocus={() => setHoveredSpanId(bar.id)}
-                      onBlur={() => setHoveredSpanId(null)}
+                      onFocus={() => setPreviewId(bar.id)}
+                      onBlur={() => setPreviewId(null)}
                       onClick={(event) => {
                         event.stopPropagation();
                         handleTogglePin(bar.id);
@@ -531,6 +656,7 @@ export function PhaseGanttTimeline({
                   <td className={dataTableClasses.numeric}>
                     {formatPercent(bar.share)}
                   </td>
+                  <td>{passLabel(bar)}</td>
                   <td>
                     <div className={styles["signalsCell"]}>
                       {bar.isHumanPause
@@ -573,7 +699,24 @@ export function PhaseGanttTimeline({
         aria-live="polite"
         data-testid="phase-gantt-inspector"
       >
-        {activeBar !== null ? (
+        {activeCycle !== null ? (
+          <>
+            <div className={styles["inspectorHeader"]}>
+              <span className={styles["inspectorTitle"]}>
+                {passLabel(activeCycle)}
+              </span>
+              <div className={styles["inspectorMetrics"]}>
+                <span>{`Duration ${formatDurationMs(activeCycle.durationMs)}`}</span>
+                <span>{`${formatCompactUtc(activeCycle.startAt)} → ${formatCompactUtc(activeCycle.endAt)}`}</span>
+                {clearPin}
+              </div>
+            </div>
+            <div className={styles["inspectorMetaRow"]}>
+              <span>{`Stages: ${activeCycle.stages.map((stage) => formatStageLabel(stage)).join(", ") || "—"}`}</span>
+              <span>{`Agents: ${activeCycle.agents.join(", ") || "—"}`}</span>
+            </div>
+          </>
+        ) : activeBar !== null ? (
           <>
             <div className={styles["inspectorHeader"]}>
               <span className={styles["inspectorTitle"]}>
@@ -585,6 +728,7 @@ export function PhaseGanttTimeline({
                   aria-hidden="true"
                 />
                 {`Span #${activeBar.index + 1} · ${activeBar.label}`}
+                <span>{passLabel(activeBar)}</span>
                 {activeBar.stageLabel !== null ? (
                   <span className={styles["stagePill"]}>
                     {activeBar.stageLabel}
@@ -594,15 +738,7 @@ export function PhaseGanttTimeline({
               <div className={styles["inspectorMetrics"]}>
                 <span>{`Duration ${formatDurationMs(activeBar.durationMs)} (${formatPercent(activeBar.share)})`}</span>
                 <span>{`${formatCompactUtc(activeBar.startAt)} → ${formatCompactUtc(activeBar.endAt)}`}</span>
-                {isPinnedActive && pinnedSpanId === activeBar.id ? (
-                  <button
-                    type="button"
-                    className={styles["clearPinButton"]}
-                    onClick={() => setPinnedSpanId(null)}
-                  >
-                    Clear selection
-                  </button>
-                ) : null}
+                {clearPin}
               </div>
             </div>
             {hasActiveMetaRow ? (
@@ -710,7 +846,7 @@ export function PhaseGanttTimeline({
               <span className={styles["inspectorHint"]}>
                 {layout.bars.length === 0 && layout.hiddenMinorGapCount > 0
                   ? "Reveal minor gaps to inspect hidden spans"
-                  : "Hover, focus, or click a span or table row to inspect"}
+                  : "Hover, focus, or click a span, cycle, or table row to inspect"}
               </span>
             </div>
           </div>
