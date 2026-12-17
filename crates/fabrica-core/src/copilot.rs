@@ -1023,7 +1023,7 @@ pub fn check_git_post_conditions(
                 }
                 GitCommitExpectation::AllowAny | GitCommitExpectation::DiscardWorktree => {}
             }
-            if stage == Stage::ConflictResolution.into()
+            if stage == Stage::ConflictResolution
                 && commit_expectation == GitCommitExpectation::RequireNewCommits
             {
                 if worktree.has_unmerged_paths {

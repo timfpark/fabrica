@@ -30,7 +30,7 @@ impl StageRunnerPort for CopilotStageRunner {
         Box::pin(async move {
             let mut rx = self.shutdown_rx.clone();
             let harness_req = StageExecutionRequest {
-                stage: request.stage.into(),
+                stage: request.stage,
                 workdir: request.workdir.clone(),
                 base_sha: request.base_sha.clone(),
                 rendered_prompt: request.rendered_prompt.clone(),

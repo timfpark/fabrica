@@ -1,0 +1,801 @@
+use super::{
+    AgentError, AgentIssue, AgentPortError, BacklogMutation, BacklogMutationStatus, CommentEntry,
+    CycleOutcome, IssueAgentRunner, IssueCreditBudget, LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN, MarkerActor, MarkerEntityType, OutputValidationContext, PromptContext,
+    ReasoningStage, StageAttemptOutcome, StageOutput, StageRunRequest,
+};
+use fabrica_core::agent::{AgentIssueComment, WorktreeLease};
+use fabrica_core::decomposition::{
+    CritiqueVerdict, DecompositionCritiqueOutput, DecompositionOutput, DecompositionRequest,
+    DecompositionVerdict, DeliverySurface, TriggerSource,
+};
+use fabrica_core::marker::{
+    ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext,
+    extract_verified_markers, format_decomposition_marker,
+};
+use fabrica_core::output::{FindingSeverity, ReadinessOutput};
+use fabrica_core::telemetry::{
+    DecompositionEvent as Event, DecompositionFailure as Failure, DecompositionSkip as Skip,
+    sha256_hex,
+};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+pub(super) const LABEL: &str = "needs-decomposition";
+const AWAITING_APPROVAL: &str = "Decomposition proposed; awaiting human approval";
+
+struct DecompositionProposal {
+    id: String,
+    hash: String,
+    issue_hash: String,
+    payload: String,
+    plan: DecompositionOutput,
+    critique: Option<DecompositionCritiqueOutput>,
+}
+
+enum Stop {
+    Shutdown,
+    Skip(Skip, String),
+    Failure(Failure, String),
+    Clarify(String),
+}
+
+impl From<AgentPortError> for Stop {
+    fn from(error: AgentPortError) -> Self {
+        Self::Failure(Failure::BacklogError, error.to_string())
+    }
+}
+
+fn fingerprint(text: &str) -> String {
+    sha256_hex(text.as_bytes())[..12].to_owned()
+}
+
+fn issue_hash(issue: &AgentIssue) -> String {
+    fingerprint(&format!(
+        "{}\n{}",
+        issue.title.trim(),
+        issue.body.replace("\r\n", "\n").trim()
+    ))
+}
+
+fn planning_budget(issue: &IssueCreditBudget, credits: Option<f64>) -> IssueCreditBudget {
+    let limit = credits.map(|cap| issue.spent() + cap);
+    IssueCreditBudget::new(
+        match (issue.limit(), limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
+        issue.spent(),
+    )
+}
+
+impl IssueAgentRunner {
+    fn emit_decomposition(&self, issue: u64, event: &Event<'_>) {
+        let record = event.record(
+            &self.base_corr(),
+            issue,
+            self.ports.runtime.now_utc(),
+            &self.ports.redactor.read().expect("redactor lock"),
+        );
+        self.ports.telemetry.emit(record);
+    }
+
+    pub(super) async fn decompose_issue(
+        &self,
+        issue: &AgentIssue,
+        subsystems: &[String],
+        seed: Option<&ReadinessOutput>,
+        issue_budget: &IssueCreditBudget,
+    ) -> Result<CycleOutcome, AgentError> {
+        let trigger = if seed.is_some() {
+            TriggerSource::Stage2TooComplex
+        } else {
+            TriggerSource::ManualLabel
+        };
+        let number = issue.number;
+        let start = self.ports.runtime.now_utc();
+        let mut budget = planning_budget(issue_budget, self.config.decomposition.max_credits);
+        let result = self
+            .plan_split(issue, subsystems, trigger, seed, &mut budget)
+            .await;
+        let (proposal, comment, label, mutation) = match result {
+            Ok((proposal, comment)) => (
+                Some(proposal),
+                Some(comment),
+                LABEL_NEEDS_CLARIFICATION,
+                self.proposal_release(number),
+            ),
+            Err(stop) => {
+                let human = matches!(stop, Stop::Skip(Skip::MaxProposalsReached, _));
+                let open = matches!(stop, Stop::Skip(Skip::AlreadyProposed, _));
+                let detail = match stop {
+                    Stop::Skip(reason_code, detail) => {
+                        self.emit_decomposition(
+                            number,
+                            &Event::Skipped {
+                                trigger_source: trigger,
+                                reason_code,
+                            },
+                        );
+                        detail
+                    }
+                    Stop::Failure(reason_code, detail) => {
+                        self.emit_decomposition(
+                            number,
+                            &Event::Failed {
+                                trigger_source: trigger,
+                                reason_code,
+                                details: &detail,
+                            },
+                        );
+                        detail
+                    }
+                    Stop::Clarify(detail) => detail,
+                    Stop::Shutdown => return Ok(CycleOutcome::Shutdown),
+                };
+                let comment = (!open).then(|| {
+                    self.redact(&format!(
+                        "## Decomposition needs human review\n\n{}",
+                        cell(&detail)
+                    ))
+                });
+                let (label, mutation) = if human {
+                    (
+                        LABEL_NEEDS_HUMAN,
+                        BacklogMutation::escalate_needs_human(number, &self.ctx.agent_login),
+                    )
+                } else if open {
+                    (LABEL_NEEDS_CLARIFICATION, self.proposal_release(number))
+                } else {
+                    (
+                        LABEL_NEEDS_CLARIFICATION,
+                        BacklogMutation::release_needs_clarification(number, &self.ctx.agent_login),
+                    )
+                };
+                (None, comment, label, mutation)
+            }
+        };
+        let handoff = self
+            .handoff_issue(
+                number,
+                label,
+                "decomposition",
+                comment.as_deref(),
+                &mutation,
+                None,
+            )
+            .await;
+        let delivered = match handoff {
+            Ok(BacklogMutationStatus::Updated { .. }) if trigger == TriggerSource::ManualLabel => {
+                self.ports
+                    .github
+                    .remove_issue_label(&self.ctx.repo, number, LABEL)
+                    .await
+                    .map_err(AgentError::from)
+            }
+            Ok(BacklogMutationStatus::Updated { .. }) => Ok(()),
+            Ok(status) => Err(AgentPortError::Backlog(format!(
+                "Decomposition release aborted: {status:?}"
+            ))
+            .into()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = delivered {
+            self.emit_decomposition(
+                number,
+                &Event::Failed {
+                    trigger_source: trigger,
+                    reason_code: Failure::BacklogError,
+                    details: &error.to_string(),
+                },
+            );
+            return Err(error);
+        }
+        let Some(proposal) = proposal else {
+            return Ok(CycleOutcome::Escalated {
+                issue_number: number,
+                reason_code: "decomposition".into(),
+            });
+        };
+        self.emit_decomposition(
+            number,
+            &Event::Proposed {
+                proposal_id: &proposal.id,
+                trigger_source: trigger,
+                delivery_surface: DeliverySurface::ParentIssueComment,
+                child_count: proposal.plan.children.len(),
+                open_decision_count: proposal.plan.open_design_decisions.len(),
+                parent_disposition: proposal
+                    .plan
+                    .parent_disposition
+                    .expect("validated disposition"),
+                duration_ms: (self.ports.runtime.now_utc() - start)
+                    .num_milliseconds()
+                    .unsigned_abs(),
+            },
+        );
+        Ok(CycleOutcome::DecompositionProposed {
+            issue_number: number,
+            proposal_id: proposal.id,
+        })
+    }
+
+    fn proposal_release(&self, issue_number: u64) -> BacklogMutation {
+        BacklogMutation::Release {
+            issue_number,
+            agent: self.ctx.agent_login.clone(),
+            outcome: AWAITING_APPROVAL.into(),
+        }
+    }
+
+    async fn plan_split(
+        &self,
+        issue: &AgentIssue,
+        subsystems: &[String],
+        trigger: TriggerSource,
+        seed: Option<&ReadinessOutput>,
+        budget: &mut IssueCreditBudget,
+    ) -> Result<(DecompositionProposal, String), Stop> {
+        let number = issue.number;
+        let repo = &self.ctx.repo;
+        if trigger == TriggerSource::ManualLabel {
+            let actor = self
+                .ports
+                .github
+                .latest_label_actor(repo, number, LABEL)
+                .await?;
+            let authorized = if let Some(actor) = actor.filter(|a| !a.is_bot) {
+                let actor = MarkerActor::new(actor.login).with_user_type(ActorUserType::User);
+                self.resolve_trusted_actor_policy_for_actors([actor.clone()])
+                    .await
+                    .is_authorized_human(&actor)
+            } else {
+                false
+            };
+            if !authorized {
+                return Err(Stop::Clarify(
+                    "The decomposition label requires an authorized human.".into(),
+                ));
+            }
+        }
+        let comments = self.ports.github.get_issue_comments(repo, number).await?;
+        let corr = self.issue_corr(number, None);
+        let (agents_guide, adr_index, relevant_adrs) =
+            self.load_origin_main_guides(subsystems, &[], &corr);
+        let blobs = self.ports.git.origin_adr_blobs()?;
+        let governing: Vec<_> = blobs
+            .iter()
+            .filter(|(path, _)| {
+                if subsystems.is_empty() {
+                    *path == "docs/adrs/README.md"
+                } else {
+                    relevant_adrs
+                        .iter()
+                        .any(|entry| entry.matches_scope && entry.path == **path)
+                }
+            })
+            .collect();
+        let adr_hash = fingerprint(&json!(governing).to_string());
+        let depth = self
+            .check_split_history(issue, &comments, trigger, &adr_hash)
+            .await?;
+        let request = DecompositionRequest {
+            issue_number: number,
+            trigger_source: trigger,
+            delivery_surface: DeliverySurface::ParentIssueComment,
+            seed_rationale: seed.and_then(|s| s.complexity_rationale.clone()),
+            seed_subtasks: seed.map_or_else(Vec::new, |s| s.suggested_subtasks.clone()),
+            backlog_snapshot: self
+                .ports
+                .backlog
+                .prerequisite_edges(repo, &self.ctx.backlog_target)
+                .await?,
+            config: self.config.decomposition.clone(),
+        };
+        let mut prompt = PromptContext {
+            repo: repo.clone(),
+            issue_number: number,
+            issue_title: issue.title.clone(),
+            issue_body: issue.body.clone(),
+            issue_comments: comments
+                .iter()
+                .map(|c| CommentEntry {
+                    id: c.id.clone(),
+                    resolved: false,
+                    body: format!("@{}: {}", c.author, c.body),
+                })
+                .collect(),
+            agents_guide,
+            adr_index,
+            relevant_adrs,
+            base_branch: Some(self.ctx.default_branch.clone()),
+            decomposition: request.config.clone(),
+            backlog_snapshot: json!(request.backlog_snapshot).to_string(),
+            seed_rationale: request.seed_rationale.clone().unwrap_or_default(),
+            seed_subtasks: request.seed_subtasks.clone(),
+            ..Default::default()
+        };
+        let worktree = self
+            .ports
+            .git
+            .create_detached_readiness_worktree(&format!("decomposition-{number}"))?;
+        self.emit_decomposition(
+            number,
+            &Event::Started {
+                trigger_source: trigger,
+                delivery_surface: request.delivery_surface,
+                depth,
+                model: self.config.resolved_model(ReasoningStage::Decomposition),
+            },
+        );
+        let result = self
+            .draft_split(
+                &request,
+                &mut prompt,
+                &issue_hash(issue),
+                &adr_hash,
+                worktree.as_ref(),
+                budget,
+            )
+            .await;
+        worktree.cleanup()?;
+        let proposal = result?;
+        let comment = proposal.render(trigger, depth + 1)?;
+        let live = self.ports.github.get_issue_uncached(repo, number).await?;
+        if !live.is_open()
+            || live.title != issue.title
+            || live.body != issue.body
+            || (trigger == TriggerSource::ManualLabel && !live.has_any_label(&[LABEL]))
+        {
+            return Err(Stop::Clarify(
+                "The issue changed during planning. Please review its current scope.".into(),
+            ));
+        }
+        Ok((proposal, self.redact(&comment)))
+    }
+
+    async fn check_split_history(
+        &self,
+        issue: &AgentIssue,
+        comments: &[AgentIssueComment],
+        trigger: TriggerSource,
+        adr_hash: &str,
+    ) -> Result<u32, Stop> {
+        let number = issue.number;
+        let corr = self.issue_corr(number, None);
+        let mut author = MarkerActor::new(issue.author.as_ref().map_or("", |a| a.login.as_str()));
+        author.user_type = issue.author_user_type;
+        let actors = comments
+            .iter()
+            .map(|comment| {
+                let mut actor = MarkerActor::new(&comment.author);
+                actor.user_type = comment.author_user_type;
+                actor
+            })
+            .collect::<Vec<_>>();
+        let policy = self
+            .resolve_trusted_actor_policy_for_actors(
+                actors
+                    .iter()
+                    .zip(comments)
+                    .filter(|(_, c)| c.body.contains("fabrica:decomposition"))
+                    .map(|(a, _)| a.clone())
+                    .chain(
+                        issue
+                            .body
+                            .contains("fabrica:lineage")
+                            .then(|| author.clone()),
+                    ),
+            )
+            .await;
+        let body = extract_verified_markers(
+            &issue.body,
+            MarkerSurface::IssueBody,
+            &MarkerVerificationContext::for_issue_body(&author, number),
+            &policy,
+        );
+        self.emit_marker_rejections(
+            &corr,
+            MarkerEntityType::Issue,
+            Some(number),
+            None,
+            Some(&author.login),
+            &body.rejections,
+        );
+        let lineage = body
+            .markers
+            .iter()
+            .filter(|m| m.known_kind == KnownMarkerKind::Lineage)
+            .filter_map(|m| m.field("depth"))
+            .map(|depth| depth.parse::<u32>().unwrap_or(u32::MAX))
+            .max()
+            .unwrap_or(0);
+        let native = self
+            .ports
+            .github
+            .get_parent_chain(&self.ctx.repo, number)
+            .await?;
+        let depth = lineage.max(u32::try_from(native.len()).unwrap_or(u32::MAX));
+        if depth >= self.config.decomposition.max_depth {
+            return Err(Stop::Skip(
+                Skip::MaxDepthExceeded,
+                "Maximum decomposition depth reached.".into(),
+            ));
+        }
+        let mut ids = Vec::new();
+        let mut open = BTreeSet::new();
+        let mut declined = false;
+        let current = issue_hash(issue);
+        for (comment, actor) in comments.iter().zip(&actors) {
+            let verified = extract_verified_markers(
+                &comment.body,
+                MarkerSurface::IssueComment,
+                &MarkerVerificationContext::for_issue_comment(actor, number)
+                    .with_trusted_proposal_ids(&ids),
+                &policy,
+            );
+            self.emit_marker_rejections(
+                &corr,
+                MarkerEntityType::Issue,
+                Some(number),
+                Some(&comment.id),
+                Some(&actor.login),
+                &verified.rejections,
+            );
+            for marker in verified.markers {
+                match marker.known_kind {
+                    KnownMarkerKind::Decomposition => {
+                        let id = marker.field("id").expect("verified proposal").to_owned();
+                        ids.push(id.clone());
+                        let prior = comment
+                            .body
+                            .lines()
+                            .nth(1)
+                            .and_then(|line| line.strip_prefix("Issue fingerprint: "));
+                        if prior.is_none_or(|hash| hash == current) {
+                            open.insert(id);
+                        }
+                    }
+                    KnownMarkerKind::DecompositionDeclined => {
+                        open.remove(marker.field("proposal").expect("verified decline"));
+                        declined = marker.field("issue_hash") == Some(&current)
+                            && marker.field("adr_hash") == Some(adr_hash);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !open.is_empty() {
+            return Err(Stop::Skip(Skip::AlreadyProposed, String::new()));
+        }
+        if ids.len() >= self.config.decomposition.max_proposals_per_issue as usize {
+            return Err(Stop::Skip(
+                Skip::MaxProposalsReached,
+                "Maximum proposals reached. Please split this issue manually.".into(),
+            ));
+        }
+        if declined && trigger != TriggerSource::ManualLabel {
+            return Err(Stop::Skip(
+                Skip::PreviouslyDeclined,
+                "A split was declined for this issue and ADR revision.".into(),
+            ));
+        }
+        Ok(depth)
+    }
+
+    async fn planning_stage(
+        &self,
+        stage: ReasoningStage,
+        prompt: &PromptContext,
+        validation_ctx: OutputValidationContext,
+        worktree: &dyn WorktreeLease,
+        budget: &mut IssueCreditBudget,
+    ) -> Result<(StageOutput, u64), Stop> {
+        let exhausted = || {
+            Stop::Failure(
+                Failure::CreditExceeded,
+                "Decomposition credit budget exhausted.".into(),
+            )
+        };
+        if budget.limit().is_some_and(|limit| budget.spent() >= limit) {
+            return Err(exhausted());
+        }
+        let mut correlation = self.issue_corr(prompt.issue_number, None);
+        correlation.stage = Some(stage.into());
+        correlation.base_sha = Some(worktree.base_sha().into());
+        correlation.head_sha.clone_from(&correlation.base_sha);
+        let req = StageRunRequest {
+            stage,
+            workdir: worktree.path().to_owned(),
+            base_sha: worktree.base_sha().into(),
+            rendered_prompt: self
+                .render_prompt_with_telemetry(stage, prompt, &correlation)
+                .map_err(|e| Stop::Failure(Failure::SchemaInvalid, e.to_string()))?,
+            correlation,
+            validation_ctx,
+            host_profile: self.ctx.host_profile.clone(),
+            copilot_home: self.ctx.copilot_home.clone(),
+            timeout_override: None,
+        };
+        match self.run_stage_with_retries(&req, budget).await {
+            StageAttemptOutcome::Cancelled => Err(Stop::Shutdown),
+            StageAttemptOutcome::BudgetExceeded { .. } => Err(exhausted()),
+            _ if budget.is_exceeded() => Err(exhausted()),
+            StageAttemptOutcome::Failed {
+                reason_code,
+                detail,
+            } => {
+                let failure = if budget.limit().is_some_and(|limit| budget.spent() >= limit) {
+                    Failure::CreditExceeded
+                } else if reason_code == "timeout" {
+                    Failure::Timeout
+                } else if detail.contains("cycle detected") {
+                    Failure::CycleDetected
+                } else {
+                    Failure::SchemaInvalid
+                };
+                Err(Stop::Failure(failure, detail))
+            }
+            StageAttemptOutcome::Completed(result) => result
+                .parsed_output
+                .map(|parsed| (parsed.output, result.duration_ms))
+                .ok_or_else(|| {
+                    Stop::Failure(Failure::SchemaInvalid, format!("Missing {stage} output"))
+                }),
+        }
+    }
+
+    async fn draft_split(
+        &self,
+        request: &DecompositionRequest,
+        prompt: &mut PromptContext,
+        issue_hash: &str,
+        adr_hash: &str,
+        worktree: &dyn WorktreeLease,
+        budget: &mut IssueCreditBudget,
+    ) -> Result<DecompositionProposal, Stop> {
+        let mut round = 0;
+        loop {
+            let validation = OutputValidationContext {
+                decomposition: Some(request.clone()),
+                ..Default::default()
+            };
+            let (output, _) = self
+                .planning_stage(
+                    ReasoningStage::Decomposition,
+                    prompt,
+                    validation,
+                    worktree,
+                    budget,
+                )
+                .await?;
+            let StageOutput::Decomposition(plan) = output else {
+                return Err(Stop::Failure(
+                    Failure::SchemaInvalid,
+                    "Expected a decomposition plan.".into(),
+                ));
+            };
+            match plan.verdict {
+                DecompositionVerdict::AlreadyAtomic => {
+                    return Err(Stop::Skip(Skip::AlreadyAtomic, plan.rationale));
+                }
+                DecompositionVerdict::NeedsClarification => {
+                    return Err(Stop::Clarify(plan.clarification_questions.join("; ")));
+                }
+                DecompositionVerdict::Proposed => {}
+            }
+            let payload = self.redact(
+                &json!({"issue_hash":issue_hash, "adr_hash":adr_hash, "plan":plan}).to_string(),
+            );
+            let hash = fingerprint(&payload);
+            let mut proposal = DecompositionProposal {
+                id: format!("dec-{}-{}", request.issue_number, &hash[..8]),
+                hash,
+                issue_hash: issue_hash.into(),
+                payload,
+                plan,
+                critique: None,
+            };
+            if !request.config.require_critique {
+                return Ok(proposal);
+            }
+            prompt.candidate_proposal = json!(proposal.plan).to_string();
+            let validation = OutputValidationContext {
+                critique_targets: proposal
+                    .plan
+                    .children
+                    .iter()
+                    .map(|c| c.local_id.clone())
+                    .chain(
+                        proposal
+                            .plan
+                            .open_design_decisions
+                            .iter()
+                            .map(|d| d.decision_id.clone()),
+                    )
+                    .collect(),
+                ..Default::default()
+            };
+            let stage = ReasoningStage::DecompositionCritique;
+            let (output, duration_ms) = self
+                .planning_stage(stage, prompt, validation, worktree, budget)
+                .await?;
+            let StageOutput::DecompositionCritique(critique) = output else {
+                return Err(Stop::Failure(
+                    Failure::SchemaInvalid,
+                    "Expected a decomposition critique.".into(),
+                ));
+            };
+            let blocking = critique
+                .findings
+                .iter()
+                .filter(|f| f.severity == FindingSeverity::Blocking)
+                .count();
+            self.emit_decomposition(
+                request.issue_number,
+                &Event::CritiqueCompleted {
+                    proposal_id: &proposal.id,
+                    round,
+                    critique_model: self.config.resolved_model(stage),
+                    verdict: critique.verdict,
+                    blocking_findings: blocking,
+                    non_blocking_findings: critique.findings.len() - blocking,
+                    duration_ms,
+                },
+            );
+            match critique.verdict {
+                CritiqueVerdict::Approve => {
+                    proposal.critique = Some(critique);
+                    return Ok(proposal);
+                }
+                CritiqueVerdict::Revise if round < request.config.max_critique_rounds => {
+                    prompt.critique_feedback = json!(critique).to_string();
+                    round += 1;
+                }
+                verdict => {
+                    let reason = if verdict == CritiqueVerdict::Reject {
+                        Failure::CritiqueRejected
+                    } else {
+                        Failure::CritiqueUnconverged
+                    };
+                    let findings = critique
+                        .findings
+                        .iter()
+                        .map(|f| &f.message)
+                        .chain(&critique.missing_decisions)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(Stop::Failure(
+                        reason,
+                        format!(
+                            "{} Critique: {} {findings}",
+                            proposal.plan.rationale, critique.summary
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn cell(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "&#124;")
+        .replace(['\n', '\r'], " ")
+}
+
+impl DecompositionProposal {
+    fn render(&self, trigger: TriggerSource, depth: u32) -> Result<String, Stop> {
+        let id = &self.id;
+        let marker = format_decomposition_marker(id, &self.hash, trigger, depth)
+            .map_err(|e| Stop::Failure(Failure::SchemaInvalid, e.to_string()))?;
+        let mut out = format!(
+            "{marker}\nIssue fingerprint: {}\n\n## Decomposition Proposal\n\n{}\n\n{}\n\nParent: `{}`\n",
+            self.issue_hash,
+            cell(&self.plan.summary),
+            cell(&self.plan.rationale),
+            match self.plan.parent_disposition.expect("validated disposition") {
+                fabrica_core::decomposition::ParentDisposition::ReplaceWithChildren =>
+                    "replace_with_children",
+                fabrica_core::decomposition::ParentDisposition::RescopeParent => "rescope_parent",
+            }
+        );
+        out.push_str("\n| Child | Story | Subsystems | Prerequisites | Review surface | Human merge |\n|---|---|---|---|---|---|\n");
+        for child in &self.plan.children {
+            let deps = child
+                .depends_on_local
+                .iter()
+                .cloned()
+                .chain(child.depends_on_existing.iter().map(|n| format!("#{n}")))
+                .collect::<Vec<_>>();
+            let surface = &child.estimated_review_surface;
+            writeln!(
+                out,
+                "| {} | **{}**: {} | {} | {} | {} files, {} risk, {} | {} |",
+                child.local_id,
+                cell(&child.title),
+                cell(&child.scope_summary),
+                cell(&child.subsystems.join(", ")),
+                deps.join(", "),
+                cell(&surface.files_changed_band),
+                cell(&surface.risk_level),
+                cell(&surface.crates_or_dirs.join(", ")),
+                child.requires_human_merge
+            )
+            .unwrap();
+        }
+        if !self.plan.downstream_prerequisite_rewrites.is_empty() {
+            out.push_str("\n### Downstream prerequisites\n\n| Issue | Children | Keep parent | Rationale |\n|---|---|---|---|\n");
+            for rewrite in &self.plan.downstream_prerequisite_rewrites {
+                writeln!(
+                    out,
+                    "| #{} | {} | {} | {} |",
+                    rewrite.downstream_issue,
+                    rewrite.replace_parent_with_local.join(", "),
+                    rewrite.keep_parent,
+                    cell(&rewrite.rationale)
+                )
+                .unwrap();
+            }
+        }
+        if !self.plan.open_design_decisions.is_empty() {
+            out.push_str("\n### Open design decisions\n\n| Decision | Option | Trade-offs | Recommended |\n|---|---|---|---|\n");
+            for decision in &self.plan.open_design_decisions {
+                for option in &decision.options {
+                    writeln!(
+                        out,
+                        "| {}: {} | {}: {} - {} | {} | {} |",
+                        decision.decision_id,
+                        cell(&decision.question),
+                        cell(&option.id),
+                        cell(&option.label),
+                        cell(&option.summary),
+                        cell(&option.tradeoffs),
+                        option.id == decision.recommended_option_id
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        if let Some(critique) = &self.critique {
+            writeln!(
+                out,
+                "\n### Independent critique\n\nApproved: {}",
+                cell(&critique.summary)
+            )
+            .unwrap();
+            if !critique.findings.is_empty() {
+                out.push_str("\n<details><summary>Non-blocking findings</summary>\n\n");
+                for finding in &critique.findings {
+                    writeln!(
+                        out,
+                        "- {}: {}",
+                        cell(&finding.target),
+                        cell(&finding.message)
+                    )
+                    .unwrap();
+                }
+                out.push_str("\n</details>\n");
+            }
+        }
+        // Compact JSON stays on one fenced line so child Markdown cannot inject commands or markers.
+        writeln!(
+            out,
+            "\n<details><summary>Full proposal</summary>\n\n```json\n{}\n```\n\n</details>",
+            self.payload
+        )
+        .unwrap();
+        write!(out, "\n### Human decision\n\n- `/fabrica approve-split {id}` (recommended defaults)\n- `/fabrica approve-split {id} d1=opt_b d2=opt_a` (example overrides)\n- `/fabrica decline-split {id} [reason]`").unwrap();
+        if out.len() > 65_536 {
+            return Err(Stop::Failure(
+                Failure::SchemaInvalid,
+                "Proposal exceeds the GitHub comment limit.".into(),
+            ));
+        }
+        Ok(out)
+    }
+}

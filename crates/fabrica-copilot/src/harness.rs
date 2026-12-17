@@ -188,7 +188,7 @@ impl CopilotStageHarness {
         }
 
         // Pre-stage cumulative per-issue credit check (ADR 0003 Section 2).
-        if issue_budget.is_exceeded() {
+        if issue_budget.is_exceeded() || planning_budget_exhausted(req.stage, issue_budget) {
             let limit = issue_budget.limit().unwrap_or(0.0);
             self.emit_budget_exceeded(&corr, "issue", issue_budget.spent(), limit);
             return Err(HarnessError::IssueBudgetExceeded {
@@ -245,7 +245,7 @@ impl CopilotStageHarness {
             .timeout_override
             .unwrap_or_else(|| Duration::from_secs(config.timeouts.for_stage(req.stage)));
 
-        let spec = CopilotInvocationSpec::from_config(
+        let mut spec = CopilotInvocationSpec::from_config(
             config,
             req.stage,
             &req.workdir,
@@ -254,13 +254,14 @@ impl CopilotStageHarness {
             lease.is_some(),
             false,
         );
+        cap_planning_credits(&mut spec, issue_budget);
 
         // The primary process and its optional repair share one invocation.
         let invoked_at = Utc::now();
         if matches!(
             spec.stage,
             ReasoningStage::Delivery(Stage::Readiness | Stage::Implementation)
-        ) || (spec.stage == Stage::CiFix.into() && corr.pr_number.is_none())
+        ) || (spec.stage == Stage::CiFix && corr.pr_number.is_none())
         {
             self.telemetry.emit(LogRecord::stage_completed(
                 &corr,
@@ -352,12 +353,17 @@ impl CopilotStageHarness {
                     parsed_output = Some(parsed);
                     outcome = StageOutcome::Success;
                 }
+                Err(_) if planning_budget_exhausted(req.stage, issue_budget) => {
+                    outcome = StageOutcome::SchemaError;
+                    detail = Some("Decomposition credits exhausted before repair".into());
+                }
                 Err(first_err) => {
                     let validation_errors = first_err.error_messages();
                     let repair_res = self
                         .run_single_repair_pass(
                             config,
                             req,
+                            issue_budget,
                             &corr,
                             assistant_msg,
                             &validation_errors,
@@ -515,6 +521,7 @@ impl CopilotStageHarness {
         &self,
         config: &FabricaConfig,
         req: &StageExecutionRequest,
+        issue_budget: &IssueCreditBudget,
         corr: &CorrelationContext,
         malformed_response: &str,
         validation_errors: &[String],
@@ -537,7 +544,7 @@ impl CopilotStageHarness {
         let mut repair_corr = corr.clone();
         repair_corr.copilot_session_id = Some(repair_session_id.clone());
 
-        let repair_spec = CopilotInvocationSpec::from_config(
+        let mut repair_spec = CopilotInvocationSpec::from_config(
             config,
             req.stage,
             &req.workdir,
@@ -546,6 +553,7 @@ impl CopilotStageHarness {
             false, // Repair pass receives empty GH_CONFIG_DIR and no read credential
             true,
         );
+        cap_planning_credits(&mut repair_spec, issue_budget);
 
         let raw = self
             .run_copilot_process(
@@ -1330,6 +1338,23 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
     }
 }
 
+fn planning_budget_exhausted(stage: ReasoningStage, budget: &IssueCreditBudget) -> bool {
+    !matches!(stage, ReasoningStage::Delivery(_))
+        && budget.limit().is_some_and(|limit| budget.spent() >= limit)
+}
+
+fn cap_planning_credits(spec: &mut CopilotInvocationSpec, budget: &IssueCreditBudget) {
+    if !matches!(spec.stage, ReasoningStage::Delivery(_))
+        && let Some(limit) = budget.limit()
+    {
+        let remaining = limit - budget.spent();
+        spec.max_ai_credits = Some(
+            spec.max_ai_credits
+                .map_or(remaining, |cap| cap.min(remaining)),
+        );
+    }
+}
+
 const fn output_commit_expectation(output: &StageOutput) -> GitCommitExpectation {
     match output {
         StageOutput::Implementation(o) => match o.status {
@@ -1683,9 +1708,18 @@ echo call >> "{}"
 for flag in --deny-tool=write --no-custom-instructions --sandbox; do
   case " $* " in *" $flag "*) ;; *) exit 2 ;; esac
 done
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then echo '{{"ai_credits":0.25}}' > "$arg"; fi
+  prev="$arg"
+done
 case " $* " in
-  *" --deny-tool=shell "*) printf '%s\n' '{}' ;;
-  *) printf '%s\n' '{}' ;;
+  *" --deny-tool=shell "*) expected=0.75; message='{}' ;;
+  *) expected=1; message='{}' ;;
+esac
+case " $* " in
+  *" --max-ai-credits $expected "*) printf '%s\n' "$message" ;;
+  *) exit 3 ;;
 esac
 "#,
             counter.display(),
@@ -1711,8 +1745,9 @@ esac
         .with_binaries(fake.display().to_string(), "gh");
         let mut cfg = FabricaConfig::default();
         cfg.copilot.sandbox = false;
+        cfg.decomposition.max_credits = Some(2.0);
         let result = harness
-            .execute_stage(&cfg, &req, &mut IssueCreditBudget::new(None, 0.0))
+            .execute_stage(&cfg, &req, &mut IssueCreditBudget::new(Some(3.0), 2.0))
             .await
             .unwrap();
         assert_eq!(result.outcome, StageOutcome::Success);

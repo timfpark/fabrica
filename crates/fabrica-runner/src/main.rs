@@ -262,7 +262,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
             let ov = origin_reader
                 .load_prompt_overrides(&loaded.config.prompts.dir, args.stage)
                 .unwrap_or_default();
-            let guides = if args.stage == Stage::Review.into() {
+            let guides = if args.stage == Stage::Review {
                 origin_reader.load_scoped_guides(&args.changed_files).ok()
             } else {
                 None
