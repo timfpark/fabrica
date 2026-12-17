@@ -12,19 +12,13 @@ import {
   appendLiveTailEvent,
   countByFleetStatus,
   filterLiveTailEventsByScope,
-  filterRecentEscalationsByScope,
   FLEET_STATUS_ORDER,
   fleetAgentKey,
-  isEscalationEvent,
   matchesFleetScope,
   sortFleetAgents,
   upsertFleetAgent,
 } from "./fleetHelpers";
-import type {
-  FleetAgentView,
-  FleetScopeFilter,
-  RecentEscalationEntry,
-} from "./fleetHelpers";
+import type { FleetAgentView, FleetScopeFilter } from "./fleetHelpers";
 import styles from "./FleetPage.module.css";
 import { LiveEventTail } from "./LiveEventTail";
 
@@ -104,17 +98,11 @@ export function FleetPage() {
   const [tailEvents, setTailEvents] = useState<
     ReadonlyArray<TelemetryStreamEvent>
   >([]);
-  const [recentEscalations, setRecentEscalations] = useState<
-    Readonly<Record<string, RecentEscalationEntry>>
-  >({});
   const [trackedScope, setTrackedScope] = useState<FleetScopeFilter>(scope);
 
   if (trackedScope.repo !== scope.repo || trackedScope.agent !== scope.agent) {
     setTrackedScope(scope);
     setTailEvents((previous) => filterLiveTailEventsByScope(previous, scope));
-    setRecentEscalations((previous) =>
-      filterRecentEscalationsByScope(previous, scope),
-    );
   }
 
   const isCurrentLoaded = snapshotState?.key === currentScopeKey;
@@ -210,17 +198,6 @@ export function FleetPage() {
           setTailEvents((previous) =>
             appendLiveTailEvent(previous, frame.data),
           );
-          if (isEscalationEvent(record.event)) {
-            const key = fleetAgentKey(record.repo, record.agent);
-            setRecentEscalations((previous) => ({
-              ...previous,
-              [key]: {
-                repo: record.repo,
-                agent: record.agent,
-                event: record.event,
-              },
-            }));
-          }
         }
       }
     });
@@ -317,19 +294,15 @@ export function FleetPage() {
             />
           ) : null}
           <div className={styles["agentGrid"]}>
-            {sortedAgents.map((entry) => {
-              const key = fleetAgentKey(entry.repo, entry.agent);
-              return (
-                <FleetAgentCard
-                  key={key}
-                  entry={entry}
-                  showRepoBadge={showRepoBadge}
-                  searchParams={searchParams}
-                  onSelectRepo={setRepo}
-                  recentEscalation={recentEscalations[key]?.event ?? null}
-                />
-              );
-            })}
+            {sortedAgents.map((entry) => (
+              <FleetAgentCard
+                key={fleetAgentKey(entry.repo, entry.agent)}
+                entry={entry}
+                showRepoBadge={showRepoBadge}
+                searchParams={searchParams}
+                onSelectRepo={setRepo}
+              />
+            ))}
           </div>
         </section>
       )}

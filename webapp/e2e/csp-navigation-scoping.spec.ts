@@ -15,6 +15,7 @@ import {
   ISSUE_ALPHA_MERGED,
   ISSUE_BETA_HANDOFF,
   ISSUE_BETA_MERGED,
+  PR_ALPHA_ESCALATED,
   REPO_ALPHA,
   REPO_BETA,
 } from "./fixtureData.ts";
@@ -26,6 +27,54 @@ import {
 } from "./harness.ts";
 
 test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
+  test("Fleet handoff wraps on narrow screens and supports keyboard navigation after reload", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.goto("/");
+    const card = page.getByRole("article", {
+      name: `${AGENT_CARLOS} on ${REPO_ALPHA}`,
+    });
+    const handoff = card.getByRole("note", { name: "Escalation" });
+    await expect(handoff).toContainText("Needs attention");
+    await page.reload();
+    await expect(card).toContainText("transient git fetch timeout");
+    await expect(handoff).toContainText("CI repair attempts exhausted");
+    await expect(handoff).toContainText("Assigned to @octo-maintainer");
+    expect(
+      await handoff.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth &&
+          el.getBoundingClientRect().right <= window.innerWidth,
+      ),
+    ).toBe(true);
+    const diagnostic = handoff.getByRole("link", {
+      name: "View escalation on GitHub",
+    });
+    await expect(diagnostic).toHaveAttribute(
+      "href",
+      `https://github.com/${REPO_ALPHA}/pull/${PR_ALPHA_ESCALATED}#issuecomment-9876`,
+    );
+    await handoff
+      .getByRole("link", { name: `PR #${PR_ALPHA_ESCALATED} on GitHub` })
+      .focus();
+    await page.keyboard.press("Tab");
+    await expect(diagnostic).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(
+      handoff.getByRole("link", { name: "Issue timeline" }),
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: `Issue #${ISSUE_ALPHA_ESCALATED}`,
+      }),
+    ).toBeVisible();
+    await guards.assertClean("Fleet handoff");
+  });
+
   test("renders all active routes under strict CSP with zero violations or console errors", async ({
     page,
   }) => {

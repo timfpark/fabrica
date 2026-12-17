@@ -25,8 +25,10 @@ export function isValidRepoSlug(repo: string): boolean {
   return true;
 }
 
-export function isPositiveInteger(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0;
+export function isPositiveInteger(
+  value: number | null | undefined,
+): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 export function buildGitHubRepoUrl(repo: string): string | null {
@@ -54,4 +56,31 @@ export function buildGitHubPullRequestUrl(
     return null;
   }
   return `${GITHUB_ORIGIN}/${repo}/pull/${prNumber}`;
+}
+
+export function buildGitHubCommentUrl(
+  repo: string,
+  kind: "issue" | "pr",
+  number: number,
+  commentId: number,
+): string | null {
+  const thread =
+    kind === "issue"
+      ? buildGitHubIssueUrl(repo, number)
+      : buildGitHubPullRequestUrl(repo, number);
+  return thread !== null && isPositiveInteger(commentId)
+    ? `${thread}#issuecomment-${commentId}`
+    : null;
+}
+
+export function buildGitHubRunUrl(
+  repo: string,
+  kind: "workflow" | "check",
+  id: number,
+): string | null {
+  const base = buildGitHubRepoUrl(repo);
+  if (base === null || !isPositiveInteger(id)) {
+    return null;
+  }
+  return `${base}/${kind === "workflow" ? "actions/runs" : "runs"}/${id}`;
 }

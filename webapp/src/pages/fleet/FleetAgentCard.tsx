@@ -9,6 +9,7 @@ import { isPositiveInteger } from "../../lib/githubLinks";
 import { buildAgentPath, buildIssuePath } from "../../lib/routes";
 import { useElapsedTimer } from "../../lib/useElapsedTimer";
 import styles from "./FleetAgentCard.module.css";
+import { FleetEscalation } from "./FleetEscalation";
 import {
   formatHostProfile,
   formatStageLabel,
@@ -21,7 +22,6 @@ export interface FleetAgentCardProps {
   readonly showRepoBadge: boolean;
   readonly searchParams: URLSearchParams;
   readonly onSelectRepo: (repo: string) => void;
-  readonly recentEscalation?: string | null;
 }
 
 export function FleetAgentCard({
@@ -29,7 +29,6 @@ export function FleetAgentCard({
   showRepoBadge,
   searchParams,
   onSelectRepo,
-  recentEscalation = null,
 }: FleetAgentCardProps) {
   const shouldTick =
     (entry.status === "active" || entry.status === "stale") &&
@@ -46,24 +45,13 @@ export function FleetAgentCard({
       ? formatElapsedDuration(entry.elapsed_stage_ms)
       : "—");
 
-  const issueNumber =
-    entry.issue_number !== undefined &&
-    entry.issue_number !== null &&
-    isPositiveInteger(entry.issue_number)
-      ? entry.issue_number
-      : null;
-
-  const prNumber =
-    entry.pr_number !== undefined &&
-    entry.pr_number !== null &&
-    isPositiveInteger(entry.pr_number)
-      ? entry.pr_number
-      : null;
+  const issueNumber = isPositiveInteger(entry.issue_number)
+    ? entry.issue_number
+    : null;
+  const prNumber = isPositiveInteger(entry.pr_number) ? entry.pr_number : null;
 
   const trimmedError = entry.last_error?.trim() ?? "";
   const hasError = trimmedError.length > 0;
-  const hasEscalation =
-    !hasError && recentEscalation !== null && recentEscalation.length > 0;
 
   return (
     <article
@@ -172,13 +160,13 @@ export function FleetAgentCard({
         </div>
       ) : null}
 
-      {hasEscalation ? (
-        <div className={styles["escalationCallout"]} role="note">
-          <span className={styles["calloutLabel"]}>Recent escalation</span>
-          <p className={styles["calloutText"]}>
-            {truncateError(recentEscalation)}
-          </p>
-        </div>
+      {entry.escalation ? (
+        <FleetEscalation
+          key={entry.escalation.resolved_at ?? entry.escalation.occurred_at}
+          entry={entry}
+          summary={entry.escalation}
+          searchParams={searchParams}
+        />
       ) : null}
     </article>
   );
