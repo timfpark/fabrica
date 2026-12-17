@@ -196,6 +196,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         &self.locks
     }
 
+    pub(crate) fn holder(&self) -> &str {
+        &self.holder
+    }
+
     pub const fn runtime(&self) -> &R {
         &self.runtime
     }
@@ -1286,7 +1290,7 @@ mod tests {
             rt,
         );
 
-        let _lease = client.acquire(LockPurpose::Claim, Some(9)).await.unwrap();
+        let _lease = client.acquire(LockPurpose::Groom, Some(9)).await.unwrap();
         let calls = gh.executor_for_test().calls();
         let commit_call = calls
             .iter()
@@ -1295,6 +1299,12 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(commit_call.input_body.as_deref().unwrap()).unwrap();
         assert_eq!(payload["tree"], json!("tree-sha-0001"));
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("\npurpose: groom\n")
+        );
         assert_eq!(payload["parents"], json!([]));
         assert!(payload.get("author").is_none());
         assert!(payload.get("committer").is_none());
