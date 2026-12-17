@@ -37,6 +37,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
@@ -940,6 +941,8 @@ enum GhAuth {
     AgentApp(Arc<AgentAppTokenProvider>),
 }
 
+type StatusDenials = Mutex<HashMap<String, Arc<AsyncMutex<Option<u64>>>>>;
+
 enum RequestPolicy<'a> {
     Standard { allowed_statuses: &'a [u16] },
     AppendOnly,
@@ -988,6 +991,8 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     auth: GhAuth,
     redactor: SecretRedactor,
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
+    status_denials: StatusDenials,
+    statuses_warning: Once,
     api_base_url: String,
     max_pagination_pages: usize,
     sleep_enabled: bool,
@@ -1018,6 +1023,8 @@ impl<E: GhExecutor> GhClient<E> {
             auth: GhAuth::StaticToken(gh_token),
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            status_denials: Mutex::default(),
+            statuses_warning: Once::new(),
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
@@ -1035,6 +1042,8 @@ impl<E: GhExecutor> GhClient<E> {
             auth: GhAuth::AgentApp(provider),
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            status_denials: Mutex::default(),
+            statuses_warning: Once::new(),
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
@@ -3433,6 +3442,24 @@ mutation($threadId: ID!) {
             return Ok(checks);
         }
 
+        // Serialize probes only within a repo. The Check Runs request above already
+        // refreshed the App token if needed; missing advertised grants aren't a denial.
+        let denial = self
+            .status_denials
+            .lock()
+            .expect("status denials mutex poisoned")
+            .entry(repo.to_ascii_lowercase())
+            .or_default()
+            .clone();
+        let mut denied_generation = denial.lock().await;
+        let generation = match &self.auth {
+            GhAuth::StaticToken(_) => 0,
+            GhAuth::AgentApp(provider) => provider.token_generation().await,
+        };
+        if *denied_generation == Some(generation) {
+            return Ok(checks);
+        }
+
         let endpoint = format!("/repos/{repo}/commits/{encoded}/status?per_page=100");
         match self
             .get_paginated::<CombinedCommitStatus, _>(&endpoint, true, |env| env.statuses)
@@ -3447,6 +3474,8 @@ mutation($threadId: ID!) {
                 status_code: 403,
                 message,
             }) if is_missing_statuses_access(&message) => {
+                // Never attribute an in-flight denial to a later token renewal.
+                *denied_generation = Some(generation);
                 self.warn_statuses_permission_missing(repo);
             }
             Err(err) => return Err(err),
@@ -3455,9 +3484,8 @@ mutation($threadId: ID!) {
     }
 
     fn warn_statuses_permission_missing(&self, repo: &str) {
-        static WARNED: Once = Once::new();
         if let Some((sink, corr)) = &self.telemetry {
-            WARNED.call_once(|| {
+            self.statuses_warning.call_once(|| {
                 let mut corr = corr.clone();
                 corr.repo = repo.to_string();
                 let mut fields = serde_json::Map::new();
@@ -3948,6 +3976,15 @@ mod tests {
                 responses: Mutex::new(responses.into()),
                 calls: Mutex::new(Vec::new()),
             }
+        }
+
+        fn status_requests(&self) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.args[4].ends_with("/status?per_page=100"))
+                .count()
         }
     }
 
@@ -6290,7 +6327,7 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
-    async fn commit_status_forbidden_warns_once_across_clients_and_only_for_statuses() {
+    async fn commit_status_forbidden_warns_once_per_client_and_only_for_statuses() {
         let telemetry = Arc::new(Recorder::default());
         let corr = CorrelationContext {
             repo: "octo/demo".into(),
@@ -6338,12 +6375,11 @@ X-RateLimit-Remaining: 4990\r\n\
             let client = check_client(vec![
                 forbidden.clone(),
                 runs.clone(),
+                forbidden.clone(),
+                runs.clone(),
+                runs.clone(),
                 forbidden,
                 runs.clone(),
-                http_200_with_headers(
-                    "",
-                    r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
-                ),
             ])
             .with_telemetry(telemetry.clone(), corr.clone());
             let warnings = telemetry.0.lock().unwrap().len();
@@ -6361,18 +6397,26 @@ X-RateLimit-Remaining: 4990\r\n\
                 .unwrap();
             assert_eq!(checks.len(), 1);
             assert_eq!(checks[0].name, "ci");
-            assert_eq!(telemetry.0.lock().unwrap().len(), 1);
-            assert_eq!(
-                client
-                    .get_check_runs_info(&corr.repo, "main", true)
-                    .await
-                    .unwrap()
-                    .len(),
-                2
-            );
+            assert_eq!(telemetry.0.lock().unwrap().len(), warnings + 1);
+            for (repo, git_ref, probes) in [
+                ("OCTO/Demo", "topic", 1),
+                ("octo/other", "main", 2),
+                ("octo/demo", "main", 2),
+            ] {
+                assert_eq!(
+                    client
+                        .get_check_runs_info(repo, git_ref, true)
+                        .await
+                        .unwrap(),
+                    checks
+                );
+                assert_eq!(client.executor.status_requests(), probes);
+            }
+            assert_eq!(client.executor.calls.lock().unwrap().len(), 7);
+            assert_eq!(telemetry.0.lock().unwrap().len(), warnings + 1);
         }
         let records = telemetry.0.lock().unwrap();
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 2);
         assert_eq!(records[0].event, events::CI_STATUSES_PERMISSION_MISSING);
         assert_eq!(records[0].level, LogLevel::Warn);
         assert_eq!(records[0].repo, corr.repo);
@@ -6381,9 +6425,61 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn commit_status_app_probes_without_advertised_access_and_after_each_renewal() {
+        let provider = Arc::new(AgentAppTokenProvider::new(
+            "42",
+            "unused.pem",
+            "octo/demo",
+            Arc::new(std::sync::RwLock::new(SecretRedactor::new())),
+        ));
+        let runs = http_200_with_headers("", r#"{"check_runs":[]}"#);
+        let statuses = http_200_with_headers(
+            "",
+            r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+        );
+        let denied = forbidden_response(
+            "",
+            r#"{"message":"Resource not accessible by integration"}"#,
+        );
+        let client = GhClient::with_executor_and_agent_app(
+            MockGhExecutor::new(vec![
+                runs.clone(),
+                statuses.clone(),
+                runs.clone(),
+                denied.clone(),
+                runs.clone(),
+                runs.clone(),
+                denied,
+                runs.clone(),
+                runs,
+                statuses,
+            ]),
+            provider.clone(),
+            SecretRedactor::new(),
+        );
+        let poll = || client.get_check_runs_info("octo/demo", "main", true);
+        provider.install_test_token(false).await;
+        let public = poll().await.unwrap();
+        assert_eq!(public[0].conclusion.as_deref(), Some("failure"));
+        for (probes, restored_access) in [(2, false), (3, true)] {
+            for _ in 0..2 {
+                assert_eq!(poll().await.unwrap(), []);
+                assert_eq!(client.executor.status_requests(), probes);
+            }
+            provider.install_test_token(restored_access).await;
+        }
+        assert_eq!(poll().await.unwrap(), public);
+        assert_eq!(client.executor.status_requests(), 4);
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 10);
+    }
+
+    #[tokio::test]
     async fn commit_status_errors_other_than_permission_denial_fail_closed() {
         let runs = http_200_with_headers("", r#"{"check_runs":[]}"#);
-        let rate_limited = forbidden_response("X-RateLimit-Remaining: 0\r\n", "{}");
+        let rate_limited = forbidden_response(
+            "X-RateLimit-Remaining: 0\r\n",
+            r#"{"message":"Resource not accessible by integration"}"#,
+        );
         let mut responses = vec![
             runs.clone(),
             GhCommandOutput {
@@ -6393,9 +6489,24 @@ X-RateLimit-Remaining: 4990\r\n\
             },
             runs.clone(),
             http_200_with_headers("", "{}"),
-            runs,
+            runs.clone(),
         ];
         responses.extend((0..=MAX_RATE_LIMIT_RETRIES).map(|_| rate_limited.clone()));
+        responses.push(runs.clone());
+        responses.extend((0..=MAX_RATE_LIMIT_RETRIES).map(|_| GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 503 Service Unavailable\r\n\r\n{}".into(),
+            stderr: String::new(),
+        }));
+        responses.extend([
+            runs.clone(),
+            forbidden_response("", r#"{"message":"Forbidden"}"#),
+            runs,
+            http_200_with_headers(
+                "",
+                r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+            ),
+        ]);
         let client =
             GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
                 .without_sleep();
@@ -6410,11 +6521,20 @@ X-RateLimit-Remaining: 4990\r\n\
             client.get_check_runs_info("octo/demo", "main", true).await,
             Err(GhError::Json(_))
         ));
-        assert!(
-            client
-                .get_check_runs_info("octo/demo", "main", true)
-                .await
-                .is_err()
+        for expected in [429, 503, 403] {
+            assert!(matches!(
+                client.get_check_runs_info("octo/demo", "main", true).await,
+                Err(GhError::ApiStatus { status_code, .. }) if status_code == expected
+            ));
+        }
+        let recovered = client
+            .get_check_runs_info("octo/demo", "main", true)
+            .await
+            .unwrap();
+        assert_eq!(recovered[0].conclusion.as_deref(), Some("failure"));
+        assert_eq!(
+            client.executor.status_requests(),
+            6 + 2 * MAX_RATE_LIMIT_RETRIES as usize
         );
     }
 

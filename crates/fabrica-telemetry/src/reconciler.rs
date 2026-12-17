@@ -101,6 +101,7 @@ pub struct ReconcilePassSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum EtagKey {
     IssueTimeline(String, u64),
+    PrTimeline(String, u64),
     IssueSnapshot(String, u64),
     PrSnapshot(String, u64),
     RecentIssues(String),
@@ -182,7 +183,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     ///
     /// When `config.repos` is non-empty, reconciliation is restricted strictly to that
     /// explicit allowlist. Otherwise, repositories are dynamically discovered from
-    /// observed fleet state, tracked issue lifecycles, and issue participants.
+    /// fleet state, issue lifecycles, participants, and original escalation targets.
     pub async fn discover_target_repos(&self) -> Result<Vec<String>, TelemetryStoreError> {
         let allowlist: BTreeSet<String> = self
             .config
@@ -238,6 +239,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             let repo = participant.repo.trim();
             if !repo.is_empty() {
                 discovered.insert(repo.to_string());
+            }
+        }
+
+        for trigger in crate::escalations::list_triggers(self.store.as_ref(), None).await? {
+            let repo = trigger.record.repo.trim();
+            if !repo.is_empty() && trigger.record.pr_number.is_some_and(|n| n > 0) {
+                discovered.insert(repo.to_owned());
             }
         }
 
@@ -355,7 +363,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     /// Reconciles all active, escalated, and `awaiting_human_merge` issues for `repo`
-    /// (plus any issues with runner participation not yet materialized as terminal).
+    /// plus the original threads recorded by escalation triggers.
     pub async fn reconcile_active_issues(
         &self,
         repo: &str,
@@ -398,6 +406,20 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
 
+        let mut target_prs = BTreeSet::new();
+        for trigger in crate::escalations::list_triggers(self.store.as_ref(), Some(repo)).await? {
+            let Some(pr) = trigger.record.pr_number.filter(|n| *n > 0) else {
+                continue;
+            };
+            target_prs.insert(pr);
+            if let Some(issue) = trigger.record.issue_number.filter(|n| *n > 0)
+                && !lifecycle_by_issue.contains_key(&issue)
+                && !self.is_excluded_backlog_issue(repo, issue)
+            {
+                target_issues.insert(issue);
+            }
+        }
+
         let mut summary = ReconcilePassSummary {
             repo: repo.to_string(),
             ..ReconcilePassSummary::default()
@@ -411,6 +433,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
 
+        // Refresh PR evidence before materializing issues that join these timelines.
+        self.reconcile_escalation_prs(repo, target_prs, &mut summary)
+            .await?;
         for issue_number in target_issues {
             let existing = lifecycle_by_issue.get(&issue_number);
             match self
@@ -435,6 +460,71 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         self.record_repo_sync(repo, now);
         Ok(summary)
+    }
+
+    async fn reconcile_escalation_prs(
+        &self,
+        repo: &str,
+        mut target_prs: BTreeSet<u64>,
+        summary: &mut ReconcilePassSummary,
+    ) -> Result<(), ReconcilerError> {
+        // A closed PR can reopen. Only a recorded PR timeline merge is terminal.
+        let numbers: Vec<_> = target_prs.iter().copied().collect();
+        for event in self.store.list_github_work_events(repo, &numbers).await? {
+            if event.entity_type == "pr" && event.event_type == "merged" {
+                target_prs.remove(&event.entity_number);
+            }
+        }
+        for pr in target_prs {
+            match self.reconcile_escalation_pr(repo, pr).await {
+                Ok(count) => summary.inserted_github_events += count,
+                Err(err) if is_pass_abort_error(&err) => return Err(err),
+                Err(err) => {
+                    summary.failed_issues += 1;
+                    self.log_reconcile_error("escalation_pr", repo, Some(pr), &err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn reconcile_escalation_pr(&self, repo: &str, pr: u64) -> Result<usize, ReconcilerError> {
+        let key = EtagKey::PrTimeline(repo.to_owned(), pr);
+        let cached = self.get_etag(&key);
+        // GitHub serves both thread kinds through /issues/{number}/timeline.
+        let ConditionalResponse::Modified { mut value, etag } = self
+            .client
+            .fetch_issue_timeline(repo, pr, cached.as_deref())
+            .await?
+        else {
+            return Ok(0);
+        };
+        value.retain(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+            )
+        });
+        for event in &mut value {
+            event.entity_type = "pr".into();
+            event.pr_number = Some(pr);
+        }
+        let mut inserted = 0;
+        if !value.is_empty() {
+            let mut changes = crate::fleet::FleetChanges::default();
+            if self.event_hub.is_some() {
+                changes.watch(self.store.as_ref(), repo).await?;
+            }
+            inserted = self.store.upsert_github_timeline_events(&value).await?;
+            if let Some(hub) = &self.event_hub
+                && hub.subscriber_count() > 0
+            {
+                changes.publish(self.store.as_ref(), hub).await?;
+            }
+        }
+        self.set_etag(key, etag);
+        Ok(inserted)
     }
 
     /// Sweeps recently updated GitHub issues for `repo` since `since` using conditional
@@ -751,6 +841,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
 
+        // The timeline join still uses the previous lifecycle's PR until step 7.
+        if existing.and_then(|lc| lc.pr_number) != pr_number {
+            github_events.retain(|ev| ev.entity_type != "pr");
+            if let Some(pr_num) = pr_number {
+                let mut pr_events = self.store.list_github_work_events(repo, &[pr_num]).await?;
+                pr_events.retain(|ev| ev.entity_type == "pr" && ev.entity_number == pr_num);
+                pr_events.sort_by(|a, b| {
+                    (a.occurred_at, &a.github_event_id).cmp(&(b.occurred_at, &b.github_event_id))
+                });
+                github_events.extend(pr_events);
+            }
+        }
+
         // 5. Materialize lifecycle using fabrica-core's phase-decomposition calculator
         let lifecycle = materialize_issue_lifecycle(
             repo,
@@ -994,13 +1097,7 @@ pub(crate) fn materialize_issue_lifecycle(
 
     let triage_completed_at = sorted_github
         .iter()
-        .find(|ev| {
-            ev.event_type.eq_ignore_ascii_case("unlabeled")
-                && ev
-                    .label_name
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("needs-triage"))
-        })
+        .find(|ev| ev.is_issue_triage_removal())
         .map(|ev| ev.occurred_at)
         .or_else(|| existing.and_then(|lc| lc.triage_completed_at));
 
@@ -1250,7 +1347,7 @@ fn resolve_closed_at(
 
     let mut github_closed: Option<DateTime<Utc>> = None;
     let mut saw_state_event = false;
-    for ev in sorted_github {
+    for ev in sorted_github.iter().filter(|ev| ev.entity_type == "issue") {
         if ev.event_type.eq_ignore_ascii_case("closed") {
             github_closed = Some(ev.occurred_at);
             saw_state_event = true;
@@ -1355,7 +1452,7 @@ fn compute_active_labels(
     }
 
     let mut active = BTreeSet::new();
-    for ev in sorted_github {
+    for ev in sorted_github.iter().filter(|ev| ev.entity_type == "issue") {
         let Some(label) = ev.label_name.as_deref() else {
             continue;
         };
@@ -2899,8 +2996,23 @@ mod tests {
             );
         }
 
-        // Pre-seed #158 with a previously poisoned lifecycle row and stale synthesized merge row
-        // to verify re-reconciliation heals existing poisoned fields.
+        // The stale link on #158 must not carry over PR #223's merge or human wait.
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: "octo/demo".to_string(),
+                entity_type: "pr".to_string(),
+                entity_number: 223,
+                github_event_id: "label-223".to_string(),
+                event_type: "labeled".to_string(),
+                actor: None,
+                label_name: Some("needs-human".to_string()),
+                pr_number: Some(223),
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: dt("2026-12-11T10:30:00Z"),
+            }])
+            .await
+            .unwrap();
         store
             .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
                 repo: "octo/demo".to_string(),
@@ -2993,6 +3105,7 @@ mod tests {
         assert_eq!(out_158.lifecycle.pr_opened_at, None);
         assert_eq!(out_158.lifecycle.merged_at, None);
         assert_eq!(out_158.lifecycle.merged_by, None);
+        assert_eq!(out_158.lifecycle.human_wait_ms, 0);
     }
 
     #[tokio::test]

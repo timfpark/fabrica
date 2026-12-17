@@ -2,7 +2,7 @@
 title: "ADR 0020: Native GitHub Checks API, Interactive Check Run Actions, and Unified CI Status Gating"
 description: Defines native head_sha-pinned Fabrica Check Runs, GitHub App checks and statuses permission rollout with GH_TOKEN fallback, bounded inline annotations, ADR 0016 marker complementarity, deferred webhook Check Run actions, and ETag-preserving unified Check Run plus Commit Status CI gating
 author: Tim Park
-ms.date: 2026-12-15
+ms.date: 2026-12-16
 ms.topic: concept
 subsystems:
   - agent
@@ -195,7 +195,7 @@ Why Combined REST over GraphQL `statusCheckRollup`:
 
 * **Preserves `304 Not Modified` rate-limit efficiency:** GitHub's GraphQL endpoint (`POST /graphql`) does not support `ETag`/`If-None-Match`. Stage 5b polls every `polling.ci_poll_interval_seconds` (default `30s`, up to 60 polls per PR) and Stage 1 Tier 2 polls every `60s`. Combined REST returns `304 Not Modified` (zero rate-limit cost) on unchanged polls—including repositories with zero legacy Commit Statuses (`statuses: []`).
 * **Uniform commit-SHA and branch-ref support:** Both endpoints accept either a 40-hex `head_sha` or a URL-encoded branch ref (`main` / default branch), giving Stage 5b identical PR-head and default-branch baseline queries without maintaining two divergent GraphQL schemas.
-* **Isolated permission degradation:** On pre-upgrade GitHub App installations lacking `statuses: read`, `GET /commits/{ref}/status` fails independently with HTTP `403` without poisoning the Check Runs query. `GhClient` handles HTTP `403` from `/commits/{ref}/status` on an App lacking `statuses: read` by emitting a single per-process `ci.statuses_permission_missing` warning and returning Check Runs alone (all other HTTP/network errors remain fail-closed and propagate to retry/escalation logic).
+* **Isolated permission degradation:** `GhClient` probes `GET /commits/{ref}/status` even without an advertised `statuses: read` grant because public repositories can allow the read. Only an explicit HTTP `403` access denial for the integration or personal access token switches that repository to Check Runs alone. The client warns once and skips subsequent status requests across refs until App token renewal (which refreshes installation grants) or client recreation. Rate limits and other failures remain subject to retry and escalation, never cached as denials.
 
 #### Additive `CheckRunInfo` contract and legacy Commit Status state mapping
 
@@ -291,7 +291,7 @@ Config validation rules:
 |----------------------------------|--------|--------------------------------------------------------------------------------------------------|
 | `check_run.published`            | `info` | `check_name`, `check_run_id`, `head_sha`, `status`, `conclusion`, `annotations_count`, `updated` |
 | `check_run.publish_failed`       | `warn` | `check_name`, `head_sha`, `http_status`, `mode`, `degraded_to_fallback`, `details`               |
-| `ci.statuses_permission_missing` | `warn` | `repo`, `actor`, `fallback` (emitted at most once per runner process)                            |
+| `ci.statuses_permission_missing` | `warn` | `repo`, `actor`, `fallback` (emitted at most once per `GhClient`)                                |
 
 #### Rust workspace crate placement ([ADR 0012](./0012-rust-workspace-crate-architecture-and-testing.md))
 

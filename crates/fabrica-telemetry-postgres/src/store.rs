@@ -1100,7 +1100,12 @@ impl TelemetryStore for PostgresTelemetryStore {
                 "SELECT repo, entity_type, entity_number, github_event_id, event_type, \
                  actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at \
                  FROM github_timeline_events \
-                 WHERE repo = $1 AND entity_type = 'issue' AND entity_number = $2 \
+                 WHERE repo = $1 AND ( \
+                     (entity_type = 'issue' AND entity_number = $2) OR \
+                     (entity_type = 'pr' AND entity_number = ( \
+                         SELECT pr_number FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2 \
+                     )) \
+                 ) \
                  ORDER BY occurred_at ASC, github_event_id ASC",
             )
             .bind(repo)

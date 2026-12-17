@@ -806,6 +806,17 @@ pub struct StoredGitHubTimelineEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
+impl StoredGitHubTimelineEvent {
+    pub fn is_issue_triage_removal(&self) -> bool {
+        self.entity_type == "issue"
+            && self.event_type.eq_ignore_ascii_case("unlabeled")
+            && self
+                .label_name
+                .as_deref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(crate::agent::LABEL_NEEDS_TRIAGE))
+    }
+}
+
 /// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
 ///
 /// For `source = "ci_run"` rows projected from `ci.run.completed`, `duration_ms` stores the
@@ -2146,7 +2157,7 @@ pub(crate) fn collect_human_label_intervals(
     max_ms: i64,
 ) -> Vec<Interval> {
     let mut intervals = Vec::new();
-    let mut open_human_labels: BTreeMap<String, i64> = BTreeMap::new();
+    let mut open_human_labels = BTreeMap::new();
     for ev in github_events {
         let Some(label) = ev.label_name.as_deref() else {
             continue;
@@ -2156,10 +2167,12 @@ pub(crate) fn collect_human_label_intervals(
             continue;
         }
         let ts_ms = ev.occurred_at.timestamp_millis();
+        // A dual post can carry the same blocker on two independent threads.
+        let key = (&ev.entity_type, ev.entity_number, lower);
         if ev.event_type.eq_ignore_ascii_case("labeled") {
-            open_human_labels.entry(lower).or_insert(ts_ms);
+            open_human_labels.entry(key).or_insert(ts_ms);
         } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
-            && let Some(start_ms) = open_human_labels.remove(&lower)
+            && let Some(start_ms) = open_human_labels.remove(&key)
             && let Some(iv) = Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(min_ms, max_ms))
         {
             intervals.push(iv);
@@ -2216,13 +2229,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         .or_else(|| {
             github_events
                 .iter()
-                .find(|ev| {
-                    ev.event_type.eq_ignore_ascii_case("unlabeled")
-                        && ev
-                            .label_name
-                            .as_deref()
-                            .is_some_and(|l| l.eq_ignore_ascii_case("needs-triage"))
-                })
+                .find(|ev| ev.is_issue_triage_removal())
                 .map(|ev| ev.occurred_at.timestamp_millis())
         });
 
@@ -3241,6 +3248,7 @@ pub trait TelemetryStore: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
+    /// Read an issue timeline together with milestones on its currently linked PR.
     fn get_issue_github_timeline<'a>(
         &'a self,
         repo: &'a str,
