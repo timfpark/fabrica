@@ -285,6 +285,67 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows cycle agents and nested local retries without double-counting backward loop spans", async () => {
+    const span = makeTimeline().phase_spans[0]!;
+    const timeline = makeTimeline({
+      phase_spans: [
+        {
+          ...span,
+          pass_kind: "backward_loop",
+          stage: "feedback",
+          loop_id: "review_feedback",
+          loop_cycle: 1,
+        },
+      ],
+      loop_cycles: [
+        {
+          loop_id: "review_feedback",
+          loop_kind: "backward",
+          cycle_number: 1,
+          trigger_node: "review",
+          return_node: "feedback",
+          agent: "feedback-agent",
+          started_at: span.start_at,
+          ended_at: span.end_at,
+          wall_clock_ms: span.duration_ms,
+          active_duration_ms: span.duration_ms,
+        },
+        {
+          loop_id: "local_check_retry",
+          loop_kind: "intra_phase",
+          cycle_number: 1,
+          trigger_node: "feedback",
+          return_node: "feedback",
+          agent: "retry-agent",
+          started_at: "2026-12-12T08:25:00Z",
+          ended_at: "2026-12-12T08:35:00Z",
+          wall_clock_ms: 600_000,
+          active_duration_ms: 600_000,
+        },
+      ],
+    });
+    stubTimelineFetch(() => Response.json(timeline));
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const retry = await screen.findByRole("button", {
+      name: /^Intra-phase retry/,
+    });
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    expect(screen.getByTestId("issue-phase-span-badge")).toHaveTextContent(
+      "1 span",
+    );
+    fireEvent.focus(retry);
+    expect(inspector).toHaveTextContent("Stage 5 · Feedback");
+    expect(inspector).toHaveTextContent("retry-agent");
+    fireEvent.focus(screen.getByTestId("gantt-bar-0"));
+    expect(inspector).toHaveTextContent("Review feedback #1");
+    expect(inspector).toHaveTextContent("feedback-agent");
+  });
+
   it("renders issue header, validated GitHub links, stage_breakdown, phase timeline slot, and unified runner + GitHub trace", async () => {
     stubTimelineFetch(
       () =>

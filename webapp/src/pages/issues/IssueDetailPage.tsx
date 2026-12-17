@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { apiClient } from "../../api/client";
 import { SSE_EVENT_LIFECYCLE_UPDATED } from "../../api/stream";
+import type { LoopCycle } from "../../charts/phaseGanttGeometry";
 import {
   DataTable,
   dataTableClasses,
@@ -62,6 +63,7 @@ interface IssueDetailState {
   readonly summary: IssueLifecycleSummary | null;
   readonly stageBreakdown: ReadonlyArray<StageBreakdownItem>;
   readonly phaseSpans: ReadonlyArray<PhaseSpan>;
+  readonly loopCycles: readonly LoopCycle[];
   readonly entries: ReadonlyArray<TimelineEntry>;
   readonly notFound: boolean;
   readonly errorMessage: string | null;
@@ -69,6 +71,7 @@ interface IssueDetailState {
 
 const EMPTY_STAGE_BREAKDOWN: ReadonlyArray<StageBreakdownItem> = [];
 const EMPTY_PHASE_SPANS: ReadonlyArray<PhaseSpan> = [];
+const EMPTY_LOOP_CYCLES: readonly LoopCycle[] = [];
 const EMPTY_ENTRIES: ReadonlyArray<TimelineEntry> = [];
 
 const STATUS_BADGE_CLASSES: Readonly<
@@ -170,6 +173,7 @@ export function IssueDetailPage() {
             summary: result.data.summary,
             stageBreakdown: result.data.stage_breakdown,
             phaseSpans: result.data.phase_spans,
+            loopCycles: result.data.loop_cycles ?? EMPTY_LOOP_CYCLES,
             entries: result.data.entries,
             notFound: false,
             errorMessage: null,
@@ -181,6 +185,7 @@ export function IssueDetailPage() {
             summary: null,
             stageBreakdown: EMPTY_STAGE_BREAKDOWN,
             phaseSpans: EMPTY_PHASE_SPANS,
+            loopCycles: EMPTY_LOOP_CYCLES,
             entries: EMPTY_ENTRIES,
             notFound: true,
             errorMessage: null,
@@ -194,6 +199,7 @@ export function IssueDetailPage() {
             ? prev.stageBreakdown
             : EMPTY_STAGE_BREAKDOWN,
           phaseSpans: isSameKey ? prev.phaseSpans : EMPTY_PHASE_SPANS,
+          loopCycles: isSameKey ? prev.loopCycles : EMPTY_LOOP_CYCLES,
           entries: isSameKey ? prev.entries : EMPTY_ENTRIES,
           notFound: false,
           errorMessage: result.errorMessage,
@@ -589,6 +595,9 @@ export function IssueDetailPage() {
 
           <PhaseTimelineSlot
             phaseSpans={activePhaseSpans}
+            loopCycles={
+              isCurrentLoaded ? detailState.loopCycles : EMPTY_LOOP_CYCLES
+            }
             entries={activeEntries}
             summary={activeSummary}
           />
