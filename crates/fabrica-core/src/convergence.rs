@@ -1280,6 +1280,7 @@ pub enum AuthoredPrDecision {
 pub enum AuthoredPrHold {
     NotAuthor,
     NotOpen,
+    WrongBaseBranch,
     NeedsHuman,
     StaleHead,
     DraftLifecycleDisabled,
@@ -1301,9 +1302,16 @@ fn pr_hold(pr: &AgentPullRequest) -> Option<AuthoredPrHold> {
     }
 }
 
-pub fn authored_pr_hold(pr: &AgentPullRequest, agent_login: &str) -> Option<AuthoredPrHold> {
+pub fn authored_pr_hold(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> Option<AuthoredPrHold> {
     if !pr.is_authored_by(agent_login) {
         return Some(AuthoredPrHold::NotAuthor);
+    }
+    if pr.base_ref != default_branch {
+        return Some(AuthoredPrHold::WrongBaseBranch);
     }
     pr_hold(pr)
 }
@@ -1316,12 +1324,13 @@ pub fn review_ci_ready(ci: &CiChecksSummary, wait_for_ci: bool) -> bool {
 pub fn evaluate_authored_pr(
     pr: &AgentPullRequest,
     agent_login: &str,
+    default_branch: &str,
     checked_head: &str,
     ci: &CiChecksSummary,
     draft_lifecycle_enabled: bool,
     wait_for_ci: bool,
 ) -> AuthoredPrDecision {
-    if let Some(reason) = authored_pr_hold(pr, agent_login) {
+    if let Some(reason) = authored_pr_hold(pr, agent_login, default_branch) {
         return AuthoredPrDecision::Hold(reason);
     }
     if !pr.head_sha.eq_ignore_ascii_case(checked_head) {
@@ -1337,7 +1346,13 @@ pub fn evaluate_authored_pr(
     if pr.is_draft && !draft_lifecycle_enabled {
         return AuthoredPrDecision::Hold(AuthoredPrHold::DraftLifecycleDisabled);
     }
-    if should_promote_draft_pr_in_tier1c(pr, agent_login, ci, draft_lifecycle_enabled) {
+    if should_promote_draft_pr_in_tier1c(
+        pr,
+        agent_login,
+        default_branch,
+        ci,
+        draft_lifecycle_enabled,
+    ) {
         AuthoredPrDecision::EligibleForPromotion
     } else if pr.is_draft || !review_ci_ready(ci, wait_for_ci) {
         AuthoredPrDecision::WaitForCi
@@ -1367,19 +1382,26 @@ fn is_in_review_queue(pr: &AgentPullRequest) -> bool {
 }
 
 /// Screen the PR before consulting Draft support or fetching CI.
-pub fn is_draft_promotion_candidate(pr: &AgentPullRequest, agent_login: &str) -> bool {
-    pr.is_draft && pr.is_authored_by(agent_login) && is_in_review_queue(pr)
+pub fn is_draft_promotion_candidate(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> bool {
+    pr.is_draft
+        && authored_pr_hold(pr, agent_login, default_branch).is_none()
+        && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
 }
 
 /// Tier 1c: Only the author may promote a queued Draft after CI passes on `pr.head_sha`.
 pub fn should_promote_draft_pr_in_tier1c(
     pr: &AgentPullRequest,
     agent_login: &str,
+    default_branch: &str,
     ci_summary: &CiChecksSummary,
     draft_pr_lifecycle: bool,
 ) -> bool {
     draft_pr_lifecycle
-        && is_draft_promotion_candidate(pr, agent_login)
+        && is_draft_promotion_candidate(pr, agent_login, default_branch)
         && ci_summary.status == CiCheckStatus::Passed
 }
 
@@ -4954,6 +4976,23 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn authored_discovery_requires_the_resolved_default_branch() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        let ci = summarize_check_runs(&[]);
+        let decide = |pr: &AgentPullRequest| {
+            evaluate_authored_pr(pr, "agent-alpha", "trunk", SHA_1, &ci, true, true)
+        };
+        let held = AuthoredPrDecision::Hold(AuthoredPrHold::WrongBaseBranch);
+        assert_eq!(decide(&pr), held);
+        pr.is_draft = true;
+        pr.labels.push("needs-review".into());
+        assert!(!is_draft_promotion_candidate(&pr, "agent-alpha", "trunk"));
+        assert_eq!(decide(&pr), held);
+        pr.base_ref = "trunk".into();
+        assert_eq!(decide(&pr), AuthoredPrDecision::EligibleForPromotion);
+    }
+
+    #[test]
     fn authored_discovery_distinguishes_waits_from_foreground_rework() {
         use AuthoredPrDecision::{Foreground, WaitForCi, WaitForPeer};
 
@@ -4962,7 +5001,7 @@ index 1111111..2222222 100644
         let pending = summarize_check_runs(std::slice::from_ref(&build));
         let mixed = summarize_check_runs(&[build, check("lint", "completed", Some("failure"), 2)]);
         let decide = |pr: &AgentPullRequest, ci: &CiChecksSummary, wait| {
-            evaluate_authored_pr(pr, "agent-alpha", SHA_1, ci, false, wait)
+            evaluate_authored_pr(pr, "agent-alpha", "main", SHA_1, ci, false, wait)
         };
         assert_eq!(
             decide(&pr, &pending, true),
@@ -4988,7 +5027,7 @@ index 1111111..2222222 100644
         pr.labels.push("Needs-Review".into());
         let empty = summarize_check_runs(&[]);
         let decide = |pr: &AgentPullRequest, enabled| {
-            evaluate_authored_pr(pr, "AGENT-ALPHA", SHA_1, &empty, enabled, false)
+            evaluate_authored_pr(pr, "AGENT-ALPHA", "main", SHA_1, &empty, enabled, false)
         };
         assert_eq!(decide(&pr, true), EligibleForPromotion);
         assert_eq!(
@@ -4997,7 +5036,7 @@ index 1111111..2222222 100644
         );
         let pending = summarize_check_runs(&[check("ci", "in_progress", None, 1)]);
         assert_eq!(
-            evaluate_authored_pr(&pr, "agent-alpha", SHA_1, &pending, true, false),
+            evaluate_authored_pr(&pr, "agent-alpha", "main", SHA_1, &pending, true, false),
             WaitForCi
         );
         pr.is_draft = false;
@@ -5035,7 +5074,7 @@ index 1111111..2222222 100644
         pr.assignees.push("agent-beta".into());
         let passed = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
         let promote = |pr: &AgentPullRequest| {
-            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", &passed, true)
+            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", "main", &passed, true)
         };
         for (labels, queued) in [
             (vec![], false),
@@ -5060,7 +5099,13 @@ index 1111111..2222222 100644
         pr.is_draft = true;
         pr.labels.push("needs-review".into());
         let promote = |pr: &AgentPullRequest, login, checks: &[CheckRunInfo], enabled| {
-            should_promote_draft_pr_in_tier1c(pr, login, &summarize_check_runs(checks), enabled)
+            should_promote_draft_pr_in_tier1c(
+                pr,
+                login,
+                "main",
+                &summarize_check_runs(checks),
+                enabled,
+            )
         };
         let author = "agent-alpha";
         assert!(promote(&pr, author, &[], true));

@@ -27,7 +27,7 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         issue: Option<u64>,
     ) -> Result<Option<(Vec<CheckRunInfo>, CiChecksSummary)>, AgentError> {
-        if !is_draft_promotion_candidate(pr, &self.ctx.agent_login)
+        if !is_draft_promotion_candidate(pr, &self.ctx.agent_login, &self.ctx.default_branch)
             || !self.draft_lifecycle_enabled()
         {
             return Ok(None);
@@ -38,7 +38,7 @@ impl IssueAgentRunner {
             == AuthoredPrDecision::EligibleForPromotion
         {
             // GitHub's Ready mutation accepts only a node ID. Recheck the live PR
-            // against the checked head, never act on the discovery decision.
+            // against the checked head and resolved default branch before promotion.
             let mut live = self
                 .ports
                 .github

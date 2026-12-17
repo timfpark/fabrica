@@ -185,6 +185,21 @@ async fn tier1c_reuses_draft_checks_and_rechecks_a_new_human_hold_before_promoti
 }
 
 #[tokio::test]
+async fn tier1c_does_not_promote_a_draft_retargeted_during_ci() {
+    let mut state = authored_state();
+    state.open_prs[0].is_draft = true;
+    state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+    state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.check_runs_calls, ["a".repeat(40)]);
+    assert_eq!(state.draft_transitions, []);
+}
+
+#[tokio::test]
 async fn tier1c_resumes_an_authored_pr_only_after_the_issue_hold_is_lifted() {
     let mut state = authored_state();
     state

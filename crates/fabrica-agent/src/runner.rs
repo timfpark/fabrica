@@ -760,7 +760,7 @@ impl IssueAgentRunner {
     }
 
     pub(crate) fn can_advance_owned_pr(&self, pr: &AgentPullRequest) -> bool {
-        authored_pr_hold(pr, &self.ctx.agent_login).is_none()
+        authored_pr_hold(pr, &self.ctx.agent_login, &self.ctx.default_branch).is_none()
     }
 
     pub(crate) fn authored_pr_decision(
@@ -772,11 +772,19 @@ impl IssueAgentRunner {
         evaluate_authored_pr(
             pr,
             &self.ctx.agent_login,
+            &self.ctx.default_branch,
             checked_head,
             ci,
             pr.is_draft && self.draft_lifecycle_enabled(),
             self.config.review.wait_for_ci,
         )
+    }
+
+    pub(crate) fn can_advance_linked_issue(issue: &AgentIssue, issue_number: u64) -> bool {
+        issue.number == issue_number
+            && issue.is_open()
+            && !issue.is_pull_request
+            && !issue.has_any_label(&[LABEL_NEEDS_HUMAN])
     }
 
     /// Ensures ADR 0019 host work-graph capabilities are probed whenever `dependency_source`
@@ -1135,10 +1143,7 @@ impl IssueAgentRunner {
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
         let mut draft_checks = BTreeMap::new();
-        for pr in open_prs
-            .iter()
-            .filter(|pr| pr.is_authored_by(&self.ctx.agent_login))
-        {
+        for pr in open_prs.iter().filter(|pr| self.can_advance_owned_pr(pr)) {
             let issue = self.resolve_pr_issue_number(pr, None).await;
             if let Some(issue_num) = issue
                 && !authored_candidates.contains(&issue_num)
@@ -1152,99 +1157,99 @@ impl IssueAgentRunner {
         // Keep owned_issues immutable below for active issue count.
         let _ = &mut owned_issues;
         for issue_number in authored_candidates {
-            let mut linked_pr = None;
-            for pr in &open_prs {
-                if self.can_advance_owned_pr(pr)
-                    && self.pr_links_issue_verified(pr, issue_number, None).await
+            // A retargeted PR must not hide another PR for the same issue.
+            for linked_pr in &open_prs {
+                if !self.can_advance_owned_pr(linked_pr)
+                    || !self
+                        .pr_links_issue_verified(linked_pr, issue_number, None)
+                        .await
                 {
-                    linked_pr = Some(pr);
-                    break;
-                }
-            }
-            let Some(linked_pr) = linked_pr else {
-                continue;
-            };
-
-            let (checks, ci_summary) = if let Some(checks) = draft_checks.remove(&linked_pr.number)
-            {
-                checks
-            } else {
-                let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
-                let summary = summarize_check_runs(&checks);
-                (checks, summary)
-            };
-
-            match self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &ci_summary) {
-                AuthoredPrDecision::Foreground(_) => {}
-                AuthoredPrDecision::WaitForPeer => {
-                    if let Some(outcome) = self
-                        .try_escalate_offline_blocking_bot_reviewer(
-                            issue_number,
-                            linked_pr,
-                            &checks,
-                            &ci_summary,
-                            claim_timeout,
-                        )
-                        .await?
-                    {
-                        return Ok(outcome);
-                    }
                     continue;
                 }
-                AuthoredPrDecision::Hold(_)
-                | AuthoredPrDecision::WaitForCi
-                | AuthoredPrDecision::EligibleForPromotion => continue,
-            }
 
-            let live_issue = self
-                .ports
-                .github
-                .get_issue_uncached(&self.ctx.repo, issue_number)
-                .await?;
-            let live_detail = self
-                .ports
-                .github
-                .get_pr_uncached(&self.ctx.repo, linked_pr.number)
-                .await?;
-            if !self.can_advance_owned_pr(&live_detail.pr)
-                || live_issue.has_any_label(&[LABEL_NEEDS_HUMAN])
-                || !self
-                    .pr_links_issue_verified(&live_detail.pr, issue_number, None)
-                    .await
-            {
-                continue;
-            }
+                let (checks, ci_summary) =
+                    if let Some(checks) = draft_checks.remove(&linked_pr.number) {
+                        checks
+                    } else {
+                        let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
+                        let summary = summarize_check_runs(&checks);
+                        (checks, summary)
+                    };
 
-            let claimed_at = self.ports.runtime.now_utc();
-            let mut claim = PrReclaim {
-                claimed_at,
-                ci_completed: None,
-                review_submitted: None,
-            };
-            let pending_claim = if !linked_pr.head_sha.is_empty()
-                && linked_pr
-                    .head_sha
-                    .eq_ignore_ascii_case(&live_detail.pr.head_sha)
-            {
-                claim.ci_completed = latest_check_runs_by_name(&checks)
-                    .into_iter()
-                    .filter(|check| is_check_completed(check))
-                    .filter_map(|check| check.completed_at)
-                    .filter(|time| *time <= claimed_at)
-                    .max();
-                Some(claim)
-            } else {
-                // A head change also makes an otherwise corroborated unlabel ambiguous.
-                let corr = self.pr_corr(Some(live_issue.number), live_detail.pr.number, None);
-                self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
-                None
-            };
-            return Box::pin(self.execute_stage5_convergence(
-                live_issue,
-                live_detail,
-                pending_claim,
-            ))
-            .await;
+                match self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &ci_summary) {
+                    AuthoredPrDecision::Foreground(_) => {}
+                    AuthoredPrDecision::WaitForPeer => {
+                        if let Some(outcome) = self
+                            .try_escalate_offline_blocking_bot_reviewer(
+                                issue_number,
+                                linked_pr,
+                                &checks,
+                                &ci_summary,
+                                claim_timeout,
+                            )
+                            .await?
+                        {
+                            return Ok(outcome);
+                        }
+                        break;
+                    }
+                    AuthoredPrDecision::Hold(_)
+                    | AuthoredPrDecision::WaitForCi
+                    | AuthoredPrDecision::EligibleForPromotion => break,
+                }
+
+                let live_issue = self
+                    .ports
+                    .github
+                    .get_issue_uncached(&self.ctx.repo, issue_number)
+                    .await?;
+                if !Self::can_advance_linked_issue(&live_issue, issue_number) {
+                    break;
+                }
+                let live_detail = self
+                    .ports
+                    .github
+                    .get_pr_uncached(&self.ctx.repo, linked_pr.number)
+                    .await?;
+                if !self.can_advance_owned_pr(&live_detail.pr)
+                    || !self
+                        .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                        .await
+                {
+                    continue;
+                }
+
+                let claimed_at = self.ports.runtime.now_utc();
+                let mut claim = PrReclaim {
+                    claimed_at,
+                    ci_completed: None,
+                    review_submitted: None,
+                };
+                let pending_claim = if !linked_pr.head_sha.is_empty()
+                    && linked_pr
+                        .head_sha
+                        .eq_ignore_ascii_case(&live_detail.pr.head_sha)
+                {
+                    claim.ci_completed = latest_check_runs_by_name(&checks)
+                        .into_iter()
+                        .filter(|check| is_check_completed(check))
+                        .filter_map(|check| check.completed_at)
+                        .filter(|time| *time <= claimed_at)
+                        .max();
+                    Some(claim)
+                } else {
+                    // A head change also makes an otherwise corroborated unlabel ambiguous.
+                    let corr = self.pr_corr(Some(live_issue.number), live_detail.pr.number, None);
+                    self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
+                    None
+                };
+                return Box::pin(self.execute_stage5_convergence(
+                    live_issue,
+                    live_detail,
+                    pending_claim,
+                ))
+                .await;
+            }
         }
 
         if self.ports.runtime.is_shutdown() {
@@ -4598,6 +4603,7 @@ mod tests {
         final_publish_error: Option<u16>,
         human_gate_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
+        on_first_check: Option<fn(&mut FakeGitHubState)>,
         closing_issues_on_check: HashMap<usize, (u64, Vec<u64>)>,
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
@@ -5463,6 +5469,9 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.check_runs_calls.push(git_ref.to_string());
+                if let Some(change) = guard.on_first_check.take() {
+                    change(&mut guard);
+                }
                 let call = guard.check_runs_calls.len();
                 if let Some((number, issues)) = guard.closing_issues_on_check.remove(&call) {
                     let pr = guard
@@ -12070,9 +12079,10 @@ mod tests {
             assert_eq!(beatriz.run_once().await.unwrap(), CycleOutcome::Idle);
         }
 
-        // Case E: Author type=feedback marker past timeout escalates cleanly.
+        // Case E: An expired feedback wait can escalate only while targeting the default branch.
         {
-            let gh_state = make_base_state(true);
+            let mut gh_state = make_base_state(true);
+            gh_state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
             let github = FakeGitHub::new(gh_state);
             let mut beatriz = make_runner(
                 FabricaConfig::default(),
@@ -12097,6 +12107,8 @@ mod tests {
                 RecordingTelemetry::new(),
             );
             beatriz.ctx.agent_login = "agent-beatriz[bot]".to_string();
+            assert_eq!(beatriz.run_once().await.unwrap(), CycleOutcome::Idle);
+            github.0.lock().unwrap().open_prs[0].base_ref = "main".into();
             assert_eq!(
                 beatriz.run_once().await.unwrap(),
                 CycleOutcome::Escalated {
@@ -19382,13 +19394,16 @@ mod tests {
             let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
             let mut gh = FakeGitHubState::default();
             gh.open_prs.push(pr.clone());
-            gh.pr_head_sha_on_get
-                .insert(90, VecDeque::from([old.clone(), synced.clone()]));
+            gh.pr_head_sha_on_get.insert(
+                90,
+                VecDeque::from([old.clone(), old.clone(), synced.clone()]),
+            );
             let state_meta =
                 |state: &str, decision| (Some(true), Some(state.to_string()), decision);
             gh.pr_mergeable_on_get.insert(
                 90,
                 VecDeque::from([
+                    state_meta("behind", Some("APPROVED".to_string())),
                     state_meta("behind", Some("APPROVED".to_string())),
                     state_meta("clean", decision.map(str::to_string)),
                 ]),
