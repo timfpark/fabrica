@@ -21,6 +21,8 @@ pub enum LockPurpose {
     Outcome,
     Release,
     Complete,
+    Decompose,
+    Groom,
 }
 
 impl LockPurpose {
@@ -30,6 +32,8 @@ impl LockPurpose {
             Self::Outcome => "outcome",
             Self::Release => "release",
             Self::Complete => "complete",
+            Self::Decompose => "decompose",
+            Self::Groom => "groom",
         }
     }
 }
@@ -49,6 +53,8 @@ impl FromStr for LockPurpose {
             "outcome" => Ok(Self::Outcome),
             "release" => Ok(Self::Release),
             "complete" => Ok(Self::Complete),
+            "decompose" => Ok(Self::Decompose),
+            "groom" => Ok(Self::Groom),
             other => Err(LockMetadataParseError::InvalidField {
                 field: "purpose",
                 value: other.to_string(),
@@ -456,6 +462,16 @@ expires_at: 2026-12-10T18:31:00Z\n\
 ttl_seconds: 60"
         );
         assert_eq!(LockCommitMetadata::parse_message(&rendered).unwrap(), meta);
+        for purpose in [LockPurpose::Decompose, LockPurpose::Groom] {
+            let edit = LockCommitMetadata {
+                purpose,
+                ..meta.clone()
+            };
+            assert_eq!(
+                LockCommitMetadata::parse_message(&edit.format_message()).unwrap(),
+                edit
+            );
+        }
 
         let without_issue = LockCommitMetadata::new(
             "11111111-1111-4111-8111-111111111111",
