@@ -526,8 +526,10 @@ pub fn has_main_baseline_recovered_for_checks(
 /// while GitHub Actions asynchronously schedules the new attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RerunCheckBaseline {
+    pub check_kind: CiCheckKind,
     pub check_name: String,
     pub check_run_id: u64,
+    pub workflow_run_id: Option<u64>,
     pub run_attempt: u32,
 }
 
@@ -537,8 +539,10 @@ impl RerunCheckBaseline {
         latest_check_runs_by_name(checks)
             .into_iter()
             .map(|c| Self {
+                check_kind: c.kind,
                 check_name: c.name.clone(),
                 check_run_id: c.id,
+                workflow_run_id: c.run_id,
                 run_attempt: c.run_attempt,
             })
             .collect()

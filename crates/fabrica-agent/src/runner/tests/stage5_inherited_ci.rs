@@ -143,6 +143,79 @@ async fn stage5b_inherited_reruns_only_remaining_workflow_once_and_waits_for_fre
     assert_recovered(state, &sha, &[200]).await;
 }
 
+async fn rerun_timeout(failures: Vec<CheckRunInfo>, polls: [Vec<CheckRunInfo>; 3]) -> LogRecord {
+    let sha = "a".repeat(40);
+    let mut state = inherited_state(&failures);
+    state.human_owner = Some("owner".into());
+    let sequence = state.check_runs_sequence.get_mut(&sha).unwrap();
+    sequence.push_back(failures); // Still failing when main recovers.
+    sequence.extend(polls);
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut cfg = FabricaConfig::default();
+    cfg.polling.ci_timeout_seconds = 60;
+    cfg.polling.ci_poll_interval_seconds = 30;
+    let mut runner = make_runner(
+        cfg,
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "ci_timeout".into(),
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.rerun_workflows, [100]);
+    assert_eq!(
+        state.check_runs_calls.iter().filter(|r| **r == sha).count(),
+        6
+    );
+    let event = super::escalation_telemetry::only_escalation(&telemetry);
+    assert_eq!(event.head_sha, Some(sha));
+    assert_eq!(event.fields["reason_code"], "ci_timeout");
+    event
+}
+
+#[tokio::test]
+async fn stage5b_rerun_timeout_retains_identifiers_through_empty_polls() {
+    let event = rerun_timeout(vec![failed()], [vec![], vec![], vec![]]).await;
+    assert_eq!(
+        event.fields.get("checks"),
+        Some(&json!([{"check_kind": "check_run", "check_id": 10, "workflow_run_id": 100}]))
+    );
+}
+
+#[tokio::test]
+async fn stage5b_rerun_timeout_keeps_latest_outstanding_targets_without_duplicates() {
+    let lint = make_check(12, "Lint", "completed", Some("failure"), Some(100));
+    let web = make_check(13, "Web", "completed", Some("failure"), Some(100));
+    let mut queued = make_check(14, " lint ", "queued", None, Some(100));
+    queued.run_attempt = 2;
+    let mut status = make_check(15, "Lint", "pending", None, None);
+    status.kind = CiCheckKind::CommitStatus;
+    let event = rerun_timeout(
+        vec![failed(), lint.clone(), web.clone()],
+        [vec![passed(), queued], vec![lint], vec![web, status]],
+    )
+    .await;
+    let checks = event.fields["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert!(checks.contains(&json!({"check_kind": "commit_status", "check_id": 15})));
+    for id in [13, 14] {
+        assert!(checks.contains(&json!({
+            "check_kind": "check_run", "check_id": id, "workflow_run_id": 100
+        })));
+    }
+}
+
 #[tokio::test]
 async fn stage5b_inherited_rechecks_rejected_rerun_for_concurrent_retry() {
     let sha = "a".repeat(40);

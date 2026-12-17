@@ -27,9 +27,10 @@ use fabrica_core::convergence::{
     filter_external_ci_checks, format_ci_fix_comment, format_ci_inherited_from_main_comment,
     format_feedback_summary_comment, format_feedback_thread_reply, format_sync_comment,
     has_main_baseline_recovered_for_checks, has_non_infra_ci_failures,
-    has_pending_main_baseline_for_failures, is_check_completed, is_post_rerun_snapshot_stale,
-    is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown, latest_check_runs_by_name,
-    needs_stage5c_sync, select_aggregate_ci_failure_class, summarize_check_runs,
+    has_pending_main_baseline_for_failures, is_check_completed, is_check_failing_conclusion,
+    is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown,
+    latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -2845,7 +2846,18 @@ impl IssueAgentRunner {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
         let mut summary = summarize_check_runs(&[]);
-        let mut pending = Vec::new();
+        let mut timeout_checks = Vec::new();
+        // Only diagnostics survive missing snapshots. Gating still uses the original baselines.
+        let mut rerun_checks: BTreeMap<_, _> = post_rerun_baselines
+            .iter()
+            .map(|baseline| {
+                let key = (
+                    baseline.check_kind,
+                    baseline.check_name.trim().to_ascii_lowercase(),
+                );
+                (key, RerunDiagnostic::from(baseline))
+            })
+            .collect();
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -2857,14 +2869,21 @@ impl IssueAgentRunner {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
 
-                    pending.clear();
-                    for check in &latest_checks {
-                        if !is_check_completed(check) {
-                            pending.push(EscalationCheck::from(*check));
-                            if check.kind == CiCheckKind::CheckRun {
-                                observed_non_terminal
-                                    .insert(check.name.trim().to_ascii_lowercase());
-                            }
+                    timeout_checks.clear();
+                    for &check in &latest_checks {
+                        let pending = !is_check_completed(check);
+                        if pending && check.kind == CiCheckKind::CheckRun {
+                            observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
+                        }
+                        let outstanding =
+                            pending || is_check_failing_conclusion(check.conclusion.as_deref());
+                        if !rerun_checks.is_empty()
+                            && let Some(target) = rerun_checks
+                                .get_mut(&(check.kind, check.name.trim().to_ascii_lowercase()))
+                        {
+                            target.observe(check, outstanding);
+                        } else if outstanding {
+                            timeout_checks.push(EscalationCheck::from(check));
                         }
                     }
 
@@ -2934,12 +2953,16 @@ impl IssueAgentRunner {
                     );
                 }
                 let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
-                pending.extend(summary.failed_checks.iter().map(EscalationCheck::from));
+                timeout_checks.extend(
+                    rerun_checks
+                        .into_values()
+                        .filter_map(|target| target.outstanding.then_some(target.check)),
+                );
                 return CiWatchOutcome::TimedOut {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
-                    checks: pending,
+                    checks: timeout_checks,
                 };
             }
 
@@ -3372,6 +3395,38 @@ fn remaining_inherited_checks(
 struct PostRerunExpectation {
     head_sha: String,
     baselines: Vec<RerunCheckBaseline>,
+}
+
+struct RerunDiagnostic {
+    check: EscalationCheck,
+    attempt: u32,
+    outstanding: bool,
+}
+
+impl From<&RerunCheckBaseline> for RerunDiagnostic {
+    fn from(baseline: &RerunCheckBaseline) -> Self {
+        Self {
+            check: EscalationCheck {
+                check_kind: baseline.check_kind,
+                check_id: baseline.check_run_id,
+                workflow_run_id: baseline.workflow_run_id,
+            },
+            attempt: baseline.run_attempt,
+            outstanding: true,
+        }
+    }
+}
+
+impl RerunDiagnostic {
+    fn observe(&mut self, check: &CheckRunInfo, outstanding: bool) {
+        if (check.run_attempt, check.id) < (self.attempt, self.check.check_id) {
+            return;
+        }
+        self.attempt = check.run_attempt;
+        self.check.check_id = check.id;
+        self.check.workflow_run_id = check.run_id.or(self.check.workflow_run_id);
+        self.outstanding = outstanding;
+    }
 }
 
 enum CiWatchOutcome {
