@@ -3990,17 +3990,19 @@ X-RateLimit-Remaining: 4990\r\n\
             r#"{"message":"API Rate Limit Exceeded for installation ID 12345."}"#,
             r#"{"message":"You have exceeded a secondary rate limit. Please wait."}"#,
         ]
-        .map(|body| forbidden_response("X-RateLimit-Remaining: 4990\r\n", body))
+        .map(|body| {
+            forbidden_response(
+                "Date: Thu, 10 Dec 2026 21:00:00 GMT\r\n\
+                 X-RateLimit-Remaining: 4990\r\n\
+                 X-RateLimit-Reset: 1796940000\r\n",
+                body,
+            )
+        })
     }
 
     #[tokio::test(start_paused = true)]
     async fn message_only_limits_wait_at_least_the_minimum_429_backoff() {
-        let now = DateTime::UNIX_EPOCH;
         for limited in message_only_limits() {
-            let parsed = parse_gh_api_include_output(&limited.stdout, Some(now)).unwrap();
-            let minimum = compute_rate_limit_backoff(429, &parsed.rate_limit, now, 0, 0.0).unwrap();
-            assert!(!minimum.is_zero());
-
             let mock = MockGhExecutor::new(vec![
                 limited,
                 http_200_with_headers("", r#"{"login":"agent-alpha","type":"User"}"#),
@@ -4008,7 +4010,11 @@ X-RateLimit-Remaining: 4990\r\n\
             let client = GhClient::with_executor(mock, None, SecretRedactor::new());
             let start = tokio::time::Instant::now();
             assert_eq!(client.whoami().await.unwrap().0.login, "agent-alpha");
-            assert!(start.elapsed() >= minimum);
+            let elapsed = start.elapsed();
+            assert!(
+                (Duration::from_millis(250)..=Duration::from_millis(500)).contains(&elapsed),
+                "unexpected first retry delay: {elapsed:?}"
+            );
             assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
         }
     }

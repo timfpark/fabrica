@@ -222,10 +222,11 @@ pub fn compute_rate_limit_backoff(
         return Some(Duration::from_secs(capped) + Duration::from_millis(jitter_milli));
     }
 
-    // 2. Primary rate limit exhausted (HTTP 403/429 or remaining == 0).
-    let exhausted = rate_limit.remaining == Some(0) || status_code == 429;
-    if exhausted {
-        if let Some(reset_at) = rate_limit.reset_at {
+    // 2. A secondary limit can return 429 while primary quota is still available.
+    if rate_limit.remaining == Some(0) || status_code == 429 {
+        if rate_limit.remaining.is_none_or(|remaining| remaining == 0)
+            && let Some(reset_at) = rate_limit.reset_at
+        {
             let until_reset = reset_at.signed_duration_since(now).num_seconds().max(1);
             let capped = u64::try_from(until_reset)
                 .unwrap_or(MAX_ADAPTIVE_BACKOFF_SECONDS)
@@ -233,7 +234,7 @@ pub fn compute_rate_limit_backoff(
             return Some(Duration::from_secs(capped) + Duration::from_millis(jitter_milli));
         }
 
-        // Exponential equal-jitter backoff when no reset timestamp is provided.
+        // Exponential equal-jitter backoff when the primary reset does not apply.
         let exp_ms = DEFAULT_BASE_BACKOFF_MS
             .saturating_mul(1u64 << attempt.min(8))
             .min(MAX_ADAPTIVE_BACKOFF_SECONDS * 1000);
@@ -562,7 +563,7 @@ Link: <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\"\r\n\
 
         let retry_after = RateLimitInfo {
             remaining: Some(100),
-            reset_at: None,
+            reset_at: Some(now + chrono::Duration::hours(1)),
             retry_after_seconds: Some(15),
         };
         let d = compute_rate_limit_backoff(429, &retry_after, now, 0, 0.5).unwrap();
@@ -591,6 +592,38 @@ Link: <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\"\r\n\
             retry_after_seconds: None,
         };
         assert_eq!(compute_rate_limit_backoff(200, &healthy, now, 0, 0.5), None);
+    }
+
+    #[test]
+    fn backoff_for_429_ignores_primary_reset_while_quota_remains() {
+        let now = DateTime::UNIX_EPOCH;
+        let limit = RateLimitInfo {
+            remaining: Some(4990),
+            reset_at: Some(now + chrono::Duration::hours(1)),
+            retry_after_seconds: None,
+        };
+        for (attempt, expected_ms) in [(0, 375), (1, 750), (2, 1500)] {
+            assert_eq!(
+                compute_rate_limit_backoff(429, &limit, now, attempt, 0.5),
+                Some(Duration::from_millis(expected_ms))
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_for_429_waits_for_reset_when_quota_is_exhausted_or_unknown() {
+        let now = DateTime::UNIX_EPOCH;
+        for remaining in [Some(0), None] {
+            let limit = RateLimitInfo {
+                remaining,
+                reset_at: Some(now + chrono::Duration::seconds(40)),
+                retry_after_seconds: None,
+            };
+            assert_eq!(
+                compute_rate_limit_backoff(429, &limit, now, 0, 0.5),
+                Some(Duration::from_millis(40_500))
+            );
+        }
     }
 
     #[test]
