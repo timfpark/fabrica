@@ -2754,9 +2754,18 @@ impl<E: GhExecutor> GhClient<E> {
         repo: &str,
         issue_number: u64,
     ) -> Result<Vec<GhIssueComment>, GhError> {
+        self.conversation_comments(repo, issue_number, true).await
+    }
+
+    async fn conversation_comments(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        use_etag_cache: bool,
+    ) -> Result<Vec<GhIssueComment>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments?per_page=100");
         let (comments, _) = self
-            .get_paginated_list::<GhIssueComment>(&endpoint, false)
+            .get_paginated_list::<GhIssueComment>(&endpoint, use_etag_cache)
             .await?;
         Ok(comments)
     }
@@ -3349,7 +3358,7 @@ mutation($threadId: ID!) {
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<PrConversationComment>, GhError> {
-        let raw = self.get_issue_comments(repo, pr_number).await?;
+        let raw = self.conversation_comments(repo, pr_number, false).await?;
         Ok(raw
             .into_iter()
             .filter_map(|c| {

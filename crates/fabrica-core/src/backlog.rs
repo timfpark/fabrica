@@ -1717,6 +1717,9 @@ pub enum ParentDisposition {
     /// Retain the parent at its priority and insert its children immediately after it.
     RescopeParent {
         outcome: String,
+        /// Inserted child issue numbers to append to the parent's existing prerequisites,
+        /// in first-seen order. An empty list adds no dependencies.
+        child_prerequisites: Vec<u64>,
     },
 }
 
@@ -1760,7 +1763,8 @@ pub enum BacklogMutation {
         targets: Option<BTreeSet<u64>>,
     },
     /// `downstream` maps each dependent to the ordered refs replacing the parent.
-    /// A rescope may include the parent itself in that list.
+    /// A rescope may keep the parent in a dependent's list, but the parent is never a
+    /// downstream target. Use `RescopeParent::child_prerequisites` for its blockers.
     Decompose {
         issue_number: u64,
         agent: String,
@@ -1889,7 +1893,7 @@ impl BacklogMutation {
             Self::UpdateOutcome { outcome, .. }
             | Self::Release { outcome, .. }
             | Self::Decompose {
-                disposition: ParentDisposition::RescopeParent { outcome },
+                disposition: ParentDisposition::RescopeParent { outcome, .. },
                 ..
             } => Some(unescape_gfm_pipes(&sanitize_agent_outcome(outcome))),
             _ => None,
@@ -1956,12 +1960,20 @@ pub struct PatchedBacklog {
     pub updated_dependent_issues: Vec<u64>,
     /// Exact post-rewrite sets computed from the pre-write snapshot, not the verification GET.
     pub expected_prerequisites: BTreeMap<u64, Vec<u64>>,
+    rescope_precondition: Option<RescopePrecondition>,
     pub unblocked_dependent_issues: Vec<u64>,
     /// Previously unblocked rows whose `Outcome` was reverted to `Blocked on prerequisites`
     /// (with empty prerequisites and empty `Owner`) and re-applied during a conflict retry.
     pub reapplied_unblocked_issues: Vec<u64>,
     /// Malformed non-target rows preserved verbatim (caller may log `backlog.row_malformed`).
     pub preserved_malformed_rows: Vec<(usize, String, RowMalformedReason)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RescopePrecondition {
+    owner: Option<String>,
+    outcome: String,
+    prerequisites: BTreeSet<u64>,
 }
 
 /// Normalizes an agent-written `Outcome` cell per ADR 0004 Sections 1–2:
@@ -2166,6 +2178,29 @@ fn prerequisite_rewrites(
                     continue;
                 }
                 new
+            }
+            BacklogMutation::Decompose {
+                disposition:
+                    ParentDisposition::RescopeParent {
+                        child_prerequisites,
+                        ..
+                    },
+                children,
+                ..
+            } if target == old => {
+                let mut refs = row.prerequisites.clone();
+                for &number in child_prerequisites {
+                    if !children.iter().any(|child| child.issue_number == number) {
+                        return Err(BacklogPatchError::InvariantViolation(format!(
+                            "prerequisite #{number} is not a child of rescoped parent #{old}"
+                        )));
+                    }
+                    if !refs.contains(&number) {
+                        refs.push(number);
+                    }
+                }
+                expected.insert(target, refs);
+                continue;
             }
             BacklogMutation::Decompose { downstream, .. } => {
                 match (row.prerequisites.contains(&old), downstream.get(&target)) {
@@ -2378,6 +2413,7 @@ pub fn patch_backlog_body_with_complete_options(
     let mut reapplied_unblocked_issues = Vec::new();
     let mut expected_modified_indices: BTreeSet<usize> = BTreeSet::new();
     let mut removed_row_index: Option<usize> = None;
+    let mut rescope_precondition = None;
 
     match mutation {
         BacklogMutation::InsertRow { row, position } => {
@@ -2403,17 +2439,18 @@ pub fn patch_backlog_body_with_complete_options(
             }
             let lines = format_new_rows(&doc, children)?;
             if let BacklogMutation::Decompose {
-                disposition: ParentDisposition::RescopeParent { outcome },
+                disposition: ParentDisposition::RescopeParent { .. },
                 ..
             } = mutation
             {
-                let rewritten = rewrite_row_with_cell_edits(
-                    raw_body,
-                    &row.raw,
-                    &[(doc.columns.outcome, sanitize_agent_outcome(outcome))],
-                );
-                replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
-                expected_modified_indices.insert(idx);
+                rescope_precondition = Some(RescopePrecondition {
+                    owner: parent
+                        .owner
+                        .as_ref()
+                        .map(|login| login.to_ascii_lowercase()),
+                    outcome: parent.outcome.clone(),
+                    prerequisites: parent.prerequisites.iter().copied().collect(),
+                });
                 replacements.push(insert_rows(
                     raw_body,
                     &doc,
@@ -2565,17 +2602,27 @@ pub fn patch_backlog_body_with_complete_options(
     let expected_prerequisites = prerequisite_rewrites(&doc, mutation)?;
     if !expected_prerequisites.is_empty() {
         for (row, valid) in doc.valid_rows() {
-            if let Some(refs) = expected_prerequisites.get(&valid.issue_number)
-                && *refs != valid.prerequisites
+            let Some(refs) = expected_prerequisites.get(&valid.issue_number) else {
+                continue;
+            };
+            let mut edits = Vec::new();
+            if let BacklogMutation::Decompose {
+                issue_number,
+                disposition: ParentDisposition::RescopeParent { outcome, .. },
+                ..
+            } = mutation
+                && valid.issue_number == *issue_number
             {
-                let rewritten = rewrite_row_with_cell_edits(
-                    raw_body,
-                    &row.raw,
-                    &[(doc.columns.prerequisite, format_prerequisites(refs))],
-                );
+                edits.push((doc.columns.outcome, sanitize_agent_outcome(outcome)));
+            }
+            if *refs != valid.prerequisites {
+                edits.push((doc.columns.prerequisite, format_prerequisites(refs)));
+                updated_dependent_issues.push(valid.issue_number);
+            }
+            if !edits.is_empty() {
+                let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
                 replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
                 expected_modified_indices.insert(row.raw.row_index);
-                updated_dependent_issues.push(valid.issue_number);
             }
         }
     }
@@ -2613,6 +2660,7 @@ pub fn patch_backlog_body_with_complete_options(
         removed_target_row,
         updated_dependent_issues,
         expected_prerequisites,
+        rescope_precondition,
         unblocked_dependent_issues,
         reapplied_unblocked_issues,
         preserved_malformed_rows,
@@ -2879,6 +2927,7 @@ impl PatchedBacklog {
 
     /// A retry may pick up new dependents, but must not silently lose a previously targeted
     /// row when a human deletes it or replaces the old reference with something else.
+    /// A rescope also requires the original parent owner, outcome and prerequisite set.
     pub fn retry_precondition(
         &self,
         body: &str,
@@ -2900,7 +2949,19 @@ impl PatchedBacklog {
                 }
             }
         }
-        check_conflict_retry_precondition_with_options(body, repo, mutation, conwip, source)
+        let result =
+            check_conflict_retry_precondition_with_options(body, repo, mutation, conwip, source);
+        if let ConflictPrecondition::Reapply(candidate) = &result
+            && candidate.rescope_precondition != self.rescope_precondition
+        {
+            return ConflictPrecondition::HumanSuperseded {
+                details: format!(
+                    "parent #{} owner, outcome or prerequisites changed",
+                    mutation.issue_number()
+                ),
+            };
+        }
+        result
     }
 }
 
@@ -3770,6 +3831,7 @@ mod tests {
         let rescope = split(
             ParentDisposition::RescopeParent {
                 outcome: "Narrow | scope".into(),
+                child_prerequisites: vec![],
             },
             &[1],
         );
@@ -3789,6 +3851,64 @@ mod tests {
                 None,
                 &rescope,
                 DependencySource::Table
+            ),
+            VerificationOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn rescope_appends_only_declared_children_and_verifies_the_full_parent_set() {
+        let input = EDIT_TABLE.replace(" None ", " #8, #5 ");
+        let rescope = |child_prerequisites| BacklogMutation::Decompose {
+            issue_number: 1,
+            agent: "agent-a".into(),
+            children: vec![child(4, &[]), child(5, &[]), child(6, &[]), child(7, &[])],
+            disposition: ParentDisposition::RescopeParent {
+                outcome: "Narrow | scope".into(),
+                child_prerequisites,
+            },
+            downstream: BTreeMap::from([(2, vec![1, 4])]),
+        };
+        let mutation = rescope(vec![6, 5, 6, 4]);
+        let patch = patch_backlog_body(&input, None, &mutation).unwrap();
+        assert_eq!(
+            patch.body,
+            input
+                .replace(
+                    "#8, #5 | Open |",
+                    "#8, #5, #6, #4 | Narrow \\| scope |\r\n\
+                     | | #4 A \\| B | 4 | | `api` | None | Ready |\r\n\
+                     | | #5 A \\| B | 5 | | `api` | None | Ready |\r\n\
+                     | | #6 A \\| B | 6 | | `api` | None | Ready |\r\n\
+                     | | #7 A \\| B | 7 | | `api` | None | Ready |"
+                )
+                .replace("|#8, #1, #7|", "| #8, #1, #4, #7 |")
+        );
+        let verify = |refs| {
+            patch.verify(
+                &patch.body.replace("#8, #5, #6, #4", refs),
+                None,
+                &mutation,
+                DependencySource::Table,
+            )
+        };
+        assert_eq!(verify("4;6;5;8"), VerificationOutcome::Verified);
+        for changed in ["#5, #6, #4", "#8, #5, #6", "#8, #5, #6, #4, #7"] {
+            assert!(matches!(
+                verify(changed),
+                VerificationOutcome::Failed { .. }
+            ));
+        }
+        let independent = rescope(vec![]);
+        let patch =
+            patch_backlog_body(&EDIT_TABLE.replace(" None ", "-"), None, &independent).unwrap();
+        assert!(patch.body.contains("|-| Narrow \\| scope |"));
+        assert!(matches!(
+            patch.verify(
+                &patch.body.replace("|-|", "|#4|"),
+                None,
+                &independent,
+                DependencySource::Table,
             ),
             VerificationOutcome::Failed { .. }
         ));

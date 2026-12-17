@@ -1,7 +1,10 @@
-//! ADR 0011 read-only planning contracts and prerequisite validation.
+//! ADR 0011 planning contracts, prerequisite validation and human split decisions.
 
 use crate::backlog::detect_prerequisite_cycles;
 use crate::config::DecompositionConfig;
+use crate::marker::{
+    ByteSpan, proposal_parent, strip_non_executable_markdown, strip_up_to_three_spaces,
+};
 use crate::output::FindingSeverity;
 use crate::stage::ReasoningStage;
 use serde::{Deserialize, Serialize};
@@ -111,6 +114,63 @@ pub struct DesignDecision {
     pub blocking: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAction<'a> {
+    Approve { overrides: &'a str },
+    Decline { reason: Option<&'a str> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitCommand<'a> {
+    pub proposal_id: &'a str,
+    pub action: SplitAction<'a>,
+    pub span: ByteSpan,
+}
+
+/// Parse only standalone commands. Keep the complete argument tail for validation
+/// against the trusted proposal after the caller has authorized the commenter.
+pub fn parse_split_commands(body: &str) -> Vec<SplitCommand<'_>> {
+    strip_non_executable_markdown(body)
+        .into_iter()
+        .filter_map(|line| {
+            let text = strip_up_to_three_spaces(line.text)?;
+            let rest = text
+                .strip_prefix("/fabrica")?
+                .strip_prefix(char::is_whitespace)?
+                .trim_start();
+            let (verb, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim();
+            let (proposal_id, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            proposal_parent(proposal_id)?;
+            let args = args.trim_start();
+            let action = match verb {
+                "approve-split" => SplitAction::Approve { overrides: args },
+                "decline-split" => SplitAction::Decline {
+                    reason: (!args.is_empty()).then_some(args),
+                },
+                _ => return None,
+            };
+            Some(SplitCommand {
+                proposal_id,
+                action,
+                span: line.span,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecisionOverrideError {
+    #[error("Override {position} must have the form `d<number>=<option>`.")]
+    Malformed { position: usize },
+    #[error("Override {position} refers to a decision not in this proposal.")]
+    UnknownDecision { position: usize },
+    #[error("Override {position} is not an available option for `{decision}`.")]
+    UnknownOption { position: usize, decision: String },
+    #[error("Override {position} repeats `{decision}`. Choose only one option per decision.")]
+    Duplicate { position: usize, decision: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecompositionOutput {
     pub schema_version: u32,
@@ -155,6 +215,46 @@ fn populated(values: &[String]) -> bool {
 }
 
 impl DecompositionOutput {
+    /// Resolve a complete set of choices, including recommendations for omitted decisions.
+    pub fn resolve_decisions(
+        &self,
+        overrides: &str,
+    ) -> Result<BTreeMap<String, String>, DecisionOverrideError> {
+        let mut choices = BTreeMap::new();
+        for (index, token) in overrides.split_whitespace().enumerate() {
+            let position = index + 1;
+            let (id, option) = token
+                .split_once('=')
+                .filter(|(id, option)| {
+                    numbered_id(id, 'd') && !option.is_empty() && !option.contains('=')
+                })
+                .ok_or(DecisionOverrideError::Malformed { position })?;
+            let decision = self
+                .open_design_decisions
+                .iter()
+                .find(|d| d.decision_id == id)
+                .ok_or(DecisionOverrideError::UnknownDecision { position })?;
+            if !decision.options.iter().any(|o| o.id == option) {
+                return Err(DecisionOverrideError::UnknownOption {
+                    position,
+                    decision: id.into(),
+                });
+            }
+            if choices.insert(id.to_owned(), option.to_owned()).is_some() {
+                return Err(DecisionOverrideError::Duplicate {
+                    position,
+                    decision: id.into(),
+                });
+            }
+        }
+        for decision in &self.open_design_decisions {
+            choices
+                .entry(decision.decision_id.clone())
+                .or_insert_with(|| decision.recommended_option_id.clone());
+        }
+        Ok(choices)
+    }
+
     pub(crate) fn validate(&self, request: Option<&DecompositionRequest>) -> Result<(), String> {
         if !self.parent_depends_on_local.is_empty()
             && (self.verdict != DecompositionVerdict::Proposed
@@ -421,6 +521,63 @@ mod tests {
                 "recommended_option_id":"a","affects_children":["c1"],"blocking":true}],
             "clarification_questions":[]
         })
+    }
+
+    #[test]
+    fn split_commands_only_parse_standalone_executable_lines() {
+        let decline = "/fabrica decline-split dec-42-1234abcd";
+        let body = format!(
+            "```md\n{decline}\n```\n~~~\n{decline}\n~~~\n> {decline}\n    {decline}\n\t{decline}\n\
+             <!--\n{decline}\n-->\nExample: {decline}\n/fabrica approve-split dec-42-X\n\
+             /fabrica approve-split dec-42-1234abcd d1=b d2=a\r\n  {decline} revisit later\r\n{decline}"
+        );
+        let commands = parse_split_commands(&body);
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].proposal_id, "dec-42-1234abcd");
+        assert_eq!(
+            commands[0].action,
+            SplitAction::Approve {
+                overrides: "d1=b d2=a"
+            }
+        );
+        assert_eq!(
+            commands[1].action,
+            SplitAction::Decline {
+                reason: Some("revisit later")
+            }
+        );
+        assert_eq!(commands[2].action, SplitAction::Decline { reason: None });
+    }
+
+    #[test]
+    fn split_overrides_resolve_defaults_and_reject_invalid_or_repeated_choices() {
+        let mut plan: DecompositionOutput = serde_json::from_value(proposal()).unwrap();
+        let mut second = plan.open_design_decisions[0].clone();
+        second.decision_id = "d2".into();
+        second.options[1].id = "other".into();
+        plan.open_design_decisions.push(second);
+        assert_eq!(plan.resolve_decisions("").unwrap()["d1"], "a");
+        let choices = plan.resolve_decisions("d1=b").unwrap();
+        assert_eq!(choices["d1"], "b");
+        assert_eq!(choices["d2"], "a");
+        for invalid in ["d1", "d1=", "d01=a", "d1=a=b", "d1=b trailing"] {
+            assert!(matches!(
+                plan.resolve_decisions(invalid),
+                Err(DecisionOverrideError::Malformed { .. })
+            ));
+        }
+        assert!(matches!(
+            plan.resolve_decisions("d3=b"),
+            Err(DecisionOverrideError::UnknownDecision { .. })
+        ));
+        assert!(matches!(
+            plan.resolve_decisions("d2=b"),
+            Err(DecisionOverrideError::UnknownOption { .. })
+        ));
+        assert!(matches!(
+            plan.resolve_decisions("d1=a d1=b"),
+            Err(DecisionOverrideError::Duplicate { .. })
+        ));
     }
 
     fn parse(stage: ReasoningStage, value: &Value) -> Result<StageOutput, String> {
