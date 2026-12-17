@@ -1,17 +1,20 @@
 use fabrica_copilot::harness::{CopilotStageHarness, StageExecutionRequest};
 use fabrica_core::agent::GitWorkspacePort;
-use fabrica_core::config::{FabricaConfig, LogFormat, LogLevel, PromptBudgetsConfig};
+use fabrica_core::config::{
+    CliOverrides, EnvOverrides, FabricaConfig, LogFormat, LogLevel, PromptBudgetsConfig,
+};
 use fabrica_core::copilot::{IssueCreditBudget, OriginMainReader, StageOutcome};
 use fabrica_core::output::{OutputValidationContext, ReviewVerdict, StageOutput};
 use fabrica_core::prompt::{
-    AdrSummaryEntry, CommentEntry, PromptContext, PromptOverrides, ScopedGuideSources,
-    render_stage_prompt,
+    AdrSummaryEntry, CommentEntry, PromptContext, PromptOverrides, RenderedPrompt,
+    ScopedGuideSources, TruncationRecord, render_stage_prompt, strip_frontmatter,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::CorrelationContext;
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
+use fabrica_git::preview::load_preview_guides;
 use fabrica_git::worktree::{WorktreeManager, read_file_from_origin_main};
 use fabrica_github::app::{GitHubReadOnlyCredentialProvider, ReadOnlyCredentialSource};
 use fabrica_observability::host::detect_host_profile;
@@ -303,6 +306,181 @@ fn cli_render_prompt_renders_stage_prompt_cleanly() {
     assert!(stdout.contains("<!-- fabrica:output:start -->"));
     assert!(stdout.contains("Pull Request #42"));
     assert!(!stdout.contains("{{"));
+}
+
+fn repository_budgets() -> PromptBudgetsConfig {
+    FabricaConfig::load_from_yaml_str(
+        Some(include_str!("../../../.fabrica/config.yml")),
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .expect("parse checked-out .fabrica/config.yml")
+    .prompts
+    .budgets
+}
+
+fn repository_review(root: &Path, files: &[&str], budgets: &PromptBudgetsConfig) -> RenderedPrompt {
+    let changed_files = files
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect::<Vec<_>>();
+    let issue_body = "## Subsystems\nagent, repo";
+    let guides = load_preview_guides(root, Stage::Review, issue_body, &changed_files).unwrap();
+    let scoped = guides.scoped.expect("review guide sources");
+    for (path, _) in &scoped.instruction_files {
+        assert!(
+            path.ends_with(".instructions.md"),
+            "loaded reference {path}"
+        );
+    }
+    let ctx = PromptContext {
+        repo: "sample/app".into(),
+        issue_number: 10,
+        issue_title: "Review guide coverage".into(),
+        issue_body: issue_body.into(),
+        pr_number: Some(42),
+        agents_guide: guides.agents_guide.expect("root AGENTS.md"),
+        adr_index: guides.adr_index.expect("docs/adrs/README.md"),
+        relevant_adrs: guides.relevant_adrs,
+        scoped_guide_sources: Some(scoped),
+        changed_files,
+        ..Default::default()
+    };
+    render_stage_prompt(Stage::Review, &ctx, &PromptOverrides::default(), budgets).unwrap()
+}
+
+fn guide_truncation(rendered: &RenderedPrompt) -> Option<&TruncationRecord> {
+    rendered
+        .truncations
+        .iter()
+        .find(|r| matches!(r.category.as_str(), "scoped_guides" | "total_prompt"))
+}
+
+const RUST_RULES: &str = ".github/instructions/rust.instructions.md";
+const MIXED_FILES: &[&str] = &[
+    "crates/fabrica-core/src/lib.rs",
+    "webapp/src/App.tsx",
+    "docs/development.md",
+    "tools/check",
+    ".github/instructions/adr-authoring.md",
+];
+
+#[test]
+fn repository_review_injects_complete_guides_within_configured_budgets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let budgets = repository_budgets();
+    let tracked = run_git(
+        &root,
+        &[
+            "ls-files",
+            "*/AGENTS.md",
+            ".github/instructions/*.instructions.md",
+        ],
+    );
+    let all_guides = [
+        RUST_RULES,
+        "crates/AGENTS.md",
+        "docs/AGENTS.md",
+        "tools/AGENTS.md",
+        "webapp/AGENTS.md",
+    ];
+    assert_eq!(
+        tracked.lines().collect::<Vec<_>>(),
+        all_guides,
+        "update mixed guide coverage"
+    );
+    let cases: &[(&[&str], &[&str])] = &[
+        (
+            &["crates/fabrica-core/src/lib.rs"],
+            &[RUST_RULES, "crates/AGENTS.md"],
+        ),
+        (&["Cargo.toml"], &[RUST_RULES]),
+        (&["Cargo.lock"], &[RUST_RULES]),
+        (&["rust-toolchain.toml"], &[RUST_RULES]),
+        (&["webapp/src/App.tsx"], &["webapp/AGENTS.md"]),
+        (MIXED_FILES, &all_guides),
+    ];
+    for &(files, expected) in cases {
+        let rendered = repository_review(&root, files, &budgets);
+        let matched = &rendered.selection.matched_scoped_guides;
+        let sources: Vec<_> = std::iter::once("AGENTS.md")
+            .chain(matched.iter().map(String::as_str))
+            .map(|path| (path, std::fs::read_to_string(root.join(path)).unwrap()))
+            .collect();
+        let sizes: Vec<_> = sources
+            .iter()
+            .map(|(path, text)| (path, text.len()))
+            .collect();
+        let context = format!(
+            "changed: {files:?}, matched: {matched:?}, source bytes: {sizes:?}; \
+             scoped_guides {}/{}, total_prompt {}/{} bytes (rendered/limit)",
+            rendered.selection.scoped_guides_bytes,
+            budgets.scoped_guides_bytes,
+            rendered.rendered_bytes,
+            budgets.total_prompt_bytes,
+        );
+        if let Some(record) = guide_truncation(&rendered) {
+            panic!(
+                "{} requested {} bytes, configured limit {} bytes; {context}",
+                record.category, record.original_bytes, record.budget_bytes
+            );
+        }
+        assert!(
+            rendered.selection.scoped_guides_bytes <= budgets.scoped_guides_bytes,
+            "{context}"
+        );
+        assert!(
+            rendered.rendered_bytes <= budgets.total_prompt_bytes,
+            "{context}"
+        );
+        assert_eq!(matched, expected, "{context}");
+        for (path, source) in sources {
+            let body = strip_frontmatter(&source).trim();
+            assert!(
+                !body.is_empty() && rendered.content.contains(body),
+                "incomplete {path}; {context}"
+            );
+        }
+        // The guides link to this checklist; its contents must not be injected.
+        let checklist = include_str!("../../../.github/instructions/adr-authoring.md");
+        assert!(
+            !rendered
+                .content
+                .contains(strip_frontmatter(checklist).trim()),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn repository_review_detects_clipping_even_when_rendered_bytes_fit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let budgets = repository_budgets();
+    let full = repository_review(&root, MIXED_FILES, &budgets);
+    for (category, requested) in [
+        ("scoped_guides", full.selection.scoped_guides_bytes),
+        ("total_prompt", full.rendered_bytes),
+    ] {
+        let mut tight = budgets.clone();
+        let limit = requested - 1;
+        if category == "scoped_guides" {
+            tight.scoped_guides_bytes = limit;
+        } else {
+            tight.total_prompt_bytes = limit;
+        }
+        let clipped = repository_review(&root, MIXED_FILES, &tight);
+        assert!(clipped.selection.scoped_guides_bytes <= tight.scoped_guides_bytes);
+        assert!(clipped.rendered_bytes <= tight.total_prompt_bytes);
+        let record = guide_truncation(&clipped).expect("must detect clipping from the record");
+        assert_eq!(
+            (
+                record.category.as_str(),
+                record.original_bytes,
+                record.budget_bytes
+            ),
+            (category, requested, limit)
+        );
+    }
 }
 
 #[test]
