@@ -324,11 +324,8 @@ impl RepositorySetup {
     ) -> Result<Option<u64>, &'static str> {
         self.validate(proposed)?;
         let branch = &target.default_branch;
-        if onboarding_target(gh, repo).await? != *target
-            || head(gh, repo, branch).await?.as_ref() != Some(&self.base)
-            || head(gh, repo, BRANCH).await? != self.branch_head
-            || preview_setup(gh, repo, backlog).await? != approved
-        {
+        self.check_target(gh, repo, target).await?;
+        if preview_setup(gh, repo, backlog).await? != approved {
             return Err(CHANGED);
         }
         let (ok, items) = provision_setup(gh, repo, false, backlog, Some(approved)).await;
@@ -435,13 +432,23 @@ impl RepositorySetup {
                 audit.errors.push(ADMIN.into());
             }
         }
+        self.check_target(gh, repo, target).await?;
+        Ok(Governance { audit, plan })
+    }
+
+    pub async fn check_target(
+        &self,
+        gh: &GhClient<impl GhExecutor>,
+        repo: &str,
+        target: &OnboardingTarget,
+    ) -> Result<(), &'static str> {
         if onboarding_target(gh, repo).await? != *target
-            || head(gh, repo, branch).await?.as_ref() != Some(&self.base)
+            || head(gh, repo, &target.default_branch).await?.as_ref() != Some(&self.base)
             || head(gh, repo, BRANCH).await? != self.branch_head
         {
             return Err(CHANGED);
         }
-        Ok(Governance { audit, plan })
+        Ok(())
     }
 
     pub async fn activate(

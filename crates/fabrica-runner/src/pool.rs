@@ -60,7 +60,7 @@ pub(crate) fn resolve_pool_dir(
     default_pool_dir(repo, per_repo, xdg.as_deref(), home.as_deref()).map_err(|e| e.to_string())
 }
 
-fn resolve_github_api_base_url() -> Result<String, String> {
+pub(crate) fn resolve_github_api_base_url() -> Result<String, String> {
     match std::env::var("FABRICA_GITHUB_API_BASE_URL") {
         Ok(raw) if !raw.trim().is_empty() => validate_github_api_base_url(&raw)
             .map_err(|err| format!("FABRICA_GITHUB_API_BASE_URL is invalid: {err}")),
