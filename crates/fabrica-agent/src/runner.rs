@@ -1187,6 +1187,9 @@ impl IssueAgentRunner {
                 .await?;
             if !self.is_own_pr(&live_detail.pr)
                 || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+                || !self
+                    .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                    .await
             {
                 continue;
             }
@@ -4468,6 +4471,7 @@ mod tests {
         final_publish_error: Option<u16>,
         human_gate_publish_error: Option<u16>,
         labels_during_ci: Option<(u64, Vec<String>)>,
+        closing_issues_on_check: HashMap<usize, (u64, Vec<u64>)>,
         gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
@@ -5262,7 +5266,16 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.check_runs_calls.push(git_ref.to_string());
-                if guard.check_runs_calls.len() == 2
+                let call = guard.check_runs_calls.len();
+                if let Some((number, issues)) = guard.closing_issues_on_check.remove(&call) {
+                    let pr = guard
+                        .open_prs
+                        .iter_mut()
+                        .find(|p| p.number == number)
+                        .unwrap();
+                    pr.closing_issues = Some(issues);
+                }
+                if call == 2
                     && let Some((number, labels)) = guard.labels_during_ci.take()
                 {
                     if let Some(issue) = guard.issues.get_mut(&number) {
