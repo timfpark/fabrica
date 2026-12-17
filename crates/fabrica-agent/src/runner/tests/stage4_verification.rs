@@ -20,6 +20,18 @@ fn review_state() -> FakeGitHubState {
     state
 }
 
+fn approval(login: &str) -> PrReview {
+    PrReview {
+        id: 1,
+        author: login.into(),
+        author_association: AuthorAssociation::Contributor,
+        state: "APPROVED".into(),
+        commit_id: Some("a".repeat(40)),
+        body: String::new(),
+        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+    }
+}
+
 fn substitute(
     github: &Arc<FakeGitHub>,
     git: Arc<FakeGitWorkspace>,
@@ -27,8 +39,9 @@ fn substitute(
 ) -> IssueAgentRunner {
     let mut config = FabricaConfig::default();
     config.review.wait_for_ci = false;
-    config.agents.trusted_logins = vec!["agent-alpha".into(), "agent-gamma".into()];
-    make_runner(
+    let pool = ["agent-alpha", "agent-gamma", "peer[bot]", "other[bot]"];
+    config.agents.trusted_logins = pool.map(String::from).into();
+    let mut runner = make_runner(
         config,
         github.clone(),
         FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
@@ -37,7 +50,10 @@ fn substitute(
         FakeLocalChecks::new(vec![]),
         FakeRuntime::new(),
         RecordingTelemetry::new(),
-    )
+    );
+    runner.ctx.env_overrides.trusted_agent_logins =
+        Some(runner.config.agents.trusted_logins.clone());
+    runner
 }
 
 #[tokio::test]
@@ -158,8 +174,17 @@ fn resolved_fix() -> FakeGitHubState {
 
 #[tokio::test]
 async fn stage4_verification_968_publishes_only_for_unchanged_head_and_review() {
-    for change in ["none", "head", "review", "reply"] {
-        let state = resolved_fix();
+    for change in ["none", "head", "review", "reply", "claimed"] {
+        let mut state = resolved_fix();
+        if change == "claimed" {
+            state.open_prs[0].assignees.clear();
+            state.comment_author = Some("peer[bot]".into());
+            state.approval_on_submit = Some(approval("peer[bot]"));
+            state.check_runs.insert(
+                "a".repeat(40),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(42))],
+            );
+        }
         let pr = state.open_prs[0].clone();
         let github = FakeGitHub::new(state);
         let live = github.clone();
@@ -168,7 +193,7 @@ async fn stage4_verification_968_publishes_only_for_unchanged_head_and_review() 
             unified_diff: "diff --git a/agent_adapter.rs b/agent_adapter.rs\n--- a/agent_adapter.rs\n+++ b/agent_adapter.rs\n@@ -870 +870 @@\n-parse_backlog_document(body)?;\n+let Ok(doc) = parse_backlog_document(body) else { return Ok(Vec::new()); };\n".into(),
             diff_stat: String::new(), changed_files: vec!["agent_adapter.rs".into()],
         };
-        let runner = substitute(
+        let mut runner = substitute(
             &github,
             git,
             vec![Box::new(move |_, req, _| {
@@ -212,9 +237,48 @@ async fn stage4_verification_968_publishes_only_for_unchanged_head_and_review() 
                 Ok(ok_stage_result(parsed.output, 0.2))
             })],
         );
-        let outcome = runner.execute_stage4_peer_review(pr).await.unwrap();
+        let telemetry = RecordingTelemetry::new();
+        let outcome = if change == "claimed" {
+            runner.ports.telemetry = telemetry.clone();
+            runner.ctx.agent_login = "peer[bot]".into();
+            runner.config.review.wait_for_ci = true;
+            runner.run_once().await.unwrap()
+        } else {
+            runner.execute_stage4_peer_review(pr).await.unwrap()
+        };
         let state = github.0.lock().unwrap();
-        if change == "none" {
+        if change == "claimed" {
+            assert!(
+                matches!(
+                    outcome,
+                    CycleOutcome::PeerReviewSubmitted {
+                        needs_review_removed: true,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(state.dismissals.len(), 1);
+            let request = &state.dismissals[0];
+            assert_eq!(request.original_reviewer, "agent-gamma");
+            assert_eq!(request.substitute_reviewer, "peer[bot]");
+            assert_eq!((request.review_id, request.approval_id), (701, 1));
+            assert_eq!(state.pr_labels_at_review_release, Some(vec![]));
+            assert!(
+                telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == "review.dismissal"
+                        && e.pr_number == Some(60)
+                        && e.head_sha.as_ref() == Some(&request.head_sha)
+                        && e.fields["original_reviewer"] == "agent-gamma"
+                        && e.fields["substitute_reviewer"] == "peer[bot]"
+                        && e.fields["review_id"] == 701
+                        && e.fields["approval_id"] == 1
+                        && e.fields["outcome"] == "verified")
+            );
+        } else if change == "none" {
+            assert_eq!(state.dismissals.len(), 0);
             assert!(matches!(
                 outcome,
                 CycleOutcome::PeerReviewSubmitted {
@@ -235,6 +299,224 @@ async fn stage4_verification_968_publishes_only_for_unchanged_head_and_review() 
             assert_eq!(state.submitted_reviews.len(), 0);
         }
     }
+}
+
+fn verify_folded() -> StageCallback {
+    Box::new(|_, req, _| {
+        let items: Vec<_> = req.validation_ctx.review.as_ref().unwrap().targets.iter().map(|t| {
+            json!({"review_id":t.review_id,"finding_id":t.finding_id,"outcome":"addressed",
+                "path":"src/lib.rs","line":2,"side":"RIGHT",
+                "explanation":format!("Input guard handles the missing case in review {}.", t.review_id),
+                "regression_check":"Valid inputs still reach the original handler."})
+        }).collect();
+        let review = serde_json::from_value(json!({
+            "stage":"review","schema_version":1,"summary":"Fixed","review_body":"Guard added.",
+            "verdict":"approve","findings":[],
+            "verification":{"repo":"example-org/example-repo","pr_number":60,"head_sha":"a".repeat(40),"items":items}
+        })).unwrap();
+        Ok(ok_stage_result(StageOutput::Review(review), 0.2))
+    })
+}
+
+#[tokio::test]
+async fn stage4_verification_requires_live_approval_claim_and_head_through_dismissal() {
+    for case in [
+        "claim",
+        "wrong_id",
+        "wrong_actor",
+        "wrong_sha",
+        "revoked",
+        "pause",
+        "push",
+        "denied",
+        "unknown",
+        "second_vote",
+    ] {
+        let mut state = review_state();
+        let mut submitted = approval("agent-alpha");
+        match case {
+            "claim" => state.reassigned_on_submit = Some("agent-gamma".into()),
+            "wrong_id" => submitted.id = 42,
+            "wrong_actor" => submitted.author = "agent-beta".into(),
+            "wrong_sha" => submitted.commit_id = Some("c".repeat(40)),
+            "pause" => state.labels_during_review_submit = Some(vec![LABEL_NEEDS_HUMAN.into()]),
+            "push" => {
+                state.pr_head_sha_on_get.insert(
+                    60,
+                    VecDeque::from([
+                        "a".repeat(40),
+                        "a".repeat(40),
+                        "a".repeat(40),
+                        "c".repeat(40),
+                    ]),
+                );
+            }
+            "denied" => {
+                state.dismissal_outcome = Some(ReviewDismissalOutcome::DeniedOrUnsupported {
+                    status_code: Some(403),
+                });
+            }
+            "unknown" => state.dismissal_outcome = Some(ReviewDismissalOutcome::Unknown),
+            _ => {}
+        }
+        state.approval_on_submit = Some(submitted);
+        let pr = state.open_prs[0].clone();
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let mut runner = substitute(&github, git.clone(), vec![verify_folded()]);
+        if case == "revoked" {
+            runner.ctx.env_overrides.trusted_agent_logins = None;
+            *git.refreshed_config_yaml.lock().unwrap() =
+                Some("version: 1\nagents:\n  trusted_logins: [agent-alpha]".into());
+        }
+        if case == "second_vote" {
+            runner.config.review.required_approvals = 2;
+        }
+        let outcome = runner.execute_stage4_peer_review(pr).await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    needs_review_removed: false,
+                    ..
+                }
+            ),
+            "{case}: {outcome:?}"
+        );
+        {
+            let state = github.0.lock().unwrap();
+            assert!(state.removed_labels.is_empty(), "{case}");
+            assert_eq!(
+                state.dismissals.len(),
+                usize::from(matches!(
+                    case,
+                    "push" | "denied" | "unknown" | "second_vote"
+                )),
+                "{case}"
+            );
+            if case == "claim" {
+                assert_eq!(state.open_prs[0].assignees, ["agent-gamma"]);
+            }
+        }
+        if matches!(case, "denied" | "unknown") {
+            // A restart immediately after posting approval must not replay the review or PUT.
+            github.0.lock().unwrap().open_prs[0]
+                .assignees
+                .push("agent-alpha".into());
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.submitted_reviews.len(), 1);
+            assert_eq!(state.dismissals.len(), 1);
+            assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+            assert_eq!(state.open_prs[0].assignees.len(), 0);
+            assert!(state.posted_comments.iter().any(|(pr, body)| *pr == 60
+                && body.contains("agent-alpha")
+                && body.contains("agent-gamma")
+                && body.contains("701")
+                && body.contains(&"a".repeat(40))
+                && body.contains(case)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage4_verification_respects_live_claim_and_recovers_after_confirmed_dismissal() {
+    let mut state = review_state();
+    state.open_prs[0].assignees = vec!["agent-gamma".into()];
+    let github = FakeGitHub::new(state);
+    let mut runner = substitute(&github, FakeGitWorkspace::new(), vec![]);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.open_prs[0].assignees, ["agent-gamma"]);
+        // Crash after GitHub recorded both writes but before label and claim cleanup.
+        state.open_prs[0].assignees = vec!["agent-alpha".into()];
+        let reviews = state.pr_reviews.get_mut(&60).unwrap();
+        reviews[0].state = "DISMISSED".into();
+        reviews.push(approval("agent-alpha"));
+    }
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].labels.len(), 0);
+    assert_eq!(state.open_prs[0].assignees.len(), 0);
+    assert_eq!(state.submitted_reviews.len(), 0);
+    assert_eq!(state.dismissals.len(), 0);
+}
+
+#[tokio::test]
+async fn stage4_verification_dismisses_only_matching_pool_blockers_and_recounts_votes() {
+    for mixed in [true, false] {
+        let mut state = review_state();
+        let reviews = state.pr_reviews.get_mut(&60).unwrap();
+        for (id, login) in [(702, "other[bot]"), (703, "human"), (704, "external[bot]")] {
+            if mixed || id == 702 {
+                reviews.push(PrReview {
+                    id,
+                    author: login.into(),
+                    ..reviews[0].clone()
+                });
+            }
+        }
+        reviews.push(PrReview {
+            id: 705,
+            ..approval("first-peer")
+        });
+        state.approval_on_submit = Some(approval("agent-alpha"));
+        let github = FakeGitHub::new(state);
+        let mut runner = substitute(&github, FakeGitWorkspace::new(), vec![verify_folded()]);
+        runner.config.review.required_approvals = 2;
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(outcome, CycleOutcome::PeerReviewSubmitted {needs_review_removed, ..} if needs_review_removed != mixed),
+            "{outcome:?}"
+        );
+        let state = github.0.lock().unwrap();
+        assert_eq!(
+            state
+                .dismissals
+                .iter()
+                .map(|r| r.review_id)
+                .collect::<Vec<_>>(),
+            [701, 702]
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage5a_requeues_addressed_pool_blocker_after_interrupted_feedback_despite_quorum() {
+    let mut state = review_state();
+    state.open_prs[0].labels.clear();
+    state.open_prs[0].assignees.clear();
+    state
+        .pr_reviews
+        .get_mut(&60)
+        .unwrap()
+        .push(approval("agent-alpha"));
+    state.pr_conversation_comments.insert(
+        60,
+        vec![PrConversationComment {
+            id: "fb-1".into(),
+            author_login: "agent-beta".into(),
+            author_user_type: None,
+            author_association: AuthorAssociation::Member,
+            created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap(),
+            body: format!(
+                "<!-- fabrica:attempt v=1 type=feedback count=1 head={} from={} -->",
+                "a".repeat(40),
+                "b".repeat(40)
+            ),
+        }],
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = substitute(&github, FakeGitWorkspace::new(), vec![]);
+    runner.ctx.agent_login = "agent-beta".into();
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview { .. }
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+    assert_eq!(state.dismissals.len(), 0);
 }
 
 #[tokio::test]

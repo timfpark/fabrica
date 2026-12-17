@@ -10,10 +10,10 @@ subsystems:
 
 ## Decision summary
 
-* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (Stage 4 re-review), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (conditional review input and output), and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (explicit pool trust for substitute verification).
+* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (Stage 4 re-review), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (conditional review input and output), and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (explicit pool trust for substitute verification); amended 2026-12-17 by [ADR 0027](./0027-trusted-peer-re-review.md).
 * Subsystems: `agent`, `repo`
 * An independent Stage 4 peer must explain each active objection from another trusted pool reviewer against the exact PR head. Neither a resolved thread, a feedback disposition, an applied suggestion nor an approval count proves a fix.
-* Publish the evidence in the commit-pinned review. Do not change claim routing, quorum, labels, merge gates or GitHub review dismissal. The original change request remains active.
+* Publish the evidence in the commit-pinned review. Verification alone leaves the original request active. [ADR 0027](./0027-trusted-peer-re-review.md) governs routing and targeted dismissal by the same substitute.
 
 ## Context
 
@@ -119,4 +119,4 @@ Counting an unrelated approval or trusting the author's closure is cheaper but
 cannot establish coverage. Requiring the original reviewer alone prevents
 independent checks. Native GitHub state adds reads and conservative rejection
 of incomplete legacy reviews, but avoids a new marker protocol or shared disk.
-Automatic reassignment and dismissal are deferred.
+See ADR 0027 for the subsequent decision on claim routing and dismissal.

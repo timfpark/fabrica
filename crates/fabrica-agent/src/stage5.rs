@@ -103,6 +103,19 @@ impl IssueAgentRunner {
             .await)
     }
 
+    async fn requeue_after_feedback(
+        &self,
+        pr: &mut AgentPullRequest,
+        corr: &CorrelationContext,
+    ) -> Result<(), AgentError> {
+        self.ports
+            .github
+            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+            .await?;
+        self.change_draft_state(pr, DraftChange::Stage5PushNoCiWait, corr)
+            .await
+    }
+
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
     /// and Human Escalation) per ADRs 0002 & 0003.
     #[allow(clippy::too_many_lines)]
@@ -357,18 +370,21 @@ impl IssueAgentRunner {
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
                 setup.corr.stage = Some(Stage::Feedback.into());
-                // Before spending a Stage 5a Copilot session (or counting against
-                // `limits.max_review_rounds`), escalate immediately when every active
-                // `CHANGES_REQUESTED` review was already addressed by an author-posted
-                // `type=feedback` marker in the active reset window, no actionable unresolved
-                // threads remain, and required peer approvals on `current_head_sha` are met.
+                // An interrupted feedback round can leave its marker but no queue label.
+                // The author can restore the queue, never dismiss another review.
+                let has_active_bot_cr = !active_bot_changes_requested_reviews(
+                    &pr_author,
+                    &reviews,
+                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                )
+                .is_empty();
                 let peer_approvals_on_head =
                     count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
                 if unresolved_threads.is_empty()
                     && changes_requested
-                    && peer_approvals_on_head_met
+                    && (has_active_bot_cr || peer_approvals_on_head_met)
                     && are_changes_requested_already_addressed(
                         &pr_author,
                         &active_changes_requested,
@@ -377,6 +393,16 @@ impl IssueAgentRunner {
                         &comment_policy,
                     )
                 {
+                    if has_active_bot_cr {
+                        self.requeue_after_feedback(&mut live_detail.pr, &iter_corr)
+                            .await?;
+                        let _ = worktree.cleanup();
+                        return Ok(CycleOutcome::PrAwaitingReview {
+                            issue_number: issue.number,
+                            pr_number,
+                            head_sha: current_head_sha,
+                        });
+                    }
                     let reviewers = active_changes_requested
                         .iter()
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
@@ -996,12 +1022,6 @@ impl IssueAgentRunner {
                     count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                let has_active_bot_cr = !active_bot_changes_requested_reviews(
-                    &pr_author,
-                    &reviews,
-                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
-                )
-                .is_empty();
                 if !actual_commits_created
                     && changes_requested
                     && peer_approvals_on_head_met
@@ -1045,20 +1065,8 @@ impl IssueAgentRunner {
                         &reviews,
                     );
                 if needs_reapproval {
-                    self.ports
-                        .github
-                        .add_issue_labels(
-                            &self.ctx.repo,
-                            pr_number,
-                            &[LABEL_NEEDS_REVIEW.to_string()],
-                        )
+                    self.requeue_after_feedback(&mut live_detail.pr, &fb_corr)
                         .await?;
-                    self.change_draft_state(
-                        &mut live_detail.pr,
-                        DraftChange::Stage5PushNoCiWait,
-                        &fb_corr,
-                    )
-                    .await?;
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,
