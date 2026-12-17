@@ -3347,6 +3347,9 @@ pub trait TelemetryStore: Send + Sync {
         participants: &'a [IssueParticipantRecord],
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
 
+    /// Lists participants whose `[first_seen_at, last_seen_at]` interval overlaps
+    /// the query range inclusively: `last_seen_at >= from` when `from` is set
+    /// and `first_seen_at <= to` when `to` is set.
     fn list_issue_participants<'a>(
         &'a self,
         query: &'a TimeRangeQuery,

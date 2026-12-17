@@ -963,6 +963,39 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         BTreeSet::from([(repo_a.to_string(), 10), (repo_b.to_string(), 20)])
     );
 
+    // The reviewer on repo_a participated from t2 through t3.
+    let reference = InMemoryTelemetryStore::default();
+    reference
+        .upsert_issue_participants(&participants)
+        .await
+        .unwrap();
+    let mid = t2 + Duration::seconds(30);
+    for (from, to, expected_count) in [
+        (None, Some(t2), 1),
+        (Some(t3), None, 1),
+        (Some(t1), Some(mid), 1),
+        (Some(mid), Some(t4), 1),
+        (Some(t2), Some(mid), 1),
+        (Some(mid), Some(mid), 1),
+        (Some(t0), Some(t1), 0),
+        (Some(t4), Some(t5), 0),
+    ] {
+        let range = TimeRangeQuery {
+            repo: Some(repo_a.to_string()),
+            agent: Some(agent_b.to_string()),
+            from,
+            to,
+        };
+        let role = Some(AgentIssueRole::Reviewer);
+        let expected = reference
+            .list_issue_participants(&range, role)
+            .await
+            .unwrap();
+        assert_eq!(expected.len(), expected_count, "{range:?}");
+        let actual = store.list_issue_participants(&range, role).await.unwrap();
+        assert_eq!(actual, expected, "{expected_backend}: {range:?}");
+    }
+
     // Filter list_issue_lifecycles by agent + role (Any / Author / Reviewer).
     let b_any = store
         .list_issue_lifecycles(
