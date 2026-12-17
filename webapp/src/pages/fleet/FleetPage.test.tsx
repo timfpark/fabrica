@@ -85,6 +85,12 @@ class StubEventSource {
     this.dispatch("open", new Event("open"));
   }
 
+  emitReconnect(): void {
+    this.readyState = EVENT_SOURCE_CONNECTING;
+    this.dispatch("error", new Event("error"));
+    this.emitOpen();
+  }
+
   emitNamedEvent(
     type: string,
     payload: unknown,
@@ -748,6 +754,111 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     expect(screen.getByRole("note")).toHaveTextContent("Time unavailable");
   });
 
+  it("keeps an outstanding handoff received during initial hydration in its repo and agent scope", async () => {
+    const agent = makeAgent();
+    let resolveSnapshot: ((response: Response) => void) | null = null;
+    stubFetch((url) => {
+      if (!url.searchParams.has("repo")) {
+        return { agents: [agent] };
+      }
+      return new Promise<Response>((resolve) => {
+        resolveSnapshot = resolve;
+      });
+    });
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(StubEventSource.instances).toHaveLength(1));
+    const sse = StubEventSource.instances[0];
+    const updated = { ...agent, escalation: makeEscalation() };
+    act(() => {
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent: updated });
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: { ...updated, repo: "octo/demo" },
+      });
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: { ...updated, agent: "octo-agent-beatriz[bot]" },
+      });
+    });
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSnapshot!(Response.json({ agents: [agent] }));
+    });
+    const card = screen.getByRole("article");
+    expect(card).toHaveAccessibleName(`${agent.agent} on ${agent.repo}`);
+    expect(card).toHaveTextContent("Needs attention");
+    expect(card).toHaveTextContent("Issue #42 on GitHub");
+  });
+
+  it.each(["reconnect", "resync"])(
+    "keeps the latest resolution when a stale %s snapshot arrives",
+    async (reason) => {
+      const escalation = makeEscalation();
+      const agent = makeAgent({ escalation });
+      const peer = makeAgent({ agent: "octo-agent-beatriz[bot]" });
+      let resolveRefresh: ((response: Response) => void) | null = null;
+      let refreshing = false;
+      stubFetch((url) => {
+        if (!refreshing || !url.searchParams.has("repo")) {
+          return { agents: [agent] };
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      });
+      render(
+        <MemoryRouter initialEntries={["/?repo=timfpark%2Ffabrica"]}>
+          <App />
+        </MemoryRouter>,
+      );
+      const card = await screen.findByRole("article");
+      expect(card).toHaveTextContent("Needs attention");
+      refreshing = true;
+      const sse = StubEventSource.instances[0];
+      act(() => {
+        if (reason === "reconnect") {
+          sse?.emitReconnect();
+        } else {
+          sse?.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+            reason: "lagged",
+            replay_window: 256,
+            last_event_id: 10,
+          });
+        }
+      });
+      await waitFor(() => expect(resolveRefresh).not.toBeNull());
+      act(() => {
+        sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent });
+        sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+          agent: {
+            ...agent,
+            escalation: {
+              ...escalation,
+              state: "resolved",
+              resolved_at: new Date().toISOString(),
+            },
+          },
+        });
+      });
+      expect(card).toHaveTextContent("Resolved");
+
+      await act(async () => {
+        resolveRefresh!(Response.json({ agents: [agent, peer] }));
+      });
+      expect(screen.getAllByRole("article")).toHaveLength(2);
+      expect(card).toHaveTextContent("Resolved");
+      expect(card).not.toHaveTextContent("Needs attention");
+    },
+  );
+
   it("recovers fleet state via REST snapshot on stream.resync_required", async () => {
     const escalation = makeEscalation();
     let callCount = 0;
@@ -1305,7 +1416,7 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     });
   });
 
-  it("resets snapshot state to loading on repo and agent scope changes and ignores interleaved fleet.updated frames until the scoped snapshot resolves", async () => {
+  it("resets to loading on scope changes and applies only matching frames when the scoped snapshot resolves", async () => {
     const alejandro = makeAgent({
       repo: "timfpark/fabrica",
       agent: "octo-agent-alejandro[bot]",
@@ -1466,9 +1577,23 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
         name: "octo-agent-alejandro[bot] on timfpark/fabrica",
       }),
     ).not.toBeInTheDocument();
-    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
-    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
     expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("1");
+
+    // Leave a repository refresh in flight across the agent scope change.
+    resolveDemoFetch = null;
+    act(() => {
+      demoStream?.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+        reason: "lagged",
+        replay_window: 256,
+        last_event_id: 102,
+      });
+    });
+    await waitFor(() => expect(resolveDemoFetch).not.toBeNull());
+    act(() => {
+      demoStream?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent: carlos });
+    });
 
     // Narrow global agent filter to beatriz while its fetch stays pending
     const globalAgentSelect = screen.getByLabelText<HTMLSelectElement>("Agent");
@@ -1496,6 +1621,20 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
     expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
 
+    const agentStream = StubEventSource.instances.find(
+      (instance) => !instance.closed,
+    );
+    act(() => {
+      agentStream?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: { ...beatriz, escalation: makeEscalation() },
+      });
+    });
+    await act(async () => {
+      resolveDemoFetch!(Response.json({ agents: [beatriz, carlos] }));
+    });
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+
     expect(resolveAgentFetch).not.toBeNull();
     await act(async () => {
       resolveAgentFetch!(
@@ -1519,6 +1658,7 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
     expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+    expect(screen.getByRole("article")).toHaveTextContent("Needs attention");
   });
 
   it("clears fleet cards and counts on same-scope HTTP 404 but retains both on transient errors", async () => {
