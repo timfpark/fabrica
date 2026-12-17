@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod baselines;
+pub mod escalations;
 pub mod fleet;
 pub mod http;
 pub mod ingestion;
@@ -22,6 +23,7 @@ pub use baselines::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
     compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
 };
+pub use escalations::query_escalations;
 pub use fleet::{
     FleetLivenessService, RUN_TAKEOVER_GRACE_SECONDS, classify_fleet_liveness, project_fleet_event,
     project_fleet_states,

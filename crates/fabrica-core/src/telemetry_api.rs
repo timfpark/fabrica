@@ -3224,6 +3224,15 @@ pub trait TelemetryStore: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>;
 
+    /// Read label and completion evidence for explicit issue/PR numbers, including
+    /// PR merges recorded on issue timelines. Never follow current lifecycle links.
+    /// Empty input returns no rows. Callers order rows by occurrence and stable ID.
+    fn list_github_work_events<'a>(
+        &'a self,
+        repo: &'a str,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>;
+
     /// Direct primary-key lookup on `(repo, issue_number)` in `issue_lifecycles`.
     fn get_issue_lifecycle<'a>(
         &'a self,
@@ -3715,6 +3724,24 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded list_github_work_events [$($except)*] {
+            fn list_github_work_events<'a>(
+                &'a $self,
+                repo: &'a str,
+                numbers: &'a [u64],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredGitHubTimelineEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_github_work_events(repo, numbers)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded get_issue_lifecycle [$($except)*] {
             fn get_issue_lifecycle<'a>(
                 &'a $self,
@@ -3960,6 +3987,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except get_issue_github_timeline $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except list_github_work_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except get_issue_lifecycle $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4014,6 +4044,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded query_topology_projections [query_topology_projections $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_topology_backfill_units [list_topology_backfill_units $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_github_work_events [list_github_work_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycle [get_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8086,6 +8117,15 @@ mod tests {
                 _repo: &'a str,
                 _issue_trace_id: &'a str,
             ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_github_work_events<'a>(
+                &'a self,
+                _repo: &'a str,
+                _numbers: &'a [u64],
+            ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>
+            {
                 Box::pin(ready(Ok(Vec::new())))
             }
 

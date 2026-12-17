@@ -26,6 +26,7 @@ estimated_reading_time: 2
 * `topology`: ADR 0017 per-unit locking and atomic replacement of stage executions, transitions, loop cycles, and optional lifecycle summaries. Migration `0006` indexes workflow-run events and seeds `workflow_units` for incremental backfill. A nullable tracking flag distinguishes pending units from completed projections with no rows. Scoped reads return metadata and bounded unit projections in one snapshot.
 * `query`: Keyset cursor encoding/decoding and multi-repo / per-agent SQL query builders.
 * `store`: `PostgresTelemetryStore` implementing `fabrica_core::TelemetryStore`.
+  * `list_github_work_events` binds an array of original issue and PR numbers in one repository, including PR merges recorded on issue timelines, for [work-level escalations](../fabrica-telemetry/README.md#work-level-escalations).
 
 ## Running PostgreSQL integration tests
 

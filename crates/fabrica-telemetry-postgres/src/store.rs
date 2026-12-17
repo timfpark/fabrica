@@ -1090,6 +1090,36 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn list_github_work_events<'a>(
+        &'a self,
+        repo: &'a str,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if numbers.is_empty() {
+                return Ok(Vec::new());
+            }
+            let numbers = numbers
+                .iter()
+                .map(|&n| u64_to_i64(n, "entity_number"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = sqlx_core::query::query(
+                "SELECT repo, entity_type, entity_number, github_event_id, event_type,
+                        actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
+                 FROM github_timeline_events
+                 WHERE repo = $1 AND entity_type IN ('issue', 'pr')
+                   AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged')
+                   AND (entity_number = ANY($2) OR (event_type = 'merged' AND pr_number = ANY($2)))",
+            )
+            .bind(repo)
+            .bind(numbers)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| TelemetryStoreError::Query(format!("failed to list_github_work_events: {e}")))?;
+            rows.iter().map(row_to_github_timeline_event).collect()
+        })
+    }
+
     fn list_issue_lifecycles<'a>(
         &'a self,
         query: &'a IssuesQuery,

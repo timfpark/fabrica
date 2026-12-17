@@ -7,12 +7,13 @@
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
+use fabrica_core::escalations::{EscalationSnapshot, EscalationStatus};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, HostProfile, LogRecord, MAX_HEARTBEAT_ERROR_BYTES, MetricKind,
-    MetricRecord, RunnerHeartbeatFields, RunnerState, RunnerStopReason, RunnerStoppedFields,
-    WorkflowId, compute_issue_trace_id, event_fields, events, fields_from_serialize,
-    truncate_error_for_heartbeat,
+    CorrelationContext, DiagnosticTarget, HostProfile, LogRecord, MAX_HEARTBEAT_ERROR_BYTES,
+    MetricKind, MetricRecord, RunnerHeartbeatFields, RunnerState, RunnerStopReason,
+    RunnerStoppedFields, WorkflowId, compute_issue_trace_id, event_fields, events,
+    fields_from_serialize, truncate_error_for_heartbeat,
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
@@ -28,7 +29,7 @@ use fabrica_core::telemetry_api::{
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
     InMemoryTelemetryStore, KpisQueryService, StreamNotification, TelemetryEventHub,
-    TelemetryIngestionService,
+    TelemetryIngestionService, query_escalations,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -4459,6 +4460,268 @@ async fn run_event_conformance(store: &dyn TelemetryStore) {
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].workflow.as_str(), "custom");
     assert_eq!(pending[1].unit_key, "r2");
+}
+
+async fn escalation_conformance(store: &dyn TelemetryStore) -> EscalationSnapshot {
+    use DiagnosticTarget::{Issue, Pr};
+    use EscalationStatus::{Outstanding, Resolved, Unknown};
+
+    let repo = "test/escalations";
+    let at = |minute| dt("2026-12-14T12:00:00Z") + Duration::minutes(minute);
+    let trigger = |id: &str, issue, pr, minute| {
+        let mut event = make_event(
+            id,
+            events::ESCALATION_TRIGGERED,
+            repo,
+            "original",
+            at(minute),
+            issue,
+            Some(Stage::Feedback),
+        );
+        event.pr_number = pr;
+        event.fields.insert("label".into(), json!("needs-human"));
+        event.fields.insert("reason_code".into(), json!("blocked"));
+        event
+    };
+    let milestone =
+        |kind: &str, number, id: &str, action: &str, minute| StoredGitHubTimelineEvent {
+            repo: repo.into(),
+            entity_type: kind.into(),
+            entity_number: number,
+            github_event_id: id.into(),
+            event_type: action.into(),
+            label_name: Some("needs-human".into()),
+            occurred_at: at(minute),
+            actor: None,
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+        };
+    let mut dual = trigger("dual", Some(1), Some(11), 2);
+    dual.fields.insert("assigned_to".into(), json!("human"));
+    dual.fields.insert(
+        "diagnostic_comment".into(),
+        json!({
+            "target_kind": "pr", "target_number": 11, "comment_id": 42
+        }),
+    );
+    dual.fields.insert(
+        "checks".into(),
+        json!([
+            {"check_kind": "check_run", "check_id": 17, "workflow_run_id": 81},
+            {"check_kind": "commit_status", "check_id": 18}
+        ]),
+    );
+    let mut other = trigger("elsewhere", Some(1), None, 8);
+    other.repo = "test/other".into();
+    let records = [
+        other,
+        trigger("no-evidence", Some(3), None, 4),
+        trigger("review", None, Some(12), 3),
+        trigger("resolved", Some(2), None, 2),
+        dual.clone(),
+        dual,
+    ];
+    store.ingest_events(&records).await.unwrap();
+    let mut stopped =
+        make_fleet_state(repo, "original", "stopped", RunnerState::Idle, None, at(10));
+    stopped.stopped_at = Some(at(10));
+    store.upsert_fleet_state(&stopped).await.unwrap();
+    store
+        .upsert_issue_lifecycle(&make_lifecycle(
+            repo,
+            3,
+            IssueLifecycleStatus::Escalated,
+            Some("replacement"),
+            at(10),
+        ))
+        .await
+        .unwrap();
+    let timeline = [
+        milestone("issue", 1, "clear-issue", "unlabeled", 5),
+        milestone("pr", 11, "block-pr", "labeled", 1),
+        milestone("pr", 12, "block-review", "labeled", 2),
+        milestone("issue", 2, "clear", "unlabeled", 4),
+        milestone("issue", 3, "old", "unlabeled", 1),
+        StoredGitHubTimelineEvent {
+            repo: "test/other".into(),
+            ..milestone("issue", 3, "wrong-repo", "closed", 6)
+        },
+    ];
+    store
+        .upsert_github_timeline_events(&timeline)
+        .await
+        .unwrap();
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    assert_eq!(snapshot.outstanding_count(), 2);
+    assert_eq!(snapshot.items.len(), 4);
+    let first = &snapshot.items[&Issue(1)].latest;
+    assert_eq!(snapshot.items[&Issue(1)].previous.len(), 0);
+    assert_eq!(first.status, Outstanding);
+    assert_eq!(first.agent, "original");
+    assert_eq!(first.stage, Some(Stage::Feedback.into()));
+    assert_eq!(first.occurred_at, at(2));
+    assert_eq!((first.issue_number, first.pr_number), (Some(1), Some(11)));
+    assert_eq!(first.reason_code.as_deref(), Some("blocked"));
+    assert_eq!(first.label.as_deref(), Some("needs-human"));
+    assert_eq!(first.assigned_to.as_deref(), Some("human"));
+    assert_eq!(first.diagnostic_comment.unwrap().target, Pr(11));
+    assert_eq!(first.diagnostic_comment.unwrap().comment_id.get(), 42);
+    assert_eq!(first.checks.len(), 2);
+    assert_eq!(first.checks[0].workflow_run_id, Some(81));
+    let review = &snapshot.items[&Pr(12)].latest;
+    assert_eq!(review.status, Outstanding);
+    assert_eq!(review.issue_number, None);
+    assert_eq!(review.assigned_to, None);
+    assert_eq!(review.diagnostic_comment, None);
+    assert_eq!(
+        snapshot.items[&Issue(2)].latest.status,
+        Resolved { at: at(4) }
+    );
+    assert_eq!(snapshot.items[&Issue(3)].latest.status, Unknown);
+
+    let mut later = trigger("again", Some(2), None, 7);
+    later.agent = "second".into();
+    store
+        .ingest_events(&[later, records[3].clone()])
+        .await
+        .unwrap();
+    store
+        .upsert_github_timeline_events(&[
+            milestone("issue", 2, "recur", "labeled", 6),
+            milestone("pr", 11, "clear-pr", "unlabeled", 8),
+            timeline[1].clone(),
+        ])
+        .await
+        .unwrap();
+    store
+        .upsert_issue_lifecycle(&make_lifecycle(
+            repo,
+            3,
+            IssueLifecycleStatus::Merged,
+            Some("replacement"),
+            at(9),
+        ))
+        .await
+        .unwrap();
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    assert_eq!(snapshot.outstanding_count(), 2);
+    assert_eq!(
+        snapshot.items[&Issue(1)].latest.status,
+        Resolved { at: at(8) }
+    );
+    assert_eq!(
+        snapshot.items[&Issue(3)].latest.status,
+        Resolved { at: at(9) }
+    );
+    let recurring = &snapshot.items[&Issue(2)];
+    assert_eq!(recurring.latest.status, Outstanding);
+    assert_eq!(recurring.previous.len(), 1);
+    assert_eq!(recurring.previous[0].status, Resolved { at: at(4) });
+    assert_eq!(recurring.previous[0].agent, "original");
+    let original = query_escalations(store, repo, Some("original"))
+        .await
+        .unwrap();
+    assert_eq!(original.outstanding_count(), 1);
+    assert!(!original.items.contains_key(&Issue(2)));
+
+    // Late arrivals and equal timestamps must not make ingestion order authoritative.
+    let mut tied = trigger("tie-z", Some(4), None, 4);
+    tied.fields.insert(
+        "diagnostic_comment".into(),
+        json!({"target_kind": "pr", "target_number": 11, "comment_id": 42}),
+    );
+    store
+        .ingest_events(&[
+            tied,
+            trigger("tie-a", Some(4), None, 4),
+            trigger("older", Some(4), None, 1),
+            trigger("conflict", Some(5), None, 1),
+        ])
+        .await
+        .unwrap();
+    store
+        .upsert_github_timeline_events(&[
+            StoredGitHubTimelineEvent {
+                pr_number: Some(12),
+                ..milestone("issue", 99, "snapshot:pr:12:merged", "merged", 9)
+            },
+            milestone("issue", 5, "reopen", "reopened", 6),
+            milestone("issue", 5, "close", "closed", 5),
+            milestone("issue", 4, "remove-human", "unlabeled", 7),
+            StoredGitHubTimelineEvent {
+                label_name: Some("Needs-Clarification".into()),
+                ..milestone("issue", 4, "clarify", "labeled", 5)
+            },
+        ])
+        .await
+        .unwrap();
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    let tied = &snapshot.items[&Issue(4)];
+    assert_eq!(tied.latest.event_id, "tie-z");
+    assert_eq!(tied.latest.diagnostic_comment, None);
+    assert_eq!(tied.previous[0].event_id, "older");
+    assert_eq!(tied.previous[1].event_id, "tie-a");
+    assert_eq!(tied.latest.status, Outstanding);
+    assert_eq!(snapshot.items[&Issue(5)].latest.status, Unknown);
+    assert_eq!(
+        snapshot.items[&Pr(12)].latest.status,
+        Resolved { at: at(9) }
+    );
+    assert_eq!(snapshot.items[&Pr(12)].latest.issue_number, None);
+
+    store
+        .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+            label_name: Some("needs-clarification".into()),
+            ..milestone("issue", 4, "remove-clarification", "unlabeled", 8)
+        }])
+        .await
+        .unwrap();
+    store
+        .ingest_events(&[make_event(
+            "verified",
+            events::ISSUE_COMPLETED_RECONCILED,
+            repo,
+            "reconciler",
+            at(11),
+            Some(2),
+            None,
+        )])
+        .await
+        .unwrap();
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    assert_eq!(
+        snapshot.items[&Issue(4)].latest.status,
+        Resolved { at: at(8) }
+    );
+    assert_eq!(
+        snapshot.items[&Issue(2)].latest.status,
+        Resolved { at: at(11) }
+    );
+    assert_eq!(snapshot.outstanding_count(), 0);
+    snapshot
+}
+
+#[tokio::test]
+async fn escalation_store_conformance() {
+    let expected = escalation_conformance(&InMemoryTelemetryStore::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("escalations.db");
+    assert_eq!(
+        escalation_conformance(&SqliteTelemetryStore::open(&path).unwrap()).await,
+        expected
+    );
+    let reopened = SqliteTelemetryStore::open(&path).unwrap();
+    assert_eq!(
+        query_escalations(&reopened, "test/escalations", None)
+            .await
+            .unwrap(),
+        expected
+    );
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        assert_eq!(escalation_conformance(&env.store).await, expected);
+        env.teardown().await;
+    }
 }
 
 #[tokio::test]

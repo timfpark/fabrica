@@ -1751,6 +1751,42 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn list_github_work_events<'a>(
+        &'a self,
+        repo: &'a str,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(async move {
+            if numbers.is_empty() {
+                return Ok(Vec::new());
+            }
+            for &n in numbers {
+                u64_to_i64(n, "entity_number")?;
+            }
+            let numbers = serde_json::to_string(numbers)
+                .map_err(|e| TelemetryStoreError::Query(format!("encoding work numbers: {e}")))?;
+            self.with_conn(move |conn| {
+                let error = |e| TelemetryStoreError::Query(format!("failed to list_github_work_events: {e}"));
+                let mut stmt = conn.prepare(
+                    "WITH numbers AS (SELECT value FROM json_each(?2))
+                     SELECT repo, entity_type, entity_number, github_event_id, event_type,
+                            actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
+                     FROM github_timeline_events
+                     WHERE repo = ?1 AND entity_type IN ('issue', 'pr')
+                       AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged')
+                       AND (entity_number IN numbers OR (event_type = 'merged' AND pr_number IN numbers))",
+                ).map_err(error)?;
+                let mut rows = stmt.query(params![repo, numbers]).map_err(error)?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(error)? {
+                    out.push(decode_github_timeline_row(row)?);
+                }
+                Ok(out)
+            }).await
+        })
+    }
+
     fn list_issue_lifecycles<'a>(
         &'a self,
         query: &'a IssuesQuery,

@@ -23,6 +23,7 @@ estimated_reading_time: 1
 
 * `ingestion`: Idempotent event batch (`LogRecord`), metric batch (`MetricRecord`), and raw NDJSON line ingestion enforcing 64 KiB payload bounds, `telemetry_schema_version == 1`, defensive pattern-based secret scrubbing, and `issue_participants` (`author`/`reviewer`) projection.
 * `fleet`: Deterministic `agent_fleet_state` snapshot projection from `runner.heartbeat` and `runner.stopped` events plus query-time liveness classification (`active`, `idle`, `stale`, `offline`, `unmonitored`) with optional `repo` and `agent` filtering.
+* `escalations`: Shared [work-level escalation query](#work-level-escalations) for Fleet and Issues, independent of liveness and windowed KPI counts.
 * `agents`: Cross-repo and single-repo agent analytical query service (`GET /v1/agents` roster and `GET /v1/agents/{agent}/activity` drill-down with rolled-up liveness, per-repo and aggregate metrics, participated issues joined with `issue_lifecycles`, and cursor-paginated event feeds).
 * `baselines`: Deterministic `execution_baselines` projection from `command.completed`, `ci.check.completed`, and `ci.run.completed` events plus rolling command and CI baseline queries.
 * `reconciler`: Read-only background `GitHubTimelineReconciler` programmed against `TelemetryStore` and `GitHubTimelineClient` (default 60s active/handoff poll, 300s sweep) supporting explicit repository allowlists or dynamic telemetry-driven discovery, deduplicating milestones into `github_timeline_events`, emitting synthetic `pr.merged_reconciled` / `issue.completed_reconciled` close-out events for Stage 6 human-merged PRs, and materializing `issue_lifecycles` via `fabrica-core`'s wall-clock phase-decomposition calculator.
@@ -35,6 +36,18 @@ estimated_reading_time: 1
 * `ui`: Embedded web UI static asset and SPA fallback handler (`UiAssetSource`) enforcing immutable `/assets/*` caching, `no-cache` SPA fallback preserving percent-encoded `[bot]` and dotted routes, missing-asset / static-extension 404s, `/v1/*` JSON 404 isolation, and ADR 0008 security headers.
 * `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay, deterministic `stream.resync_required` emission (`invalid_last_event_id`, `replay_window_exceeded`, `replay_store_error`, `stream_lagged`, and `projection_topic_reconnect` whenever `fleet` or `lifecycle` is subscribed on `Last-Event-ID` reconnect), and periodic `stream.heartbeat` keep-alives.
 * `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and SSE component schemas per ADR 0009.
+
+## Work-level escalations
+
+`query_escalations(store, repo, agent)` reads one repository's `escalation.triggered` events without a rolling cutoff. It batches runner completion events, issue lifecycles and GitHub timeline evidence for the original work numbers. It needs no process cache or live GitHub requests. The optional agent filter applies to the latest trigger **after** reconstructing each history, not to the current assignee or the actor who resolved it.
+
+The key is the repository and original issue, or the original PR when no issue was recorded. A dual post contributes one item with both numbers. Triggers with neither number cannot identify work. Keep the original agent, stage, time, reason, label and optional assignee. Only use recorded check identifiers and a diagnostic comment whose target matches an original number and kind. Never infer a link from current work.
+
+Replay by occurrence time, breaking ties by stable event ID, not ingest sequence. Count each runner ID once and each GitHub ID once per entity. Retain earlier triggers and their state before the next trigger. A later escalation starts a new episode; an earlier removal or completion cannot resolve it. `outstanding_count()` counts only the latest **outstanding** episode of each item, not historical events.
+
+* **Outstanding:** A timeline `labeled` event confirms an active `needs-human` or `needs-clarification` blocker on either original thread. The runner can apply the label before emitting the trigger.
+* **Resolved:** After the trigger, a verified issue completion or closure, matching PR merge, or closure of PR-only work resolves it, even if labels remain. Use dated lifecycle milestones, runner or reconciled completion events, and GitHub close or merge events. Alternatively, require explicit removal of the reported blocker on every original target with no other confirmed blocker left. Keep the first verified resolution time. Closing an unmerged PR alone does not complete its issue.
+* **Unknown:** Missing confirmation, incomplete removals, contradictory lifecycle evidence or a subsequent reopening without fresh completion are not proof of either state. A trigger or `escalated` lifecycle alone does not prove a label is active. Elapsed time, reassignment, offline agents, reconnects and missing comments are not transitions.
 
 ## SSE Reconnect and Resync Semantics
 

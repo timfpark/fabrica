@@ -629,6 +629,36 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn list_github_work_events<'a>(
+        &'a self,
+        repo: &'a str,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if numbers.is_empty() {
+                return Ok(Vec::new());
+            }
+            let numbers: BTreeSet<_> = numbers.iter().copied().collect();
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .github_events
+                .iter()
+                .filter(|e| {
+                    e.repo == repo
+                        && matches!(e.entity_type.as_str(), "issue" | "pr")
+                        && matches!(
+                            e.event_type.as_str(),
+                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                        )
+                        && (numbers.contains(&e.entity_number)
+                            || (e.event_type == "merged"
+                                && e.pr_number.is_some_and(|n| numbers.contains(&n))))
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
     fn list_issue_lifecycles<'a>(
         &'a self,
         query: &'a IssuesQuery,

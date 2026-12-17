@@ -680,7 +680,7 @@ impl CopilotUsage {
 // ---------- Structured NDJSON log records ----------
 
 /// GitHub conversation containing the diagnostic, independent of the agent's current work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(
     tag = "target_kind",
     content = "target_number",
