@@ -1074,6 +1074,14 @@ impl IssueAgentRunner {
             // ---------- Sub-phase 5b: Watch, Attribute, and Fix CI ----------
             let mut ci_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::CiFix));
             ci_corr.head_sha = Some(current_head_sha.clone());
+            let awaiting_review = has_needs_review
+                || !are_required_approvals_met(
+                    &pr_author,
+                    &current_head_sha,
+                    self.config.review.required_approvals,
+                    live_detail.review_decision.as_deref(),
+                    &reviews,
+                );
 
             // The watchers own the full remote wait, including retries between polls.
             let ci_summary = match self
@@ -1083,6 +1091,7 @@ impl IssueAgentRunner {
                     &mut seen_completed_checks,
                     post_rerun,
                     rerun_request.is_some(),
+                    awaiting_review,
                 )
                 .await
             {
@@ -1123,6 +1132,10 @@ impl IssueAgentRunner {
                         ),
                         None if waiting_for_rerun => format!(
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not advance past the pre-rerun terminal snapshot within polling.ci_timeout_seconds ({}s; elapsed {}s).",
+                            self.config.polling.ci_timeout_seconds, elapsed_secs
+                        ),
+                        None if checks.is_empty() => format!(
+                            "No external CI checks were visible on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
                         None => format!(
@@ -1882,14 +1895,7 @@ impl IssueAgentRunner {
             conv_corr.head_sha = Some(current_head_sha.clone());
             let mut convergence = self.stage_phase(&conv_corr, "convergence");
             // Ensure required approvals are satisfied before advancing to Stage 6.
-            let approvals_met = are_required_approvals_met(
-                &pr_author,
-                &current_head_sha,
-                self.config.review.required_approvals,
-                live_detail.review_decision.as_deref(),
-                &reviews,
-            );
-            if has_needs_review || !approvals_met {
+            if awaiting_review {
                 if !has_needs_review {
                     self.ports
                         .github
@@ -2844,6 +2850,7 @@ impl IssueAgentRunner {
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun: Option<PostRerunExpectation>,
         rechecking_before_rerun: bool,
+        awaiting_review: bool,
     ) -> CiWatchOutcome {
         let (post_rerun_baselines, mut refreshed_checks) =
             post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
@@ -2921,7 +2928,11 @@ impl IssueAgentRunner {
                         &checks,
                         &observed_non_terminal,
                     );
-                    if summary.all_terminal && !waiting_for_rerun {
+                    // Zero checks permit peer review (ADR 0002), but never satisfy Stage 6a.
+                    if summary.all_terminal
+                        && !waiting_for_rerun
+                        && (awaiting_review || summary.total_checks > 0)
+                    {
                         // A pre-rerun refresh of the same failure isn't a second CI run.
                         if rechecking_before_rerun
                             && seen_completed.len() == previously_seen
