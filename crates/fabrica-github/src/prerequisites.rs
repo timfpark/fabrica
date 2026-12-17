@@ -423,7 +423,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         ))
     }
 
-    fn same_repo_native_edges(&self) -> BTreeMap<u64, Vec<u64>> {
+    pub(crate) fn same_repo_native_edges(&self) -> BTreeMap<u64, Vec<u64>> {
         let mut edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for (&issue_number, snapshot_opt) in &self.blocked_by_cache {
             let Some(snapshot) = snapshot_opt else {

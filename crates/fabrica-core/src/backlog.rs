@@ -400,6 +400,17 @@ impl BacklogDocument {
             .collect()
     }
 
+    /// Checks the candidate table together with any same-repository native blockers.
+    pub fn verify_acyclic(&self, native_edges: &BTreeMap<u64, Vec<u64>>) -> Result<(), String> {
+        if let Some(cycle) = detect_prerequisite_cycles(&self.prerequisite_edges(), native_edges)
+            .values()
+            .next()
+        {
+            return Err(format!("prerequisite cycle: {:?}", cycle.cycle_path));
+        }
+        Ok(())
+    }
+
     /// Iterates over malformed rows in table order.
     pub fn malformed_rows(&self) -> impl Iterator<Item = (&BacklogRow, &MalformedBacklogRow)> {
         self.rows
@@ -2908,12 +2919,7 @@ fn verify_table_edit(
     {
         return Err(format!("duplicate issue number {}", duplicate.raw_issue));
     }
-    if let Some(cycle) = detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new())
-        .values()
-        .next()
-    {
-        return Err(format!("prerequisite cycle: {:?}", cycle.cycle_path));
-    }
+    doc.verify_acyclic(&BTreeMap::new())?;
     let parent = mutation.issue_number();
     match mutation {
         BacklogMutation::Decompose {

@@ -208,7 +208,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
     }
 
     /// Configures the ADR 0019 `backlog.dependency_source` (`Merged`, `Table`, or `Native`) used
-    /// for Stage 6/1 completion unblocking and Stage 1 claim conflict retries.
+    /// for completion unblocking, claim conflict retries and structural edit cycle checks.
     #[must_use]
     pub const fn with_dependency_source(mut self, dependency_source: DependencySource) -> Self {
         self.dependency_source = dependency_source;
@@ -379,6 +379,44 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         })
     }
 
+    async fn merged_edit_cycle(
+        &self,
+        mutation: &BacklogMutation,
+        candidate: &PatchedBacklog,
+    ) -> Result<Option<String>, BacklogCoordinatorError> {
+        if self.dependency_source != DependencySource::Merged
+            || !matches!(
+                mutation,
+                BacklogMutation::InsertRow { .. }
+                    | BacklogMutation::ReplaceRow { .. }
+                    | BacklogMutation::UpdatePrerequisites { .. }
+                    | BacklogMutation::Decompose { .. }
+            )
+        {
+            return Ok(None);
+        }
+
+        // Scope the Stage 1 cache to this candidate: both rows and blockers can change on retry.
+        let doc = parse_backlog_document(&candidate.body, Some(&self.repo))
+            .map_err(BacklogPatchError::SchemaError)?;
+        let mut resolver = PrerequisiteResolver::new(
+            self.gh,
+            &self.repo,
+            self.backlog_issue_number,
+            self.telemetry,
+            self.corr_for(Some(mutation.issue_number())),
+        )
+        .with_dependency_source(self.dependency_source);
+        // Unlike an eligibility scan, cycle validation includes prerequisites of owned rows.
+        let mut issues = Vec::new();
+        for (_, row) in doc.valid_rows() {
+            issues.push(row.issue_number);
+            issues.extend_from_slice(&row.prerequisites);
+        }
+        resolver.prefetch_issue_states(&issues).await?;
+        Ok(doc.verify_acyclic(&resolver.same_repo_native_edges()).err())
+    }
+
     async fn acquire_with_stage_recovery(
         &self,
         mutation: &BacklogMutation,
@@ -521,6 +559,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                         Some(mutation.issue_number()),
                     );
                 }
+            }
+
+            if let Some(details) = self.merged_edit_cycle(mutation, &patched).await? {
+                return Err(BacklogPatchError::InvariantViolation(details).into());
             }
 
             if !patched.changed {
@@ -768,13 +810,19 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         mutation: &BacklogMutation,
         verify_attempt: u32,
     ) -> Result<RetryPrecheck, BacklogCoordinatorError> {
-        match patch.retry_precondition(
+        let mut precondition = patch.retry_precondition(
             body,
             Some(&self.repo),
             mutation,
             self.claim_conwip_limit,
             self.dependency_source,
-        ) {
+        );
+        if let ConflictPrecondition::Reapply(candidate) = &precondition
+            && let Some(details) = self.merged_edit_cycle(mutation, candidate).await?
+        {
+            precondition = ConflictPrecondition::HumanSuperseded { details };
+        }
+        match precondition {
             ConflictPrecondition::Reapply(candidate) => Ok(RetryPrecheck::Reapply(candidate)),
             ConflictPrecondition::SchemaError(schema_err) => {
                 self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
@@ -1951,6 +1999,265 @@ mod tests {
             run_id: "run-1".to_string(),
             ..Default::default()
         }
+    }
+
+    const EDIT_BODY: &str = "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n\
+                             |---|---|---|---|---|---|\n\
+                             | 10 | #10 Dependent | | | Waiting | #9 |\n";
+    const EDIT_DATE: &str = "Thu, 10 Dec 2026 18:30:10 GMT";
+
+    fn rewrite_prerequisite() -> BacklogMutation {
+        BacklogMutation::UpdatePrerequisites {
+            old: 9,
+            new: vec![11],
+            targets: None,
+        }
+    }
+
+    fn edit_graph(blocker_repo: &str) -> GhCommandOutput {
+        let issue = |nodes: Vec<serde_json::Value>| {
+            json!({
+                "__typename": "Issue", "state": "OPEN",
+                "blockedBy": {
+                    "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+                }
+            })
+        };
+        let graph = json!({"data": {"repository": {
+            "i10": issue(vec![]),
+            "i11": issue(vec![
+                json!({"number": 10, "state": "OPEN", "repository": {"nameWithOwner": blocker_repo}}),
+                json!({"number": 12, "state": "OPEN", "repository": {"nameWithOwner": "example-org/example-repo"}})
+            ]),
+            "i12": issue(vec![])
+        }}});
+        http_resp(200, "OK", EDIT_DATE, &graph.to_string())
+    }
+
+    async fn run_structural_edit(
+        source: DependencySource,
+        mutation: &BacklogMutation,
+        responses: Vec<GhCommandOutput>,
+    ) -> (
+        Result<BacklogMutationOutcome, BacklogCoordinatorError>,
+        Vec<RecordedCall>,
+    ) {
+        let gh =
+            GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
+                .without_sleep();
+        let sink = RecordingSink::new();
+        let coordinator = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".into()),
+            LocksConfig {
+                max_acquire_attempts: 1,
+                ..LocksConfig::default()
+            },
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &NoopMetricsSinkPort,
+            corr(),
+            TestRuntime::new(Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap()),
+        )
+        .with_dependency_source(source);
+        let result = coordinator.apply_mutation(mutation).await;
+        (result, gh.executor_for_test().calls())
+    }
+
+    #[tokio::test]
+    async fn structural_edits_reject_hybrid_cycles_in_the_candidate_before_patch() {
+        use fabrica_core::backlog::{InsertPosition, NewBacklogRow, ParentDisposition};
+        let child = NewBacklogRow {
+            issue_number: 11,
+            title: "Child".into(),
+            subsystems: vec![],
+            outcome: "Open".into(),
+            prerequisites: vec![],
+        };
+        let parent = "| 9 | #9 Parent | | | Open | None |\n";
+        let owned = EDIT_BODY.replace("| | Waiting", "| @other | Waiting");
+        for (body, mutation) in [
+            (EDIT_BODY.to_owned(), rewrite_prerequisite()),
+            // Owned #10 gains a prerequisite on #11, which has no row of its own.
+            (owned.clone(), rewrite_prerequisite()),
+            (
+                owned.replace("#9", "#11"),
+                BacklogMutation::InsertRow {
+                    position: InsertPosition::EndOfTable,
+                    row: child.clone(),
+                },
+            ),
+            (
+                owned.replace("#9", "#11") + parent,
+                BacklogMutation::ReplaceRow {
+                    issue_number: 9,
+                    agent: "agent-alpha".into(),
+                    children: vec![child.clone()],
+                },
+            ),
+            (
+                format!("{EDIT_BODY}{parent}"),
+                BacklogMutation::Decompose {
+                    issue_number: 9,
+                    agent: "agent-alpha".into(),
+                    children: vec![child],
+                    disposition: ParentDisposition::ReplaceWithChildren,
+                    downstream: [(10, vec![11])].into(),
+                },
+            ),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([issue_resp(1, &body), edit_graph("Example-Org/Example-Repo")]);
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &mutation, responses).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(BacklogCoordinatorError::Patch(BacklogPatchError::InvariantViolation(ref details)))
+                        if details.contains("prerequisite cycle")
+                ),
+                "{mutation:?}: {result:?}"
+            );
+            assert!(!calls.iter().any(|c| c.method == "PATCH"));
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+            let query = calls.iter().find(|c| c.endpoint == "/graphql").unwrap();
+            let body = query.body.as_deref().unwrap();
+            assert!(body.contains("i10:") && body.contains("i11:") && !body.contains("i9:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_edit_retry_rechecks_changed_native_edges_and_new_dependents() {
+        for (fresh, graph) in [
+            // Same issue numbers, but #11 is now blocked by local #10.
+            (EDIT_BODY.to_owned(), edit_graph("example-org/example-repo")),
+            // A new owner must not hide the off-table #11 -> #10 blocker on retry.
+            (
+                EDIT_BODY.replace("| | Waiting", "| @other | Waiting"),
+                edit_graph("example-org/example-repo"),
+            ),
+            // Same blockers, but the retry would rewrite new row #12 to depend on #11.
+            (
+                format!("{EDIT_BODY}| 12 | #12 Added | | | Waiting | #9 |\n"),
+                edit_graph("other-org/example-repo"),
+            ),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([
+                issue_resp(1, EDIT_BODY),
+                edit_graph("other-org/example-repo"),
+                http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#),
+                http_resp(200, "OK", EDIT_DATE, "{}"),
+                issue_resp(1, &fresh),
+                graph,
+            ]);
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses)
+                    .await;
+            assert!(
+                matches!(
+                    result,
+                    Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded { ref details, .. })
+                        if details.contains("prerequisite cycle")
+                ),
+                "{result:?}"
+            );
+            let queries: Vec<_> = calls.iter().filter(|c| c.endpoint == "/graphql").collect();
+            assert_eq!(queries.len(), 2);
+            assert_eq!(
+                queries[1].body.as_deref().unwrap().contains("i12:"),
+                fresh.contains("#12")
+            );
+            assert_eq!(calls.iter().filter(|c| c.method == "PATCH").count(), 1);
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_edit_allows_acyclic_merged_graph_and_skips_reads_in_other_modes() {
+        for source in [
+            DependencySource::Table,
+            DependencySource::Native,
+            DependencySource::Merged,
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.push(issue_resp(1, EDIT_BODY));
+            if source == DependencySource::Merged {
+                responses.push(edit_graph("other-org/example-repo"));
+            }
+            responses.extend([
+                http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#),
+                http_resp(200, "OK", EDIT_DATE, "{}"),
+                issue_resp(1, &EDIT_BODY.replace("#9", "#11")),
+            ]);
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(source, &rewrite_prerequisite(), responses).await;
+            assert_eq!(
+                result.unwrap(),
+                BacklogMutationOutcome::Updated {
+                    verify_retries: 0,
+                    no_op: false
+                }
+            );
+            assert_eq!(
+                calls.iter().filter(|c| c.endpoint == "/graphql").count(),
+                usize::from(source == DependencySource::Merged)
+            );
+            assert_eq!(calls.iter().filter(|c| c.method == "PATCH").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_edit_stops_on_failed_native_read_or_lease_loss_after_hydration() {
+        let mut responses = acquire_sequence("lock-1");
+        responses.extend([
+            issue_resp(1, EDIT_BODY),
+            http_resp(
+                200,
+                "OK",
+                EDIT_DATE,
+                r#"{"errors":[{"type":"FORBIDDEN","message":"denied"}]}"#,
+            ),
+        ]);
+        responses.extend(release_sequence("lock-1"));
+        let (result, calls) =
+            run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses).await;
+        assert!(matches!(
+            result,
+            Err(BacklogCoordinatorError::Gh(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            }))
+        ));
+        assert!(!calls.iter().any(|c| c.method == "PATCH"));
+        assert_eq!(calls.last().unwrap().method, "DELETE");
+
+        let mut responses = acquire_sequence("lock-1");
+        let lost = || http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"other"}}"#);
+        responses.extend([
+            issue_resp(1, EDIT_BODY),
+            edit_graph("other-org/example-repo"),
+            lost(),
+            lost(),
+        ]);
+        let (result, calls) =
+            run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses).await;
+        assert_eq!(
+            result.unwrap(),
+            BacklogMutationOutcome::AcquireExhaustedProceeded
+        );
+        assert_eq!(calls[4].endpoint, "/graphql");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c.method.as_str(), "PATCH" | "DELETE"))
+        );
     }
 
     #[tokio::test]
