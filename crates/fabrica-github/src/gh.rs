@@ -12,8 +12,8 @@ use fabrica_core::check_run::{CheckAnnotation, CheckRunRequest, CheckRunResult, 
 use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     CheckRunInfo, CiCheckKind, CiReadMode, PrReview, PrReviewThread, PrReviewThreadComment,
-    ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
-    is_check_passing_conclusion,
+    ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest, ReviewDismissalState,
+    ReviewSubmissionOutcome, ReviewSubmissionRequest, is_check_passing_conclusion,
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::governance::{
@@ -24,7 +24,7 @@ use fabrica_core::http::{
     parse_gh_api_include_output, parse_next_link_endpoint, requested_per_page,
 };
 use fabrica_core::init::InitActionStatus;
-use fabrica_core::marker::ActorUserType;
+use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -235,6 +235,9 @@ pub enum GhError {
 
     #[error("cannot publish Check Run: {0}")]
     CheckRun(String),
+
+    #[error("invalid review dismissal: {0}")]
+    InvalidReviewDismissal(&'static str),
 
     #[error("cannot provision Repository Ruleset: {0}")]
     RulesetProvisioning(&'static str),
@@ -983,6 +986,7 @@ enum RequestPolicy<'a> {
     Standard { allowed_statuses: &'a [u16] },
     AppendOnly,
     CheckRunWrite,
+    SingleAttempt,
 }
 
 fn api_error_message(body: &str) -> Option<String> {
@@ -1212,7 +1216,9 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<GhApiResponse, GhError> {
         let allowed_statuses = match policy {
             RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
-            RequestPolicy::CheckRunWrite | RequestPolicy::AppendOnly => &[],
+            RequestPolicy::CheckRunWrite
+            | RequestPolicy::AppendOnly
+            | RequestPolicy::SingleAttempt => &[],
         };
         let is_get = method.eq_ignore_ascii_case("GET");
         let cache_key = Self::etag_cache_key(method, endpoint);
@@ -1252,9 +1258,9 @@ impl<E: GhExecutor> GhClient<E> {
                 // Check Runs redact fields before budgeting and deduplication. Rewriting
                 // serialized JSON could alter the tuple persisted by GitHub or break escaping.
                 let redacted_payload = match policy {
-                    RequestPolicy::Standard { .. } | RequestPolicy::AppendOnly => {
-                        self.redact(&serialized)
-                    }
+                    RequestPolicy::Standard { .. }
+                    | RequestPolicy::AppendOnly
+                    | RequestPolicy::SingleAttempt => self.redact(&serialized),
                     RequestPolicy::CheckRunWrite => serialized,
                 };
                 std::io::Write::write_all(&mut tmp, redacted_payload.as_bytes())
@@ -1288,7 +1294,10 @@ impl<E: GhExecutor> GhClient<E> {
                 && !(parsed.status_code == 501 && allowed_statuses.contains(&501))
                 && matches!(policy, RequestPolicy::Standard { .. });
 
-            if (is_rate_limited || is_transient_5xx) && attempt < MAX_RATE_LIMIT_RETRIES {
+            if (is_rate_limited || is_transient_5xx)
+                && !matches!(policy, RequestPolicy::SingleAttempt)
+                && attempt < MAX_RATE_LIMIT_RETRIES
+            {
                 let delay = if is_rate_limited {
                     // Message-only 403s need the same backoff as a headerless 429.
                     compute_rate_limit_backoff(
@@ -3013,6 +3022,12 @@ impl<E: GhExecutor> GhClient<E> {
             .and_then(|r| r.pull_request))
     }
 
+    async fn get_pr_rest(&self, repo: &str, pr_number: u64) -> Result<GhPullRequest, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
     /// Fetches uncached REST mergeability and GraphQL review and closing data for the same head.
     pub async fn get_pr_uncached(
         &self,
@@ -3022,10 +3037,7 @@ impl<E: GhExecutor> GhClient<E> {
         let (owner, name) = repo
             .split_once('/')
             .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
-        let endpoint = format!("/repos/{repo}/pulls/{pr_number}");
-        let resp = self.api_request("GET", &endpoint, None, false).await?;
-        let mut pr: GhPullRequest = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let mut pr = self.get_pr_rest(repo, pr_number).await?;
         let payload = |extra: &str| {
             serde_json::json!({
                 "query": format!("query($owner: String!, $name: String!, $number: Int!) {{
@@ -3120,6 +3132,101 @@ impl<E: GhExecutor> GhClient<E> {
         let endpoint = format!("/repos/{repo}/pulls/{pr_number}/comments?per_page=100");
         let (comments, _) = self.get_paginated_list(&endpoint, false).await?;
         Ok(comments)
+    }
+
+    async fn dismissal_state(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        request: &ReviewDismissalRequest,
+    ) -> Result<ReviewDismissalState, GhError> {
+        let reviews = self.get_pr_reviews(repo, pr_number).await?;
+        // GitHub's dismissal endpoint has no expected-head parameter. Check it last.
+        let pr = self.get_pr_rest(repo, pr_number).await?;
+        if pr.number != pr_number
+            || pr.state != "open"
+            || !pr
+                .base
+                .repo
+                .is_some_and(|base| base.full_name.eq_ignore_ascii_case(repo))
+        {
+            return Ok(ReviewDismissalState::Stale);
+        }
+        let author = pr.user.as_ref().map_or("", |user| &user.login);
+        Ok(request.inspect(author, &pr.head.sha, &reviews))
+    }
+
+    /// Never replay the PUT, even on a rate limit. Only live state can confirm dismissal.
+    pub async fn dismiss_pr_review(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        request: &ReviewDismissalRequest,
+        policy: &TrustedActorPolicy,
+    ) -> Result<ReviewDismissalOutcome, GhError> {
+        use ReviewDismissalOutcome::{
+            AlreadySuperseded, DeniedOrUnsupported, Stale, Unknown, Verified,
+        };
+        use ReviewDismissalState as State;
+
+        if pr_number == 0
+            || fabrica_core::pool::validate_repo_slug(repo).is_err()
+            || repo.split('/').any(|part| matches!(part, "." | ".."))
+        {
+            return Err(GhError::InvalidReviewDismissal(
+                "expected a repository and positive PR number",
+            ));
+        }
+        let message = request
+            .audit_message(policy)
+            .map_err(GhError::InvalidReviewDismissal)?;
+        match self.dismissal_state(repo, pr_number, request).await {
+            Ok(State::Actionable) => {}
+            Ok(State::Dismissed | State::Superseded) => return Ok(AlreadySuperseded),
+            Ok(State::Stale) => return Ok(Stale),
+            Err(GhError::ApiStatus {
+                status_code: code @ (401 | 403 | 404 | 405 | 501),
+                ..
+            }) => {
+                return Ok(DeniedOrUnsupported {
+                    status_code: Some(code),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+
+        let endpoint = format!(
+            "/repos/{repo}/pulls/{pr_number}/reviews/{}/dismissals",
+            request.review_id
+        );
+        let payload = serde_json::json!({"event": "DISMISS", "message": self.redact(&message)});
+        let result = self
+            .request(
+                "PUT",
+                &endpoint,
+                Some(&payload),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
+            .await;
+        let after = self.dismissal_state(repo, pr_number, request).await;
+        if let Err(GhError::ApiStatus {
+            status_code: code @ (401 | 403 | 404 | 405 | 422 | 501),
+            ..
+        }) = result
+        {
+            return Ok(match after {
+                Ok(State::Dismissed | State::Superseded) => AlreadySuperseded,
+                _ => DeniedOrUnsupported {
+                    status_code: Some(code),
+                },
+            });
+        }
+        Ok(match after {
+            Ok(State::Dismissed) => Verified,
+            Ok(State::Superseded) => AlreadySuperseded,
+            Ok(State::Actionable | State::Stale) | Err(_) => Unknown,
+        })
     }
 
     /// Submits a `commit_id`-pinned pull request review via
@@ -4219,6 +4326,8 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod dismissal;
+
     use super::*;
     use std::collections::VecDeque;
 

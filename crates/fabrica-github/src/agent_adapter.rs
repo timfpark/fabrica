@@ -19,10 +19,11 @@ use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiReadMode, PrReview, PrReviewThread,
-    ReviewCommentSource, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest, ReviewSubmissionOutcome,
+    ReviewSubmissionRequest,
 };
 use fabrica_core::copilot::BoxFuture;
-use fabrica_core::marker::ActorUserType;
+use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
@@ -581,6 +582,21 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .submit_pr_review(repo, pr_number, request)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn dismiss_pr_review<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        request: &'a ReviewDismissalRequest,
+        policy: &'a TrustedActorPolicy,
+    ) -> BoxFuture<'a, Result<ReviewDismissalOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .dismiss_pr_review(repo, pr_number, request, policy)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

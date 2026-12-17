@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+mod dismissal;
+pub use dismissal::{ReviewDismissalOutcome, ReviewDismissalRequest, ReviewDismissalState};
 mod suggestions;
 mod verification;
 use suggestions::render_review_prose;

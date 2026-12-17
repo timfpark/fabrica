@@ -9,7 +9,7 @@ use fabrica_core::agent::{
 };
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, CompletePatchOptions,
-    ConflictPrecondition, DependencySource, LiveIssueState, PatchedBacklog,
+    ConflictPrecondition, DependencySource, LiveIssueState, ParentDisposition, PatchedBacklog,
     PrerequisiteStateEvaluation, RowMalformedReason, SyncDependenciesReport,
     SyncDependenciesSummary, SyncDependencyEdgeReport, SyncDependencyStatus, VerificationOutcome,
     evaluate_live_prerequisite_state, format_agent_owner_cell, is_stale_unblocked,
@@ -462,6 +462,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         let verify_delay = Duration::from_millis(self.lock_client.locks_config().verify_delay_ms);
 
         let mut fencing_restarts: u32 = 0;
+        let mut original_rescope: Option<PatchedBacklog> = None;
 
         loop {
             let (backlog_issue, _) = self
@@ -469,18 +470,44 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 .get_issue_uncached(&self.repo, self.backlog_issue_number)
                 .await?;
             let current_body = backlog_issue.body.unwrap_or_default();
-            let complete_options = self
-                .build_complete_options(&current_body, mutation, &[], prefetched_blocked_by)
-                .await?;
-
-            let mut patched = match patch_backlog_body_with_complete_options(
-                &current_body,
-                Some(&self.repo),
-                mutation,
-                &[],
-                self.claim_conwip_limit,
-                &complete_options,
-            ) {
+            let candidate = if let Some(original) = &original_rescope {
+                // Rebuild on the new lease's body without accepting a new parent baseline.
+                match original.retry_precondition(
+                    &current_body,
+                    Some(&self.repo),
+                    mutation,
+                    self.claim_conwip_limit,
+                    self.dependency_source,
+                ) {
+                    ConflictPrecondition::Reapply(patch) => Ok(*patch),
+                    ConflictPrecondition::HumanSuperseded { details } => {
+                        self.emit_conflict_aborted(mutation, "human_superseded");
+                        return self
+                            .handle_human_superseded_fallback(mutation, details)
+                            .await;
+                    }
+                    ConflictPrecondition::SchemaError(err) => {
+                        Err(BacklogPatchError::SchemaError(err))
+                    }
+                    ConflictPrecondition::CanRetry { .. }
+                    | ConflictPrecondition::ConwipCapReached { .. } => {
+                        unreachable!("rescope retries require a structural patch")
+                    }
+                }
+            } else {
+                let complete_options = self
+                    .build_complete_options(&current_body, mutation, &[], prefetched_blocked_by)
+                    .await?;
+                patch_backlog_body_with_complete_options(
+                    &current_body,
+                    Some(&self.repo),
+                    mutation,
+                    &[],
+                    self.claim_conwip_limit,
+                    &complete_options,
+                )
+            };
+            let mut patched = match candidate {
                 Ok(p) => p,
                 Err(BacklogPatchError::SchemaError(err)) => {
                     self.emit_schema_error(&err, Some(mutation.issue_number()));
@@ -592,6 +619,15 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                             {
                                 Ok(new_lease) => {
                                     *active_lease = Some(new_lease);
+                                    if matches!(
+                                        mutation,
+                                        BacklogMutation::Decompose {
+                                            disposition: ParentDisposition::RescopeParent { .. },
+                                            ..
+                                        }
+                                    ) {
+                                        original_rescope.get_or_insert(patched);
+                                    }
                                     continue;
                                 }
                                 Err(LockError::AcquireExhausted { .. }) => {
@@ -2042,6 +2078,18 @@ mod tests {
         Result<BacklogMutationOutcome, BacklogCoordinatorError>,
         Vec<RecordedCall>,
     ) {
+        run_structural_edit_with_attempts(source, mutation, responses, 1).await
+    }
+
+    async fn run_structural_edit_with_attempts(
+        source: DependencySource,
+        mutation: &BacklogMutation,
+        responses: Vec<GhCommandOutput>,
+        max_acquire_attempts: u32,
+    ) -> (
+        Result<BacklogMutationOutcome, BacklogCoordinatorError>,
+        Vec<RecordedCall>,
+    ) {
         let gh =
             GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
                 .without_sleep();
@@ -2052,7 +2100,7 @@ mod tests {
             1,
             Some("main".into()),
             LocksConfig {
-                max_acquire_attempts: 1,
+                max_acquire_attempts,
                 ..LocksConfig::default()
             },
             "agent-alpha",
@@ -2356,6 +2404,79 @@ mod tests {
                 "{mutation:?}: {result:?}"
             );
             assert!(!calls.iter().any(|c| c.method == "PATCH"));
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+        }
+    }
+
+    #[tokio::test]
+    async fn rescope_rechecks_parent_after_pre_write_lease_loss() {
+        let initial = format!("{EDIT_BODY}{RESCOPE_PARENT}").replace("#8", "#8, #7");
+        let unrelated = initial.replace("Waiting", "Human").replace("#8, #7", "7;8");
+        let applied = EDIT_BODY.replace("Waiting | #9", "Human | #9, #12")
+            + "| 9 | #9 Parent | | @agent-alpha | Narrowed | #7, #8, #11 |\n\
+               | 11 | #11 Child | | | Open | None |\n\
+               | 12 | #12 Child | | | Open | None |\n";
+        let lost = || http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"other"}}"#);
+        for fresh in [
+            unrelated.clone(),
+            initial.replace("Open", "Needs clarification"),
+            initial.replace("@agent-alpha", ""),
+            initial.replace("@agent-alpha", "@other"),
+            initial.replace("#8, #7", "#8"),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([
+                issue_resp(1, &initial),
+                edit_graph("other-org/example-repo"),
+                lost(),
+                lost(),
+            ]);
+            // The default branch tree is cached across acquisitions.
+            responses.extend(acquire_sequence("lock-2").into_iter().skip(1));
+            responses.push(issue_resp(1, &fresh));
+            if fresh == unrelated {
+                responses.extend([
+                    edit_graph("other-org/example-repo"),
+                    http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-2"}}"#),
+                    http_resp(200, "OK", EDIT_DATE, "{}"),
+                    issue_resp(1, &applied),
+                ]);
+            }
+            responses.extend(release_sequence("lock-2"));
+            let (result, calls) = run_structural_edit_with_attempts(
+                DependencySource::Merged,
+                &rescope(&[11], &[]),
+                responses,
+                2,
+            )
+            .await;
+            if fresh == unrelated {
+                assert_eq!(
+                    result.unwrap(),
+                    BacklogMutationOutcome::Updated {
+                        verify_retries: 0,
+                        no_op: false,
+                    }
+                );
+                assert_eq!(patched_bodies(&calls), [json!(applied)]);
+                let patch = calls.iter().position(|c| c.method == "PATCH").unwrap();
+                assert_eq!(calls[patch - 2].endpoint, "/graphql");
+                assert_eq!(calls[patch - 1].method, "GET");
+                assert!(
+                    calls[patch - 1]
+                        .endpoint
+                        .ends_with("/git/ref/fabrica/locks/backlog")
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded { .. })
+                    ),
+                    "{fresh}: {result:?}"
+                );
+                assert!(!calls.iter().any(|c| c.method == "PATCH"));
+            }
             assert_eq!(calls.last().unwrap().method, "DELETE");
         }
     }
