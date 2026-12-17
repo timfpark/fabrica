@@ -1591,6 +1591,139 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     server_handle.abort();
 }
 
+#[cfg(unix)]
+mod process_shutdown {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::process::ExitStatus;
+    use tokio::time::{sleep, timeout};
+
+    const PROMPT: Duration = Duration::from_secs(2);
+
+    async fn start() -> (ChildGuard, SocketAddr) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], free_loopback_port()));
+        let server = spawn_api_server(
+            &addr.to_string(),
+            Path::new(":memory:"),
+            &["--no-ui", "--stream-heartbeat-interval-ms", "60000"],
+            &[],
+        );
+        timeout(
+            Duration::from_secs(10),
+            wait_until_healthy(&format!("http://{addr}")),
+        )
+        .await
+        .expect("API startup timed out");
+        (server, addr)
+    }
+
+    fn signal(server: &ChildGuard, name: &str) {
+        let status = Command::new("kill")
+            .arg(name)
+            .arg(server.0.id().to_string())
+            .status()
+            .expect("send signal");
+        assert!(status.success(), "failed to send {name}");
+    }
+
+    async fn exit(server: &mut ChildGuard, limit: Duration) -> (ExitStatus, String) {
+        let status = timeout(limit, async {
+            loop {
+                if let Some(status) = server.0.try_wait().expect("poll API process") {
+                    return status;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("API process did not exit in time");
+        let mut stderr = String::new();
+        server
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (status, stderr)
+    }
+
+    fn stalled_request(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect_timeout(&addr, PROMPT).unwrap();
+        stream.set_read_timeout(Some(PROMPT)).unwrap();
+        stream.set_write_timeout(Some(PROMPT)).unwrap();
+        // Wait for the handler to request the body, then deliberately withhold it.
+        stream
+            .write_all(
+                b"POST /v1/ingest/events HTTP/1.1\r\nHost: localhost\r\n\
+                  Content-Type: application/json\r\nContent-Length: 32\r\n\
+                  Expect: 100-continue\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = [0; 12];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"HTTP/1.1 100");
+        stream
+    }
+
+    #[tokio::test]
+    async fn interrupt_closes_sse_and_exits_successfully() {
+        let (mut server, addr) = start().await;
+        let mut response = timeout(
+            PROMPT,
+            reqwest::get(format!("http://{addr}/v1/stream/events?topics=events")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        signal(&server, "-INT");
+        let (status, stderr) = exit(&mut server, PROMPT).await;
+        assert!(status.success(), "{status}: {stderr}");
+        let chunk = timeout(PROMPT, response.chunk()).await.unwrap().unwrap();
+        assert!(chunk.is_none(), "expected clean SSE EOF");
+    }
+
+    #[tokio::test]
+    async fn stalled_drain_forces_exit_after_five_seconds() {
+        let (mut server, addr) = start().await;
+        let _request = stalled_request(addr);
+        let started = Instant::now();
+        signal(&server, "-TERM");
+        let (status, stderr) = exit(&mut server, Duration::from_secs(7)).await;
+        assert!(started.elapsed() >= Duration::from_millis(4900));
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("forcing exit: 5s shutdown deadline"),
+            "{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_interrupt_forces_exit_during_drain() {
+        let (mut server, addr) = start().await;
+        let _request = stalled_request(addr);
+        signal(&server, "-INT");
+        timeout(PROMPT, async {
+            loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(err) => panic!("probe listener: {err}"),
+                    Ok(_) => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("listener did not close");
+        assert!(server.0.try_wait().unwrap().is_none());
+        signal(&server, "-INT");
+        let (status, stderr) = exit(&mut server, PROMPT).await;
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("forcing exit: second signal"), "{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn graceful_shutdown_closes_active_sse_stream_and_exits_promptly() {
     struct IdleGitHubClient;
