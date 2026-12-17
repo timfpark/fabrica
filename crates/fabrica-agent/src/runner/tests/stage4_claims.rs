@@ -365,6 +365,252 @@ async fn stage4_claim_loss_discards_review_without_touching_successor() {
     }
 }
 
+fn resumed_review_one_failure_from_limit(
+    owner: &str,
+) -> (Arc<FakeGitHub>, IssueAgentRunner, AgentPullRequest) {
+    let mut state = stage4_final_check_state();
+    state.comment_author = Some(owner.into());
+    state.comment_clock = Some(FakeRuntime::new());
+    state.final_publish_error = None;
+    let pr = &mut state.open_prs[0];
+    if owner == "alpha" {
+        pr.assignees.push(owner.into());
+    }
+    let head = &pr.head_sha;
+    // Resume in the renewal window, one failure short of escalation.
+    let prior = PrConversationComment {
+        id: "1".into(),
+        author_login: owner.into(),
+        author_user_type: None,
+        author_association: AuthorAssociation::Member,
+        created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 0).unwrap(),
+        body: format!(
+            "<!-- fabrica:attempt v=1 type=review_failure count=1 head={head} agent={owner} -->"
+        ),
+    };
+    let claim = PrConversationComment {
+        id: "2".into(),
+        body: format!("<!-- fabrica:review-claim v=1 agent={owner} sha={head} state=claimed -->"),
+        ..prior.clone()
+    };
+    state
+        .pr_conversation_comments
+        .insert(pr.number, vec![prior, claim]);
+    let pr = pr.clone();
+    let github = FakeGitHub::new(state);
+    let mut runner = reviewer(&github, owner).with_checks_write(true);
+    runner.config.polling.review_claim_timeout_seconds = 100;
+    runner.config.limits.max_review_failures = 2;
+    runner.config.review.wait_for_ci = true;
+    (github, runner, pr)
+}
+
+fn assert_no_failure_bookkeeping(state: &FakeGitHubState, owner: &str) {
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert_eq!(state.published[1]["head_sha"], "a".repeat(40));
+    assert_eq!(state.posted_comments.len(), 2);
+    assert!(state.posted_comments[0].1.contains("state=claimed"));
+    let release = ReviewClaimMarker {
+        agent: owner.into(),
+        sha: "a".repeat(40),
+        state: ReviewClaimState::Released,
+    };
+    assert_eq!(
+        state.posted_comments[1].1,
+        release.format_comment_line().unwrap()
+    );
+    assert!(!state.open_prs[0].assignees.iter().any(|a| a == owner));
+    assert_eq!(state.review_requests.len(), 0);
+    assert_eq!(state.added_labels.len(), 0);
+    assert_eq!(state.removed_labels.len(), 0);
+    assert_eq!(state.issues[&12].labels.len(), 0);
+}
+
+#[tokio::test]
+async fn stage4_terminal_failure_rechecks_claim_head_and_queue_after_renewal() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Transfer,
+        HeadOnLastTimeout,
+        Pause,
+    }
+
+    for owner in ["alpha", "alpha[bot]"] {
+        for change in [Change::Transfer, Change::HeadOnLastTimeout, Change::Pause] {
+            let (github, mut runner, pr) = resumed_review_one_failure_from_limit(owner);
+            runner
+                .config
+                .agents
+                .trusted_logins
+                .push("gamma[bot]".into());
+            let timeout = || StageRunResult {
+                outcome: StageOutcome::Timeout,
+                parsed_output: None,
+                ..approval()
+            };
+            let mut attempts: Vec<StageCallback> = vec![];
+            if matches!(change, Change::HeadOnLastTimeout) {
+                attempts.push(Box::new(move |_, _, _| Ok(timeout())));
+            }
+            let gh = github.clone();
+            attempts.push(Box::new(move |_, _, _| {
+                let mut state = gh.0.lock().unwrap();
+                assert_eq!(state.posted_comments.len(), 1);
+                assert!(state.posted_comments[0].1.contains("state=claimed"));
+                match change {
+                    Change::Transfer if owner == "alpha" => {
+                        state.open_prs[0].assignees = vec!["gamma".into()];
+                    }
+                    Change::Transfer => {
+                        let comments = state.pr_conversation_comments.get_mut(&60).unwrap();
+                        let mut successor = comments.pop().unwrap();
+                        successor.author_login = "gamma[bot]".into();
+                        successor.body = successor.body.replace(owner, "gamma[bot]");
+                        comments.retain(|c| !c.body.contains("fabrica:review-claim"));
+                        comments.push(successor);
+                    }
+                    Change::HeadOnLastTimeout => {
+                        state.open_prs[0].head_sha = "b".repeat(40);
+                        return Ok(timeout());
+                    }
+                    Change::Pause => {
+                        state.open_prs[0].labels.push(LABEL_NEEDS_HUMAN.into());
+                        return Ok(StageRunResult {
+                            parsed_output: None,
+                            ..approval()
+                        });
+                    }
+                }
+                Err(StageRunError::Harness("review failed".into()))
+            }));
+            runner.ports.stage_runner = FakeStageRunner::new(attempts);
+            let result = runner.execute_stage4_peer_review(pr.clone()).await.unwrap();
+            let state = github.0.lock().unwrap();
+            let live = &state.open_prs[0];
+            assert_eq!(
+                result,
+                CycleOutcome::PeerReviewDiscardedStale {
+                    pr_number: pr.number,
+                    reviewed_head_sha: pr.head_sha,
+                    live_head_sha: live.head_sha.clone(),
+                },
+                "{owner}: {change:?}"
+            );
+            assert_no_failure_bookkeeping(&state, owner);
+            assert_eq!(state.submitted_reviews.len(), 0);
+            if matches!(change, Change::Transfer) {
+                if owner == "alpha" {
+                    assert_eq!(live.assignees, ["gamma"]);
+                } else {
+                    let active = fabrica_core::convergence::active_review_claims(
+                        live.author.as_deref().unwrap(),
+                        &state.pr_conversation_comments[&live.number],
+                        &live.head_sha,
+                        runner.ports.runtime.now_utc(),
+                        Duration::from_secs(runner.config.polling.review_claim_timeout_seconds),
+                        &runner.config.trusted_actor_policy(owner),
+                    );
+                    assert_eq!(active[0].agent, "gamma[bot]");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage4_terminal_failure_propagates_freshness_error_without_charging_retry() {
+    for (owner, expected) in [
+        ("alpha", "PR unavailable"),
+        ("alpha[bot]", "comments unavailable"),
+    ] {
+        let (github, mut runner, pr) = resumed_review_one_failure_from_limit(owner);
+        let gh = github.clone();
+        runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+            let mut state = gh.0.lock().unwrap();
+            if owner == "alpha" {
+                state.pr_get_error = Some(expected.into());
+            } else {
+                state.pr_conversation_error_on_call =
+                    Some((state.pr_conversation_calls + 1, expected.into()));
+            }
+            Err(StageRunError::IssueBudgetExceeded {
+                spent: 2.0,
+                limit: 1.0,
+            })
+        })]);
+        assert!(matches!(
+            runner.execute_stage4_peer_review(pr).await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
+        ));
+        assert_no_failure_bookkeeping(&github.0.lock().unwrap(), owner);
+    }
+}
+
+#[tokio::test]
+async fn stage4_terminal_failure_rechecks_head_after_folded_submission_rejected() {
+    let owner = "alpha[bot]";
+    let (github, runner, pr) = resumed_review_one_failure_from_limit(owner);
+    {
+        let mut state = github.0.lock().unwrap();
+        // Original head at renewal and both submission guards, replaced during the folded request.
+        state.pr_head_sha_on_get.insert(
+            pr.number,
+            VecDeque::from([
+                pr.head_sha.clone(),
+                pr.head_sha.clone(),
+                pr.head_sha.clone(),
+                "b".repeat(40),
+            ]),
+        );
+        for _ in 0..2 {
+            state
+                .review_submit_outcomes
+                .push_back(ReviewSubmissionOutcome::UnprocessableEntity {
+                    message: "Review rejected".into(),
+                });
+        }
+    }
+    assert!(matches!(
+        runner.execute_stage4_peer_review(pr).await.unwrap(),
+        CycleOutcome::PeerReviewDiscardedStale { live_head_sha, .. } if live_head_sha == "b".repeat(40)
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 2);
+    assert_no_failure_bookkeeping(&state, owner);
+}
+
+#[tokio::test]
+async fn stage4_current_failure_escalates_before_release_even_with_pending_ci() {
+    let (github, mut runner, pr) = resumed_review_one_failure_from_limit("alpha[bot]");
+    github.0.lock().unwrap().check_runs.insert(
+        pr.head_sha.clone(),
+        vec![make_check(1, "CI", "in_progress", None, None)],
+    );
+    runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+        Err(StageRunError::Harness("review failed".into()))
+    })]);
+    assert_eq!(
+        runner.execute_stage4_peer_review(pr).await.unwrap(),
+        CycleOutcome::PeerReviewFailed {
+            pr_number: 60,
+            escalated: true,
+            reason_code: "harness_error".into(),
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert!(
+        state.posted_comments[1]
+            .1
+            .contains("type=review_failure count=2")
+    );
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_HUMAN]);
+    assert_eq!(
+        state.pr_labels_at_review_release.as_ref(),
+        Some(&state.open_prs[0].labels)
+    );
+    assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn stage4_draft_transition_stops_renewals_until_ready_again() {
     for owner in ["alpha", "alpha[bot]"] {

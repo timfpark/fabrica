@@ -40,6 +40,7 @@ use std::time::Duration;
 struct ReviewProgress {
     submitted: bool,
     has_marker: Option<bool>,
+    check: Option<EscalationCheck>,
 }
 
 enum ReviewRun {
@@ -99,7 +100,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Recheck queue eligibility, ownership and head before renewals, retries and submissions, plus CI before submission
+    /// - Recheck queue eligibility, ownership and head before renewals, retries, failures and submissions, plus CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -116,8 +117,8 @@ impl IssueAgentRunner {
             .await
         {
             Ok(check) => {
-                self.review_claimed_pr(&pr, &corr, &mut progress, check.as_slice())
-                    .await
+                progress.check = check;
+                self.review_claimed_pr(&pr, &corr, &mut progress).await
             }
             Err(err) => {
                 self.handle_peer_check_failure(
@@ -214,12 +215,12 @@ impl IssueAgentRunner {
             .filter(|age| *age < timeout))
     }
 
-    async fn stale_review(
+    async fn check_review_freshness(
         &self,
         pr: &AgentPullRequest,
         check_ci: bool,
         progress: &mut ReviewProgress,
-    ) -> Result<Option<CycleOutcome>, AgentError> {
+    ) -> Result<ControlFlow<CycleOutcome, Vec<PrConversationComment>>, AgentError> {
         let live = self
             .ports
             .github
@@ -243,10 +244,10 @@ impl IssueAgentRunner {
                 .await?
                 .is_some()
             {
-                return Ok(None);
+                return Ok(ControlFlow::Continue(comments));
             }
         }
-        Ok(Some(CycleOutcome::PeerReviewDiscardedStale {
+        Ok(ControlFlow::Break(CycleOutcome::PeerReviewDiscardedStale {
             pr_number: pr.number,
             reviewed_head_sha: pr.head_sha.clone(),
             live_head_sha: live.head_sha,
@@ -259,7 +260,7 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         progress: &mut ReviewProgress,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        if let Some(stale) = self.stale_review(pr, false, progress).await? {
+        if let ControlFlow::Break(stale) = self.check_review_freshness(pr, false, progress).await? {
             return Ok(Some(stale));
         }
         let marker = ReviewClaimMarker {
@@ -335,7 +336,9 @@ impl IssueAgentRunner {
             if let ControlFlow::Break(outcome) = attempt {
                 return Ok(ReviewRun::Attempt(outcome));
             }
-            if let Some(stale) = self.stale_review(pr, false, progress).await? {
+            if let ControlFlow::Break(stale) =
+                self.check_review_freshness(pr, false, progress).await?
+            {
                 return Ok(ReviewRun::Stale(stale));
             }
         }
@@ -346,7 +349,6 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         corr: &CorrelationContext,
         progress: &mut ReviewProgress,
-        checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let linked_issue_number = corr.issue_number;
         let reviewed_head_sha = pr.head_sha.clone();
@@ -368,7 +370,7 @@ impl IssueAgentRunner {
                     .handle_stage4_terminal_failure(
                         pr,
                         corr,
-                        checks,
+                        progress,
                         "worktree_setup_failed",
                         &err.to_string(),
                         None,
@@ -391,7 +393,7 @@ impl IssueAgentRunner {
                         .handle_stage4_terminal_failure(
                             pr,
                             corr,
-                            checks,
+                            progress,
                             "pr_diff_failed",
                             &err.to_string(),
                             None,
@@ -515,7 +517,7 @@ impl IssueAgentRunner {
                         .handle_stage4_terminal_failure(
                             pr,
                             corr,
-                            checks,
+                            progress,
                             "prompt_render_failed",
                             &err.to_string(),
                             None,
@@ -570,7 +572,7 @@ impl IssueAgentRunner {
                     .handle_stage4_terminal_failure(
                         pr,
                         corr,
-                        checks,
+                        progress,
                         "budget_exceeded",
                         &format!(
                             "Cumulative issue AI credit budget exceeded during Stage 4 review ({spent:.2} > {limit:.2})."
@@ -587,7 +589,7 @@ impl IssueAgentRunner {
                     .handle_stage4_terminal_failure(
                         pr,
                         corr,
-                        checks,
+                        progress,
                         &reason_code,
                         &detail,
                         stage_credits,
@@ -601,7 +603,7 @@ impl IssueAgentRunner {
                         .handle_stage4_terminal_failure(
                             pr,
                             corr,
-                            checks,
+                            progress,
                             "schema_error",
                             "Review stage did not return a valid ReviewOutput payload.",
                             stage_credits,
@@ -625,7 +627,9 @@ impl IssueAgentRunner {
             for comment in &mut request.comments {
                 comment.body = self.redact(&comment.body);
             }
-            if let Some(stale) = self.stale_review(pr, true, progress).await? {
+            if let ControlFlow::Break(stale) =
+                self.check_review_freshness(pr, true, progress).await?
+            {
                 return Ok(stale);
             }
             match self
@@ -644,7 +648,7 @@ impl IssueAgentRunner {
                             .handle_stage4_terminal_failure(
                                 pr,
                                 corr,
-                                checks,
+                                progress,
                                 "review_submit_422",
                                 &detail,
                                 stage_credits,
@@ -770,7 +774,7 @@ impl IssueAgentRunner {
                     err,
                     &format!("Submitted review {review_id} on `{reviewed_head_sha}`."),
                     issue_budget.spent(),
-                    checks,
+                    progress.check.as_slice(),
                 )
                 .await
             }
@@ -875,20 +879,18 @@ impl IssueAgentRunner {
         &self,
         pr: &AgentPullRequest,
         corr: &CorrelationContext,
-        checks: &[EscalationCheck],
+        progress: &mut ReviewProgress,
         reason_code: &str,
         detail: &str,
         credits: Option<f64>,
     ) -> Result<CycleOutcome, AgentError> {
+        let comments = match self.check_review_freshness(pr, false, progress).await? {
+            ControlFlow::Break(stale) => return Ok(stale),
+            ControlFlow::Continue(comments) => comments,
+        };
+        let checks = progress.check.as_slice();
         let head_sha = pr.head_sha.as_str();
-
         let pr_author = pr.author.as_deref().unwrap_or("");
-        let comments = self
-            .ports
-            .github
-            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
-            .await
-            .unwrap_or_default();
         let unlabels = self
             .ports
             .github
