@@ -155,6 +155,8 @@ The wrapper honors `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR`. Relative target 
 5. Fails fast without retrying when `fabrica run` exits with code `78` (duplicate same-host `(repo, agent)` runner instance lock conflict).
 6. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
 
+Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The agent runs in the caller's working directory. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths, including the per-SHA cache, from the caller's directory. If a build fails, the supervisor retries without caching or launching a stale binary.
+
 ### Run-agent prerequisites
 
 * `bash`, `git`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
@@ -185,6 +187,8 @@ eval "$(./tools/cli pool env --name alejandro)"
 2. Resolves the bearer ingest token (`FABRICA_TELEMETRY_INGEST_TOKEN` > `pool.json` `telemetry.ingest_token`) without exposing it in command-line arguments or logs. With `--init-pool`, idempotently generates a 32-byte hex token when absent and atomically persists the `telemetry` block in `pool.json` (mode `0600`).
 3. Automatically loads `read_only_app` (`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) from `pool.json` for background GitHub timeline reconciliation unless `--no-github-sync` or explicit environment overrides are set.
 4. Builds `webapp/dist/` (unless `--skip-webapp-build` or `--no-ui` is passed), builds `fabrica-telemetry-api` in Cargo release mode, and `exec`s the server directly so `SIGINT`/`SIGTERM` triggers graceful shutdown.
+
+Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths from the caller's directory. The server starts in that same directory, so relative database paths keep their meaning. If the build fails, the wrapper returns Cargo's exit status without starting the server.
 
 ### Start-api prerequisites
 
@@ -257,7 +261,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture and Rust command selection (skipped when explicit Markdown path arguments are passed).
+8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture, Rust command selection and launcher builds (skipped when explicit Markdown path arguments are passed).
 9. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
 10. Runs Rust checks when `Cargo.toml` is present, unless `--skip-rust` or explicit Markdown paths are passed:
     * Checks formatting with `cargo fmt --all -- --check`.

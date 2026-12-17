@@ -600,9 +600,16 @@ main() {
   require_cmd cargo
 
   log "Building fabrica-telemetry-api (release)..."
-  cargo "${cargo_build_args[@]}"
-
   local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  (
+    if [[ "$target_dir" != /* ]]; then
+      export CARGO_TARGET_DIR="${PWD}/${target_dir}"
+    fi
+    # Rustup selects the toolchain from the working directory, not --manifest-path.
+    cd "$REPO_ROOT"
+    cargo "${cargo_build_args[@]}"
+  )
+
   local bin_path
   if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
     bin_path="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica-telemetry-api"

@@ -279,11 +279,18 @@ prepare_binary() {
     log "Using cached release binary for ${short_sha}."
   else
     log "Building fabrica release binary for ${short_sha}${dirty_after:+ (dirty)}..."
-    if ! FABRICA_GIT_SHA="$short_sha" cargo build \
-      --release \
-      --manifest-path "${REPO_ROOT}/Cargo.toml" \
-      --package fabrica-runner \
-      --bin fabrica >&2; then
+    if ! (
+      if [[ "$target_dir" != /* ]]; then
+        export CARGO_TARGET_DIR="${PWD}/${target_dir}"
+      fi
+      # Rustup selects the toolchain from the working directory, not --manifest-path.
+      cd "$REPO_ROOT" || exit 1
+      FABRICA_GIT_SHA="$short_sha" cargo build \
+        --release \
+        --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        --package fabrica-runner \
+        --bin fabrica
+    ) >&2; then
       err "cargo build failed for ${short_sha}; not caching stale binary."
       release_update_lock
       return 1
