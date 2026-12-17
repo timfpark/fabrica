@@ -1,3 +1,4 @@
+use crate::escalations::blocker;
 #[cfg(test)]
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
@@ -1596,6 +1597,10 @@ pub struct IssueTimelineResponse {
     pub summary: IssueLifecycleSummary,
     pub entries: Vec<TimelineEntry>,
     pub phase_spans: Vec<PhaseSpan>,
+    /// Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim
+    /// after the final human blocker was removed. Zero without matching evidence.
+    #[serde(default)]
+    pub post_escalation_requeue_ms: u64,
     pub stage_breakdown: Vec<StageBreakdownItem>,
     #[serde(default)]
     pub transitions: Vec<WorkflowTransitionItem>,
@@ -1741,6 +1746,9 @@ pub struct TimelinePhaseBreakdown {
     pub peer_review_queue_wait_ms: u64,
     pub human_wait_ms: u64,
     pub unattributed_gap_ms: u64,
+    /// Subset of `unattributed_gap_ms`, not an additional wall-clock phase.
+    #[serde(default)]
+    pub post_escalation_requeue_ms: u64,
     pub copilot_llm_ms: u64,
     pub local_checks_ms: u64,
     /// Orthogonal non-overlapping Stage 7 (`followup`) agent execution (`copilot.completed` and
@@ -2163,16 +2171,12 @@ pub(crate) fn collect_human_label_intervals(
     let mut intervals = Vec::new();
     let mut open_human_labels = BTreeMap::new();
     for ev in github_events {
-        let Some(label) = ev.label_name.as_deref() else {
+        let Some(label) = ev.label_name.as_deref().and_then(blocker) else {
             continue;
         };
-        let lower = label.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "needs-clarification" | "needs-human") {
-            continue;
-        }
         let ts_ms = ev.occurred_at.timestamp_millis();
         // A dual post can carry the same blocker on two independent threads.
-        let key = (&ev.entity_type, ev.entity_number, lower);
+        let key = (&ev.entity_type, ev.entity_number, label);
         if ev.event_type.eq_ignore_ascii_case("labeled") {
             open_human_labels.entry(key).or_insert(ts_ms);
         } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
@@ -2188,6 +2192,104 @@ pub(crate) fn collect_human_label_intervals(
         }
     }
     intervals
+}
+
+fn is_issue_claim(ev: &LogRecord) -> bool {
+    ev.event == events::WORK_CLAIMED
+        && !is_pr_review_claim(ev)
+        && ev.issue_number.is_some_and(|n| n > 0)
+        && ev.fields.get("target_type").map_or_else(
+            || ev.pr_number.is_none(),
+            |v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("issue")),
+        )
+        && ev
+            .fields
+            .get("target_number")
+            .is_none_or(|v| v.as_u64() == ev.issue_number)
+}
+
+/// Replay issue blockers between claims. All releases awaiting the same reclaim
+/// have the same right endpoint, so their union starts at the first full clearance.
+fn post_escalation_requeue_ms(
+    runner: &[LogRecord],
+    github: &[StoredGitHubTimelineEvent],
+    gaps: &[Interval],
+    end_at: DateTime<Utc>,
+) -> u64 {
+    if gaps.is_empty() {
+        return 0;
+    }
+    let mut records = runner.iter().take_while(|e| e.ts <= end_at);
+    let Some(first) = records.find(|e| is_issue_claim(e)) else {
+        return 0;
+    };
+    let mut labels = github
+        .iter()
+        .filter(|e| {
+            e.repo == first.repo
+                && e.entity_type == "issue"
+                && Some(e.entity_number) == first.issue_number
+        })
+        .peekable();
+    let mut blockers = BTreeSet::new();
+    let mut escalated = false;
+    let mut released_at = None;
+    let mut total = 0;
+    for ev in records.filter(|e| {
+        e.repo == first.repo
+            && e.issue_number == first.issue_number
+            && e.ts > first.ts
+            && e.issue_trace_id == first.issue_trace_id
+    }) {
+        let trigger = ev.event == events::ESCALATION_TRIGGERED;
+        // Older first claims may lack a target type; never infer a reclaim.
+        let reclaim = is_issue_claim(ev)
+            && ev.fields.get("tier").and_then(serde_json::Value::as_u64) == Some(3)
+            && ev.fields.contains_key("target_type");
+        if !trigger && !reclaim {
+            continue;
+        }
+        // Consume tied removals before a trigger: they cannot prove a later release.
+        while let Some(change) = labels.next_if(|e| e.occurred_at <= ev.ts) {
+            let Some(label) = change.label_name.as_deref().and_then(blocker) else {
+                continue;
+            };
+            if change.event_type.eq_ignore_ascii_case("labeled") {
+                blockers.insert(label);
+            } else if change.event_type.eq_ignore_ascii_case("unlabeled")
+                && blockers.remove(label)
+                && blockers.is_empty()
+                && escalated
+            {
+                released_at.get_or_insert(change.occurred_at.timestamp_millis());
+                escalated = false;
+            }
+        }
+        if trigger {
+            if let Some(value) = ev.fields.get("label") {
+                let Some(label) = value.as_str().and_then(blocker) else {
+                    continue;
+                };
+                blockers.insert(label);
+            }
+            escalated = true;
+            continue;
+        }
+
+        // A claim consumes the episode even if the release is missing or reversed.
+        blockers.clear();
+        escalated = false;
+        if let Some(start) = released_at.take() {
+            let end = ev.ts.timestamp_millis();
+            let from = gaps.partition_point(|gap| gap.end_ms <= start);
+            for gap in gaps[from..].iter().take_while(|gap| gap.start_ms < end) {
+                if let Some(overlap) = gap.clamp(start, end) {
+                    total += overlap.duration_ms();
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Decomposes sorted runner events and GitHub timeline milestones for an `issue_trace_id`
@@ -2448,6 +2550,8 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     breakdown.peer_review_queue_wait_ms = sum_intervals_ms(&review_queue);
     breakdown.remote_ci_wait_ms = sum_intervals_ms(&ci);
     breakdown.unattributed_gap_ms = sum_intervals_ms(&unattributed);
+    breakdown.post_escalation_requeue_ms =
+        post_escalation_requeue_ms(&runner_events, &github_events, &unattributed, end_at);
     breakdown.post_merge_agent_execution_ms =
         sum_intervals_ms(&merge_intervals(raw_post_merge_active));
 
@@ -4542,6 +4646,185 @@ mod tests {
             + b.peer_review_queue_wait_ms
             + b.human_wait_ms
             + b.unattributed_gap_ms
+    }
+
+    fn requeue_event(ms: i64, event: &str, fields: serde_json::Value) -> LogRecord {
+        let serde_json::Value::Object(fields) = fields else {
+            panic!("expected event fields");
+        };
+        LogRecord::new(
+            LogLevel::Info,
+            event,
+            &CorrelationContext {
+                repo: "octo/demo".into(),
+                issue_number: Some(42),
+                ..Default::default()
+            },
+            ms_to_dt(ms),
+            fields,
+        )
+    }
+
+    fn issue_claim(ms: i64) -> LogRecord {
+        requeue_event(
+            ms,
+            events::WORK_CLAIMED,
+            json!({"tier": 3, "target_type": "issue", "target_number": 42, "queue_wait_ms": ms}),
+        )
+    }
+
+    #[test]
+    fn requeue_unions_repeated_escalations_only_inside_resolved_gaps() {
+        let trigger = |ms, label: &str| {
+            requeue_event(ms, events::ESCALATION_TRIGGERED, json!({"label": label}))
+        };
+        let label =
+            |ms: i64, action, name| gh_label_event(&ms.to_string(), 42, action, name, ms_to_dt(ms));
+        let mut unrelated = issue_claim(56_000);
+        unrelated.issue_number = Some(43);
+        unrelated.fields.insert("target_number".into(), json!(43));
+        let mut feedback = requeue_event(
+            60_000,
+            events::COPILOT_COMPLETED,
+            json!({"duration_ms": 4_000}),
+        );
+        feedback.stage = Some(Stage::Feedback.into());
+        let input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(120_000)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                issue_claim(10_000),
+                trigger(21_000, "needs-human"),
+                trigger(22_000, "needs-human"),
+                trigger(26_000, "needs-clarification"),
+                requeue_event(45_000, events::CI_RUN_COMPLETED, json!({"wait_ms": 2_000})),
+                requeue_event(
+                    50_000,
+                    events::WORK_CLAIMED,
+                    json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 3_000}),
+                ),
+                requeue_event(
+                    51_000,
+                    events::REVIEW_SUBMITTED,
+                    json!({"verdict": "request_changes"}),
+                ),
+                unrelated,
+                feedback,
+                trigger(66_000, "needs-human"),
+                issue_claim(80_000),
+                trigger(91_000, "needs-human"),
+                issue_claim(110_000),
+            ],
+            github_events: vec![
+                label(20_000, "labeled", "needs-human"),
+                label(25_000, "labeled", "needs-clarification"),
+                label(30_000, "unlabeled", "needs-human"),
+                label(40_000, "unlabeled", "needs-clarification"),
+                label(65_000, "labeled", "needs-human"),
+                label(70_000, "unlabeled", "needs-human"),
+                label(90_000, "labeled", "needs-human"),
+                label(100_000, "unlabeled", "needs-human"),
+            ],
+        };
+        let b = decompose_issue_timeline(&input);
+        // 40..80 less CI (2), review queue (3), execution (4) and hold (5), plus 100..110.
+        assert_eq!(b.post_escalation_requeue_ms, 36_000);
+        assert!(b.post_escalation_requeue_ms <= b.unattributed_gap_ms);
+        assert_eq!(b.human_wait_ms, 35_000);
+        assert_eq!(b.pre_claim_backlog_wait_ms, 10_000);
+        assert_eq!(b.lead_time_ms, Some(120_000));
+        assert_eq!(sum_seven_buckets(&b), 120_000);
+        assert_eq!(b.cycle_time_ms, Some(110_000));
+        assert_eq!(
+            b.first_pass_ms + b.backward_loop_ms + b.intra_phase_loop_ms,
+            110_000
+        );
+        assert_eq!(b.rework_ms, 4_000);
+        assert_eq!(
+            b.rework_ms,
+            b.rework_active_agent_execution_ms
+                + b.rework_remote_ci_wait_ms
+                + b.rework_peer_review_queue_wait_ms
+        );
+        let mut baseline = input;
+        baseline
+            .runner_events
+            .retain(|e| e.event != events::ESCALATION_TRIGGERED);
+        assert_eq!(b.spans, decompose_issue_timeline(&baseline).spans);
+    }
+
+    #[test]
+    fn requeue_requires_ordered_same_issue_evidence_and_a_tier_three_reclaim() {
+        let input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(ms_to_dt(100)),
+            runner_events: vec![
+                issue_claim(10),
+                requeue_event(
+                    20,
+                    events::ESCALATION_TRIGGERED,
+                    json!({"label": "needs-human"}),
+                ),
+                issue_claim(60),
+            ],
+            github_events: vec![gh_label_event(
+                "release",
+                42,
+                "unlabeled",
+                "needs-human",
+                ms_to_dt(30),
+            )],
+        };
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            30
+        );
+        let cases: &[fn(&mut TimelineDecompositionInput)] = &[
+            |i| {
+                i.runner_events.remove(0);
+            },
+            |i| {
+                i.runner_events.remove(1);
+            },
+            |i| {
+                i.runner_events.pop();
+            },
+            |i| i.github_events.clear(),
+            |i| i.github_events[0].occurred_at = ms_to_dt(19),
+            |i| i.github_events[0].occurred_at = ms_to_dt(20),
+            |i| i.github_events[0].occurred_at = ms_to_dt(60),
+            |i| i.github_events[0].entity_type = "pr".into(),
+            |i| i.github_events[0].entity_number = 43,
+            |i| i.github_events[0].label_name = Some("needs-clarification".into()),
+            |i| i.runner_events[1].issue_number = None,
+            |i| i.runner_events[1].repo = "octo/other".into(),
+            |i| i.runner_events[1].fields["label"] = json!("needs-triage"),
+            |i| i.runner_events[2].issue_trace_id = Some("other-trace".into()),
+            |i| i.runner_events[2].stage = Some(Stage::Review.into()),
+            |i| {
+                i.runner_events[2].fields.remove("target_type");
+            },
+            |i| i.runner_events[2].fields["target_number"] = json!(43),
+            |i| i.runner_events[2].fields["target_type"] = json!("pr"),
+            |i| i.runner_events[2].fields["tier"] = json!(1),
+            |i| i.runner_events[2].ts = ms_to_dt(101),
+            |i| i.runner_events.insert(2, issue_claim(25)),
+        ];
+        for (index, modify) in cases.iter().enumerate() {
+            let mut invalid = input.clone();
+            modify(&mut invalid);
+            assert_eq!(
+                decompose_issue_timeline(&invalid).post_escalation_requeue_ms,
+                0,
+                "case {index}"
+            );
+        }
     }
 
     #[test]
@@ -6874,6 +7157,14 @@ mod tests {
         let serialized = serde_json::to_value(&timeline).unwrap();
         assert_eq!(serialized["transitions"], json!([]));
         assert_eq!(serialized["loop_cycles"], json!([]));
+        assert_eq!(serialized["post_escalation_requeue_ms"], 0);
+        let mut legacy = serde_json::to_value(TimelinePhaseBreakdown::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("post_escalation_requeue_ms");
+        let breakdown: TimelinePhaseBreakdown = serde_json::from_value(legacy).unwrap();
+        assert_eq!(breakdown.post_escalation_requeue_ms, 0);
         let summary = &serialized["summary"];
         assert_eq!(summary["workflow"], "feature_delivery");
         assert_eq!(summary["has_runner_telemetry"], false);

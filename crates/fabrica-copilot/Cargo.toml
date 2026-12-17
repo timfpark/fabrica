@@ -24,4 +24,4 @@ tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

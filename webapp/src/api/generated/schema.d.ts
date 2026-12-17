@@ -721,6 +721,12 @@ export interface components {
             entries: components["schemas"]["TimelineEntry"][];
             loop_cycles?: components["schemas"]["WorkflowLoopCycleItem"][];
             phase_spans: components["schemas"]["PhaseSpan"][];
+            /**
+             * Format: int64
+             * @description Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim
+             *     after the final human blocker was removed. Zero without matching evidence.
+             */
+            post_escalation_requeue_ms?: number;
             stage_breakdown: components["schemas"]["StageBreakdownItem"][];
             summary: components["schemas"]["IssueLifecycleSummary"];
             transitions?: components["schemas"]["WorkflowTransitionItem"][];

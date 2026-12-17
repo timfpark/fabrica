@@ -3087,6 +3087,12 @@
               "$ref": "#/components/schemas/PhaseSpan"
             }
           },
+          "post_escalation_requeue_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim\nafter the final human blocker was removed. Zero without matching evidence.",
+            "minimum": 0
+          },
           "stage_breakdown": {
             "type": "array",
             "items": {

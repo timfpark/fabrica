@@ -2266,13 +2266,16 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         updated_at,
     };
 
-    let lc1 = make_lc(
+    let mut lc1 = make_lc(
         "octo/alpha",
         10,
         IssueLifecycleStatus::Merged,
         "agent-a[bot]",
         dt(10, 0),
     );
+    lc1.active_agent_execution_ms = 600_000;
+    lc1.human_wait_ms = 120_000;
+    lc1.unattributed_gap_ms = 1_680_000;
     let lc2 = make_lc(
         "octo/beta",
         20,
@@ -2400,7 +2403,30 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
                 None,
                 events::WORK_CLAIMED,
                 dt(8, 20),
-                Map::new(),
+                Map::from_iter([
+                    ("tier".into(), json!(3)),
+                    ("target_type".into(), json!("issue")),
+                ]),
+            ),
+            make_ev(
+                "iss-escalation",
+                "agent-a[bot]",
+                None,
+                events::ESCALATION_TRIGGERED,
+                dt(8, 22),
+                Map::from_iter([("label".into(), json!("needs-clarification"))]),
+            ),
+            make_ev(
+                "iss-reclaim",
+                "agent-a[bot]",
+                None,
+                events::WORK_CLAIMED,
+                dt(8, 27),
+                Map::from_iter([
+                    ("tier".into(), json!(3)),
+                    ("target_type".into(), json!("issue")),
+                    ("target_number".into(), json!(10)),
+                ]),
             ),
             make_ev(
                 "iss-ev-2",
@@ -2430,8 +2456,28 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         .await
         .unwrap();
 
+    let hold = StoredGitHubTimelineEvent {
+        repo: lc1.repo.clone(),
+        entity_type: "issue".into(),
+        entity_number: lc1.issue_number,
+        github_event_id: "gh-hold".into(),
+        event_type: "labeled".into(),
+        actor: None,
+        label_name: Some("needs-clarification".into()),
+        pr_number: None,
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: dt(8, 21),
+    };
     store
         .upsert_github_timeline_events(&[
+            StoredGitHubTimelineEvent {
+                github_event_id: "gh-release".into(),
+                event_type: "unlabeled".into(),
+                occurred_at: dt(8, 23),
+                ..hold.clone()
+            },
+            hold,
             StoredGitHubTimelineEvent {
                 repo: "octo/alpha".to_string(),
                 entity_type: "issue".to_string(),
@@ -2830,7 +2876,9 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         .unwrap();
     assert_eq!(timeline.summary.repo, "octo/alpha");
     assert_eq!(timeline.summary.issue_number, 10);
-    assert_eq!(timeline.entries.len(), 6);
+    assert_eq!(timeline.entries.len(), 10);
+    assert_eq!(timeline.post_escalation_requeue_ms, 240_000);
+    assert!(timeline.post_escalation_requeue_ms <= timeline.summary.unattributed_gap_ms);
     assert_eq!(timeline.entries[0].source, TimelineEntrySource::GitHub);
     assert_eq!(timeline.entries[0].event, "unlabeled");
     assert_eq!(timeline.entries[1].source, TimelineEntrySource::Runner);
@@ -2855,6 +2903,22 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
             .any(|s| s.bucket == PhaseBucket::ActiveAgentExecution)
     );
     assert_eq!(timeline.stage_breakdown.len(), 2);
+
+    // Ingestion can outpace reconciliation. Don't exceed the visible summary's gap.
+    lc1.unattributed_gap_ms = 60_000;
+    store.upsert_issue_lifecycle(&lc1).await.unwrap();
+    let stale: IssueTimelineResponse = client
+        .get(format!("{base_url}/v1/issues/10/timeline?repo=octo/alpha"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale.post_escalation_requeue_ms, 60_000);
 
     server_handle.abort();
 }

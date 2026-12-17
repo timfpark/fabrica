@@ -214,6 +214,22 @@ mod tests {
             serde_json::json!(["outstanding"])
         );
         assert!(parsed["paths"]["/v1/issues/{issue_number}/timeline"]["get"].is_object());
+        let schemas = &parsed["components"]["schemas"];
+        let timeline = &schemas["IssueTimelineResponse"];
+        let requeue = "post_escalation_requeue_ms";
+        assert_eq!(timeline["properties"][requeue]["type"], "integer");
+        assert!(
+            !timeline["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == requeue)
+        );
+        assert!(
+            schemas["IssueLifecycleSummary"]["properties"]
+                .get(requeue)
+                .is_none()
+        );
         assert!(parsed["paths"]["/v1/kpis/summary"]["get"].is_object());
         assert!(parsed["paths"]["/v1/kpis/throughput"]["get"].is_object());
         assert!(parsed["paths"]["/v1/locks/health"]["get"].is_object());
