@@ -918,6 +918,14 @@ pub struct PhaseBreakdownSummary {
     /// Disjoint backward-loop rework share of `peer_review_queue_wait_ms` (ADR 0018 §3.3).
     #[serde(default)]
     pub rework_peer_review_queue_wait_ms: DurationDistribution,
+    /// Non-additive Copilot LLM time across all passes including rework, per tracked merge
+    /// with a measured Copilot completion through the merge.
+    #[serde(default)]
+    pub copilot_llm_ms: DurationDistribution,
+    /// Non-additive local check time across all passes including rework, per tracked merge
+    /// with a measured command completion through the merge.
+    #[serde(default)]
+    pub local_checks_ms: DurationDistribution,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2292,6 +2300,36 @@ fn post_escalation_requeue_ms(
     total
 }
 
+/// Per-trace, non-additive execution totals. Missing measurements are distinct from zero.
+#[derive(Debug, Default)]
+pub struct ExecutionDiagnostics {
+    pub copilot_llm_ms: Option<u64>,
+    pub local_checks_ms: Option<u64>,
+}
+
+impl ExecutionDiagnostics {
+    /// Accumulates a measured completion and returns its full duration for interval attribution.
+    pub fn record_completion(&mut self, event: &LogRecord) -> Option<u64> {
+        let millis = |key: &str| event.fields.get(key).and_then(serde_json::Value::as_u64);
+        let duration = millis(event_fields::DURATION_MS)?;
+        let (total, sample) = match event.event.as_str() {
+            events::COPILOT_COMPLETED => {
+                let llm = millis(event_fields::COPILOT_LLM_MS).unwrap_or_else(|| {
+                    duration
+                        .saturating_sub(millis(event_fields::LOCAL_BUILD_MS).unwrap_or(0))
+                        .saturating_sub(millis(event_fields::LOCAL_TEST_MS).unwrap_or(0))
+                        .saturating_sub(millis(event_fields::LOCAL_CHECK_MS).unwrap_or(0))
+                });
+                (&mut self.copilot_llm_ms, llm)
+            }
+            events::COMMAND_COMPLETED => (&mut self.local_checks_ms, duration),
+            _ => return None,
+        };
+        *total = Some(total.unwrap_or(0).saturating_add(sample));
+        Some(duration)
+    }
+}
+
 /// Decomposes sorted runner events and GitHub timeline milestones for an `issue_trace_id`
 /// into non-overlapping wall-clock phase buckets strictly clamped to
 /// `[issue_created_at, terminal_at]` (or `[issue_created_at, as_of]` while open) per
@@ -2359,6 +2397,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let mut raw_ci = Vec::new();
     let mut raw_review_queue = Vec::new();
     let mut raw_human = Vec::new();
+    let mut diagnostics = ExecutionDiagnostics::default();
 
     let interruptions = post_claim_window.map_or_default(|window| {
         recover_interrupted_copilot(&mut runner_events, window.start_ms, end_at)
@@ -2375,11 +2414,14 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             .and_then(|s| StageId::new(s).ok())
             .or_else(|| ev.stage.clone());
         match ev.event.as_str() {
-            events::COPILOT_COMPLETED => {
-                if let Some(dur) = ev
-                    .fields
-                    .get(event_fields::DURATION_MS)
-                    .and_then(serde_json::Value::as_u64)
+            events::COPILOT_COMPLETED | events::COMMAND_COMPLETED => {
+                if let Some(dur) = diagnostics.record_completion(ev)
+                    && (ev.event == events::COPILOT_COMPLETED
+                        || ev
+                            .fields
+                            .get(event_fields::SOURCE)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(is_active_command_source))
                 {
                     let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
                     let start = ev_ms.saturating_sub(dur_i64);
@@ -2396,64 +2438,6 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         && let Some(iv) = Interval::new(start.max(term_ms), ev_ms)
                     {
                         raw_post_merge_active.push(iv);
-                    }
-                    let llm_ms = ev
-                        .fields
-                        .get(event_fields::COPILOT_LLM_MS)
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or_else(|| {
-                            let local_build = ev
-                                .fields
-                                .get(event_fields::LOCAL_BUILD_MS)
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0);
-                            let local_test = ev
-                                .fields
-                                .get(event_fields::LOCAL_TEST_MS)
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0);
-                            let local_check = ev
-                                .fields
-                                .get(event_fields::LOCAL_CHECK_MS)
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0);
-                            let local_total = local_build
-                                .saturating_add(local_test)
-                                .saturating_add(local_check);
-                            dur.saturating_sub(local_total)
-                        });
-                    breakdown.copilot_llm_ms = breakdown.copilot_llm_ms.saturating_add(llm_ms);
-                }
-            }
-            events::COMMAND_COMPLETED => {
-                if let Some(dur) = ev
-                    .fields
-                    .get(event_fields::DURATION_MS)
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    breakdown.local_checks_ms = breakdown.local_checks_ms.saturating_add(dur);
-                    let source = ev
-                        .fields
-                        .get(event_fields::SOURCE)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if is_active_command_source(source) {
-                        let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
-                        let start = ev_ms.saturating_sub(dur_i64);
-                        if let Some(window) = post_claim_window
-                            && let Some(iv) = Interval::new(start, ev_ms)
-                                .and_then(|i| i.clamp(window.start_ms, window.end_ms))
-                        {
-                            raw_active.push(StagedInterval {
-                                interval: iv,
-                                stage: effective_stage.clone(),
-                            });
-                        }
-                        if let Some(term_ms) = terminal_ms
-                            && let Some(iv) = Interval::new(start.max(term_ms), ev_ms)
-                        {
-                            raw_post_merge_active.push(iv);
-                        }
                     }
                 }
             }
@@ -2544,6 +2528,8 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         pre_claim_backlog_window.map_or_default(|w| subtract_intervals(&[w], &claimed));
     let unattributed = post_claim_window.map_or_default(|w| subtract_intervals(&[w], &claimed));
 
+    breakdown.copilot_llm_ms = diagnostics.copilot_llm_ms.unwrap_or(0);
+    breakdown.local_checks_ms = diagnostics.local_checks_ms.unwrap_or(0);
     breakdown.pre_claim_backlog_wait_ms = sum_intervals_ms(&pre_claim_backlog);
     breakdown.active_agent_execution_ms = sum_intervals_ms(&active);
     breakdown.human_wait_ms = sum_intervals_ms(&human);
@@ -7153,6 +7139,8 @@ mod tests {
         assert_eq!(parsed.rework_active_agent_execution_ms.count, 0);
         assert_eq!(parsed.rework_remote_ci_wait_ms.count, 0);
         assert_eq!(parsed.rework_peer_review_queue_wait_ms.count, 0);
+        assert_eq!(parsed.copilot_llm_ms, DurationDistribution::default());
+        assert_eq!(parsed.local_checks_ms, DurationDistribution::default());
 
         let legacy_lifecycle = json!({
             "repo": "octo/demo",

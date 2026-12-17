@@ -1141,7 +1141,8 @@
         "tags": [
           "kpis"
         ],
-        "summary": "Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket\nphase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and\nbacklog anomaly counts) across one or all repositories and optionally sliced by agent.",
+        "summary": "Returns engineering system KPIs across one or all repositories, optionally sliced by agent.",
+        "description": "Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,\nactive CONWIP and backlog anomalies. For the non-additive Copilot and local check\ndistributions, the window selects tracked merges, not individual execution events.",
         "operationId": "get_kpis_summary_handler",
         "parameters": [
           {
@@ -3460,6 +3461,10 @@
           "active_agent_execution_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
           },
+          "copilot_llm_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Non-additive Copilot LLM time across all passes including rework, per tracked merge\nwith a measured Copilot completion through the merge."
+          },
           "first_pass_active_agent_execution_ms": {
             "$ref": "#/components/schemas/DurationDistribution",
             "description": "Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3)."
@@ -3474,6 +3479,10 @@
           },
           "human_wait_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "local_checks_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Non-additive local check time across all passes including rework, per tracked merge\nwith a measured command completion through the merge."
           },
           "peer_review_queue_wait_ms": {
             "$ref": "#/components/schemas/DurationDistribution"

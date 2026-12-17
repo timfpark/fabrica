@@ -244,6 +244,20 @@ mod tests {
         assert!(parsed["components"]["schemas"]["ConwipCapacitySummary"].is_object());
         assert!(parsed["components"]["schemas"]["RepoConwipCapacity"].is_object());
         assert!(parsed["components"]["schemas"]["PhaseBreakdownSummary"].is_object());
+        let phases = &schemas["PhaseBreakdownSummary"];
+        for field in ["copilot_llm_ms", "local_checks_ms"] {
+            assert_eq!(
+                phases["properties"][field]["$ref"],
+                "#/components/schemas/DurationDistribution"
+            );
+            assert!(
+                !phases["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == field)
+            );
+        }
         for field in [
             "first_pass_active_agent_execution_ms",
             "first_pass_remote_ci_wait_ms",
