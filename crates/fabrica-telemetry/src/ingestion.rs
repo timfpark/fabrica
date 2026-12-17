@@ -340,9 +340,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             }
         }
 
-        if let Some(hub) = &self.event_hub
-            && hub.subscriber_count() > 0
-        {
+        if let Some(hub) = &self.event_hub {
             changes.publish(self.store.as_ref(), hub).await?;
         }
         Ok(IngestResponse {
@@ -367,9 +365,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         let mut changes = FleetChanges::default();
         self.project_accepted_events(&refs, &empty_seqs, &mut changes)
             .await?;
-        if let Some(hub) = &self.event_hub
-            && hub.subscriber_count() > 0
-        {
+        if let Some(hub) = &self.event_hub {
             changes.publish(self.store.as_ref(), hub).await?;
         }
         let mut pending = self
