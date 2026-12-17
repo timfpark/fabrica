@@ -45,7 +45,7 @@ Autonomous coding agents iterate against exit codes until checks turn green, whi
 * Newly introduced skip, ignore, or focus markers (`#[ignore]`, `.skip`, `.only`, `@pytest.mark.skip`, `t.Skip`) that shrink effective test coverage
 * Test filters that silently match zero tests (for example, `cargo test nonexistent_filter` exits `0` with `running 0 tests`)
 
-Fabrica currently expresses this discipline only in prose (`.github/instructions/rust.instructions.md` asks agents to write failing tests first; ADR 0002 Stage 5b forbids weakening tests to mask upstream breaks). Prior art in [Copilot Cowork](../previous-work/lessons_from_building_copilot_cowork.md) (hunting for tests that still pass if the change is reverted, and shipping every check with a test that makes it fail on purpose) and [Harness Engineering](../previous-work/harness_engineering.md) (reproducing bugs before fixing them) demonstrates that deterministic tooling, not prompt reminders alone, closes these gaps.
+Fabrica currently expresses this discipline only in prose (`.github/instructions/rust.instructions.md` asks agents to write failing tests first; ADR 0002 Stage 5b forbids weakening tests to mask upstream breaks). Prior art in Copilot Cowork (hunting for tests that still pass if the change is reverted, and shipping every check with a test that makes it fail on purpose) and [Harness Engineering](../previous-work/harness_engineering.md) (reproducing bugs before fixing them) demonstrates that deterministic tooling, not prompt reminders alone, closes these gaps.
 
 This ADR establishes a runner-enforced, evidence-producing verification gate sequenced ahead of Issue #21 so #21 can generalize the same `checks.*` gate conventions (`mode`, `timeout_seconds`, path filters) rather than introducing a competing schema.
 
@@ -183,7 +183,7 @@ To prevent nondeterministic tests from passing by luck, the runner re-executes n
 
 #### Mandatory negative-control fixtures ("fail on purpose")
 
-Following [Copilot Cowork](../previous-work/lessons_from_building_copilot_cowork.md)'s rule that every check ships with a test that makes it fail on purpose, the implementation MUST include deterministic test fixtures verifying that the gate rejects:
+Following Copilot Cowork's rule that every check ships with a test that makes it fail on purpose, the implementation MUST include deterministic test fixtures verifying that the gate rejects:
 
 1. A `bug_fix` PR with a tautological regression test (`assert!(true)`) that passes at `base` (`passed_at_base`)
 2. A test filter matching zero tests (`running 0 tests`, `vacuous_zero_executed`)

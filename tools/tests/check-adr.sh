@@ -507,7 +507,7 @@ EOF
 test_cli_end_to_end() {
   local stub_bin="${TMP_ROOT}/stub-bin"
   local repo="${TMP_ROOT}/e2e-repo"
-  mkdir -p "$stub_bin" "${repo}/tools" "${repo}/docs/adrs"
+  mkdir -p "$stub_bin" "${repo}/tools/tests" "${repo}/docs/adrs"
 
   cat > "${stub_bin}/markdownlint-cli2" <<EOF
 #!/usr/bin/env bash
@@ -519,6 +519,7 @@ EOF
   chmod +x "${stub_bin}/markdownlint-cli2"
 
   cp "${TEST_REPO_ROOT}/tools/check" "${repo}/tools/check"
+  cp "${TEST_REPO_ROOT}/${MARKDOWNLINT_CONFIG}" "${repo}/${MARKDOWNLINT_CONFIG}"
   chmod +x "${repo}/tools/check"
   cp "${TEST_REPO_ROOT}/.markdownlint.json" "${repo}/.markdownlint.json"
   cp "${TEST_REPO_ROOT}/rust-toolchain.toml" "$repo/"

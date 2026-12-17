@@ -2,7 +2,7 @@
 set -euo pipefail
 
 readonly MARKDOWNLINT_CLI2_VERSION="0.24.2"
-readonly MARKDOWNLINT_CONFIG=".markdownlint.json"
+readonly MARKDOWNLINT_CONFIG="tools/tests/links.markdownlint-cli2.cjs"
 readonly CONVENTIONAL_COMMIT_REGEX='^(feat|fix|refactor|perf|style|test|docs|build|ops|ci|chore|revert)(\([A-Za-z0-9._/-]+\))?(!)?: [^[:space:]].*$'
 readonly MAX_COMMIT_SUBJECT_LENGTH=100
 
@@ -27,7 +27,7 @@ Checks:
   2. Conventional Commits format for commits ahead of the base branch
   3. ADR 0012 crate kinds, targets, workspace dependencies, and member READMEs (cargo metadata)
   4. Markdown YAML frontmatter structure and required fields
-  5. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
+  5. Markdown formatting, style and relative file/directory links (markdownlint-cli2)
   6. Tracked AGENTS.md files below 300 lines
   7. ADR integrity (unique NNNN prefixes, frontmatter title parity, nonempty Decision summary, Records index and subsystem parity, relative ./NNNN-*.md links)
   8. Tool script self-tests (tools/tests/*.sh)
@@ -230,11 +230,15 @@ collect_markdown_files() {
 
   if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
     if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      while IFS= read -r file; do
+      while IFS= read -r -d '' file; do
+        if [[ "$file" == *$'\n'* ]]; then
+          err "Cannot process a Markdown path containing a newline: $(printf '%q' "$file")"
+          return 1
+        fi
         if [[ -n "$file" && -f "${REPO_ROOT}/${file}" ]]; then
           raw_files+=("$file")
         fi
-      done < <(git -C "$REPO_ROOT" ls-files --cached --others --exclude-standard -- '*.md')
+      done < <(git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard -- '*.md')
     else
       while IFS= read -r file; do
         if [[ -n "$file" ]]; then
@@ -467,7 +471,8 @@ check_markdown() {
   done
 
   log "Checking Markdown lint rules (${#files[@]} files)..."
-  if ! run_markdownlint "${files[@]}"; then
+  # Pass literal paths, not glob patterns, to markdownlint-cli2.
+  if ! run_markdownlint "${files[@]/#/:}"; then
     status=1
   fi
 
