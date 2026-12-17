@@ -4240,6 +4240,7 @@ mod tests {
     mod stage4_check_runs;
     mod stage4_claims;
     mod stage5_check_runs;
+    mod stage5_feedback_history;
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
@@ -13624,9 +13625,16 @@ mod tests {
                 vec!["review:202".to_string()],
                 "Stage 5a must synthesize only the active latest CHANGES_REQUESTED review"
             );
-            assert!(req.rendered_prompt.contains("Active latest human review"));
-            assert!(!req.rendered_prompt.contains("Historical peer feedback 1"));
-            assert!(!req.rendered_prompt.contains("Superseded human review"));
+            let (current, history) = req
+                .rendered_prompt
+                .split_once("<untrusted_prior_review_history>")
+                .unwrap();
+            assert!(current.contains("Active latest human review"));
+            assert!(!current.contains("Historical peer feedback 1"));
+            assert!(!current.contains("Superseded human review"));
+            assert!(!history.contains("Active latest human review"));
+            assert!(history.contains("Historical peer feedback 1"));
+            assert!(history.contains("Superseded human review"));
             Ok(ok_stage_result(
                 StageOutput::Feedback(FeedbackOutput {
                     schema_version: 1,

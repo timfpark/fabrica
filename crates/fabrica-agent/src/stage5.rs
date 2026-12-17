@@ -22,15 +22,15 @@ use fabrica_core::convergence::{
     CiFailureClass, MergeOriginMainResult, RerunCheckBaseline,
     actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
     active_changes_requested_reviews, are_changes_requested_already_addressed,
-    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
-    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
-    filter_external_ci_checks, format_ci_fix_comment, format_ci_inherited_from_main_comment,
-    format_feedback_summary_comment, format_feedback_thread_reply, format_sync_comment,
-    has_main_baseline_recovered_for_checks, has_non_infra_ci_failures,
-    has_pending_main_baseline_for_failures, is_check_completed, is_check_failing_conclusion,
-    is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown,
-    latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
-    summarize_check_runs,
+    are_required_approvals_met, build_stage5a_feedback_entries, build_stage5a_prior_review_history,
+    check_run_duration_ms, classify_ci_failure, count_distinct_peer_approvals,
+    effective_feedback_review_round, filter_external_ci_checks, format_ci_fix_comment,
+    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
+    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
+    is_check_failing_conclusion, is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted,
+    is_pr_mergeability_unknown, latest_check_runs_by_name, needs_stage5c_sync,
+    select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -523,6 +523,18 @@ impl IssueAgentRunner {
                         }
                         let thread_entries = feedback_entries.thread_entries;
                         let expected_ids = feedback_entries.expected_ids;
+                        let mut prior_review_history = build_stage5a_prior_review_history(
+                            &pr_author,
+                            &threads,
+                            &reviews,
+                            &active_changes_requested,
+                            &pr_comments,
+                            &comment_policy,
+                        );
+                        for entry in &mut prior_review_history {
+                            entry.id = self.redact(&entry.id);
+                            entry.body = self.redact(&entry.body);
+                        }
 
                         let prior_head_sha = self
                             .ports
@@ -543,6 +555,7 @@ impl IssueAgentRunner {
                             pr_title: Some(live_detail.pr.title.clone()),
                             pr_body: Some(live_detail.pr.body.clone()),
                             review_threads: thread_entries,
+                            prior_review_history,
                             base_branch: Some(self.ctx.default_branch.clone()),
                             head_branch: Some(pr_branch.clone()),
                             head_sha: Some(prior_head_sha.clone()),

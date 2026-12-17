@@ -75,7 +75,7 @@ All templates share a base variable set, and stage templates receive additional 
 |-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
 | Common                | `repo`, `stage`, `issue_number`, `issue_title`, `issue_body`, `issue_comments`, `adr_index`, `relevant_adrs`, `agents_guide`, `base_branch`       |
 | `review`              | `pr_number`, `pr_title`, `pr_body`, `pr_diff`, `head_branch`, `head_sha`, `scoped_guides`, `review_threads`                                       |
-| `feedback`            | `pr_number`, `pr_title`, `pr_body`, `review_threads`, `head_branch`, `head_sha`, `review_round`, `max_review_rounds`                              |
+| `feedback`            | `pr_number`, `pr_title`, `pr_body`, `review_threads`, `prior_review_history`, `head_branch`, `head_sha`, `review_round`, `max_review_rounds`      |
 | `ci_fix`              | `pr_number` (nullable during pre-push local gate), `head_branch`, `head_sha`, `failed_checks`, `failed_ci_logs`, `attempt_number`, `max_attempts` |
 | `conflict_resolution` | `pr_number`, `pr_title`, `pr_body`, `head_branch`, `head_sha`, `conflict_files`, `attempt_number`, `max_attempts`                                 |
 | `followup`            | `pr_number`, `pr_title`, `pr_diff`, `review_threads`, `merge_commit_sha`                                                                          |
