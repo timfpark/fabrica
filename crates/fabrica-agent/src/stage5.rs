@@ -1099,7 +1099,7 @@ impl IssueAgentRunner {
             // The watchers own the full remote wait, including retries between polls.
             let ci_summary = match self
                 .watch_pr_ci_until_terminal(
-                    &current_head_sha,
+                    &live_detail,
                     &ci_corr,
                     &mut seen_completed_checks,
                     post_rerun,
@@ -1116,13 +1116,19 @@ impl IssueAgentRunner {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
+                    status,
                     checks,
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
                     let Some(refreshed) = refresh_after_ci().await? else {
                         return Ok(CycleOutcome::Idle);
                     };
-                    if head_changed(&refreshed) {
+                    if head_changed(&refreshed)
+                        || (last_poll_error.is_none()
+                            && !waiting_for_rerun
+                            && status == CiCheckStatus::Missing
+                            && is_pr_github_behind_or_conflicted(&refreshed))
+                    {
                         replacement_after_watch = Some(refreshed);
                         continue;
                     }
@@ -1135,10 +1141,16 @@ impl IssueAgentRunner {
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not advance past the pre-rerun terminal snapshot within polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
-                        None if checks.is_empty() => format!(
-                            "No external CI checks were visible on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s).",
-                            self.config.polling.ci_timeout_seconds, elapsed_secs
-                        ),
+                        None if matches!(
+                            status,
+                            CiCheckStatus::Missing | CiCheckStatus::Unavailable
+                        ) =>
+                        {
+                            format!(
+                                "Expected external CI is missing or incomplete on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s). Check workflow triggers and filters, status permissions and reconciliation.ci against this head, then rerun CI.",
+                                self.config.polling.ci_timeout_seconds, elapsed_secs
+                            )
+                        }
                         None => format!(
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
@@ -1900,6 +1912,7 @@ impl IssueAgentRunner {
             // Refresh before Stage 5 itself can requeue or sync after a green watch.
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
             if awaiting_review
+                || ci_summary.status == CiCheckStatus::NotRequired
                 || is_pr_github_behind_or_conflicted(&live_detail)
                 || stage6_base_sync_required
             {
@@ -1913,7 +1926,9 @@ impl IssueAgentRunner {
                 live_detail = refreshed;
             }
             // Ensure required approvals are satisfied before advancing to Stage 6.
-            if awaiting_review {
+            let sync_missing = ci_summary.status == CiCheckStatus::Missing
+                && is_pr_github_behind_or_conflicted(&live_detail);
+            if awaiting_review && !sync_missing {
                 if !has_needs_review
                     && !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
                 {
@@ -1931,6 +1946,20 @@ impl IssueAgentRunner {
                     pr_number,
                     head_sha: current_head_sha,
                 });
+            }
+            if ci_summary.status == CiCheckStatus::NotRequired {
+                drop(convergence);
+                return self.escalate_pr_to_human(
+                    issue.number,
+                    &live_detail.pr,
+                    Stage::CiFix,
+                    "ci_not_required",
+                    "reconciliation.ci is 'none'. Review does not require CI, but automated merge requires external checks. Verify and merge manually.",
+                    &issue_budget,
+                ).await;
+            }
+            if ci_summary.status != CiCheckStatus::Passed && !sync_missing {
+                return Ok(CycleOutcome::Idle);
             }
 
             // Re-fetch mergeability if GitHub is still computing it asynchronously.
@@ -2016,6 +2045,7 @@ impl IssueAgentRunner {
                 );
             }
             match plan {
+                Stage5cSync::Skip if sync_missing => return Ok(CycleOutcome::Idle),
                 Stage5cSync::Exhausted => {
                     drop(convergence);
                     return self
@@ -2871,17 +2901,20 @@ impl IssueAgentRunner {
 
     async fn watch_pr_ci_until_terminal(
         &self,
-        head_sha: &str,
+        detail: &AgentPullRequestDetail,
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun: Option<PostRerunExpectation>,
         rechecking_before_rerun: bool,
         awaiting_review: bool,
     ) -> CiWatchOutcome {
+        let head_sha = detail.pr.head_sha.as_str();
         let (post_rerun_baselines, mut refreshed_checks) =
             post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
         let previously_seen = seen_completed.len();
-        let watch_start = self.ports.runtime.now_utc();
+        let watch_start = self
+            .ci_wait_start(&detail.pr)
+            .unwrap_or_else(|| self.ports.runtime.now_utc());
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
         let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
@@ -2948,16 +2981,26 @@ impl IssueAgentRunner {
                         }
                     }
 
-                    summary = summarize_check_runs(&checks);
+                    summary = self.head_ci(head_sha, &checks);
                     let waiting_for_rerun = is_post_rerun_snapshot_stale(
                         &post_rerun_baselines,
                         &checks,
                         &observed_non_terminal,
                     );
-                    // Zero checks permit peer review (ADR 0002), but never satisfy Stage 6a.
-                    if summary.all_terminal
-                        && !waiting_for_rerun
-                        && (awaiting_review || summary.total_checks > 0)
+                    // Hand scheduling back to the nonblocking author queue, or sync a
+                    // conflicting head. Neither path represents a successful CI run.
+                    if !waiting_for_rerun
+                        && (summary.status == CiCheckStatus::NotRequired
+                            || (summary.status == CiCheckStatus::Missing
+                                && (is_pr_github_behind_or_conflicted(detail)
+                                    || (awaiting_review && !self.ci_expired(watch_start, now)))))
+                    {
+                        return CiWatchOutcome::Completed(summary);
+                    }
+                    if matches!(
+                        summary.status,
+                        CiCheckStatus::Passed | CiCheckStatus::Failed
+                    ) && !waiting_for_rerun
                     {
                         // A pre-rerun refresh of the same failure isn't a second CI run.
                         if rechecking_before_rerun
@@ -3011,6 +3054,7 @@ impl IssueAgentRunner {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
+                    status: summary.status,
                     checks: timeout_checks,
                 };
             }
@@ -3505,6 +3549,7 @@ enum CiWatchOutcome {
         elapsed_secs: u64,
         last_poll_error: Option<String>,
         waiting_for_rerun: bool,
+        status: CiCheckStatus,
         checks: Vec<EscalationCheck>,
     },
 }

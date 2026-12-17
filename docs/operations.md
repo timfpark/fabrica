@@ -55,6 +55,23 @@ Confirm `rulesets_audit` verifies active protections before rollout. Classic Bra
 * **HTTP `403`:** Use a human account with `administration: write` to provision. Private repositories need GitHub Pro, Team, or Enterprise. Never give agents this permission or add them to `bypass_actors`. Investigate `WARN` in `fabrica pool status` or `fabrica doctor` and remove excess grants. Agent access can verify active rules even when GitHub hides bypasses; use an operator with ruleset write access to inspect those.
 * **HTTP `422`:** Check the JSON and plan. Omit `--include-conventional-commits` and use `active` instead of `evaluate` outside Enterprise. A failed Ruleset step appears in the init report without undoing labels, the Backlog Issue or starter files. Correct the cause and rerun.
 
+### Verify external CI before review
+
+Upgrade authors and peers together. No new GitHub integration or provisioning is required. Older runners accepted empty results. With the default review gate, an existing repository now expects external CI even without a [named policy](./cli.md#external-ci-before-review). Do not infer a no-CI policy from an empty PR, a workflow filename or elapsed time.
+
+1. Check the default branch's `.fabrica/config.yml` (or the pinned `--config`), onboarding note and effective required checks. Compare the intended names and sources against a representative completed PR using the runner identity:
+
+   ```bash
+   gh api repos/OWNER/REPO/pulls/NUMBER --jq .head.sha
+   gh api --paginate 'repos/OWNER/REPO/commits/SHA/check-runs?per_page=100' --jq '.check_runs[] | [.name,.status,.conclusion]'
+   gh api --paginate 'repos/OWNER/REPO/commits/SHA/status?per_page=100' --jq '.statuses[] | [.context,.state]'
+   ```
+
+2. Replace `SHA` with that exact head. Declare expected contexts explicitly for jobs that can report late. If CI is intentionally absent, confirm `none` with the repository owner. Review changes on the default branch, then run `fabrica doctor --refresh-remote`. On a test PR, verify that a pending or partial head stays queued and that the same head becomes eligible after its last expected result.
+3. Inspect the latest attempt per kind and name. Runs pass with `success`, `neutral` or `skipped`; statuses require `success`. Pending checks wait. Failures return to foreground CI handling. Empty, runner-only and disappearing required results are missing. Malformed results, truncated pages and read errors are not proof of absence. `ci.statuses_permission_missing` warns about the compatibility fallback to Check Runs alone. Explicit policies and recorded external requirements need complete reads: grant `statuses: read` or disable status polling only if no status is required.
+
+`ci.review_wait` records the author's first wait for a queued head. The runner checks live mergeability when evidence is missing. A known conflict goes to foreground Stage 5c without waiting for review. Otherwise normal discovery polls allow scheduling until `polling.ci_timeout_seconds` (default 1,800 seconds from first observation in this runner). A push starts a new wait. At timeout the author rechecks the head before `ci_timeout` escalation. Missing checks alone spend no CI-fix attempts. Check Actions triggers, path filters, permissions and the configured names on that SHA; restore or rerun CI before clearing `needs-human` on both the PR and issue.
+
 ### Verify merge queue CI before enforcement
 
 Adding the [CI trigger](../.github/workflows/ci.yml) does not enable a queue. Before requiring one on the default branch, test the [ADR 0023 rollout](./adrs/0023-native-merge-and-branch-updates.md#7-ci-and-rollout) on a protected test branch:
