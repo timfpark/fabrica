@@ -307,9 +307,19 @@ pub fn clamp_ttl_seconds(parsed_ttl: Option<u64>, configured_ttl: u64) -> (u64, 
 pub struct LockExpiryEvaluation {
     pub expired: bool,
     pub effective_ttl_seconds: u64,
+    /// Lease expiry before the grace period for takeover.
+    pub expires_at: DateTime<Utc>,
     pub expiry_deadline: DateTime<Utc>,
     /// Positive when expired (`server_now - expiry_deadline`); zero or negative otherwise.
     pub expired_by_seconds: i64,
+}
+
+pub(crate) fn lock_deadline(start: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(Duration::try_seconds)
+        .and_then(|duration| start.checked_add_signed(duration))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Evaluates whether an existing lock commit is expired strictly using GitHub's server clock:
@@ -320,9 +330,8 @@ pub fn evaluate_lock_expiry(
     effective_ttl_seconds: u64,
     clock_skew_grace_seconds: u64,
 ) -> LockExpiryEvaluation {
-    let total_secs = effective_ttl_seconds.saturating_add(clock_skew_grace_seconds);
-    let total_i64 = i64::try_from(total_secs).unwrap_or(i64::MAX / 2);
-    let expiry_deadline = committer_date + Duration::seconds(total_i64);
+    let expires_at = lock_deadline(committer_date, effective_ttl_seconds);
+    let expiry_deadline = lock_deadline(expires_at, clock_skew_grace_seconds);
     let expired = server_now > expiry_deadline;
     let expired_by_seconds = server_now
         .signed_duration_since(expiry_deadline)
@@ -331,6 +340,7 @@ pub fn evaluate_lock_expiry(
     LockExpiryEvaluation {
         expired,
         effective_ttl_seconds,
+        expires_at,
         expiry_deadline,
         expired_by_seconds,
     }

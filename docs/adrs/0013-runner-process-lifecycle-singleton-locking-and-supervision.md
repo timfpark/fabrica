@@ -22,7 +22,7 @@ estimated_reading_time: 12
 
 ## Decision summary
 
-* Status: Accepted (2026-12-13); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (codifies runner startup singleton locking, canonical exit codes, and phase-boundary update exits), [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (codifies same-host and cross-host `(repo, agent)` singleton leases, phase-boundary self-updating, and `tools/run-agent` local supervision), and [ADR 0006](./0006-github-app-agent-identities.md) (generalizes ephemeral `GIT_ASKPASS` remote Git authentication across all `fetch` and `push` operations with per-operation token resolution and `update_repo_dir` credential isolation); clarified 2026-12-15: exit `1` applies to fatal backlog ([ADR 0019](./0019-native-github-work-graph-and-backlog-backends.md)), Checks API ([ADR 0020](./0020-native-github-checks-api-and-unified-ci-gating.md)), and governance ([ADR 0021](./0021-server-enforced-governance-rulesets-and-scoped-codeowners.md)) preflight failures; amended 2026-12-17 by [ADR 0026](./0026-concurrent-agent-execution-and-deterministic-reconciliation.md).
+* Status: Accepted (2026-12-13); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (codifies runner startup singleton locking, canonical exit codes, and phase-boundary update exits), [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (codifies same-host and cross-host `(repo, agent)` singleton leases, phase-boundary self-updating, and `tools/run-agent` local supervision), and [ADR 0006](./0006-github-app-agent-identities.md) (generalizes ephemeral `GIT_ASKPASS` remote Git authentication across all `fetch` and `push` operations with per-operation token resolution and `update_repo_dir` credential isolation); clarified 2026-12-15: exit `1` applies to fatal backlog ([ADR 0019](./0019-native-github-work-graph-and-backlog-backends.md)), Checks API ([ADR 0020](./0020-native-github-checks-api-and-unified-ci-gating.md)), and governance ([ADR 0021](./0021-server-enforced-governance-rulesets-and-scoped-codeowners.md)) preflight failures; amended 2026-12-17 by [ADR 0026](./0026-concurrent-agent-execution-and-deterministic-reconciliation.md); amends [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md) (2026-12-17, Option A runner leases).
 * Subsystems: `agent`, `config`, `tools`
 * Every `fabrica run` process enforces **two-layer `(repo, agent)` singleton protection** after preflight identity resolution and before touching worktrees, telemetry heartbeats, or GitHub state:
   * **Same-host layer (implemented):** an RAII OS advisory file lock (`std::fs::File::try_lock()`) keyed by normalized `(repo, agent)` under a user-scoped host lock directory (`FABRICA_INSTANCE_LOCK_DIR` > `XDG_RUNTIME_DIR` > `XDG_STATE_HOME` > `HOME/.local/state` > temp dir), storing JSON holder metadata (`pid`, `run_id`, `repo`, `agent`, `repo_root`, `started_at`), explicitly unlocking on `Drop` without unlinking the file, and automatically releasing on `SIGKILL`/`OOMKill`.
@@ -87,7 +87,9 @@ Multi-container and multi-host deployments do not share a local lock directory. 
 
 #### Contract boundary and future ledger pluggability
 
-`fabrica-core` defines an outbound `RunnerLeasePort` trait (acquisition, renewal, release, and structured holder metadata) implemented by `fabrica-github` for the default Git-ref backend. Keeping the lease behind a contract trait allows an optional [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) Phase 2 central ledger backend to be wired from `fabrica-runner` in the future without altering runner lifecycle or exit-code behavior.
+**Option A:** `fabrica-core` defines `RunnerLease` (`acquire`, `renew`, `release`). `GitHubRunnerLeaseAdapter` owns the Git SHA and returns the holder, version and server deadlines on contention. A future [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) Phase 2 ledger can implement the same port without changing runner lifecycle or exit codes.
+
+The defaults are a 180-second TTL and 60-second renewal interval. Require `renewal_interval < effective_ttl / 2` after clamping, never equality. Without a usable GitHub `Date` on either lookup, fail acquisition rather than substituting local time. GitHub REST has no atomic compare-and-delete: recheck the SHA immediately before stale cleanup or release and never replay an ambiguous deletion.
 
 #### Ref path and key normalization
 
@@ -234,7 +236,7 @@ Rejected. Container orchestrators (Docker Compose, Kubernetes, Azure Container A
 
 ### Requiring the ADR 0007 Phase 2 central telemetry ledger for cross-host leases
 
-Rejected as the primary mechanism. `fabrica-telemetry-api` is optional per [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (stateless pools are a first-class deployment mode), and Phase 2 ledger storage is not yet implemented. Using a Git-ref lease in the target repository requires zero additional infrastructure while exposing `RunnerLeasePort` so a Phase 2 ledger backend can be plugged in later if desired.
+Rejected as the primary mechanism. `fabrica-telemetry-api` is optional per [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (stateless pools are a first-class deployment mode), and Phase 2 ledger storage is not yet implemented. Using a Git-ref lease in the target repository requires zero additional infrastructure while exposing `RunnerLease` so a Phase 2 ledger backend can be plugged in later if desired.
 
 ### Using `PATCH` with `force: true` or `git push --force` for cross-host lease renewal
 
@@ -264,4 +266,4 @@ Rejected. Overwriting a live binary in place while sibling local agents are exec
 ### Trade-offs and follow-up work
 
 * **GitHub API overhead for cross-host renewal:** One runner consumes two lightweight Git Data API calls per minute (`POST /git/commits` + `PATCH /git/refs`), or ~120 requests/hour out of GitHub's 5,000 requests/hour per-installation quota (2.4%). Increasing `locks.runner_lease_renew_interval_seconds` reduces API usage proportionally at the cost of a longer crash-recovery TTL.
-* **Implementation tracked in Issue #125:** Same-host locking, exit codes `0`/`1`/`75`/`78`, phase-boundary self-updating, `tools/run-agent` supervision, and generalized `fabrica-git` `GIT_ASKPASS` execution are already implemented; Issue `#125` implements `RunnerLeasePort`, the Git-ref lease adapter, background renewal, and `.fabrica/config.yml` `locks.runner_lease_*` keys per Section 2.
+* **Implementation tracked in Issue #125:** #446 supplies `RunnerLease` and the Git-ref adapter. #447 wires them into `fabrica run`, including configuration, interval validation, liveness waits, background renewal, shutdown and duplicate-instance exits. The adapter alone does not enable cross-host protection.
