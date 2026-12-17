@@ -22,6 +22,7 @@ estimated_reading_time: 1
 `fabrica-telemetry-sqlite` implements `fabrica_core::TelemetryStore` backed by embedded SQLite (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`) per ADR 0007 and ADR 0008:
 
 * `migrations`: Forward-only versioned SQL migrations (`migrations/NNNN_*.sql`) tracked in `schema_migrations`.
+* `escalations`: Migration `0008` backfills one row per escalated work item. Transactional updates and indexed rank/count queries supply [Fleet summaries](../fabrica-telemetry/README.md#work-level-escalations) without scanning historical events on refresh.
 * `topology`: ADR 0017 atomic replacement of stage executions, transitions, loop cycles, and optional lifecycle summaries. Migration `0006` indexes workflow-run events and seeds `workflow_units` for incremental backfill. A nullable tracking flag distinguishes pending units from completed projections with no rows. Scoped reads select recent units before loading their matching rows in one read transaction.
 * `store`: `SqliteTelemetryStore` with idempotent event/metric/timeline ingestion, fleet state and `issue_participants` projections, single-repo and all-repo analytical queries, cursor-paginated feeds, and monotonic `seq`-ordered SSE replay.
   * `list_github_work_events` uses `json_each` to batch original issue and PR numbers in one repository, including PR merges recorded on issue timelines, for [work-level escalations](../fabrica-telemetry/README.md#work-level-escalations).

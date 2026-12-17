@@ -2097,6 +2097,13 @@
           }
         }
       },
+      "CiCheckKind": {
+        "type": "string",
+        "enum": [
+          "check_run",
+          "commit_status"
+        ]
+      },
       "CommandBaselineGroup": {
         "type": "object",
         "required": [
@@ -2249,6 +2256,71 @@
           }
         }
       },
+      "DiagnosticComment": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DiagnosticTarget"
+          },
+          {
+            "type": "object",
+            "required": [
+              "comment_id"
+            ],
+            "properties": {
+              "comment_id": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1
+              }
+            }
+          }
+        ]
+      },
+      "DiagnosticTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "target_number",
+              "target_kind"
+            ],
+            "properties": {
+              "target_kind": {
+                "type": "string",
+                "enum": [
+                  "issue"
+                ]
+              },
+              "target_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "target_number",
+              "target_kind"
+            ],
+            "properties": {
+              "target_kind": {
+                "type": "string",
+                "enum": [
+                  "pr"
+                ]
+              },
+              "target_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "GitHub conversation containing the diagnostic, independent of the agent's current work."
+      },
       "DurationDistribution": {
         "type": "object",
         "required": [
@@ -2287,6 +2359,32 @@
               "null"
             ],
             "format": "double"
+          }
+        }
+      },
+      "EscalationCheck": {
+        "type": "object",
+        "description": "Only identifiers belong in `escalation.triggered`, not provider URLs, logs or descriptions.",
+        "required": [
+          "check_kind",
+          "check_id"
+        ],
+        "properties": {
+          "check_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "check_kind": {
+            "$ref": "#/components/schemas/CiCheckKind"
+          },
+          "workflow_run_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -2330,6 +2428,17 @@
             "format": "int64",
             "minimum": 0
           },
+          "escalation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FleetEscalationSummary",
+                "description": "Newest outstanding escalation, otherwise the newest known trigger."
+              }
+            ]
+          },
           "host_profile": {
             "$ref": "#/components/schemas/HostProfile"
           },
@@ -2370,6 +2479,12 @@
               "string",
               "null"
             ]
+          },
+          "outstanding_escalation_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct work items confirmed outstanding, not historical trigger count.",
+            "minimum": 0
           },
           "pr_number": {
             "type": [
@@ -2424,6 +2539,108 @@
             "items": {
               "$ref": "#/components/schemas/FleetAgentView"
             }
+          }
+        }
+      },
+      "FleetEscalationState": {
+        "type": "string",
+        "enum": [
+          "outstanding",
+          "resolved",
+          "unknown"
+        ]
+      },
+      "FleetEscalationSummary": {
+        "type": "object",
+        "description": "Safe references to the original work, independent of the current heartbeat.",
+        "required": [
+          "event_id",
+          "occurred_at",
+          "state"
+        ],
+        "properties": {
+          "assigned_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EscalationCheck"
+            }
+          },
+          "diagnostic_comment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiagnosticComment"
+              }
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reason_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FleetEscalationState"
           }
         }
       },

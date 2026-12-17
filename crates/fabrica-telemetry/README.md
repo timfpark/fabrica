@@ -39,6 +39,12 @@ estimated_reading_time: 1
 
 ## Work-level escalations
 
+`GET /v1/fleet/agents`, agent activity `fleet_states` and SSE `fleet.updated` use the same `FleetAgentView`. For each `(repo, agent)`, `outstanding_escalation_count` counts distinct outstanding work items. The optional `escalation` selects the newest outstanding item, or the newest unknown or resolved item if none are outstanding. Equal trigger times prefer the lexically greatest `event_id`. No trigger means no summary and a zero count.
+
+The summary reports `occurred_at`, `state`, known `resolved_at`, and the original issue, trace, PR, stage, `reason_code`, label, `assigned_to`, `diagnostic_comment` and `checks` when available. References contain identifiers, not diagnostic text or URLs. PR-only triggers stay PR-only. Current work, liveness, `last_error` and historical escalation metrics are independent.
+
+Migration `0008` seeds the indexed `fleet_escalations` projection. Ingestion and reconciliation update affected work in the evidence transaction. Fleet reads do not replay history or call GitHub. Changes to the selected summary or count publish a fresh Fleet view even without another heartbeat, including when the resolving actor differs from the triggering agent. After a projection reconnect, reload the scoped REST snapshot.
+
 `query_escalations(store, repo, agent)` reads one repository's `escalation.triggered` events without a rolling cutoff. It batches runner completion events, issue lifecycles and GitHub timeline evidence for the original work numbers. It needs no process cache or live GitHub requests. The optional agent filter applies to the latest trigger **after** reconstructing each history, not to the current assignee or the actor who resolved it.
 
 `GET /v1/issues?escalation=outstanding` selects tracked issues whose latest episode is confirmed outstanding. The service reconstructs histories without an agent or time cutoff, then intersects their `(repo, issue_number)` keys with the usual lifecycle filters **before** cursor pagination. `agent` and `role` still select issue participants, and `from` and `to` still bound lifecycle recency. Neither `status=escalated` nor a nonzero historical escalation count is equivalent to this filter. PR-only records never supply issue keys. Omit `escalation` for the normal list without reconstruction; other values return `400`.

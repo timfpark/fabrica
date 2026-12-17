@@ -7,6 +7,7 @@ use crate::telemetry_api::{
     IssueLifecycleMap, IssueLifecycleStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,83 @@ pub enum EscalationStatus {
     Outstanding,
     Resolved { at: DateTime<Utc> },
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FleetEscalationState {
+    Outstanding,
+    Resolved,
+    Unknown,
+}
+
+/// Safe references to the original work, independent of the current heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FleetEscalationSummary {
+    pub event_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub state: FleetEscalationState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<StageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assigned_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic_comment: Option<DiagnosticComment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<EscalationCheck>,
+}
+
+impl From<Escalation> for FleetEscalationSummary {
+    fn from(e: Escalation) -> Self {
+        let (state, resolved_at) = match e.status {
+            EscalationStatus::Outstanding => (FleetEscalationState::Outstanding, None),
+            EscalationStatus::Resolved { at } => (FleetEscalationState::Resolved, Some(at)),
+            EscalationStatus::Unknown => (FleetEscalationState::Unknown, None),
+        };
+        Self {
+            event_id: e.event_id,
+            occurred_at: e.occurred_at,
+            state,
+            resolved_at,
+            issue_number: e.issue_number,
+            issue_trace_id: e.issue_trace_id,
+            pr_number: e.pr_number,
+            stage: e.stage,
+            reason_code: e.reason_code,
+            label: e.label,
+            assigned_to: e.assigned_to,
+            diagnostic_comment: e.diagnostic_comment,
+            checks: e.checks,
+        }
+    }
+}
+
+/// Selected work and outstanding work count, keyed by (repository, triggering agent).
+pub type FleetEscalations = BTreeMap<(String, String), (FleetEscalationSummary, u64)>;
+
+pub fn affects_escalations(event: &str) -> bool {
+    matches!(
+        event,
+        events::ESCALATION_TRIGGERED
+            | events::ISSUE_COMPLETED
+            | events::ISSUE_COMPLETED_RECONCILED
+            | events::PR_MERGED
+            | events::PR_MERGED_RECONCILED
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +389,20 @@ fn status(
     } else {
         EscalationStatus::Unknown
     }
+}
+
+/// Evaluate only the indexed latest trigger, using the history query's evidence rules.
+pub fn derive_fleet_escalation(
+    trigger: &LogRecord,
+    completions: &[StoredTelemetryEvent],
+    github: &[StoredGitHubTimelineEvent],
+    lifecycles: &IssueLifecycleMap,
+) -> Option<FleetEscalationSummary> {
+    let mut latest = Escalation::from_trigger(trigger);
+    let key = latest.targets().next()?;
+    let evidence = index_evidence(&trigger.repo, completions, github, lifecycles);
+    latest.status = status(key, &latest, &evidence, None);
+    Some(latest.into())
 }
 
 pub fn derive_escalations(

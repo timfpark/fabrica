@@ -12,6 +12,7 @@ use crate::stream::{
     TelemetryStreamEvent,
 };
 use fabrica_core::config::LogLevel;
+use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
@@ -101,6 +102,8 @@ impl Modify for SecurityAddon {
             FleetAgentStatus,
             FleetAgentView,
             FleetAgentsResponse,
+            FleetEscalationState,
+            FleetEscalationSummary,
             FleetUpdatedEvent,
             HealthResponse,
             HostProfile,

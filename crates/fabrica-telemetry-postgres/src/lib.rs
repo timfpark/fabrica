@@ -1,3 +1,4 @@
+mod escalations;
 pub mod migrations;
 pub mod projection;
 pub mod query;

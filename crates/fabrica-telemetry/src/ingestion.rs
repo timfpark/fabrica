@@ -1,16 +1,16 @@
 use crate::baselines::project_execution_baseline;
-use crate::fleet::project_fleet_events;
+use crate::fleet::{FleetChanges, project_fleet_events};
 use crate::stream::TelemetryEventHub;
-use chrono::Utc;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::escalations::affects_escalations;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
     LogRecord, MetricRecord, events, redact_log_record, redact_metric_record,
 };
 use fabrica_core::telemetry_api::{
-    AgentIssueRole, ExecutionBaselineRecord, FleetAgentView, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, IssueParticipantRecord, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, derive_issue_participant,
+    AgentIssueRole, ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest,
+    IngestResponse, IssueParticipantRecord, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, derive_issue_participant,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -194,8 +194,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     ///
     /// When the underlying [`TelemetryStore`] sets `projections_applied = true` (as atomic
     /// transactional adapters such as SQLite and PostgreSQL do), post-ingest re-projection
-    /// is skipped and SSE `fleet.updated` notifications are published directly from
-    /// `updated_fleet_states`.
+    /// is skipped and `updated_fleet_states` identifies which committed snapshots to publish.
     ///
     /// For non-transactional stores (`projections_applied = false`), if projection fails
     /// after raw events are persisted, the affected `event_id`s are retained in a bounded
@@ -233,6 +232,12 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             });
         }
 
+        let mut changes = FleetChanges::default();
+        if self.event_hub.is_some() {
+            for record in valid.iter().filter(|r| affects_escalations(&r.event)) {
+                changes.watch(self.store.as_ref(), &record.repo).await?;
+            }
+        }
         let stored = self.store.ingest_events(&valid).await?;
 
         if let Some(ref hub) = self.event_hub
@@ -244,6 +249,9 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 .collect();
             for (event_id, seq) in &stored.accepted_event_seqs {
                 if let Some(&record) = record_by_id.get(event_id.as_str()) {
+                    if affects_escalations(&record.event) {
+                        changes.advance(&record.repo, *seq);
+                    }
                     hub.publish_telemetry_event(StoredTelemetryEvent {
                         seq: *seq,
                         record: record.clone(),
@@ -253,13 +261,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
 
         if stored.projections_applied {
-            if let Some(ref hub) = self.event_hub
-                && !stored.updated_fleet_states.is_empty()
-            {
-                let now = Utc::now();
-                for (updated, max_seq) in &stored.updated_fleet_states {
-                    hub.publish_fleet_updated(*max_seq, FleetAgentView::from_state(updated, now));
-                }
+            for (updated, max_seq) in &stored.updated_fleet_states {
+                changes.heartbeat(updated, *max_seq);
             }
         } else {
             let seq_by_id: HashMap<&str, i64> = stored
@@ -277,7 +280,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                     .collect();
 
                 if let Err(err) = self
-                    .project_accepted_events(&records_to_project, &seq_by_id)
+                    .project_accepted_events(&records_to_project, &seq_by_id, &mut changes)
                     .await
                 {
                     self.requeue_projection_ids(to_project_ids);
@@ -286,6 +289,11 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             }
         }
 
+        if let Some(hub) = &self.event_hub
+            && hub.subscriber_count() > 0
+        {
+            changes.publish(self.store.as_ref(), hub).await?;
+        }
         Ok(IngestResponse {
             accepted: stored.response.accepted,
             duplicates: stored
@@ -305,7 +313,14 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
         let refs: Vec<&LogRecord> = records.iter().collect();
         let empty_seqs = HashMap::new();
-        self.project_accepted_events(&refs, &empty_seqs).await?;
+        let mut changes = FleetChanges::default();
+        self.project_accepted_events(&refs, &empty_seqs, &mut changes)
+            .await?;
+        if let Some(hub) = &self.event_hub
+            && hub.subscriber_count() > 0
+        {
+            changes.publish(self.store.as_ref(), hub).await?;
+        }
         let mut pending = self
             .pending_projection_ids
             .lock()
@@ -371,6 +386,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         &self,
         accepted_records: &[&LogRecord],
         seq_by_id: &HashMap<&str, i64>,
+        changes: &mut FleetChanges,
     ) -> Result<(), TelemetryStoreError> {
         let mut fleet_batches: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
         let mut baselines: Vec<ExecutionBaselineRecord> = Vec::new();
@@ -432,12 +448,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             let existing = self.store.get_fleet_state(repo, agent).await?;
             if let Some(updated) = project_fleet_events(existing.as_ref(), &mut records) {
                 self.store.upsert_fleet_state(&updated).await?;
-                if let Some(ref hub) = self.event_hub {
-                    hub.publish_fleet_updated(
-                        max_seq,
-                        FleetAgentView::from_state(&updated, Utc::now()),
-                    );
-                }
+                changes.heartbeat(&updated, max_seq);
             }
         }
 

@@ -569,7 +569,7 @@ pub(crate) async fn upsert_lifecycle(
     .await
     .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}")))?;
 
-    Ok(())
+    crate::escalations::refresh(tx, &summary.repo, Some(issue_number), None).await
 }
 
 impl TelemetryStore for PostgresTelemetryStore {
@@ -613,6 +613,14 @@ impl TelemetryStore for PostgresTelemetryStore {
             })?;
 
             acquire_ingest_seq_lock(&mut tx).await?;
+            for repo in events
+                .iter()
+                .filter(|e| fabrica_core::escalations::affects_escalations(&e.event))
+                .map(|e| &e.repo)
+                .collect::<BTreeSet<_>>()
+            {
+                crate::escalations::lock(&mut tx, repo).await?;
+            }
 
             let mut response = IngestResponse::default();
             let mut accepted_event_ids = Vec::new();
@@ -691,6 +699,9 @@ impl TelemetryStore for PostgresTelemetryStore {
                 response.accepted += 1;
                 accepted_event_ids.push(record.event_id.clone());
                 accepted_event_seqs.push((record.event_id.clone(), seq));
+                if fabrica_core::escalations::affects_escalations(&record.event) {
+                    crate::escalations::on_event(&mut tx, record, issue_number, pr_number).await?;
+                }
                 if let Some(unit) = unit {
                     topology::index_event(&mut tx, record, unit).await?;
                 }
@@ -814,7 +825,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
-            let mut upserted = 0usize;
+            for repo in events.iter().map(|e| &e.repo).collect::<BTreeSet<_>>() {
+                crate::escalations::lock(&mut tx, repo).await?;
+            }
+            let mut affected = BTreeSet::new();
             for ev in events {
                 let entity_number = u64_to_i64(ev.entity_number, "entity_number")?;
                 let pr_number = ev
@@ -854,8 +868,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                         "failed to upsert github_timeline_events: {e}"
                     ))
                 })?;
-
-                upserted += 1;
+                affected.insert((&ev.repo, entity_number, pr_number));
+            }
+            for (repo, number, pr) in affected {
+                crate::escalations::refresh(&mut tx, repo, Some(number), pr).await?;
             }
 
             tx.commit().await.map_err(|e| {
@@ -864,7 +880,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
-            Ok(upserted)
+            Ok(events.len())
         })
     }
 
@@ -893,6 +909,15 @@ impl TelemetryStore for PostgresTelemetryStore {
         state: &'a AgentFleetStateRecord,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         Box::pin(async move { upsert_fleet_state_exec(&self.pool, state).await })
+    }
+
+    fn list_fleet_escalations<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<fabrica_core::escalations::FleetEscalations, TelemetryStoreError>>
+    {
+        Box::pin(crate::escalations::list(&self.pool, repo, agent))
     }
 
     fn list_fleet_agents<'a>(
@@ -1212,6 +1237,7 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
             let mut tx = self.pool.begin().await.map_err(topology::db_error)?;
+            crate::escalations::lock(&mut tx, &summary.repo).await?;
             upsert_lifecycle(&mut tx, summary).await?;
             tx.commit().await.map_err(topology::db_error)
         })
@@ -1440,6 +1466,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
+            crate::escalations::lock(&mut tx, repo).await?;
             sqlx_core::query::query(
                 "DELETE FROM workflow_units WHERE repo = $1 AND issue_number = $2",
             )
@@ -1461,6 +1488,9 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
+            if lifecycle_result.rows_affected() > 0 {
+                crate::escalations::refresh(&mut tx, repo, Some(issue_num_i64), None).await?;
+            }
             let participant_result = sqlx_core::query::query(
                 "DELETE FROM issue_participants WHERE repo = $1 AND issue_number = $2",
             )
