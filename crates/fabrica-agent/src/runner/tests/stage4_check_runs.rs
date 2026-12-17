@@ -273,6 +273,39 @@ async fn stage4_freshness_errors_release_claim_and_preserve_error() {
 }
 
 #[tokio::test]
+async fn stage4_human_pause_after_422_prevents_folded_submission() {
+    let mut state = stage4_final_check_state();
+    state.labels_during_review_submit =
+        Some(vec![LABEL_NEEDS_REVIEW.into(), LABEL_NEEDS_HUMAN.into()]);
+    state
+        .review_submit_outcomes
+        .push_back(ReviewSubmissionOutcome::UnprocessableEntity {
+            message: "Line not in diff".into(),
+        });
+    let github = FakeGitHub::new(state);
+    let mut runner = stage4_check_runner(
+        &github,
+        &RecordingTelemetry::new(),
+        ReviewVerdict::RequestChanges,
+        1,
+    );
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewDiscardedStale { reviewed_head_sha, live_head_sha, .. }
+            if reviewed_head_sha == live_head_sha
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 1);
+    assert_eq!(state.submitted_reviews[0].1.comments.len(), 1);
+    assert_single_release(&state);
+    assert_eq!(state.published[1]["conclusion"], "cancelled");
+    assert_eq!(
+        state.open_prs[0].labels,
+        [LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN]
+    );
+}
+
+#[tokio::test]
 async fn stage4_folded_submission_error_releases_claim_and_preserves_error() {
     let mut state = stage4_final_check_state();
     state

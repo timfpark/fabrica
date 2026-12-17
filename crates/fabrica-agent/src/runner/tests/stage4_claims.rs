@@ -171,6 +171,83 @@ async fn stage4_claim_loss_discards_review_without_touching_successor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stage4_draft_transition_stops_renewals_until_ready_again() {
+    for owner in ["alpha", "alpha[bot]"] {
+        let (github, mut runner, _) = long_review(owner, true);
+        runner.config.polling.review_claim_timeout_seconds = 100;
+        let (result, before_draft) = tokio::join!(runner.run_once(), async {
+            tokio::time::sleep(Duration::from_secs(75)).await;
+            let mut state = github.0.lock().unwrap();
+            assert!(
+                state
+                    .posted_comments
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("state=claimed")
+            );
+            state.open_prs[0].is_draft = true;
+            state.posted_comments.len()
+        });
+        assert!(matches!(
+            result.unwrap(),
+            CycleOutcome::PeerReviewDiscardedStale { reviewed_head_sha, live_head_sha, .. }
+                if reviewed_head_sha == live_head_sha
+        ));
+        {
+            let mut state = github.0.lock().unwrap();
+            assert_eq!(state.posted_comments.len(), before_draft + 1);
+            assert!(
+                state.posted_comments[before_draft]
+                    .1
+                    .contains("state=released")
+            );
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(state.open_prs[0].assignees.len(), 0);
+            assert!(state.open_prs[0].is_draft);
+            assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+            state.open_prs[0].is_draft = false;
+            state.comment_author = Some("gamma[bot]".into());
+        }
+        let mut peer = reviewer(&github, "gamma[bot]");
+        peer.ports.runtime = runner.ports.runtime;
+        assert!(matches!(
+            peer.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn stage4_queue_label_changes_discard_completed_review_before_submission() {
+    for owner in ["alpha", "alpha[bot]"] {
+        for labels in [&[LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN][..], &["paused"]] {
+            let github = FakeGitHub::new(FakeGitHubState {
+                comment_author: Some(owner.into()),
+                ..stage4_final_check_state()
+            });
+            let mut runner = reviewer(&github, owner);
+            let gh = github.clone();
+            runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+                gh.0.lock().unwrap().open_prs[0].labels =
+                    labels.iter().map(ToString::to_string).collect();
+                Ok(approval())
+            })]);
+            assert!(matches!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PeerReviewDiscardedStale { .. }
+            ));
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(state.open_prs[0].assignees.len(), 0);
+            assert_eq!(state.open_prs[0].labels, labels);
+            assert_eq!(state.added_labels.len(), 0);
+            assert_eq!(state.removed_labels.len(), 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stage4_abandoned_renewals_expire_after_the_configured_timeout() {
     for owner in ["alpha", "alpha[bot]"] {
         let (github, mut runner, _) = long_review(owner, false);

@@ -4424,6 +4424,7 @@ mod tests {
         review_requests: Vec<(u64, String)>,
         review_request_result: Option<Result<ReviewRequestOutcome, AgentPortError>>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
+        labels_during_review_submit: Option<Vec<String>>,
         review_submit_error: Option<String>,
         thread_replies: Vec<(u64, String, String)>,
         resolved_threads: Vec<(u64, String)>,
@@ -4974,6 +4975,14 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.submitted_reviews.push((pr_number, request.clone()));
+                if let Some(labels) = guard.labels_during_review_submit.take() {
+                    guard
+                        .open_prs
+                        .iter_mut()
+                        .find(|pr| pr.number == pr_number)
+                        .unwrap()
+                        .labels = labels;
+                }
                 if let Some(outcome) = guard.review_submit_outcomes.pop_front() {
                     return Ok(outcome);
                 }

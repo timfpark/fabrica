@@ -16,8 +16,8 @@ use fabrica_core::convergence::{
     ValidatedReviewSuggestion, active_pr_assignment_since,
     build_review_submission_with_suggestions, build_stage4_review_context_entries,
     evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
-    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
-    summarize_check_runs,
+    format_review_escalation_comment, format_review_failure_comment,
+    is_peer_pr_candidate_for_tier2, parse_diff_commentable_lines, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -98,7 +98,7 @@ impl IssueAgentRunner {
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
     ///   trusted `origin/main` `scoped_guides`
-    /// - Renew the claim through retries and repair; re-check ownership, head and CI before submission
+    /// - Recheck queue eligibility, ownership and head before renewals and submissions, plus CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
     /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
     pub(crate) async fn execute_stage4_peer_review(
@@ -225,7 +225,7 @@ impl IssueAgentRunner {
             .get_pr_uncached(&self.ctx.repo, pr.number)
             .await?
             .pr;
-        if live.state.eq_ignore_ascii_case("open")
+        if is_peer_pr_candidate_for_tier2(&live, &self.ctx.agent_login)
             && live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
             && (!check_ci
                 || !self.config.review.wait_for_ci
