@@ -1,7 +1,10 @@
 use crate::config_loader::{ConfigSource, DEFAULT_CONFIG_REL_PATH, load_yaml};
 use crate::doctor::{CheckStatus, DoctorOptions, run_doctor_with_inputs};
 use crate::pool::{resolve_github_api_base_url, resolve_pool_dir};
-use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, MergeConfig, MergeStrategy};
+use fabrica_core::backlog::parse_backlog_document;
+use fabrica_core::config::{
+    BacklogConfig, CliOverrides, EnvOverrides, FabricaConfig, MergeConfig, MergeStrategy,
+};
 use fabrica_core::governance::{audit_branch_rules, validate_codeowners_owner};
 use fabrica_core::init::onboard::{
     CONFIG, SetupDecisions, SetupFiles, managed_owners, parse_config, prepare_owners,
@@ -387,17 +390,7 @@ async fn identities(
     if report.plan.is_some() {
         return Err("default-branch protection is no longer active; restore it before launch");
     }
-    let backlog = gh
-        .discover_backlog_issue(repo, cfg.backlog.issue, &cfg.backlog.label)
-        .await
-        .map_err(|_| "check the configured Backlog Issue and its label")?;
-    if !gh
-        .is_issue_pinned(repo, backlog)
-        .await
-        .map_err(|_| "cannot verify the Backlog Issue pin")?
-    {
-        return Err("restore the Backlog Issue pin before launch");
-    }
+    let backlog = verify_backlog(gh, repo, &cfg.backlog).await?;
     let blocks = verify_agents(
         root,
         setup,
@@ -417,6 +410,40 @@ async fn identities(
          Nothing queued or started. Run each block in a separate shell on this host.\n{blocks}"
     );
     Ok(())
+}
+
+async fn verify_backlog(
+    gh: &GhClient,
+    repo: &str,
+    cfg: &BacklogConfig,
+) -> Result<u64, &'static str> {
+    let backlog = gh
+        .discover_backlog_issue(repo, cfg.issue, &cfg.label)
+        .await
+        .map_err(|_| "check the configured Backlog Issue and its label")?;
+    if !gh
+        .is_issue_pinned(repo, backlog)
+        .await
+        .map_err(|_| "cannot verify the Backlog Issue pin")?
+    {
+        return Err("restore the Backlog Issue pin before launch");
+    }
+    let Ok((issue, _)) = gh.get_issue_uncached(repo, backlog).await else {
+        eprintln!("Cannot read pinned Backlog Issue {repo}#{backlog}.");
+        return Err("check GitHub connectivity and Issues read access");
+    };
+    if let Err(error) =
+        parse_backlog_document(issue.body.as_deref().unwrap_or_default(), Some(repo))
+    {
+        eprintln!(
+            "Invalid table in pinned Backlog Issue {repo}#{backlog} ({}).",
+            error.reason_code()
+        );
+        return Err(
+            "under the Backlog lock, repair the Markdown table so it has a valid separator and the required columns: #, Work item, Subsystems, Owner, Outcome, Prerequisite",
+        );
+    }
+    Ok(backlog)
 }
 
 fn launch_block(

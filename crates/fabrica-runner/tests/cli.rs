@@ -253,7 +253,11 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/10"* ]]; then
 {{"id":90010,"number":10,"title":"Base","state":"open","labels":[],"assignees":[]}}
 JSON
 elif [[ "$ARGS" == *"/repos/acme/demo/issues/7"* ]]; then
+  if [[ -n "${{DENY_BACKLOG_READ:-}}" ]]; then
+    hdr "403 Forbidden"; echo '{{"message":"fixture-private-error"}}'; exit 1
+  fi
   hdr "200 OK"
+  if [[ -f "$HOME/backlog-issue" ]]; then cat "$HOME/backlog-issue"; exit 0; fi
   cat <<'JSON'
 {{"id":90007,"number":7,"title":"Backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
 JSON
@@ -348,7 +352,9 @@ mod onboard {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use fabrica_core::governance::{RulesetOptions, build_default_branch_ruleset};
-    use fabrica_core::init::{ADR_0002_LABELS, starter_repository_files};
+    use fabrica_core::init::{
+        ADR_0002_LABELS, STARTER_BACKLOG_ISSUE_BODY, starter_repository_files,
+    };
     use serde_json::json;
     use std::fs;
     use std::io::{Read, Write};
@@ -529,7 +535,7 @@ mod onboard {
                 json!({"id":id,"permissions":if id==5 { &read } else { &write }}),
             ));
         }
-        if failure != Some("protection") {
+        if !matches!(failure, Some("protection" | "backlog")) {
             for id in ids {
                 let token = if failure == Some(APPS[id - 1]) {
                     "fixture-denied"
@@ -683,6 +689,49 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
                 .unwrap()
                 .contains("POST /repos/")
         );
+    }
+
+    #[test]
+    fn handoff_requires_a_readable_pinned_backlog_and_resumes_after_manual_repair() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let ids = [1, 2, 3];
+        cmd.env("DENY_BACKLOG_READ", "1");
+        let text = handoff(dir, &mut cmd, ids, Some("backlog"));
+        assert!(
+            text.contains("acme/demo#7") && text.contains("Issues read"),
+            "{text}"
+        );
+        cmd.env_remove("DENY_BACKLOG_READ");
+
+        let set_body = |body: &str| {
+            let issue = json!({"number":7,"title":"Backlog","state":"open","body":body});
+            fs::write(dir.join("backlog-issue"), issue.to_string()).unwrap();
+        };
+        set_body(&STARTER_BACKLOG_ISSUE_BODY.replacen("---", "fixture-private-body", 1));
+        let text = handoff(dir, &mut cmd, ids, Some("backlog"));
+        assert!(
+            text.contains("acme/demo#7")
+                && text.contains("invalid_separator_row")
+                && text.contains("repair"),
+            "{text}"
+        );
+
+        for body in [
+            STARTER_BACKLOG_ISSUE_BODY.to_owned(),
+            format!("{STARTER_BACKLOG_ISSUE_BODY}| fixture-malformed-row | too few cells |\n"),
+        ] {
+            set_body(&body);
+            let text = handoff(dir, &mut cmd, ids, None);
+            assert!(text.contains("Launch ready"), "{text}");
+            assert_eq!(text.matches("```sh").count(), ids.len());
+        }
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("GET /repos/acme/demo/issues/7 ").count(), 4);
+        assert!(!calls.contains("PATCH ") && !calls.contains("POST /repos/"));
     }
 
     #[test]
