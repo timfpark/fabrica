@@ -471,7 +471,7 @@ Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by defa
 
 A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
 
-For new or existing runners, enable [idle discovery wakeups](./cli.md#idle-discovery-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval and that polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
+For new or existing runners, enable [idle discovery](./cli.md#idle-discovery-wakeups) and [watched-head CI wakeups](./cli.md#watched-head-ci-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval. During a Stage 5b watch, verify that a matching `ci` event prompts an early PR and CI read, an old SHA does not, and polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
 
 ### SQLite persistence, backup, and retention
 
