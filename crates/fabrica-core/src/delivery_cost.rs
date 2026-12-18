@@ -170,9 +170,10 @@ fn cost_pass(visits: &[CostVisit], event: &LogRecord) -> CostPass {
     let at = event.ts.timestamp_millis();
     let first = visits.partition_point(|v| v.ended_at.timestamp_millis() < at);
     let mut result = None;
+    // Only end times are monotonic: a later-ending visit can enclose an earlier one.
     for visit in visits[first..]
         .iter()
-        .take_while(|v| v.started_at.timestamp_millis() <= at)
+        .filter(|v| v.started_at.timestamp_millis() <= at)
     {
         if visit.stage.as_deref() != Some(stage.as_str())
             && !(visit.local_checks
@@ -371,5 +372,42 @@ impl DeliveryCostSnapshot {
             evidence_rows,
             totals,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LogLevel;
+    use crate::telemetry::CorrelationContext;
+
+    #[test]
+    fn cost_pass_checks_enclosing_visits_even_after_a_future_start() {
+        let at = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let event = LogRecord::new(
+            LogLevel::Info,
+            events::COPILOT_COMPLETED,
+            &CorrelationContext {
+                stage: Some(Stage::Review.into()),
+                ..Default::default()
+            },
+            at(10),
+            serde_json::Map::new(),
+        );
+        let visit = |start, end, pass| CostVisit {
+            stage: Some("review".into()),
+            local_checks: false,
+            started_at: at(start),
+            ended_at: at(end),
+            pass,
+        };
+        let visits = [
+            visit(8, 11, SpanPassKind::FirstPass),
+            visit(12, 13, SpanPassKind::FirstPass),
+            visit(5, 14, SpanPassKind::BackwardLoop),
+        ];
+
+        assert_eq!(cost_pass(&visits[1..], &event), CostPass::Rework);
+        assert_eq!(cost_pass(&visits, &event), CostPass::Unattributed);
     }
 }
