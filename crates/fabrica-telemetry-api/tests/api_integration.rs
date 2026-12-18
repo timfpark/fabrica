@@ -403,6 +403,15 @@ async fn bearer_auth_and_allow_insecure_no_auth_ingest_enforcement() {
         .expect("health");
     assert_eq!(health.status(), reqwest::StatusCode::OK);
 
+    let webhook = client
+        .post(format!("{url_a}/v1/webhooks/github"))
+        .bearer_auth("secret-ingest-1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("disabled webhook");
+    assert_eq!(webhook.status(), reqwest::StatusCode::NOT_FOUND);
+
     // Ingest without token -> 401
     let resp = client
         .post(format!("{url_a}/v1/ingest/events"))

@@ -1,3 +1,4 @@
+use crate::http::github_webhook::__path_github_webhook_handler;
 use crate::http::{
     __path_get_agent_activity_handler, __path_get_ci_baselines_handler,
     __path_get_command_baselines_handler, __path_get_issue_timeline_handler,
@@ -60,10 +61,11 @@ impl Modify for SecurityAddon {
     info(
         title = "Fabrica Telemetry API",
         version = "1.0.0",
-        description = "Observability ingestion, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009)."
+        description = "Observability ingestion, optional GitHub App webhooks, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009, 0024)."
     ),
     paths(
         health_handler,
+        github_webhook_handler,
         ingest_events_handler,
         ingest_metrics_handler,
         ingest_ndjson_handler,
@@ -154,6 +156,7 @@ impl Modify for SecurityAddon {
     modifiers(&SecurityAddon),
     tags(
         (name = "health", description = "Service liveness and storage/reconciler status"),
+        (name = "webhooks", description = "Opt-in signed GitHub App deliveries"),
         (name = "ingestion", description = "Idempotent telemetry event and metric ingestion"),
         (name = "fleet", description = "Live agent fleet liveness views"),
         (name = "agents", description = "Cross-repo and single-repo agent roster and activity drill-down"),

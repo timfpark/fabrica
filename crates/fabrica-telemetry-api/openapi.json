@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Fabrica Telemetry API",
-    "description": "Observability ingestion, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009).",
+    "description": "Observability ingestion, optional GitHub App webhooks, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009, 0024).",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -1636,6 +1636,132 @@
             "bearer_auth": []
           }
         ]
+      }
+    },
+    "/v1/webhooks/github": {
+      "post": {
+        "tags": [
+          "webhooks"
+        ],
+        "summary": "Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens do not authenticate this operation. Disabled in the production binary.",
+        "operationId": "github_webhook_handler",
+        "parameters": [
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "description": "sha256= followed by the 64 hex digits of the HMAC-SHA256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Delivery",
+            "in": "header",
+            "description": "Hyphenated delivery UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "description": "GitHub event matching the signed body",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "New receipt committed"
+          },
+          "204": {
+            "description": "Duplicate, ping or ignored action"
+          },
+          "400": {
+            "description": "Invalid delivery, event or body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid signature",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Installation or repository not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receiver disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Delivery exceeds 1 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unencoded JSON required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Overloaded, timed out or commit not confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -4265,6 +4391,10 @@
     {
       "name": "health",
       "description": "Service liveness and storage/reconciler status"
+    },
+    {
+      "name": "webhooks",
+      "description": "Opt-in signed GitHub App deliveries"
     },
     {
       "name": "ingestion",

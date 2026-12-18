@@ -32,10 +32,10 @@ pub use fleet::{
 };
 pub use http::{
     AgentActivityQuery, AgentsQuery, ApiErrorResponse, CiBaselinesQuery, CommandBaselinesQuery,
-    FleetAgentsQuery, IssueTimelineQuery, KpisSummaryQuery, ListIssuesQuery, LocksHealthQuery,
-    MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy,
-    ReviewsEffectivenessQuery, StreamEventsQuery, TelemetryApiError, TelemetryAuthConfig,
-    TelemetryServerConfig, build_telemetry_router,
+    FleetAgentsQuery, GitHubWebhookReceiver, IssueTimelineQuery, KpisSummaryQuery, ListIssuesQuery,
+    LocksHealthQuery, MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider,
+    ResolvedAuthPolicy, ReviewsEffectivenessQuery, StreamEventsQuery, TelemetryApiError,
+    TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
