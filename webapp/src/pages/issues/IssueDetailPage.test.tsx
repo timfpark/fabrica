@@ -288,6 +288,45 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
   it("shows cycle agents and nested local retries without double-counting backward loop spans", async () => {
     const span = makeTimeline().phase_spans[0]!;
     const timeline = makeTimeline({
+      summary: makeSummary({
+        first_pass_ms: 2_100_000,
+        backward_loop_ms: 2_400_000,
+        backward_loop_cycles: 1,
+        intra_phase_loop_ms: 0,
+        intra_phase_loop_cycles: 1,
+        loop_breakdown: [
+          {
+            loop_id: "review_feedback",
+            kind: "backward",
+            cycles: 1,
+            wall_clock_ms: 2_400_000,
+          },
+          {
+            loop_id: "local_check_retry",
+            kind: "intra_phase",
+            cycles: 1,
+            wall_clock_ms: 600_000,
+          },
+        ],
+      }),
+      entries: [
+        { ts: span.start_at, event: "feedback.started", stage: "feedback" },
+        { ts: "2026-12-12T08:24:59.999Z", event: "before", stage: "feedback" },
+        {
+          ts: "2026-12-12T08:25:00Z",
+          event: "retry.started",
+          stage: "feedback",
+        },
+        { ts: "2026-12-12T08:30:00Z", event: "unrelated", stage: "review" },
+        { ts: "2026-12-12T08:30:00Z", event: "unstaged" },
+        {
+          ts: "2026-12-12T08:35:00Z",
+          event: "retry.completed",
+          stage: "feedback",
+        },
+        { ts: "2026-12-12T08:35:00.001Z", event: "after", stage: "feedback" },
+        { ts: span.end_at, event: "feedback.completed", stage: "feedback" },
+      ].map((entry) => ({ ...entry, source: "runner", details: {} })),
       phase_spans: [
         {
           ...span,
@@ -314,8 +353,8 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
           loop_id: "local_check_retry",
           loop_kind: "intra_phase",
           cycle_number: 1,
-          trigger_node: "feedback",
-          return_node: "feedback",
+          trigger_node: "local_checks",
+          return_node: "local_checks",
           agent: "retry-agent",
           started_at: "2026-12-12T08:25:00Z",
           ended_at: "2026-12-12T08:35:00Z",
@@ -335,15 +374,176 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
       name: /^Intra-phase retry/,
     });
     const inspector = screen.getByTestId("phase-gantt-inspector");
+    const attribution = screen.getByRole("region", {
+      name: "Cycle time attribution",
+    });
+    expect(attribution).toAppearBefore(retry);
+    expect(attribution).toHaveTextContent("First-pass time35m 00s");
+    expect(attribution).toHaveTextContent(
+      "Backward loop time40m 00s · 53.3% of cycle time · 1 cycle",
+    );
+    expect(attribution).toHaveTextContent(
+      "Intra-phase retry time0ms · 1 retry",
+    );
+    expect(attribution).toHaveTextContent("Review feedback: 40m 00s");
+    expect(attribution).toHaveTextContent("Local check retry: 10m 00s");
+    expect(attribution).toHaveTextContent("counted only in the backward loop");
     expect(screen.getByTestId("issue-phase-span-badge")).toHaveTextContent(
       "1 span",
     );
+    const matches = () =>
+      screen
+        .queryAllByText("Timeline match")
+        .map((label) => label.closest("li")?.textContent);
+    const bar = screen.getByTestId("gantt-bar-0");
+    fireEvent.mouseEnter(bar);
+    expect(matches()).toHaveLength(6);
+    expect(matches()[0]).toContain("feedback.started");
+    expect(matches().at(-1)).toContain("feedback.completed");
+    fireEvent.mouseLeave(bar);
+    expect(matches()).toHaveLength(0);
     fireEvent.focus(retry);
     expect(inspector).toHaveTextContent("Stage 5 · Feedback");
     expect(inspector).toHaveTextContent("retry-agent");
-    fireEvent.focus(screen.getByTestId("gantt-bar-0"));
+    const retryMatches = [
+      expect.stringContaining("retry.started"),
+      expect.stringContaining("retry.completed"),
+    ];
+    expect(matches()).toEqual(retryMatches);
+    fireEvent.keyDown(retry, { key: "Enter" });
+    fireEvent.blur(retry);
+    expect(matches()).toEqual(retryMatches);
+    fireEvent.mouseEnter(bar);
+    expect(matches()).toHaveLength(6);
     expect(inspector).toHaveTextContent("Review feedback #1");
     expect(inspector).toHaveTextContent("feedback-agent");
+    fireEvent.mouseLeave(bar);
+    expect(matches()).toEqual(retryMatches);
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(matches()).toHaveLength(0);
+  });
+
+  it("keeps overlapping and repeated PR reclaim observations separate from rework and the Tier 3 gap diagnostic", async () => {
+    const claim = (ts: string, details: Record<string, unknown>) => ({
+      ts: `2026-12-12T08:${ts}Z`,
+      source: "runner" as const,
+      event: "work.claimed",
+      details: {
+        tier: 1,
+        target_type: "pr",
+        wait_trigger: "ci_completed",
+        ...details,
+      },
+    });
+    const timeline = makeTimeline({
+      summary: makeSummary({
+        first_pass_ms: 3_600_000,
+        backward_loop_ms: 900_000,
+        backward_loop_cycles: 3,
+        intra_phase_loop_ms: 0,
+        intra_phase_loop_cycles: 0,
+        unattributed_gap_ms: 240_000,
+        loop_breakdown: [
+          {
+            loop_id: "ci_fix",
+            kind: "backward",
+            cycles: 2,
+            wall_clock_ms: 600_000,
+          },
+          {
+            loop_id: "conflict_resolution",
+            kind: "backward",
+            cycles: 1,
+            wall_clock_ms: 300_000,
+          },
+        ],
+      }),
+      post_escalation_requeue_ms: 180_000,
+      entries: [
+        claim("20:00", { queue_wait_ms: 60_000 }),
+        claim("20:30", { queue_wait_ms: 90_000 }),
+        claim("20:45", {
+          wait_trigger: "review_submitted",
+          queue_wait_ms: 120_000,
+        }),
+        claim("21:00", { wait_trigger: "human_unblocked", queue_wait_ms: 0 }),
+        claim("22:00", { tier: 2, queue_wait_ms: 999 }),
+        claim("23:00", { target_type: "issue", queue_wait_ms: 999 }),
+        claim("24:00", {}),
+        claim("25:00", { queue_wait_ms: -1 }),
+        claim("26:00", { wait_trigger: null, queue_wait_ms: 999 }),
+        { ...claim("27:00", { queue_wait_ms: 999 }), source: "git_hub" },
+      ],
+    });
+    stubTimelineFetch(() => Response.json(timeline));
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const delays = await screen.findByRole("region", {
+      name: "Agent resumption delays",
+    });
+    expect(delays).toHaveTextContent("CI completed: 1m 00s, 1m 30s");
+    expect(delays).toHaveTextContent("Review submitted: 2m 00s");
+    expect(delays).toHaveTextContent("Human unblocked: 0ms");
+    expect(delays).not.toHaveTextContent(/999ms|—/);
+    expect(delays).toHaveTextContent(
+      "Tier 3 post-escalation requeue3m 00s of unattributed gaps",
+    );
+    expect(delays).toHaveTextContent(
+      "not additional time or peer-review queue wait",
+    );
+    const attribution = screen.getByRole("region", {
+      name: "Cycle time attribution",
+    });
+    expect(attribution).toHaveTextContent(
+      "15m 00s · 20.0% of cycle time · 3 cycles",
+    );
+    expect(attribution).toHaveTextContent("CI repair: 10m 00s (2 cycles)");
+    expect(attribution).toHaveTextContent(
+      "Conflict resolution: 5m 00s (1 cycle)",
+    );
+  });
+
+  it("distinguishes zero cycle time from missing reclaim evidence and the default zero requeue diagnostic", async () => {
+    stubTimelineFetch(() =>
+      Response.json(
+        makeTimeline({
+          summary: makeSummary({
+            cycle_time_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_ms: 0,
+            intra_phase_loop_cycles: 0,
+          }),
+          post_escalation_requeue_ms: 0,
+          entries: [
+            {
+              source: "runner",
+              event: "work.claimed",
+              ts: "2026-12-12T08:15:00Z",
+              details: { tier: 1, target_type: "pr" },
+            },
+          ],
+        }),
+      ),
+    );
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const attribution = await screen.findByRole("region", {
+      name: "Cycle time attribution",
+    });
+    expect(attribution).toHaveTextContent(
+      "0ms · No cycle time elapsed · 0 cycles",
+    );
+    expect(attribution).not.toHaveTextContent(/NaN|Infinity|%/);
+    expect(screen.getAllByText("Not observed")).toHaveLength(2);
   });
 
   it("renders issue header, validated GitHub links, stage_breakdown, phase timeline slot, and unified runner + GitHub trace", async () => {
@@ -397,6 +597,10 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
 
     // Phase timeline extension slot reserved for #166.
     expect(screen.getByTestId("issue-phase-timeline-slot")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Cycle attribution unavailable/),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Not observed")).toHaveLength(2);
 
     // Stage breakdown table.
     const stageTable = screen.getByRole("table", {
@@ -579,6 +783,74 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(screen.queryByText("stage.completed")).not.toBeInTheDocument();
   });
 
+  it("clears pinned matches and cancels a pending reload when switching repos with identical spans", async () => {
+    const { requestedUrls } = stubTimelineFetch((url) => {
+      const repo = url.searchParams.get("repo")!;
+      return Response.json(
+        makeTimeline({
+          summary: makeSummary({
+            repo,
+            issue_trace_id: `${repo}-150`,
+            has_runner_telemetry: false,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+          }),
+          post_escalation_requeue_ms: repo === "timfpark/fabrica" ? 30_000 : 0,
+        }),
+      );
+    });
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId("gantt-bar-0"));
+    expect(screen.getByText("Timeline match")).toBeInTheDocument();
+    expect(screen.getByText(/30.0s of unattributed gaps/)).toBeInTheDocument();
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_LIFECYCLE_UPDATED,
+        {
+          lifecycle: makeSummary({ issue_trace_id: "timfpark/fabrica-150" }),
+        },
+      );
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Repository" }), {
+      target: { value: "timfpark/other" },
+    });
+    expect(await screen.findAllByText("timfpark/other-150")).not.toHaveLength(
+      0,
+    );
+    expect(screen.getByTestId("gantt-bar-0")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.queryByText("Timeline match")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/30.0s of unattributed gaps/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Cycle attribution unavailable/),
+    ).toBeInTheDocument();
+    act(() => {
+      StubEventSource.instances
+        .at(-1)!
+        .emitNamedEvent(SSE_EVENT_LIFECYCLE_UPDATED, {
+          lifecycle: makeSummary({
+            repo: "timfpark/other",
+            issue_trace_id: "timfpark/other-150",
+          }),
+        });
+    });
+    await waitFor(() => expect(requestedUrls).toHaveLength(3));
+    expect(requestedUrls.map((url) => url.searchParams.get("repo"))).toEqual([
+      "timfpark/fabrica",
+      "timfpark/other",
+      "timfpark/other",
+    ]);
+  });
+
   it("refreshes active issue traces on matching lifecycle.updated SSE events and ignores unrelated issues", async () => {
     let callCount = 0;
     const { requestedUrls } = stubTimelineFetch(() => {
@@ -660,6 +932,8 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
 
     expect(await screen.findByText("stage.started")).toBeInTheDocument();
     expect(requestedUrls).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("gantt-bar-0"));
+    expect(screen.getByText("Timeline match")).toBeInTheDocument();
 
     await waitFor(() => {
       expect(StubEventSource.instances).toHaveLength(1);
@@ -680,8 +954,12 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     });
     expect(requestedUrls).toHaveLength(1);
 
-    // Matching active issue update updates summary and reloads full timeline.
+    // A burst updates the summary immediately but reloads the timeline only once.
     act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_LIFECYCLE_UPDATED,
+        { lifecycle: makeSummary() },
+      );
       StubEventSource.instances[0]!.emitNamedEvent(
         SSE_EVENT_LIFECYCLE_UPDATED,
         {
@@ -694,8 +972,16 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
       );
     });
 
-    expect(await screen.findByText("pr.opened")).toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(1);
     expect(screen.getByText("Awaiting Review")).toBeInTheDocument();
+    expect(await screen.findByText("pr.opened")).toBeInTheDocument();
+    expect(await screen.findAllByText("Timeline match")).toHaveLength(2);
+    expect(screen.getByText("stage.started").closest("li")).toHaveTextContent(
+      "Timeline match",
+    );
+    expect(
+      screen.getByText("review.claimed").closest("li"),
+    ).not.toHaveTextContent("Timeline match");
     expect(requestedUrls).toHaveLength(2);
 
     // Gantt timeline and companion table refresh cleanly with the new span and agent handoff.
@@ -712,6 +998,13 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(ganttInspector).toHaveTextContent(
       "Span #2 · Peer review queue wait",
     );
+    expect(screen.getAllByText("Timeline match")).toHaveLength(2);
+    expect(screen.getByText("review.claimed").closest("li")).toHaveTextContent(
+      "Timeline match",
+    );
+    expect(
+      screen.getByText("stage.started").closest("li"),
+    ).not.toHaveTextContent("Timeline match");
   });
 
   it("renders untrusted timeline strings safely as text nodes with zero inline styles", async () => {
