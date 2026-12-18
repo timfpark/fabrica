@@ -45,7 +45,14 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 
 ### Activate default-branch protection before upgrading runners
 
-**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then select the [repository identities](#per-agent-repository-identity).
+**Before starting or upgrading the pool**, review and merge scoped `.github/CODEOWNERS` changes in the setup PR. Cover `merge.require_human_paths` and the ownership file itself without a catch-all. If no protection or conflicting Ruleset exists, have a human repository administrator review the `fabrica onboard` JSON, including CI names, and confirm creation separately.
+
+**For existing protection**, do not use `init --provision-ruleset` as an upgrade. It replaces the whole Ruleset. Instead:
+
+1. Rerun `fabrica onboard` after merge. Compare the effective gaps with the merged configuration and `# Fabrica required CI contexts:` note. In **Settings > Rules > Rulesets**, match the displayed name, ID, source and scope before editing. If these have changed, stop and rerun.
+2. For an **Administrator change plan**, edit the named repository Ruleset in place. Add only missing controls. For example, if the merged minimum is two approvals and an organization rule requires three, keep three. If only `unit tests` is absent, verify its producer and append that check. Keep existing checks, source restrictions, bypass settings and unrelated rules. Do not enable merge queue or auto-merge.
+3. Ask the organization or enterprise administrator to inspect inherited restrictions and the repository administrator to inspect custom rules. Resolve duplicate names, unclear scope or missing read access before editing. `evaluate` and `disabled` do not enforce policy. Review their existing controls before activation. If a merge method conflicts, review a compatible `merge.strategy` in a PR rather than relaxing protection. Escalate pinned `fabrica/*` checks to the policy owner: multiple agent Apps require “Any source”.
+4. Rerun `fabrica onboard` from the same checkout and confirm the target. It reads effective rules again and validates scoped ownership and GitHub owner access at the displayed default-branch commit. Expect `Governance verified` without another Ruleset write before selecting [repository identities](#per-agent-repository-identity). A remaining mismatch blocks launch.
 
 For the noninteractive `init` path instead, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
 
