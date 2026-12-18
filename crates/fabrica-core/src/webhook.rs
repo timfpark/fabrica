@@ -6,9 +6,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use uuid::Uuid;
 
-use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
+use crate::{
+    attempt::is_valid_sha40,
+    pool::validate_repo_slug,
+    telemetry_api::{GitHubTimelineTarget, StoredGitHubTimelineEvent},
+};
 
 pub const SSE_EVENT_GITHUB_WAKEUP: &str = "github.wakeup";
+pub const PROVISIONAL_TIMELINE_PREFIX: &str = "provisional:";
 
 /// A live hint or a gap in delivery. Neither is evidence of GitHub state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +25,8 @@ pub enum Wakeup {
 /// Optional, single-consumer input to a runner wait. Keep the ordinary poll timer
 /// running; `None` means the source has stopped. Cancelling a wait is safe.
 pub trait WakeupPort: Send + Sync {
+    /// Start a live wait without replaying hints buffered during earlier work.
+    fn discard_pending(&mut self);
     fn next(&mut self) -> crate::telemetry_api::BoxFuture<'_, Option<Wakeup>>;
 }
 
@@ -150,6 +157,49 @@ pub struct WebhookDelivery {
     pub receipt: WebhookReceipt,
 }
 
+impl WebhookDelivery {
+    /// Project only transitions without a GitHub ID, on their original thread.
+    /// The position within the immutable receipt makes replay idempotent.
+    pub fn provisional_timeline_events(&self) -> Vec<StoredGitHubTimelineEvent> {
+        let hint = &self.receipt.wakeup;
+        let target = match (hint.issue, hint.pr) {
+            (Some(issue), None) => GitHubTimelineTarget::Issue(issue.get()),
+            (None, Some(pr)) => GitHubTimelineTarget::Pr(pr.get()),
+            _ => return Vec::new(),
+        };
+        self.receipt
+            .facts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fact)| {
+                let (event_type, label_name) = match &fact.change {
+                    TimelineChange::Labeled { name } => ("labeled", Some(name.clone())),
+                    TimelineChange::Unlabeled { name } => ("unlabeled", Some(name.clone())),
+                    TimelineChange::Closed => ("closed", None),
+                    TimelineChange::Reopened => ("reopened", None),
+                    TimelineChange::Merged { .. } | TimelineChange::Reviewed { .. } => return None,
+                };
+                Some(StoredGitHubTimelineEvent {
+                    repo: hint.repo.clone(),
+                    entity_type: target.entity_type().into(),
+                    entity_number: target.number(),
+                    github_event_id: format!(
+                        "{PROVISIONAL_TIMELINE_PREFIX}{}:{}:{index}",
+                        self.key.app_id, self.key.delivery_id
+                    ),
+                    event_type: event_type.into(),
+                    actor: fact.actor.clone(),
+                    label_name,
+                    pr_number: hint.pr.map(NonZeroU64::get),
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: fact.occurred_at,
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookInsert {
     Inserted,
@@ -173,6 +223,9 @@ pub struct WebhookReceipt {
     pub event: WebhookEvent,
     pub action: WebhookAction,
     pub wakeup: GitHubWakeup,
+    /// The issue carried the default central Backlog label at delivery time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backlog: bool,
     /// Scoped to the issue or PR in `wakeup`, never an inferred linked issue.
     pub facts: Vec<TimelineFact>,
     /// Fetch the original thread for provisional transitions or incomplete evidence.

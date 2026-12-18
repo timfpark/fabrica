@@ -141,8 +141,15 @@ fabrica run --log-format pretty
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                                                     |
 | `--once`                  | Execute a single poll/execution cycle and exit                                                                                                                  |
+| `--wakeup-url <origin>`   | Subscribe to private idle wakeups at an operator-supplied HTTPS origin. Ignored with `--once`                                                                   |
 | `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
+
+#### Idle discovery wakeups
+
+Polling is the default. To opt in, inject `FABRICA_TELEMETRY_READ_TOKEN` through the runner's secret environment and run `fabrica run --wakeup-url https://telemetry.example.org`. Use a bare HTTPS origin, optionally with a port, without credentials, paths, queries or fragments. The runner never takes this destination from repository settings or `FABRICA_TELEMETRY_API_URL`. Use a dedicated telemetry read bearer, not an ingest or GitHub token. It grants API-wide read access and is redacted and removed from stage and local check environments.
+
+The outbound [private stream](./operations.md#private-repository-wakeups) needs no inbound runner port. While idle, a live `discovery` or `ci` hint for this repository or a stream refresh can trigger one staggered extra Stage 1 poll per `polling.interval_seconds` (default `60`). Even a failed attempt spends that allowance without postponing the scheduled poll. The runner rereads GitHub and applies normal selection and claim checks. Hints never interrupt work, CI waits, locks or backoff. An unavailable, incompatible or unauthorized server leaves ordinary polling active. Omit the flag to disable the subscription; no token is then required.
 
 #### Background PR observation
 
@@ -157,11 +164,15 @@ Run `fabrica onboard` anywhere inside an existing checkout with Git and an authe
 
 **Upgrading an existing repository:** Run the same command with the new binary. Read the **Native GitHub preview** before approving any changes. It resolves omitted native settings from current defaults, without adding keys to opt in. `Runtime` describes what the runner attempts, not a successful GitHub operation. `Pending` means evidence is missing, not that a resource must be created. `Unavailable` identifies a known limitation. Explicit opt-outs stay in place. See the [upgrade walkthrough](./operations.md#upgrade-an-existing-repository).
 
-For the Issue backend, `dependency_source: merged` (default) and `native` trigger a read-only GraphQL `blockedBy` probe. Unsupported hosts permit a table fallback only for `merged`; a failed read does not establish that fallback. `table` skips the probe. Onboarding neither migrates dependency edges nor attaches Sub-issues. It does not provision Projects v2, merge queue, auto-merge or webhooks. Unsupported merge settings or the `project_v2` backend stop setup rather than switching modes.
+For the Issue backend, `dependency_source: merged` (default) and `native` trigger a read-only GraphQL `blockedBy` probe. Unsupported hosts permit a table fallback only for `merged`; a failed read stops setup. `table` skips both the probe and backfill. Onboarding does not attach Sub-issues or provision Projects v2, merge queue, auto-merge or webhooks. Unsupported merge settings or the `project_v2` backend stop setup rather than switching modes.
 
 The preview uses the displayed GitHub default-branch commit, not local edits. It asks for missing decisions in order: local check command, comma-separated required CI contexts (Enter for none), approval count, merge method, comma-separated reserved paths and a human `@user` or `@org/team` for missing ownership. Existing configuration, effective rules and matching pending setup can supply answers. Never enter secrets. The check command is not executed. Newly chosen CI contexts are recorded in a `# Fabrica required CI contexts:` config comment for review and verification after merge.
 
-Review the proposed file differences, labels and Backlog Issue actions. Only a **second** `y` or `yes` authorizes writes. After rechecking the target, Fabrica provisions missing labels and the pinned Backlog Issue, respecting configured backlogs. It opens a PR from `fabrica/onboard` against the discovered default branch for file changes only: `.fabrica/config.yml`, missing issue forms, `AGENTS.md` guidance and scoped `.github/CODEOWNERS`. Custom rules outside the managed block retain their text. Unsupported YAML layouts, shadowed ownership files or conflicting setup work require manual reconciliation.
+Review the proposed file differences, labels and Backlog Issue actions. A **separate** `y` or `yes` authorizes repository setup only. After rechecking the target, Fabrica provisions missing labels and the pinned Backlog Issue, respecting configured backlogs. It opens a PR from `fabrica/onboard` against the discovered default branch for file changes only: `.fabrica/config.yml`, missing issue forms, `AGENTS.md` guidance and scoped `.github/CODEOWNERS`. Custom rules outside the managed block retain their text. Unsupported YAML layouts, shadowed ownership files or conflicting setup work require manual reconciliation.
+
+**Dependency backfill:** For a supported, existing Backlog Issue, onboarding previews the same links as [`fabrica backlog sync-dependencies`](#fabrica-backlog-sync-dependencies). `#11 <- #10` means issue #11 is blocked by #10. Review `WOULD_CREATE`, `ALREADY_EXISTS` and `SKIPPED` entries. If a setup PR is needed, merge it and rerun before applying links. A fresh empty table or a plan with no missing valid links needs no dependency confirmation.
+
+Before governance checks, only a **separate** `y` or `yes` at the dependency prompt authorizes link creation, including with `--stdin`. In `merged` mode, `skip` defers backfill and continues with Markdown prerequisites intact. `no` stops onboarding. Fabrica rechecks the operator, repository, branch heads, configured Backlog, pin, body and link plan. A changed plan needs a new preview. Fabrica reads back links after writing, never removes dependencies, edits the table or changes the dependency source. Failed or unverified writes stop onboarding without rollback. Skipped entries remain unresolved and block launch in `native` mode.
 
 Review and merge the linked PR separately, then rerun `fabrica onboard`. An open PR stops the command before governance verification. Fabrica reads the merged config and scoped `.github/CODEOWNERS` at the same GitHub default-branch commit, checks tracked paths and asks GitHub to validate owner eligibility at that commit. It checks active local and inherited rules for deletion and force-push protection, approvals, Code Owner and review requirements, merge method, linear history and the recorded CI contexts. Additional checks and stronger approval requirements are preserved. Keep `fabrica/*` checks on “Any source”.
 
@@ -191,7 +202,7 @@ Redirected input requires `--stdin`, with one answer per prompt, skipping existi
 
 ### `fabrica init`
 
-Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.
+Idempotently provisions all [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels. Provisioning `needs-decomposition` does not enable [split proposals](./operations.md#approve-a-proposed-split).
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run
@@ -396,6 +407,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `COPILOT_GITHUB_TOKEN`             | Headless Copilot Requests PAT decoupled from `GH_TOKEN` (provisions an ephemeral per-stage `COPILOT_HOME`)      |
 | `FABRICA_TELEMETRY_API_URL`        | Base URL of `fabrica-telemetry-api` for batched HTTP event/metric shipping and live runner heartbeats           |
 | `FABRICA_TELEMETRY_INGEST_TOKEN`   | Bearer token authenticating runner telemetry ingestion requests to `FABRICA_TELEMETRY_API_URL`                  |
+| `FABRICA_TELEMETRY_READ_TOKEN`     | Separate read bearer for [idle discovery wakeups](#idle-discovery-wakeups) with `fabrica run --wakeup-url`      |
 | `FABRICA_TELEMETRY_SPOOL_DIR`      | Override directory for bounded per-`(repo, agent)` on-shutdown NDJSON telemetry spool files                     |
 | `FABRICA_INSTANCE_LOCK_DIR`        | Override directory for same-host `(repo, agent)` advisory instance lock files                                   |
 | `FABRICA_RUNNER_LEASE_ENABLED`     | Override `locks.runner_lease_enabled` (`true` or `false`); disable only for isolated single-host testing        |

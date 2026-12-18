@@ -159,7 +159,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             return Ok(None);
         };
 
-        let stored_runner = self
+        let mut stored_runner = self
             .store
             .get_issue_events(repo, &summary.issue_trace_id)
             .await?;
@@ -168,6 +168,15 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             .get_issue_github_timeline(repo, issue_number)
             .await?;
 
+        stored_runner.sort_by(|a, b| crate::reconciler::runner_replay_order(&a.record, &b.record));
+        // Later evidence can change durations without changing the immutable SSE record.
+        for event in &mut stored_runner {
+            crate::reconciler::update_reconciled_fields(
+                &mut event.record,
+                &summary,
+                &github_events,
+            );
+        }
         let entries = build_timeline_entries(&stored_runner, &github_events);
         let runner_records: Vec<LogRecord> =
             stored_runner.into_iter().map(|ev| ev.record).collect();

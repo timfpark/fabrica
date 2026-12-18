@@ -137,6 +137,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub once: bool,
 
+    /// Private HTTPS origin for idle wakeups (requires `FABRICA_TELEMETRY_READ_TOKEN`; ignored with `--once`).
+    #[arg(long, value_name = "ORIGIN")]
+    pub wakeup_url: Option<String>,
+
     /// Check `origin/main` at each safe phase/idle boundary and exit with code 75 when
     /// `origin/main` advances ahead of the running binary's baseline commit (used by `tools/run-agent`).
     #[arg(long, conflicts_with = "once")]

@@ -38,10 +38,20 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.
-2. Check the operator's dependency probe. If access is unknown, restore Issues read access and retry. For `merged`, keep the Markdown prerequisites even if native reads work. Review `fabrica backlog sync-dependencies` separately before considering `native`; the probe does not check edge completeness. [Approved splits](#approve-a-proposed-split) create links at runtime. Onboarding does not backfill them or change explicit opt-outs.
-3. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy. Recheck scoped CODEOWNERS and [default-branch protection](#activate-default-branch-protection-before-upgrading-runners). Keep stricter inherited rules. Only missing protection can be created with separate administrator consent.
+2. Check the operator's dependency probe. It verifies read support, not whether all links exist. If access is unknown, restore Issues read access and retry. Only `merged` can fall back to Markdown on an unsupported host; keep the Markdown prerequisites even if native reads work. `table` skips the probe and backfill. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy.
+3. Review the [dependency backfill](#verify-backlog-dependencies) before confirming it separately. Recheck scoped CODEOWNERS and [default-branch protection](#activate-default-branch-protection-before-upgrading-runners). Keep stricter inherited rules. Only missing protection can be created with separate administrator consent.
 4. Select the same pool and names. Check the installed grants before confirming any missing registrations or installations. [Upgrade existing GitHub App permissions](#upgrade-existing-github-app-permissions) separately. Do not assume `auto` warnings mean Check Runs are being published.
 5. On a completed rerun, expect no new setup PR, Ruleset or App registration. Wait for **Launch ready** and review any online doctor warnings. `later` and a pending PR can also exit successfully. After rollout, inspect a real PR for `fabrica/*` checks on the current head and verify that required CI runs while Draft and that the author promotes it. `needs-review` remains the queue label. With `wait_for_ci: false`, expect a Ready PR at creation. Human review requests are best effort; automatic peer suggestions require trusted peers and a local check.
+
+### Verify Backlog dependencies
+
+On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Projects v2 has no issue-table migration.
+
+With Issues write access, answer `yes` at the separate [onboarding prompt](./cli.md#fabrica-onboard). In `merged` mode you can instead enter `skip` and continue. Keep the Markdown prerequisites: this operation neither switches sources nor removes existing links. If the plan changes, review a new preview. For `FAILED` or `UNVERIFIED` pairs, inspect the dependent issue's **Blocked by** list, restore read and write access as needed and rerun. Confirmed changes are not rolled back.
+
+After verification, rerun `fabrica onboard` on the unchanged repository. Expect `ALREADY_EXISTS` for the linked pairs, no dependency prompt and zero dependency writes. Check skipped entries separately before relying on `native`, which ignores the table. The standalone `fabrica backlog sync-dependencies` remains available for a dry run.
+
+[Approved splits](#approve-a-proposed-split) create dependency and Sub-issue links at runtime according to the repository settings. Onboarding only backfills dependencies from the table. It does not attach Sub-issues or change explicit opt-outs.
 
 ### Upgrade existing GitHub App permissions
 
@@ -55,11 +65,27 @@ If you decline an optional upgrade, `auto` can launch without publishing Check R
 
 ### Approve a proposed split
 
-Decomposition defaults to `off`. Applying an approved split uses the existing Issues permissions and coordination labels. In `manual` or `auto`, review the proposal on the `needs-clarification` parent, including the child scopes, downstream rewrites and any new prerequisites for a retained parent. A human collaborator with write access can comment `/fabrica approve-split <proposal_id>` to accept the recommended choices, append overrides such as `d1=opt_b`, or use `/fabrica decline-split <proposal_id>`.
+`decomposition.mode` defaults to `off`. Both `fabrica init` and `fabrica onboard` provision `needs-decomposition` without enabling decomposition, overriding an opt-out or changing existing labels. In `manual` or `auto`, a human with write access can apply the label to an eligible Backlog issue to request a proposal without Stage 2. In `auto`, a Stage 2 `too_complex` verdict also requests a proposal.
+
+**Rollout for `timfpark/fabrica`:** After human review and merge of the protected [configuration](../.fabrica/config.yml) opting into `auto`, rerun `fabrica onboard` with the updated binary in the original checkout. Review the full preview, including `create label: needs-decomposition` (`#7057ff`, `Request agent-assisted issue decomposition`). Decline to make no changes, or confirm the repository setup to create the missing label. Verify it in GitHub under **Issues > Labels**, then rerun `fabrica onboard` and expect `preserve label: needs-decomposition`, not another creation request. No manual label creation is needed.
+
+Verify the rollout from the repository root without splitting live work:
+
+```bash
+cargo test --locked -p fabrica-core loads_repo_config_yml_cleanly
+cargo test --locked -p fabrica-agent --lib -- \
+  decomposition_triggers_handoff_a_single_injected_proposal \
+  split_commands_require_a_live_human_and_a_prior_trusted_proposal \
+  split_materializes_in_dependency_order_and_replaces_parent_atomically
+```
+
+The first test loads the tracked configuration without CLI or environment overrides. The runner tests simulate both triggers and check for one proposal on the `needs-clarification` parent, with no child creation, dependency changes or Backlog split before approval.
+
+Review the child scopes, downstream rewrites and any new prerequisites for a retained parent. Only a human collaborator with write access commenting `/fabrica approve-split <proposal_id>` on the parent can authorize the split. Append overrides such as `d1=opt_b` to change recommended choices, or use `/fabrica decline-split <proposal_id>` to reject the proposal.
 
 Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows.
 
-No extra provisioning is required for new or upgraded repositories. After approval, check the following in GitHub:
+Native links use the existing Issues permissions. After approval, check the following in GitHub:
 
 * **Sub-issues:** With `decomposition.native_sub_issues: true` (default), the parent lists each child. Unsupported hosts report `backlog.capability_unavailable` and retain `fabrica:lineage` in child bodies. Setting `false` disables attachment, not the depth check: the greater of trusted lineage depth and native ancestry counts against `max_depth`.
 * **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers first, then retain the parent as a blocker only where `keep_parent: true`. A replaced parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.
@@ -119,7 +145,7 @@ Upgrade authors and peers together. No new GitHub integration or provisioning is
 
 `ci.review_wait` records the author's first wait for a queued head. The author checks live mergeability even when CI is missing or pending. Only a known conflict or required base update triggers foreground Stage 5c before review, not a missing job or a clean base advance. Unavailable or contradictory evidence still waits for valid results. Normal discovery polls allow scheduling until `polling.ci_timeout_seconds` (default 1,800 seconds from first observation in this runner). A push starts a new wait. At timeout the author rechecks the head before `ci_timeout` escalation. Missing checks alone spend no CI-fix attempts.
 
-After a timeout, check Actions triggers, path filters, permissions and the configured names on that SHA. Restore or rerun CI, restore `needs-review` on the PR to requeue it, then clear `needs-human` on both the PR and issue. Requeueing after escalation or lifting a `needs-clarification` hold observed on the PR starts a fresh wait even on the same SHA.
+After a timeout, check Actions triggers, path filters, permissions and the configured names on that SHA. Restore or rerun CI, restore `needs-review` on the PR to requeue it, then [release the PR hold](#releasing-a-paired-hold). Requeueing after escalation or lifting a `needs-clarification` hold observed on the PR starts a fresh wait even on the same SHA.
 
 ### Verify merge queue CI before enforcement
 
@@ -271,7 +297,7 @@ For `denied_or_unsupported`, report the repository, PR, review ID and `status_co
 
 1. Compare the PR diagnostic with the latest head. Check the full review and reply inventory, trusted reviewer roster and built-in review template (appendices are supported, replacement is not). Never delete evidence to fit. If the inventory cannot be verified, involve the original reviewer or an authorized human.
 2. For overflow, compare required and allowed UTF-8 bytes. Under [ADR 0029](./adrs/0029-bounded-peer-verification.md), substitute reviews allow twice `prompts.budgets.pr_diff_bytes` (131,072 by default). Framed targets and history share `comments_bytes` (49,152). The complete prompt must still fit `total_prompt_bytes` (196,608). Split the change or review the indicated budget on the trusted default branch against the model's capacity. Deploy updated runners across the pool before requeueing.
-3. Confirm the PR is Ready, the latest head has green CI and no unrelated hold or live claim remains. Restore `needs-review` on the PR. Have a non-author human outside the pool with write access or higher clear `needs-human` on the linked issue and then the PR. The PR removal resets the retry window, including failures recorded by older runners. Keep the issue open and preserve author ownership.
+3. Confirm the PR is Ready, the latest head has green CI and no unrelated hold or live claim remains. Restore `needs-review` on the PR, then [release the PR hold](#releasing-a-paired-hold). The PR removal resets the retry window, including failures recorded by older runners. Keep the issue open and preserve author ownership.
 4. Verify a fresh claim and commit-pinned review on that head. For substitution, check the published evidence and [dismissal results](#review-dismissal-access). A new push or a cleared hold is not approval.
 
 ### Cross-model family diversity
@@ -297,6 +323,8 @@ Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses
 For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
 
 Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
+
+Receipt acceptance does not mean the dashboard has updated. The [reconciler library](../crates/fabrica-telemetry/README.md) can project one receipt and repair its original thread with REST. No additional provisioning is required. To verify a human handoff, inspect `/v1/issues/{n}/timeline` for `pr.merged_reconciled` on the linked issue. Expect `issue.completed_reconciled` only after the issue itself closes. A submitted GitHub review is timeline evidence, not a runner approval.
 
 **New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
 
@@ -435,13 +463,15 @@ In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the
 
 ### Private repository wakeups
 
-Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress or change runner behavior. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
+Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
 
 To verify access, request `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` over a trusted HTTPS connection with the explicitly configured `FABRICA_TELEMETRY_READ_TOKEN` in the `Authorization: Bearer` header. Use a separate secret from the ingest token. **The read credential covers the entire API's read surface**; the repository filter is not authorization. Only grant it to clients trusted for all repositories.
 
 Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by default. Missing or incorrect credentials, an ingest-only configuration and anonymous loopback access return `401`, even with `--allow-insecure-no-auth`. Use exactly one `owner/name`, no `agent` and no other topics; invalid filters return `400`. Omitted or empty `topics` still select only the dashboard topics.
 
 A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
+
+For new or existing runners, enable [idle discovery wakeups](./cli.md#idle-discovery-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval and that polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
 
 ### SQLite persistence, backup, and retention
 
@@ -542,9 +572,18 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Before peer review:** The author checks the live head before initial review and re-review. If GitHub reports a conflict or required base update, the foreground author handles feedback and Stage 5c sync without waiting for approval or blocked CI. A live review claim or `needs-human` hold stops repair. Peers discard a review if the head becomes conflicting during review. Unknown mergeability gets at most three two-second rechecks before release; a clean base advance alone does not require a push.
 * **Merge readiness:** Every push, including a clean sync, needs fresh CI and `review.required_approvals` distinct non-author approvals on the new head. A preserved GitHub `APPROVED` decision does not count. Missing approvals restore `needs-review`. Missing, pending or failing external checks return to CI, even with `review.wait_for_ci: false`. Stage 6 rechecks GitHub immediately before merge, including enabled Commit Statuses but excluding `fabrica/*` Check Runs. Post-review conflicts and base races use the same `limits.max_sync_attempts` budget as early repairs. Exhaustion escalates to `needs-human`.
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
-* **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Clear `needs-human` on **both the PR and the issue**. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
+* **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Then release the PR hold as described below. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
 * **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
-* **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
+* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution. To measure rollout, track the share of normal Backlog deliveries with zero filings and the number filed per delivery using `issue.completed` (`outcome: completed`, `followup_issues_filed`). Check `followup.failed` separately so failed filings do not count as clean results. Do not replay past sessions or file test issues.
+
+### Releasing a paired hold
+
+1. Resolve the escalation and check both timelines for independent pauses. A non-author human outside the pool with current `write`, `maintain` or `admin` access removes `needs-human` **on the PR**. Do not remove `require-human-merge` or dismiss reviews to resume work.
+2. On the next foreground poll, the author checks the PR's **Paired `needs-human`** comment against the head and both label events. Look for `issue.paired_hold` with `action: released` and verify that only the matching issue label disappeared. Assignments stay intact. CI, review and merge requirements still apply.
+3. For `action: held` or `not_recorded`, inspect `reason`, the current head and closing link, the last label changes on both timelines and the remover's current access. Restore failed API access and let the author poll again. If the PR removal was unauthorized, have an authorized operator review both holds; absence of a PR label is not proof of consent.
+4. Older escalations, partial writes, changed heads or links, duplicate receipts and new issue holds may have no provable match. Leave independent or uncertain pauses in place. After confirming the issue hold itself is resolved with its owner, an authorized human can clear that issue label manually. Do not manufacture a receipt or toggle the PR label to force a match.
+
+[Paired release](./adrs/0030-paired-hold-release.md) is automatic for new eligible escalations. It needs no new scopes, labels, settings or onboarding. Upgrade the pool together; the author must trust the escalating peer via `agents.trusted_logins`.
 
 ## 9. Two-agent bootstrap verification
 

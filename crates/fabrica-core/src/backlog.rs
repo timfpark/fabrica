@@ -942,7 +942,20 @@ fn resolve_active_slice(
 }
 
 fn parse_pipe_row(raw: &str, line: &LineSpan) -> Option<RawPipeRow> {
-    let text = &raw[line.line_start..line.content_end];
+    parse_pipe_row_at(&raw[line.line_start..line.content_end], line.line_start)
+}
+
+pub(crate) fn pipe_row_cells(text: &str) -> Vec<&str> {
+    let Some(row) = parse_pipe_row_at(text, 0) else {
+        return Vec::new();
+    };
+    row.cells
+        .iter()
+        .map(|cell| text[cell.raw_start..cell.raw_end].trim())
+        .collect()
+}
+
+fn parse_pipe_row_at(text: &str, line_start: usize) -> Option<RawPipeRow> {
     if text.trim().is_empty() {
         return None;
     }
@@ -990,19 +1003,19 @@ fn parse_pipe_row(raw: &str, line: &LineSpan) -> Option<RawPipeRow> {
             continue;
         }
         cells.push(RawCellSpan {
-            raw_start: line.line_start + lead + cell_start,
-            raw_end: line.line_start + lead + pipe_pos,
+            raw_start: line_start + lead + cell_start,
+            raw_end: line_start + lead + pipe_pos,
         });
         cell_start = pipe_pos + 1;
     }
     cells.push(RawCellSpan {
-        raw_start: line.line_start + lead + cell_start,
-        raw_end: line.line_start + lead + inner_end,
+        raw_start: line_start + lead + cell_start,
+        raw_end: line_start + lead + inner_end,
     });
 
     Some(RawPipeRow {
-        leading_ws_end: line.line_start + lead,
-        trailing_ws_start: line.line_start + trail,
+        leading_ws_end: line_start + lead,
+        trailing_ws_start: line_start + trail,
         has_leading_pipe,
         has_trailing_pipe,
         cells,

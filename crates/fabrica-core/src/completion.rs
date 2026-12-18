@@ -350,9 +350,10 @@ pub fn format_human_merge_handoff_comment(
         let _ = writeln!(
             out,
             "- **Option 1 (automated merge + cleanup):** Approve PR #{pr_number} on commit \
-             `{head_sha}` and remove `{LABEL_NEEDS_HUMAN}` from both PR #{pr_number} and \
-             issue #{issue_number} so the agent merges it, updates the \
-             central Backlog Issue, and runs Stage 7 follow-up discovery automatically."
+             `{head_sha}` and remove `{LABEL_NEEDS_HUMAN}` from PR #{pr_number}. The agent \
+             clears only a verified matching hold on issue #{issue_number} and rechecks all \
+             merge gates. After merge it updates the Backlog and runs Stage 7 follow-up discovery. \
+             If the issue stays paused, inspect its hold before clearing it manually."
         );
         let _ = writeln!(
             out,
@@ -639,6 +640,8 @@ mod tests {
         use crate::agent::{extract_subsystems_from_issue_body, select_relevant_adrs};
 
         let index = "\
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
 | [0001](./0001-repo.md) | Repo | `repo` | Layout | Accepted |
 | [0002](./0002-tools.md) | Tools | `tools`, `agent` | Helpers | Accepted |
 | [0003](./0003-ui.md) | UI | `webapp` | Views | Accepted |

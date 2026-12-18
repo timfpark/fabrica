@@ -12,6 +12,9 @@ backlog:
   label: fabrica:backlog # Used to locate the open central Backlog Issue
   issue: null            # Optional explicit issue number; overrides label lookup
 
+decomposition:
+  mode: auto # Propose splits automatically; applying them requires human approval
+
 models:
   default: gpt-6.3-astra
   readiness: null           # Inherits default when null

@@ -33,6 +33,11 @@ pub const ADR_0002_LABELS: &[LabelSpec] = &[
         description: "Specification needs human answers or decomposition before claiming",
     },
     LabelSpec {
+        name: "needs-decomposition",
+        color: "7057ff",
+        description: "Request agent-assisted issue decomposition",
+    },
+    LabelSpec {
         name: "needs-human",
         color: "b60205",
         description: "Requires human intervention, close confirmation, or manual merge",
@@ -246,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn adr_0002_labels_contain_all_seven_coordination_labels() {
+    fn adr_0002_labels_contain_all_coordination_labels() {
         let names: Vec<&str> = ADR_0002_LABELS.iter().map(|l| l.name).collect();
         assert_eq!(
             names,
@@ -254,6 +259,7 @@ mod tests {
                 "fabrica:backlog",
                 "needs-review",
                 "needs-clarification",
+                "needs-decomposition",
                 "needs-human",
                 "needs-triage",
                 "require-human-merge",

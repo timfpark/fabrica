@@ -8,11 +8,11 @@ use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, Workflo
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
-    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
+    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
     normalize_issue_lifecycle_statuses,
 };
@@ -405,6 +405,22 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .unwrap()
+                .github_events
+                .iter()
+                .filter(|row| row.repo == repo && row.is_provisional())
+                .map(|row| GitHubTimelineTarget::from_entity(&row.entity_type, row.entity_number))
+                .collect()
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -413,6 +429,15 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut state = self.inner.lock().unwrap();
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
+            }
+            if let Some(coverage) = batch.replacement_coverage()? {
+                state.github_events.retain(|row| {
+                    !(row.repo == coverage.repo
+                        && row.entity_type == coverage.target.entity_type()
+                        && row.entity_number == coverage.target.number()
+                        && row.occurred_at < coverage.before
+                        && row.is_provisional())
+                });
             }
             let mut inserted = 0usize;
             for ev in batch.events {
@@ -805,12 +830,43 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .filter(|e| {
                     e.repo == repo
                         && ((e.entity_type == "issue" && e.entity_number == issue_number)
-                            || (e.entity_type == "pr" && linked_pr == Some(e.entity_number)))
+                            || (e.entity_type == "pr"
+                                && linked_pr == Some(e.entity_number)
+                                && e.github_event_id
+                                    != format!("snapshot:pr:{}:merged", e.entity_number)))
                 })
                 .cloned()
                 .collect();
             list.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
             Ok(list)
+        })
+    }
+
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let runner = state
+                .events
+                .iter()
+                .map(|e| &e.record)
+                .filter(|e| e.repo == repo && e.pr_number == Some(pr))
+                .filter_map(|e| e.issue_number.filter(|n| *n > 0));
+            let github = state
+                .github_events
+                .iter()
+                .filter(|e| {
+                    e.repo == repo
+                        && e.entity_type == "issue"
+                        && e.entity_number != pr
+                        && e.pr_number == Some(pr)
+                        && e.event_type.eq_ignore_ascii_case("connected")
+                })
+                .map(|e| e.entity_number);
+            Ok(runner.chain(github).collect())
         })
     }
 
@@ -833,7 +889,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                         && matches!(e.entity_type.as_str(), "issue" | "pr")
                         && matches!(
                             e.event_type.as_str(),
-                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
                         )
                         && (numbers.contains(&e.entity_number)
                             || (e.event_type == "merged"

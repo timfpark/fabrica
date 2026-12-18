@@ -533,6 +533,8 @@ async fn decomposition_triggers_handoff_a_single_injected_proposal() {
         let issue = &state.issues[&11];
         assert_eq!(issue.assignees, ["maintainer-alice"]);
         assert_eq!(issue.labels, [LABEL_NEEDS_CLARIFICATION]);
+        assert_eq!(state.created_issues, []);
+        assert_eq!(state.links, []);
         assert_eq!(state.posted_comments.len(), 1);
         let comment = &state.posted_comments[0].1;
         for text in [
@@ -546,8 +548,14 @@ async fn decomposition_triggers_handoff_a_single_injected_proposal() {
         ] {
             assert!(comment.contains(text), "{comment}");
         }
+        let mutations = f.backlog.recorded_mutations.lock().unwrap();
+        assert!(
+            !mutations
+                .iter()
+                .any(|m| matches!(m, BacklogMutation::Decompose { .. }))
+        );
         assert_eq!(
-            f.backlog.recorded_mutations.lock().unwrap().last(),
+            mutations.last(),
             Some(&BacklogMutation::Release {
                 issue_number: 11,
                 agent: "agent-alpha".into(),
@@ -978,6 +986,35 @@ fn send_command(f: &Fixture, text: &str) {
     let mut sent = command(text, "maintainer-alice");
     sent.id = (33 + history.len()).to_string();
     history.push(sent);
+}
+
+#[tokio::test]
+async fn early_split_poll_defers_parent_read_failure_but_not_materialization_failure() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("approve-split {id}"));
+    let issue = f.github.0.lock().unwrap().issues.remove(&11).unwrap();
+    assert_eq!(
+        f.runner.run_cycle(Poll::Early).await.unwrap(),
+        CycleOutcome::Idle
+    );
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+
+    f.github.0.lock().unwrap().issues.insert(11, issue);
+    f.backlog
+        .mutation_statuses
+        .lock()
+        .unwrap()
+        .push_back(BacklogMutationStatus::AbortedRowNotFound { issue_number: 11 });
+    assert!(f.runner.run_cycle(Poll::Early).await.is_err());
+    assert_eq!(f.backlog.recorded_mutations.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == "wakeup.discovery_failed")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

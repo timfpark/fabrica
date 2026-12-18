@@ -71,6 +71,7 @@ struct Label {
 #[derive(Deserialize)]
 struct Thread {
     number: Option<NonZeroU64>,
+    labels: Option<Vec<Label>>,
     pull_request: Option<Object>,
     head: Option<Head>,
     updated_at: Option<String>,
@@ -253,6 +254,7 @@ pub(crate) fn normalize_delivery(
 
     let mut facts = Vec::new();
     let mut requires_refresh = false;
+    let mut backlog = false;
     let repo = delivery.repo;
     let wakeup = if let Some(ci) = payload
         .check_run
@@ -277,6 +279,13 @@ pub(crate) fn normalize_delivery(
             if is_pr && event != WebhookEvent::IssueComment {
                 return Err(MalformedWebhook);
             }
+            backlog = !is_pr
+                && issue.labels.iter().flatten().any(|label| {
+                    label.name.as_deref().is_some_and(|name| {
+                        name.trim()
+                            .eq_ignore_ascii_case(fabrica_core::init::BACKLOG_ISSUE_LABEL)
+                    })
+                });
             let number = issue.number.ok_or(MalformedWebhook)?;
             (issue, is_pr, number, None)
         } else {
@@ -333,6 +342,7 @@ pub(crate) fn normalize_delivery(
         event,
         action,
         wakeup,
+        backlog,
         facts,
         requires_refresh,
     }))

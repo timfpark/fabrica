@@ -1,5 +1,6 @@
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
+use crate::runner::paired_hold::HoldKind;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
 use crate::stage_runtime::StageAttemptOutcome;
 use chrono::SecondsFormat;
@@ -176,18 +177,12 @@ impl IssueAgentRunner {
             .github
             .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
             .await;
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await?;
+        let kind = if manual_merge_only_reason.is_some() {
+            HoldKind::ManualMerge
+        } else {
+            HoldKind::Author
+        };
+        self.apply_pr_hold(pr, &handoff_corr, kind).await?;
 
         // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
         self.unassign_self_from_issue_if_user(issue_number).await;

@@ -24,12 +24,13 @@ use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch, IngestEventsOutcome,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
-    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
+    EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch, GitHubTimelineTarget,
+    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -978,13 +979,40 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = query(
+                "SELECT DISTINCT entity_type, entity_number FROM github_timeline_events
+                 WHERE repo = $1 AND provisional",
+            )
+            .bind(repo)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(webhook_error)?;
+            rows.iter()
+                .map(|row| {
+                    let kind = row.try_get("entity_type").map_err(webhook_error)?;
+                    let number = row.try_get("entity_number").map_err(webhook_error)?;
+                    GitHubTimelineTarget::from_entity(
+                        kind,
+                        crate::query::i64_to_u64(number, "entity_number")?,
+                    )
+                })
+                .collect()
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
     ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
             let events = &batch.events;
-            if events.is_empty() {
+            let coverage = batch.replacement_coverage()?;
+            if events.is_empty() && coverage.is_none() {
                 return Ok(0);
             }
 
@@ -994,10 +1022,33 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ))
             })?;
 
-            for repo in events.iter().map(|e| &e.repo).collect::<BTreeSet<_>>() {
+            for repo in events
+                .iter()
+                .map(|e| &e.repo)
+                .chain(coverage.map(|c| &c.repo))
+                .collect::<BTreeSet<_>>()
+            {
                 crate::escalations::lock(&mut tx, repo).await?;
             }
             let mut affected = BTreeSet::new();
+            if let Some(coverage) = coverage {
+                let number = u64_to_i64(coverage.target.number(), "entity_number")?;
+                let removed = query(
+                    "DELETE FROM github_timeline_events
+                     WHERE repo = $1 AND entity_type = $2 AND entity_number = $3
+                       AND provisional AND occurred_at < $4",
+                )
+                .bind(&coverage.repo)
+                .bind(coverage.target.entity_type())
+                .bind(number)
+                .bind(coverage.before)
+                .execute(&mut *tx)
+                .await
+                .map_err(webhook_error)?;
+                if removed.rows_affected() > 0 {
+                    affected.insert((&coverage.repo, number, None));
+                }
+            }
             for ev in events {
                 let entity_number = u64_to_i64(ev.entity_number, "entity_number")?;
                 let pr_number = ev
@@ -1041,8 +1092,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                 sqlx_core::query::query(
                     "INSERT INTO github_timeline_events (
                         repo, entity_type, entity_number, github_event_id, event_type,
-                        actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at, provisional
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                      ON CONFLICT (repo, entity_type, entity_number, github_event_id) DO UPDATE SET
                         event_type = EXCLUDED.event_type,
                         actor = EXCLUDED.actor,
@@ -1050,7 +1101,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                         pr_number = EXCLUDED.pr_number,
                         merge_commit_sha = EXCLUDED.merge_commit_sha,
                         state_reason = EXCLUDED.state_reason,
-                        occurred_at = EXCLUDED.occurred_at",
+                        occurred_at = EXCLUDED.occurred_at,
+                        provisional = EXCLUDED.provisional",
                 )
                 .bind(&ev.repo)
                 .bind(&ev.entity_type)
@@ -1063,6 +1115,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .bind(&ev.merge_commit_sha)
                 .bind(&ev.state_reason)
                 .bind(ev.occurred_at)
+                .bind(ev.is_provisional())
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
@@ -1304,7 +1357,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                  FROM github_timeline_events \
                  WHERE repo = $1 AND ( \
                      (entity_type = 'issue' AND entity_number = $2) OR \
-                     (entity_type = 'pr' AND entity_number = ( \
+                     (entity_type = 'pr' AND github_event_id != 'snapshot:pr:' || entity_number || ':merged' \
+                      AND entity_number = ( \
                          SELECT pr_number FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2 \
                      )) \
                  ) \
@@ -1320,6 +1374,34 @@ impl TelemetryStore for PostgresTelemetryStore {
             })?;
 
             rows.iter().map(row_to_github_timeline_event).collect()
+        })
+    }
+
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = query(
+                "SELECT issue_number FROM telemetry_events
+                 WHERE repo = $1 AND pr_number = $2 AND issue_number > 0
+                 UNION
+                 SELECT entity_number FROM github_timeline_events
+                 WHERE repo = $1 AND pr_number = $2 AND entity_type = 'issue'
+                   AND lower(event_type) = 'connected' AND entity_number != $2",
+            )
+            .bind(repo)
+            .bind(u64_to_i64(pr, "pr_number")?)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(webhook_error)?;
+            rows.iter()
+                .map(|row| {
+                    let number = row.try_get("issue_number").map_err(webhook_error)?;
+                    crate::query::i64_to_u64(number, "issue_number")
+                })
+                .collect()
         })
     }
 
@@ -1341,7 +1423,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                         actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
                  FROM github_timeline_events
                  WHERE repo = $1 AND entity_type IN ('issue', 'pr')
-                   AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged')
+                   AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged', 'reviewed')
                    AND (entity_number = ANY($2) OR (event_type = 'merged' AND pr_number = ANY($2)))",
             )
             .bind(repo)

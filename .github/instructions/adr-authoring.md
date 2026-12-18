@@ -18,7 +18,7 @@ but is not an automatically loaded `*.instructions.md` file.
   ordering, or orchestration in the outer runner.
 * **Backlog selection:** For departures from human priority, review the
   eligibility boundary, cross-host deferral bound, claim rollback and
-  measured rollout against [ADR 0030](../../docs/adrs/0030-conflict-aware-backlog-claims.md).
+  measured rollout against [ADR 0033](../../docs/adrs/0033-conflict-aware-backlog-claims.md).
   Require human sign-off before changing that boundary.
 * **Keep `Accepted` decisions immediately usable.** Every accepted follow-up
   becomes backlog work. Defer speculative extensions explicitly and avoid

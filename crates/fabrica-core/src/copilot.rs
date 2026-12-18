@@ -29,6 +29,7 @@ pub const COPILOT_SCRUBBED_ENV_VARS: &[&str] = &[
     "FABRICA_GITHUB_READ_APP_ID",
     "FABRICA_GITHUB_READ_APP_KEY_FILE",
     "FABRICA_GITHUB_READ_TOKEN",
+    crate::secret::TELEMETRY_READ_TOKEN_ENV,
 ];
 
 /// Standard Copilot secret env vars passed via `--secret-env-vars`.

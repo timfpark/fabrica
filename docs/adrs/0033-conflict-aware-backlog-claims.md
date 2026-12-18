@@ -1,5 +1,5 @@
 ---
-title: "ADR 0030: Conflict-Aware Stage 1 Backlog Claims"
+title: "ADR 0033: Conflict-Aware Stage 1 Backlog Claims"
 description: Bound when a delivery agent may pass over eligible work, how independent agents enforce fairness and how to evaluate the policy.
 ms.date: 2026-12-18
 ms.topic: concept
