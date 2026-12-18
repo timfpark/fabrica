@@ -77,7 +77,10 @@ pub(crate) async fn refresh(
     pr: Option<i64>,
 ) -> Result<(), TelemetryStoreError> {
     let rows = query(
-        "SELECT work_key FROM fleet_escalations WHERE repo = $1 AND (work_key = $2 OR pr_number IN ($2, $3))"
+        "SELECT work_key FROM fleet_escalations WHERE repo = $1 AND (work_key = $2 OR pr_number IN ($2, $3))
+         UNION SELECT work_key FROM fleet_escalations WHERE repo = $1 AND pr_number IS NULL
+            AND work_key IN (SELECT entity_number FROM github_timeline_events
+                WHERE repo = $1 AND entity_type = 'issue' AND event_type = 'merged' AND pr_number = $2)"
     ).bind(repo).bind(number).bind(pr).fetch_all(&mut **tx).await.map_err(error)?;
     for row in rows {
         project(tx, repo, row.try_get("work_key").map_err(error)?).await?;
@@ -120,7 +123,11 @@ async fn project(
     let github = query(
         "SELECT * FROM github_timeline_events WHERE repo = $1 AND entity_type IN ('issue','pr')
             AND entity_number IN ($2, $3) AND event_type IN ('labeled','unlabeled','closed','reopened','merged')
-         UNION ALL SELECT * FROM github_timeline_events WHERE repo = $1 AND event_type = 'merged' AND pr_number = $3"
+         UNION ALL SELECT * FROM github_timeline_events WHERE repo = $1 AND event_type = 'merged' AND pr_number = $3
+         UNION ALL SELECT * FROM github_timeline_events WHERE $3 IS NULL AND repo = $1
+            AND entity_type = 'pr' AND event_type = 'merged'
+            AND entity_number IN (SELECT pr_number FROM github_timeline_events
+                WHERE repo = $1 AND entity_type = 'issue' AND entity_number = $2 AND event_type = 'merged')"
     ).bind(repo).bind(issue).bind(pr).fetch_all(&mut **tx).await.map_err(error)?
         .iter().map(row_to_github_timeline_event).collect::<Result<Vec<_>, _>>()?;
     let mut lifecycles = IssueLifecycleMap::new();
