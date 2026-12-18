@@ -149,6 +149,15 @@ pub struct LabelApplication {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// One native `needs-human` transition. GitHub event IDs distinguish same-second reapplications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsHumanEvent {
+    pub id: u64,
+    pub applied: bool,
+    pub actor: Actor,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentEventType {
@@ -1733,6 +1742,13 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
+
+    /// Complete, uncached, oldest-first label history for an issue or PR.
+    fn needs_human_history<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<NeedsHumanEvent>, AgentPortError>>;
 
     /// Checks whether `username` holds repository `write`, `maintain`, or `admin` permission.
     fn user_has_write_permission<'a>(

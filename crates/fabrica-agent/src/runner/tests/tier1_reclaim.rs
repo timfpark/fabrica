@@ -404,6 +404,7 @@ async fn review_ci_missing_on_clean_draft_expires_without_spending_a_fix() {
 #[tokio::test]
 async fn tier1c_reuses_draft_checks_and_rechecks_a_new_human_hold_before_promotion() {
     let mut state = authored_state();
+    state.issues.insert(13, base_issue(13, &[], &[]));
     state
         .open_prs
         .push(make_pr(96, 13, "agent-alpha", &"b".repeat(40), &[], &[]));
@@ -446,6 +447,277 @@ async fn tier1c_does_not_promote_a_draft_retargeted_during_ci() {
     let state = github.0.lock().unwrap();
     assert_eq!(state.check_runs_calls, ["a".repeat(40)]);
     assert_eq!(state.draft_transitions, []);
+}
+
+async fn released_pair() -> Arc<FakeGitHub> {
+    let mut state = authored_state();
+    state.hold_history = HashMap::from([(12, vec![]), (95, vec![])]);
+    state.human_owner = Some("maintainer".into());
+    state
+        .issues
+        .get_mut(&12)
+        .unwrap()
+        .labels
+        .push("keep".into());
+    let pr = state.open_prs[0].clone();
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    author_runner(&github, &telemetry)
+        .escalate_pr_to_human(
+            12,
+            &pr,
+            Stage::Feedback,
+            "blocked",
+            "inspect feedback",
+            &IssueCreditBudget::new(None, 0.0),
+        )
+        .await
+        .unwrap();
+    {
+        let mut state = github.0.lock().unwrap();
+        assert!(state.issues[&12].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        state.open_prs[0].labels.clear();
+        state.write_permission_users.insert("maintainer".into());
+        state
+            .hold_history
+            .get_mut(&95)
+            .unwrap()
+            .push(NeedsHumanEvent {
+                id: 9501,
+                applied: false,
+                actor: Actor::human("maintainer"),
+                created_at: before_claim(-120),
+            });
+        state.needs_human_unlabels.insert(
+            95,
+            vec![NeedsHumanUnlabelEvent {
+                label: LABEL_NEEDS_HUMAN.into(),
+                actor_login: "maintainer".into(),
+                actor_has_write_permission: true,
+                created_at: before_claim(-120),
+            }],
+        );
+    }
+    github
+}
+
+#[tokio::test]
+async fn paired_hold_release_resumes_once_after_restart_without_changing_assignments() {
+    let github = released_pair().await;
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview { .. }
+    ));
+    runner.run_once().await.unwrap();
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.issues[&12].labels, ["keep"]);
+    assert_eq!(state.issues[&12].assignees, ["maintainer"]);
+    assert_eq!(
+        state
+            .removed_labels
+            .iter()
+            .filter(|(n, l)| *n == 12 && l == LABEL_NEEDS_HUMAN)
+            .count(),
+        1
+    );
+    assert_eq!(state.dismissals, []);
+    assert_eq!(
+        telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == "issue.paired_hold" && e.fields["action"] == "released")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn paired_hold_requires_the_actual_remover_to_be_an_authorized_non_pool_human() {
+    for (actor, permission) in [
+        (Actor::human("maintainer"), false),
+        (Actor::human("AGENT-ALPHA"), true),
+        (Actor::human("agent-beta"), true),
+        (Actor::bot("automation"), true),
+        (Actor::human("automation[bot]"), true),
+    ] {
+        let github = released_pair().await;
+        {
+            let mut state = github.0.lock().unwrap();
+            state.write_permission_users.clear();
+            if permission {
+                state.write_permission_users.insert(actor.login.clone());
+            }
+            state.hold_history.get_mut(&95).unwrap()[1].actor = actor;
+        }
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = author_runner(&github, &telemetry);
+        runner
+            .config
+            .agents
+            .trusted_logins
+            .push("agent-beta".into());
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert!(github.0.lock().unwrap().issues[&12].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        assert!(telemetry.events().iter().any(
+            |e| e.event == "issue.paired_hold" && e.fields["reason"] == "unauthorized_release"
+        ));
+    }
+}
+
+fn reapply_issue_hold(state: &mut FakeGitHubState) {
+    let events = state.hold_history.get_mut(&12).unwrap();
+    let original = events[0].clone();
+    events.push(NeedsHumanEvent {
+        id: 1201,
+        applied: false,
+        ..original.clone()
+    });
+    events.push(NeedsHumanEvent {
+        id: 1202,
+        ..original
+    });
+}
+
+#[tokio::test]
+async fn paired_hold_rejects_independent_reapplied_and_ambiguous_evidence() {
+    type Case = (&'static str, fn(&mut FakeGitHubState));
+    let cases: &[Case] = &[
+        ("independent", |s| {
+            s.hold_history.get_mut(&12).unwrap()[0].actor = Actor::human("maintainer");
+        }),
+        ("reapplied", reapply_issue_hold),
+        ("newer", |s| {
+            s.hold_history.get_mut(&12).unwrap()[0].created_at = before_claim(-180);
+        }),
+        ("re-escalated", |s| {
+            s.hold_history.get_mut(&95).unwrap()[0].id += 10;
+        }),
+        ("tied", |s| {
+            s.hold_history.get_mut(&95).unwrap()[1].created_at = before_claim(-60);
+        }),
+        ("missing", |s| s.pr_conversation_comments.clear()),
+        ("forged", |s| {
+            let comments = s.pr_conversation_comments.get_mut(&95).unwrap();
+            comments.last_mut().unwrap().author_login = "maintainer".into();
+        }),
+        ("quoted", |s| {
+            let comments = s.pr_conversation_comments.get_mut(&95).unwrap();
+            let receipt = comments.last_mut().unwrap();
+            receipt.body = format!("```\n{}\n```", receipt.body);
+        }),
+        ("multiple", |s| {
+            s.open_prs
+                .push(make_pr(96, 12, "other", &"b".repeat(40), &[], &[]));
+        }),
+        ("foreign", |s| {
+            s.open_prs[0].closing_issues = Some(vec![]);
+            s.open_prs[0].body = "Closes other/repo#12".into();
+        }),
+        ("fork", |s| s.open_prs[0].is_fork = true),
+    ];
+    for (case, change) in cases {
+        let github = released_pair().await;
+        change(&mut github.0.lock().unwrap());
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = author_runner(&github, &telemetry);
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Idle,
+            "{case}"
+        );
+        assert!(
+            github.0.lock().unwrap().issues[&12].has_any_label(&[LABEL_NEEDS_HUMAN]),
+            "{case}"
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "issue.paired_hold" && e.fields["action"] == "held"),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn paired_hold_does_not_adopt_an_existing_issue_pause_on_reescalation() {
+    let github = released_pair().await;
+    let telemetry = RecordingTelemetry::new();
+    let runner = author_runner(&github, &telemetry);
+    let pr = github.0.lock().unwrap().open_prs[0].clone();
+    runner
+        .apply_pr_hold(
+            &pr,
+            &runner.pr_corr(Some(12), 95, None),
+            paired_hold::HoldKind::Author,
+        )
+        .await
+        .unwrap();
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == "issue.paired_hold"
+                && e.fields["action"] == "not_recorded"
+                && e.fields["reason"] == "preexisting_or_changed_hold")
+    );
+    let state = github.0.lock().unwrap();
+    assert!(state.issues[&12].has_any_label(&[LABEL_NEEDS_HUMAN]));
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_HUMAN]);
+}
+
+#[tokio::test]
+async fn paired_hold_rechecks_live_work_and_both_histories_before_delete() {
+    let races: [fn(&mut FakeGitHubState); 7] = [
+        |s| s.open_prs[0].base_ref = "release".into(),
+        |s| s.open_prs[0].head_sha = "b".repeat(40),
+        |s| s.open_prs[0].closing_issues = Some(vec![13]),
+        |s| s.open_prs[0].labels.push(LABEL_NEEDS_HUMAN.into()),
+        |s| s.issues.get_mut(&12).unwrap().state = "closed".into(),
+        |s| s.hold_history.get_mut(&95).unwrap()[1].id += 1,
+        reapply_issue_hold,
+    ];
+    for race in races {
+        let github = released_pair().await;
+        github.0.lock().unwrap().after_pr_conversation_read = Some(race);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = author_runner(&github, &telemetry);
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert!(github.0.lock().unwrap().issues[&12].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "issue.paired_hold" && e.fields["reason"] == "state_changed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn paired_hold_retries_failed_removal_before_draft_promotion_with_fresh_evidence() {
+    let github = released_pair().await;
+    {
+        let mut state = github.0.lock().unwrap();
+        state.remove_label_error.insert(12, "unavailable".into());
+        state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+        state.open_prs[0].is_draft = true;
+        state.check_runs.insert("a".repeat(40), green_ci());
+    }
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().draft_transitions, []);
+    github.0.lock().unwrap().remove_label_error.clear();
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().draft_transitions, [(95, false)]);
+    assert!(telemetry.events().iter().any(|e| {
+        e.event == "issue.paired_hold"
+            && e.fields["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("unavailable"))
+    }));
 }
 
 #[tokio::test]

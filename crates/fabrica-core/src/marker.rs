@@ -223,6 +223,7 @@ pub enum KnownMarkerKind {
     Attempt,
     Trace,
     ReviewClaim,
+    PairedHold,
     Suggestion,
     Idempotency,
     TestValidity,
@@ -244,6 +245,7 @@ impl KnownMarkerKind {
             "attempt" => Some(Self::Attempt),
             "trace" => Some(Self::Trace),
             "review-claim" => Some(Self::ReviewClaim),
+            "paired-hold" => Some(Self::PairedHold),
             "suggestion" => Some(Self::Suggestion),
             "idempotency" => Some(Self::Idempotency),
             "test-validity" => Some(Self::TestValidity),
@@ -265,6 +267,7 @@ impl KnownMarkerKind {
             Self::Attempt
             | Self::Trace
             | Self::ReviewClaim
+            | Self::PairedHold
             | Self::Suggestion
             | Self::Idempotency
             | Self::TestValidity
@@ -281,6 +284,7 @@ impl KnownMarkerKind {
             Self::Attempt
             | Self::Trace
             | Self::ReviewClaim
+            | Self::PairedHold
             | Self::Suggestion
             | Self::Idempotency
             | Self::TestValidity
@@ -302,7 +306,7 @@ impl KnownMarkerKind {
     /// Returns the closed set of GitHub surfaces permitted for this marker kind.
     pub const fn allowed_surfaces(self) -> &'static [MarkerSurface] {
         match self {
-            Self::Attempt | Self::ReviewClaim => &[MarkerSurface::PrComment],
+            Self::Attempt | Self::ReviewClaim | Self::PairedHold => &[MarkerSurface::PrComment],
             Self::Suggestion => &[MarkerSurface::PrReviewComment],
             Self::Trace | Self::TestValidity => &[MarkerSurface::PrBody],
             Self::Idempotency => &[
@@ -323,6 +327,59 @@ impl KnownMarkerKind {
 
     pub fn is_allowed_on_surface(self, surface: MarkerSurface) -> bool {
         self.allowed_surfaces().contains(&surface)
+    }
+}
+
+/// ADR 0030 receipt reconstructed from the live PR and native label events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedHold<'a> {
+    pub pr: u64,
+    pub issue: u64,
+    pub head: &'a str,
+    pub pr_event: u64,
+    pub issue_event: u64,
+    pub agent: &'a str,
+}
+
+impl PairedHold<'_> {
+    fn summary(&self) -> String {
+        format!("Paired `needs-human` with issue #{}.", self.issue)
+    }
+
+    fn matches(&self, body: &str, marker: &ParsedMarker) -> bool {
+        let mut lines = body.lines();
+        let number = |key| marker.field(key).and_then(parse_positive_u64);
+        lines.next() == Some(self.summary().as_str())
+            && lines.next() == Some("")
+            && marker.span.line_number == 3
+            && lines.count() == 1
+            && is_valid_sha40(self.head)
+            && marker.field("head") == Some(self.head)
+            && number("pr") == Some(self.pr)
+            && number("issue") == Some(self.issue)
+            && number("pr_event") == Some(self.pr_event)
+            && number("issue_event") == Some(self.issue_event)
+    }
+
+    pub fn comment(&self) -> Result<String, MarkerFormatError> {
+        if !is_valid_sha40(self.head) {
+            return Err(MarkerFormatError::InvalidValue {
+                key: "head".into(),
+                value: self.head.into(),
+            });
+        }
+        let marker = format_kv_marker(
+            "paired-hold",
+            CANONICAL_MARKER_VERSION,
+            &[
+                ("pr", &self.pr.to_string()),
+                ("issue", &self.issue.to_string()),
+                ("head", self.head),
+                ("pr_event", &self.pr_event.to_string()),
+                ("issue_event", &self.issue_event.to_string()),
+            ],
+        )?;
+        Ok(format!("{}\n\n{marker}", self.summary()))
     }
 }
 
@@ -1218,6 +1275,7 @@ pub struct MarkerVerificationContext<'a> {
     /// Pull request head 40-hex commit SHA (required for `fabrica:review-claim`,
     /// `fabrica:attempt` `type=review_failure`, and `fabrica:test-validity`).
     pub pr_head_sha: Option<&'a str>,
+    pub paired_hold: Option<PairedHold<'a>>,
     /// Live inline range and optional comment commit for `fabrica:suggestion`.
     pub review_thread: Option<&'a PrReviewThread>,
     pub comment_commit_id: Option<&'a str>,
@@ -1269,6 +1327,7 @@ impl<'a> MarkerVerificationContext<'a> {
             closing_issues: None,
             pr_author: None,
             pr_head_sha: None,
+            paired_hold: None,
             review_thread: None,
             comment_commit_id: None,
             effective_base_sha: None,
@@ -1513,6 +1572,25 @@ pub fn extract_verified_markers(
                 match verify_review_claim_marker(&marker, ctx, policy) {
                     Ok(()) => verified.push(marker),
                     Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::PairedHold => {
+                if !policy.is_in_trusted_pool(&ctx.actor.login) {
+                    rejections.push(rejection_for(
+                        &marker,
+                        MarkerRejectionReason::UntrustedAuthor,
+                        "paired hold requires a pool runner",
+                    ));
+                } else if ctx.paired_hold.is_some_and(|hold| {
+                    ctx.actor.login.eq_ignore_ascii_case(hold.agent) && hold.matches(body, &marker)
+                }) {
+                    verified.push(marker);
+                } else {
+                    rejections.push(rejection_for(
+                        &marker,
+                        MarkerRejectionReason::ScopeMismatch,
+                        "paired hold does not match the current PR and label events",
+                    ));
                 }
             }
             KnownMarkerKind::Suggestion => {
