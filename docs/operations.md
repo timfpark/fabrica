@@ -2,7 +2,7 @@
 title: Operations and Multi-Agent Pool Runbook
 description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-18
 ms.topic: how-to
 keywords:
   - operations
@@ -221,6 +221,25 @@ Onboarding does not start agents or enqueue issues. Open a work item, review its
 
   To reuse the same centralized pool on another repository later (adding the new repository to each existing App's installation), run `fabrica pool provision --repo <owner>/<other-repo> --count 4`. Use `--per-repo` for strict per-repository key and App isolation (`~/.config/fabrica/pools/<owner>-<repo>/`), `--name <name>` to add a single agent, or see [`fabrica pool` in the CLI Reference](./cli.md#fabrica-pool) for all flags.
 * **Manual machine-user PAT alternative:** Supply a dedicated per-agent fine-grained `GH_TOKEN` (never exposed to `copilot` subprocesses) with repository write permissions for `Contents`, `Issues`, `Pull requests`, and `Actions`. Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
+
+### Configure a machine-user pool
+
+Give each agent its own `GH_TOKEN`. For two machine users, put the same complete roster in `.fabrica/config.yml` on `origin/<default>`:
+
+```yaml
+agents:
+  trusted_logins: [agent-alpha, agent-beta]
+```
+
+List **every automated agent and no human reviewers**. A single non-bot agent can use `[]` because self is implicitly trusted. Include self in the shared roster so both the original and substitute reviewers are explicitly listed for [substitute re-review](#review-dismissal-access).
+
+Alternatively, set `FABRICA_TRUSTED_AGENT_LOGINS=agent-alpha,agent-beta` in both runners' environments or pass `--trusted-agent-login agent-alpha --trusted-agent-login agent-beta` to both `doctor` and `run`. [Flags replace the environment list, which replaces `agents.trusted_logins`](./cli.md#trusted-agent-logins). Only the default branch or an explicit trusted `--config` file supplies the roster, never an implicit PR checkout.
+
+Run `fabrica doctor` online under each identity with the same overrides as `fabrica run`. Expect **one trusted peer** per runner in this example. Check the names as well as the count: a non-bot passes even with no peers. An incomplete roster affects more than cross-agent Tier 1 markers:
+
+* A non-bot user's verified write access can satisfy general marker trust, but does not identify automation. Like `[bot]` accounts, listed machine users with active `CHANGES_REQUESTED` reviews remain eligible to re-review even at approval quorum. An omitted peer's blocker can instead trigger a human escalation.
+* Fabrica excludes self and listed agents from human owner selection and human review requests. They cannot issue Tier 2 commands such as `/fabrica approve-split`, satisfy [Stage 6a human approval](#8-stage-6-human-merge-gate-and-human-recovery) or reset retry windows. An omitted machine user with write access could be treated as human.
+* Stage 5a can auto-apply suggestions only from explicitly listed peers other than self and the PR author. It verifies the `fabrica:suggestion` marker against the current head, line range and payload hash. Auto-application also requires `review.auto_apply_peer_suggestions`, a configured local check and non-reserved paths. Human suggestions are hints only.
 
 ### Review dismissal access
 
@@ -489,7 +508,7 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Merge readiness:** Every push, including a clean sync, needs fresh CI and `review.required_approvals` distinct non-author approvals on the new head. A preserved GitHub `APPROVED` decision does not count. Missing approvals restore `needs-review`. Missing, pending or failing external checks return to CI, even with `review.wait_for_ci: false`. Stage 6 rechecks GitHub immediately before merge, including enabled Commit Statuses but excluding `fabrica/*` Check Runs. Post-review conflicts and base races use the same `limits.max_sync_attempts` budget as early repairs. Exhaustion escalates to `needs-human`.
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
 * **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Clear `needs-human` on **both the PR and the issue**. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
-* **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
+* **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
 * **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
 
 ## 9. Two-agent bootstrap verification
@@ -513,7 +532,7 @@ This verifies:
 To verify two live Issue Agents against a real GitHub repository:
 
 1. Complete [repository onboarding](#1-repository-onboarding-fabrica-init), including active default-branch protection.
-2. Verify both identities independently using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
+2. [Configure the machine-user pool](#configure-a-machine-user-pool) with both logins (`adam` and `betty`). Verify each identity reports one trusted peer using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
 
    ```bash
    GH_TOKEN="$ADAM_GH_TOKEN" fabrica doctor --log-format pretty
