@@ -236,11 +236,7 @@ impl StageAttempts<'_> {
         if let Err(error) = self.planning_credits() {
             return Break(Self::planning_failure(error));
         }
-        if self
-            .budget
-            .limit()
-            .is_some_and(|limit| self.budget.spent() >= limit)
-        {
+        if self.budget.is_at_or_over_limit() {
             return Break(self.budget_exceeded(false));
         }
         Continue(())
