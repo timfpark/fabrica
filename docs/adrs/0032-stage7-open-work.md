@@ -1,5 +1,5 @@
 ---
-title: "ADR 0031: Stage 7 Open Work Comparison"
+title: "ADR 0032: Stage 7 Open Work Comparison"
 description: Compare follow-up candidates with open issues and pull requests before filing for human triage
 ms.date: 2026-12-18
 ms.topic: concept

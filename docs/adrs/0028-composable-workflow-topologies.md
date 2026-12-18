@@ -12,7 +12,7 @@ subsystems:
 
 ## Decision summary
 
-* Status: Accepted (2026-12-17); amends [ADR 0011](./0011-automated-issue-decomposition.md) (read-only first grooming consumer), amends [ADR 0015](./0015-periodic-security-review-workflow-topology.md) (defer shared workflow registry), and amends [ADR 0017](./0017-workflow-topology-observability-and-longitudinal-progression.md) (built-in descriptor integration, not repository registration).
+* Status: Accepted (2026-12-17); amends [ADR 0011](./0011-automated-issue-decomposition.md) (read-only first grooming consumer), amends [ADR 0015](./0015-periodic-security-review-workflow-topology.md) (defer shared workflow registry), and amends [ADR 0017](./0017-workflow-topology-observability-and-longitudinal-progression.md) (built-in descriptor integration, not repository registration); amended 2026-12-18 by [ADR 0031](./0031-backlog-grooming.md) (grooming preview and subsequent opt-in writer).
 * Subsystems: `agent`, `config`, `observability`, `backlog`
 * **A stage owns a capability, a topology owns the transitions, and the runtime enforces execution guarantees.** Compose audited Rust code. Configuration selects supported behavior and limits, never edges or authority.
 * Extract the single-issue planner from delivery. Prove reuse with a no-claim, read-only grooming preview before generalizing. This decision adds no executable workflow, configuration key, event or default behavior.
