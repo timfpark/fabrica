@@ -67,6 +67,7 @@ use std::time::Duration;
 
 mod decomposition;
 mod observation;
+mod planning;
 
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
