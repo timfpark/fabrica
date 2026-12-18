@@ -133,8 +133,8 @@ function makeRetry(cycle: number, start: string, end = start): LoopCycle {
     loop_id: "local_check_retry",
     loop_kind: "intra_phase",
     cycle_number: cycle,
-    trigger_node: "feedback",
-    return_node: "feedback",
+    trigger_node: "local_checks",
+    return_node: "local_checks",
     started_at: start,
     ended_at: end,
     wall_clock_ms: duration,
@@ -168,9 +168,76 @@ describe("computePhaseGanttLayout", () => {
     ]);
     expect(cycles[0]!.x).toBe(bars[2]!.x);
     expect(cycles[0]!.width).toBeCloseTo(bars[2]!.width + bars[3]!.width);
+    expect(cycles[0]).toMatchObject({
+      startAt: bars[2]!.startAt,
+      endAt: bars[3]!.endAt,
+      durationMs: 905_000,
+    });
     expect(totalSpanDurationMs).toBe(
       spans.reduce((sum, span) => sum + span.duration_ms, 0),
     );
+  });
+
+  it("preserves recorded zero duration and falls back to span timing for invalid records", () => {
+    const span = makeLoopSpans().at(-1)!;
+    const record = makeRetry(1, span.start_at, span.end_at);
+    const layout = (cycle: LoopCycle) =>
+      computePhaseGanttLayout([span], [], { loopCycles: [cycle] }).cycles[0];
+
+    expect(layout({ ...record, wall_clock_ms: 0 })?.durationMs).toBe(0);
+    for (const invalid of [
+      { ...record, started_at: "invalid", wall_clock_ms: 1 },
+      { ...record, started_at: span.end_at, ended_at: span.start_at },
+      { ...record, wall_clock_ms: -1 },
+      { ...record, wall_clock_ms: Number.NaN },
+    ]) {
+      expect(layout(invalid)).toMatchObject({
+        startAt: span.start_at,
+        endAt: span.end_at,
+        durationMs: span.duration_ms,
+      });
+    }
+  });
+
+  it("breaks equal retry overlaps by earliest execution start, then stage name", () => {
+    const loopSpans = makeLoopSpans();
+    const ci = loopSpans[4]!;
+    const conflict = loopSpans[5]!;
+    const retry = makeRetry(1, ci.start_at, conflict.end_at);
+    const stages = (spans: PhaseSpan[]) =>
+      computePhaseGanttLayout(spans, [], { loopCycles: [retry] }).cycles.find(
+        (cycle) => cycle.loopId === "local_check_retry",
+      )?.stages;
+
+    expect(stages([{ ...ci, stage: "feedback" }, conflict])).toEqual([
+      "feedback",
+    ]);
+    expect(stages([{ ...ci, stage: "feedback" }, ci])).toEqual(["ci_fix"]);
+  });
+
+  it("uses half-open execution bounds for point retries and never borrows a neighboring stage", () => {
+    const spans = makeLoopSpans().slice(3, 6);
+    const wait = spans[0]!;
+    const ci = spans[1]!;
+    const conflict = spans[2]!;
+    const layout = computePhaseGanttLayout(spans, [], {
+      loopCycles: [
+        makeRetry(1, wait.start_at, wait.end_at),
+        makeRetry(2, ci.start_at),
+        makeRetry(3, conflict.start_at),
+        makeRetry(4, conflict.end_at),
+      ],
+    });
+    expect(
+      layout.cycles
+        .filter((cycle) => cycle.loopId === "local_check_retry")
+        .map((cycle) => cycle.stages),
+    ).toEqual([
+      ["local_checks"],
+      ["ci_fix"],
+      ["conflict_resolution"],
+      ["local_checks"],
+    ]);
   });
 
   it("keeps nested retries clickable on a compressed feedback span without moving its bracket", () => {
@@ -852,6 +919,102 @@ describe("computePhaseGanttLayout", () => {
 });
 
 describe("PhaseGanttTimeline component", () => {
+  it("shows only CI Fix when it covers most of a record-only retry", () => {
+    const spans = makeLoopSpans();
+    const feedback: PhaseSpan = {
+      ...spans[3]!,
+      bucket: "active_agent_execution",
+    };
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={[feedback, spans[4]!]}
+        loopCycles={[
+          makeRetry(1, "2026-12-10T09:34:55Z", "2026-12-10T09:35:35Z"),
+        ]}
+      />,
+    );
+    fireEvent.focus(screen.getByRole("button", { name: /^Intra-phase retry/ }));
+    expect(
+      within(screen.getByTestId("phase-gantt-inspector")).getByText(
+        "Stages: Stage 5 · CI Fix",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps pinned cycle timing when revealing leading and trailing minor gaps", () => {
+    const onChange = vi.fn<(selection: PhaseGanttSelection | null) => void>();
+    const record: LoopCycle = {
+      ...makeRetry(1, "2026-12-10T09:00:00Z", "2026-12-10T09:01:00Z"),
+      loop_id: "review_feedback",
+      loop_kind: "backward",
+      trigger_node: "review",
+      return_node: "feedback",
+      active_duration_ms: 40_000,
+    };
+    const feedback = {
+      pass_kind: "backward_loop",
+      loop_id: record.loop_id,
+      loop_cycle: record.cycle_number,
+    } as const;
+    const spans: PhaseSpan[] = [
+      {
+        ...feedback,
+        bucket: "unattributed_gap",
+        start_at: record.started_at,
+        end_at: "2026-12-10T09:00:10Z",
+        duration_ms: 10_000,
+      },
+      {
+        ...feedback,
+        bucket: "active_agent_execution",
+        stage: "feedback",
+        start_at: "2026-12-10T09:00:10Z",
+        end_at: "2026-12-10T09:00:50Z",
+        duration_ms: 40_000,
+      },
+      {
+        ...feedback,
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:00:50Z",
+        end_at: record.ended_at,
+        duration_ms: 10_000,
+      },
+    ];
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={spans}
+        loopCycles={[record]}
+        onActiveSelectionChange={onChange}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /^Backward loop · Review feedback #1/,
+      }),
+    );
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    function expectRecordedTiming() {
+      expect(inspector).toHaveTextContent("Duration 1m 00s");
+      expect(inspector).toHaveTextContent(
+        "2026-12-10 09:00:00 UTC → 2026-12-10 09:01:00 UTC",
+      );
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          kind: "cycle",
+          startAt: record.started_at,
+          endAt: record.ended_at,
+          durationMs: record.wall_clock_ms,
+        }),
+      );
+    }
+    expect(screen.getAllByTestId(/^gantt-bar-/)).toHaveLength(1);
+    expectRecordedTiming();
+    onChange.mockClear();
+    fireEvent.click(screen.getByTestId("phase-gantt-minor-gap-toggle"));
+    expect(screen.getAllByTestId(/^gantt-bar-/)).toHaveLength(3);
+    expectRecordedTiming();
+  });
+
   it("previews and pins loop brackets and lower retries without moving controls below the inspector", () => {
     const onChange = vi.fn<(selection: PhaseGanttSelection | null) => void>();
     const spans = makeLoopSpans();

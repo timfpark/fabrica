@@ -3850,7 +3850,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
     runner_events.sort_by_key(|e| e.ts);
 
     let mut github_events = input.github_events.clone();
-    github_events.sort_by_key(|e| e.occurred_at);
+    github_events.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
     let has_runner_telemetry = !runner_events.is_empty();
     let is_feature_delivery = input.workflow.as_str() == DEFAULT_WORKFLOW;
@@ -5607,6 +5607,43 @@ mod tests {
                 && t.to_node == "human_gate"
                 && t.edge_kind == TopologyEdgeKind::Escalation
         }));
+    }
+
+    #[test]
+    fn same_time_pr_blockers_reopen_in_lexical_order_in_both_phase_calculators() {
+        let at = "2026-12-15T10:10:00Z";
+        let end = dt("2026-12-15T10:15:00Z");
+        let label = |id, action| StoredGitHubTimelineEvent {
+            entity_type: "pr".into(),
+            pr_number: Some(71),
+            ..gh_label(id, 71, action, "needs-human", at)
+        };
+        // "10" removes the blocker before "2" reapplies it, despite input order.
+        let github_events = vec![label("2", "labeled"), label("10", "unlabeled")];
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: Some(end),
+            as_of: None,
+            runner_events: Vec::new(),
+            github_events: github_events.clone(),
+        });
+        let projection = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".into(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-reopen".into(),
+            issue_number: Some(45),
+            merged_at: None,
+            closed_at: Some(end),
+            as_of: None,
+            runner_events: Vec::new(),
+            github_events,
+        });
+        assert_eq!(timeline.human_wait_ms, 300_000);
+        assert_eq!(projection.stage_executions.len(), 1);
+        assert_eq!(projection.stage_executions[0].node_id, "human_gate");
+        assert_eq!(projection.stage_executions[0].wall_clock_ms, 300_000);
     }
 
     #[test]

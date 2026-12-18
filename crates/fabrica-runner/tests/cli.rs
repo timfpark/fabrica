@@ -1296,6 +1296,19 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
+    fn approved_split_links_are_runtime_only_on_upgrade_and_rerun() {
+        let dir = tempdir().unwrap();
+        let (mut cmd, _) = merged_with(dir.path(), "decomposition: {mode: manual}\n");
+        for _ in 0..2 {
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("Sub-issues: runtime"), "{text}");
+            assert!(!text.contains("update .fabrica/config.yml"));
+        }
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+    }
+
+    #[test]
     fn pending_integrations_are_not_advertised_as_supported_or_replaced() {
         let dir = tempdir().unwrap();
         let (mut cmd, _) = merged_with(

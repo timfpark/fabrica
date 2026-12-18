@@ -25,6 +25,7 @@ pub mod stage;
 pub mod telemetry;
 pub mod telemetry_api;
 pub mod topology;
+pub mod webhook;
 pub mod worktree;
 
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;

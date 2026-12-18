@@ -1,145 +1,124 @@
-//! Read-only single-issue planning. Only delivery knows how to publish a proposal.
+//! Bind the shared attempt runtime to one read-only checkout for the entire split.
 
-use super::decomposition::{PlanningRuntime, Prepared, fingerprint};
+use crate::stage_runtime::{StageAttemptOutcome, StageRuntime};
+use fabrica_core::agent::{StageRunRequest, WorktreeLease};
 use fabrica_core::copilot::{BoxFuture, IssueCreditBudget};
-use fabrica_core::decomposition::{
-    CritiqueVerdict, DecompositionInput, DecompositionPlanner, DecompositionProposal,
-    DecompositionStop as Stop, DecompositionVerdict,
+use fabrica_core::decomposition::{DecompositionStop as Stop, PlanningCall, PlanningExecution};
+use fabrica_core::output::{OutputValidationContext, StageOutput};
+use fabrica_core::prompt::{PromptContext, PromptOverrides};
+use fabrica_core::stage::ReasoningStage;
+use fabrica_core::telemetry::{
+    CorrelationContext, DecompositionEvent as Event, DecompositionFailure as Failure, HostProfile,
+    redact_json_value,
 };
-use fabrica_core::output::StageOutputError;
-use fabrica_core::telemetry::{DecompositionFailure as Failure, DecompositionSkip as Skip};
-use serde_json::json;
+use std::path::Path;
 
-impl DecompositionPlanner for PlanningRuntime<'_> {
-    fn plan<'a>(
-        &'a self,
-        input: DecompositionInput<'a>,
-        budget: &'a mut IssueCreditBudget,
-    ) -> BoxFuture<'a, Result<DecompositionProposal, Stop>> {
-        Box::pin(async move {
-            let mut prepared = self.prepare(input, budget).await?;
-            budget.start_decomposition();
-            let result = self.draft_split(&mut prepared, budget).await;
-            let verified = if matches!(result, Err(Stop::Cancelled)) {
-                Err(Stop::Cancelled)
-            } else {
-                self.verify(input, &prepared).await
-            };
-            let _ = prepared.worktree.cleanup();
-            if self.cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            verified?;
-            result
-        })
+pub(super) struct PlanningAttempts<'a> {
+    pub stages: StageRuntime<'a>,
+    pub worktree: &'a dyn WorktreeLease,
+    pub correlation: CorrelationContext,
+    pub host_profile: &'a HostProfile,
+    pub copilot_home: Option<&'a Path>,
+    pub overrides: &'a (dyn Fn(ReasoningStage) -> PromptOverrides + Sync),
+}
+
+pub(super) fn emit(
+    stages: &StageRuntime<'_>,
+    correlation: &CorrelationContext,
+    issue: u64,
+    event: &Event<'_>,
+) {
+    let record = event.record(
+        correlation,
+        issue,
+        stages.clock.now_utc(),
+        &stages.redactor.read().expect("redactor lock"),
+    );
+    stages.telemetry.emit(record);
+}
+
+impl PlanningExecution for PlanningAttempts<'_> {
+    fn emit(&mut self, event: &Event<'_>) {
+        emit(
+            &self.stages,
+            &self.correlation,
+            self.correlation.issue_number.expect("planning issue"),
+            event,
+        );
     }
-}
 
-fn invalid(error: &StageOutputError) -> Stop {
-    let detail = error.to_string();
-    let reason = if detail.contains("cycle detected") {
-        Failure::CycleDetected
-    } else {
-        Failure::SchemaInvalid
-    };
-    Stop::Failure(reason, detail)
-}
+    fn redact(&self, value: &serde_json::Value) -> serde_json::Value {
+        redact_json_value(value, &self.stages.redactor.read().expect("redactor lock"))
+    }
 
-impl PlanningRuntime<'_> {
-    async fn draft_split(
-        &self,
-        prepared: &mut Prepared,
-        budget: &mut IssueCreditBudget,
-    ) -> Result<DecompositionProposal, Stop> {
-        let request = &prepared.request;
-        let mut round = 0;
-        loop {
-            let plan = self.draft(prepared, budget).await?;
-            plan.validate_output(Some(request))
-                .map_err(|e| invalid(&e))?;
-            match plan.verdict {
-                DecompositionVerdict::AlreadyAtomic => {
-                    return Err(Stop::Skip(Skip::AlreadyAtomic, plan.rationale));
+    fn run<'a>(
+        &'a mut self,
+        call: PlanningCall<'a>,
+        prompt: &'a PromptContext,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<(StageOutput, u64), Stop>> {
+        Box::pin(async move {
+            let stage = call.stage();
+            let mut validation_ctx = OutputValidationContext::default();
+            match call {
+                PlanningCall::Draft(request) => {
+                    validation_ctx.decomposition = Some(request.clone());
                 }
-                DecompositionVerdict::NeedsClarification => {
-                    return Err(Stop::Clarify(plan.clarification_questions.join("; ")));
+                PlanningCall::Critique(targets) => {
+                    validation_ctx.critique_targets.clone_from(targets);
                 }
-                DecompositionVerdict::Proposed => {}
             }
-            let payload = json!({
-                "issue_hash": prepared.issue_hash, "adr_hash": prepared.adr_hash, "plan": plan
-            })
-            .to_string();
-            let hash = fingerprint(&payload);
-            let mut proposal = DecompositionProposal {
-                id: format!("dec-{}-{}", request.issue_number, &hash[..8]),
-                hash,
-                issue_number: request.issue_number,
-                issue_hash: prepared.issue_hash.clone(),
-                adr_hash: prepared.adr_hash.clone(),
-                backlog_hash: fingerprint(&prepared.prompt.backlog_snapshot),
-                base_sha: prepared.worktree.base_sha().into(),
-                depth: prepared.depth,
-                trigger_source: request.trigger_source,
-                delivery_surface: request.delivery_surface,
-                payload,
-                plan,
-                critique: None,
+            let mut correlation = self.correlation.clone();
+            correlation.stage = Some(stage.into());
+            correlation.base_sha = Some(self.worktree.base_sha().into());
+            correlation.head_sha.clone_from(&correlation.base_sha);
+            let req = StageRunRequest {
+                stage,
+                workdir: self.worktree.path().to_owned(),
+                base_sha: self.worktree.base_sha().into(),
+                rendered_prompt: self
+                    .stages
+                    .render_prompt(stage, prompt, &correlation, &(self.overrides)(stage))
+                    .map_err(|e| {
+                        Stop::Failure(
+                            Failure::SchemaInvalid,
+                            self.stages.redact(&format!("prompt rendering failed: {e}")),
+                        )
+                    })?,
+                correlation,
+                validation_ctx,
+                host_profile: self.host_profile.clone(),
+                copilot_home: self.copilot_home.map(Path::to_owned),
+                timeout_override: None,
             };
-            if !request.config.require_critique {
-                return Ok(proposal);
-            }
-            prepared.prompt.candidate_proposal = json!(proposal.plan).to_string();
-            let targets = proposal
-                .plan
-                .children
-                .iter()
-                .map(|c| c.local_id.clone())
-                .chain(
-                    proposal
-                        .plan
-                        .open_design_decisions
-                        .iter()
-                        .map(|d| d.decision_id.clone()),
-                )
-                .collect();
-            let (critique, duration_ms) = self.critique(prepared, &targets, budget).await?;
-            critique
-                .validate_output(&targets)
-                .map_err(|e| invalid(&e))?;
-            self.record_critique(&proposal, &critique, round, duration_ms);
-            match critique.verdict {
-                CritiqueVerdict::Approve => {
-                    proposal.critique = Some(critique);
-                    return Ok(proposal);
-                }
-                CritiqueVerdict::Revise if round < request.config.max_critique_rounds => {
-                    prepared.prompt.critique_feedback = json!(critique).to_string();
-                    round += 1;
-                }
-                verdict => {
-                    let reason = if verdict == CritiqueVerdict::Reject {
-                        Failure::CritiqueRejected
+            match self.stages.attempts(&req, budget).run().await {
+                StageAttemptOutcome::Cancelled => Err(Stop::Cancelled),
+                StageAttemptOutcome::BudgetExceeded { .. } => Err(Stop::Failure(
+                    Failure::CreditExceeded,
+                    "Issue credit budget exceeded.".into(),
+                )),
+                StageAttemptOutcome::Failed {
+                    reason_code,
+                    detail,
+                } => {
+                    let failure = if reason_code == "credit_exceeded" {
+                        Failure::CreditExceeded
+                    } else if reason_code == "timeout" {
+                        Failure::Timeout
+                    } else if detail.contains("cycle detected") {
+                        Failure::CycleDetected
                     } else {
-                        Failure::CritiqueUnconverged
+                        Failure::SchemaInvalid
                     };
-                    let findings = critique
-                        .findings
-                        .iter()
-                        .map(|f| &f.message)
-                        .chain(&critique.missing_decisions)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(Stop::Failure(
-                        reason,
-                        format!(
-                            "{} Critique: {} {findings}",
-                            proposal.plan.rationale, critique.summary
-                        ),
-                    ));
+                    Err(Stop::Failure(failure, detail))
                 }
+                StageAttemptOutcome::Completed(result) => result
+                    .parsed_output
+                    .map(|parsed| (parsed.output, result.duration_ms))
+                    .ok_or_else(|| {
+                        Stop::Failure(Failure::SchemaInvalid, format!("Missing {stage} output"))
+                    }),
             }
-        }
+        })
     }
 }

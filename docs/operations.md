@@ -2,7 +2,7 @@
 title: Operations and Multi-Agent Pool Runbook
 description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-18
 ms.topic: how-to
 keywords:
   - operations
@@ -38,9 +38,9 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.
-2. Check the operator's dependency probe. If access is unknown, restore Issues read access and retry. Only `merged` can fall back to Markdown on an unsupported host; keep the Markdown prerequisites even if native reads work. `table` opts out of native dependencies. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy.
+2. Check the operator's dependency probe. It verifies read support, not whether all links exist. If access is unknown, restore Issues read access and retry. Only `merged` can fall back to Markdown on an unsupported host; keep the Markdown prerequisites even if native reads work. `table` skips the probe and backfill. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy.
 3. Review the [dependency backfill](#verify-backlog-dependencies) before confirming it separately. Recheck scoped CODEOWNERS and [default-branch protection](#activate-default-branch-protection-before-upgrading-runners). Keep stricter inherited rules. Only missing protection can be created with separate administrator consent.
-4. Select the same pool and names. Check the installed grants before confirming any missing registrations or installations. [Upgrade existing GitHub App permissions](#upgrade-existing-github-app-permissions) separately. Rerun with the same selection. Do not replace Apps or assume `auto` warnings mean Check Runs are being published.
+4. Select the same pool and names. Check the installed grants before confirming any missing registrations or installations. [Upgrade existing GitHub App permissions](#upgrade-existing-github-app-permissions) separately. Do not assume `auto` warnings mean Check Runs are being published.
 5. On a completed rerun, expect no new setup PR, Ruleset or App registration. Wait for **Launch ready** and review any online doctor warnings. `later` and a pending PR can also exit successfully. After rollout, inspect a real PR for `fabrica/*` checks on the current head and verify that required CI runs while Draft and that the author promotes it. `needs-review` remains the queue label. With `wait_for_ci: false`, expect a Ready PR at creation. Human review requests are best effort; automatic peer suggestions require trusted peers and a local check.
 
 ### Verify Backlog dependencies
@@ -49,7 +49,9 @@ On a fresh repository the starter table is empty: expect no dependency prompt or
 
 With Issues write access, answer `yes` at the separate [onboarding prompt](./cli.md#fabrica-onboard). In `merged` mode you can instead enter `skip` and continue. Keep the Markdown prerequisites: this operation neither switches sources nor removes existing links. If the plan changes, review a new preview. For `FAILED` or `UNVERIFIED` pairs, inspect the dependent issue's **Blocked by** list, restore read and write access as needed and rerun. Confirmed changes are not rolled back.
 
-After verification, rerun `fabrica onboard` on the unchanged repository. Expect `ALREADY_EXISTS` for the linked pairs, no dependency prompt and zero dependency writes. Check skipped entries separately before relying on `native`, which ignores the table. The standalone `fabrica backlog sync-dependencies` remains available for a dry run. Sub-issue attachment is separate: verify parent links manually even with `decomposition.native_sub_issues: true`.
+After verification, rerun `fabrica onboard` on the unchanged repository. Expect `ALREADY_EXISTS` for the linked pairs, no dependency prompt and zero dependency writes. Check skipped entries separately before relying on `native`, which ignores the table. The standalone `fabrica backlog sync-dependencies` remains available for a dry run.
+
+[Approved splits](#approve-a-proposed-split) create dependency and Sub-issue links at runtime according to the repository settings. Onboarding only backfills dependencies from the table. It does not attach Sub-issues or change explicit opt-outs.
 
 ### Upgrade existing GitHub App permissions
 
@@ -65,7 +67,13 @@ If you decline an optional upgrade, `auto` can launch without publishing Check R
 
 Decomposition defaults to `off`. Applying an approved split uses the existing Issues permissions and coordination labels. In `manual` or `auto`, review the proposal on the `needs-clarification` parent, including the child scopes, downstream rewrites and any new prerequisites for a retained parent. A human collaborator with write access can comment `/fabrica approve-split <proposal_id>` to accept the recommended choices, append overrides such as `d1=opt_b`, or use `/fabrica decline-split <proposal_id>`.
 
-Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows. A replaced parent closes as `not_planned`; a rescoped parent stays open. Native parent and dependency links still require separate verification.
+Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows.
+
+No extra provisioning is required for new or upgraded repositories. After approval, check the following in GitHub:
+
+* **Sub-issues:** With `decomposition.native_sub_issues: true` (default), the parent lists each child. Unsupported hosts report `backlog.capability_unavailable` and retain `fabrica:lineage` in child bodies. Setting `false` disables attachment, not the depth check: the greater of trusted lineage depth and native ancestry counts against `max_depth`.
+* **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers first, then retain the parent as a blocker only where `keep_parent: true`. A replaced parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.
+* **Issue type:** When `backlog.issue_types.enabled: true` and `inherit_on_decompose: true`, new children inherit the parent's type if present. Retries leave existing children unchanged.
 
 ### Activate default-branch protection before upgrading runners
 
@@ -224,6 +232,25 @@ Onboarding does not start agents or enqueue issues. Open a work item, review its
   To reuse the same centralized pool on another repository later (adding the new repository to each existing App's installation), run `fabrica pool provision --repo <owner>/<other-repo> --count 4`. Use `--per-repo` for strict per-repository key and App isolation (`~/.config/fabrica/pools/<owner>-<repo>/`), `--name <name>` to add a single agent, or see [`fabrica pool` in the CLI Reference](./cli.md#fabrica-pool) for all flags.
 * **Manual machine-user PAT alternative:** Supply a dedicated per-agent fine-grained `GH_TOKEN` (never exposed to `copilot` subprocesses) with repository write permissions for `Contents`, `Issues`, `Pull requests`, and `Actions`. Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
 
+### Configure a machine-user pool
+
+Give each agent its own `GH_TOKEN`. For two machine users, put the same complete roster in `.fabrica/config.yml` on `origin/<default>`:
+
+```yaml
+agents:
+  trusted_logins: [agent-alpha, agent-beta]
+```
+
+List **every automated agent and no human reviewers**. A single non-bot agent can use `[]` because self is implicitly trusted. Include self in the shared roster so both the original and substitute reviewers are explicitly listed for [substitute re-review](#review-dismissal-access).
+
+Alternatively, set `FABRICA_TRUSTED_AGENT_LOGINS=agent-alpha,agent-beta` in both runners' environments or pass `--trusted-agent-login agent-alpha --trusted-agent-login agent-beta` to both `doctor` and `run`. [Flags replace the environment list, which replaces `agents.trusted_logins`](./cli.md#trusted-agent-logins). Only the default branch or an explicit trusted `--config` file supplies the roster, never an implicit PR checkout.
+
+Run `fabrica doctor` online under each identity with the same overrides as `fabrica run`. Expect **one trusted peer** per runner in this example. Check the names as well as the count: a non-bot passes even with no peers. An incomplete roster affects more than cross-agent Tier 1 markers:
+
+* A non-bot user's verified write access can satisfy general marker trust, but does not identify automation. Like `[bot]` accounts, listed machine users with active `CHANGES_REQUESTED` reviews remain eligible to re-review even at approval quorum. An omitted peer's blocker can instead trigger a human escalation.
+* Fabrica excludes self and listed agents from human owner selection and human review requests. They cannot issue Tier 2 commands such as `/fabrica approve-split`, satisfy [Stage 6a human approval](#8-stage-6-human-merge-gate-and-human-recovery) or reset retry windows. An omitted machine user with write access could be treated as human.
+* Stage 5a can auto-apply suggestions only from explicitly listed peers other than self and the PR author. It verifies the `fabrica:suggestion` marker against the current head, line range and payload hash. Auto-application also requires `review.auto_apply_peer_suggestions`, a configured local check and non-reserved paths. Human suggestions are hints only.
+
 ### Review dismissal access
 
 On a corrected, Ready PR with `needs-review`, an available trusted peer can claim an open review slot without waiting for the original agent. An approval alone does not clear a change request. Only the substitute's runner can attempt [single-review dismissal](https://docs.github.com/en/rest/pulls/reviews#dismiss-a-review-for-a-pull-request) after verifying every earlier pool finding and confirming its own published approval on that head. No onboarding, `doctor` or pool command attempts a dismissal.
@@ -251,6 +278,22 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 1. **Automated default (recommended):** `fabrica pool provision --count 3` provisions one shared strictly read-only GitHub App (`<prefix>-readonly`, private key at `readonly.pem`, mode `0400`) alongside the write agent Apps, verifies strictly read-only scopes (`metadata: read`, `contents: read`, `issues: read`, `pull_requests: read`, `actions: read`, `checks: read`), and emits `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE` (or `FABRICA_RO_APP_KEY_PATH` in `--format dotenv`) automatically via `fabrica pool env`. Existing pools can add the read-only App non-destructively via `fabrica pool provision --readonly-only` (or opt out with `--skip-readonly`).
 2. **Manual alternative:** Register one shared GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json), install it on participating repositories, and supply `FABRICA_GITHUB_READ_APP_ID` + mode-`0400` `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
 3. For small setups without a read-only GitHub App, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
+
+### Optional shared App webhook
+
+Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
+
+**New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
+
+```bash
+fabrica pool provision --readonly-only --dry-run \
+  --webhook-url https://receiver.example/v1/webhooks/github \
+  --webhook-secret-file "$HOME/.config/fabrica/receiver/github.key"
+```
+
+Mount the generated `0600` file read-only at the receiver, not in runner containers. Never put it in arguments, `pool.json`, `pool env` or repository configuration. Restrict the receiver to the intended installations and repositories. For additional installations or repeat provisioning, omit both [webhook flags](./cli.md#fabrica-pool); Fabrica reuses the App without changing delivery.
+
+**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Reactivate delivery, check **Advanced > Recent Deliveries** and verify that the receiver accepted a signed delivery. Reconcile any gap from GitHub.
 
 ## 5. Multi-agent container deployment and egress sandboxing
 
@@ -370,10 +413,20 @@ Default `docker compose up -d` starts only the stateless agent pool. To enable t
 
 In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the private container network with `--allow-insecure-no-auth`, while publishing the port **exclusively** to host loopback (`127.0.0.1:${FABRICA_TELEMETRY_PORT:-8080}:8080`):
 
-* **Read-only UI, `/v1/*` queries, and `/v1/stream/events` SSE** are accessible from the local host without browser token headers when `FABRICA_TELEMETRY_READ_TOKEN` is unset.
+* **Read-only UI, `/v1/*` queries, and dashboard SSE topics** are accessible from the local host without browser token headers when `FABRICA_TELEMETRY_READ_TOKEN` is unset. The private `wakeups` topic is unavailable in that configuration.
 * **`/v1/ingest/*` write ingestion** still enforces `Authorization: Bearer ${FABRICA_TELEMETRY_INGEST_TOKEN}` whenever `FABRICA_TELEMETRY_INGEST_TOKEN` is set (there is no implicit fallback from `FABRICA_TELEMETRY_READ_TOKEN` to `FABRICA_TELEMETRY_INGEST_TOKEN` in this mode).
 * Agent containers ship events over the private `fabrica_telemetry` internal bridge network (`http://telemetry-api:8080`), while `telemetry-api` uses the mounted read-only `fabrica_ro_app_key` secret (mode `0400`) for GitHub timeline reconciliation.
 * **Never** bind `telemetry-api` to a public interface or remove the `127.0.0.1:` host publish prefix while `--allow-insecure-no-auth` is enabled.
+
+### Private repository wakeups
+
+Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress or change runner behavior. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
+
+To verify access, request `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` over a trusted HTTPS connection with the explicitly configured `FABRICA_TELEMETRY_READ_TOKEN` in the `Authorization: Bearer` header. Use a separate secret from the ingest token. **The read credential covers the entire API's read surface**; the repository filter is not authorization. Only grant it to clients trusted for all repositories.
+
+Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by default. Missing or incorrect credentials, an ingest-only configuration and anonymous loopback access return `401`, even with `--allow-insecure-no-auth`. Use exactly one `owner/name`, no `agent` and no other topics; invalid filters return `400`. Omitted or empty `topics` still select only the dashboard topics.
+
+A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
 
 ### SQLite persistence, backup, and retention
 
@@ -475,7 +528,7 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Merge readiness:** Every push, including a clean sync, needs fresh CI and `review.required_approvals` distinct non-author approvals on the new head. A preserved GitHub `APPROVED` decision does not count. Missing approvals restore `needs-review`. Missing, pending or failing external checks return to CI, even with `review.wait_for_ci: false`. Stage 6 rechecks GitHub immediately before merge, including enabled Commit Statuses but excluding `fabrica/*` Check Runs. Post-review conflicts and base races use the same `limits.max_sync_attempts` budget as early repairs. Exhaustion escalates to `needs-human`.
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
 * **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Clear `needs-human` on **both the PR and the issue**. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
-* **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
+* **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
 * **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
 
 ## 9. Two-agent bootstrap verification
@@ -499,7 +552,7 @@ This verifies:
 To verify two live Issue Agents against a real GitHub repository:
 
 1. Complete [repository onboarding](#1-repository-onboarding-fabrica-init), including active default-branch protection.
-2. Verify both identities independently using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
+2. [Configure the machine-user pool](#configure-a-machine-user-pool) with both logins (`adam` and `betty`). Verify each identity reports one trusted peer using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
 
    ```bash
    GH_TOKEN="$ADAM_GH_TOKEN" fabrica doctor --log-format pretty

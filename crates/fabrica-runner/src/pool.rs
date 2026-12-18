@@ -143,6 +143,9 @@ async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
     opts.name.clone_from(&args.name);
     opts.readonly_only = args.readonly_only;
     opts.skip_readonly = args.skip_readonly;
+    opts.webhook_url.clone_from(&args.webhook_url);
+    opts.webhook_secret_file
+        .clone_from(&args.webhook_secret_file);
     opts.dry_run = args.dry_run;
     opts.open_browser = args.open_browser && !args.no_browser;
     opts.skip_install_wait = args.skip_install_wait;

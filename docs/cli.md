@@ -2,7 +2,7 @@
 title: Fabrica CLI Reference
 description: Canonical reference for the fabrica CLI subcommands, configuration precedence, environment overrides, and exit codes
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - cli
@@ -34,13 +34,22 @@ Stage-specific model, reasoning-effort, and context-tier settings follow the per
 * `CLI --model` > `FABRICA_MODEL_<STAGE>` > `FABRICA_MODEL` > `models.<stage>` > `models.default`
 * `CLI --reasoning-effort` > `FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`
 * `CLI --context-tier` > `FABRICA_CONTEXT_TIER_<STAGE>` > `FABRICA_CONTEXT_TIER` > `context_tier.<stage>` > `context_tier.default`
-* `CLI --trusted-agent-login` > `FABRICA_TRUSTED_AGENT_LOGINS` > `agents.trusted_logins` > `[]` (with `self_login` always implicitly trusted per [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md))
 
 Delivery `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`. Model and reasoning-effort overrides also accept `DECOMPOSITION` and `DECOMPOSITION_CRITIQUE`.
 
 The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. In `manual` or `auto`, the proposing agent creates children only after [human approval](./operations.md#approve-a-proposed-split).
+
+### Trusted agent logins
+
+For a multi-agent `GH_TOKEN` pool, list **all automated agents, never human reviewers**, on every runner. For example, set `trusted_logins: [agent-alpha, agent-beta]` under `agents` as shown in the [pool setup example](./operations.md#configure-a-machine-user-pool). A single non-bot agent can leave the list empty.
+
+Repeated `--trusted-agent-login` flags > comma-separated `FABRICA_TRUSTED_AGENT_LOGINS` > `agents.trusted_logins` > `[]`. Each source replaces the entire lower-priority list. Only `origin/<default>` or an explicit operator `--config` file supplies trusted YAML, not an implicit worktree fallback. Logins are case-insensitive. The runner implicitly trusts itself, but substitute re-review requires both reviewers to be explicitly listed.
+
+* **Markers and reviews:** The roster establishes cross-agent [Tier 1 marker](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md) trust, subject to scope checks. Verified `write`, `maintain` or `admin` access can satisfy general Tier 1 checks for a non-bot GitHub `User`, but never establishes pool membership. Fabrica routes blocking `CHANGES_REQUESTED` reviews from `[bot]` accounts and pool members to automated re-review. An unlisted machine user can be mistaken for a human.
+* **Human-only actions:** The runner and pool peers cannot be human owners or requested human reviewers, provide Stage 6a human approval, issue Tier 2 human commands or reset the retry window by removing `needs-human`.
+* **Suggestions:** Only an explicitly listed peer other than the runner and PR author can supply a verified `fabrica:suggestion` eligible for Stage 5a auto-application. Human suggestions remain hints.
 
 ### External CI before review
 
@@ -97,7 +106,7 @@ The `run`, `doctor`, and `render-prompt` subcommands accept the following shared
 | `--max-ai-credits <n>`          | Override per-session Copilot credit ceiling (`--max-ai-credits`)                                                                    |
 | `--max-credits-per-issue <n>`   | Override cumulative per-issue Copilot credit ceiling                                                                                |
 | `--log-format <json\|pretty>`   | Override structured log output format on `stderr` (default: `json`)                                                                 |
-| `--trusted-agent-login <login>` | Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`) |
+| `--trusted-agent-login <login>` | Repeat for each [automated pool login](#trusted-agent-logins). Replaces `FABRICA_TRUSTED_AGENT_LOGINS` and `agents.trusted_logins`. |
 
 Planning overrides use the same precedence:
 
@@ -220,6 +229,8 @@ Ruleset options are opt-in. Both modes use `merge.strategy` and `review.required
 
 Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, central Backlog Issue discovery, and native GitHub `blocked_by` work-graph capability probing per [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md).
 
+Online `trusted_agent_logins` counts distinct [configured peers](#trusted-agent-logins), excluding self. With no peers (including a self-only list), a `[bot]` gets a warning and a non-bot passes. A pass cannot confirm that every machine user is listed.
+
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
 Online `doctor` and every `run` preflight enforce [ADR 0021](./adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md) `rulesets_audit`. Tier 1 checks active rules on GitHub's default branch, including inherited rules. Missing, contradictory, or unreadable core protections fail with exit `1`, including classic Branch Protection alone and GitHub Free private repositories. The Enterprise `commit_message_pattern` rule is optional.
@@ -289,15 +300,17 @@ Manages per-agent GitHub App identity pools and the shared strictly read-only co
 
 By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/pools/shared/` (mode-`0600` `pool.json` and mode-`0400` `*.pem` keys) with App prefix `<owner>-agent`. Pass `--per-repo` for isolated per-repository pools in `~/.config/fabrica/pools/<owner>-<repo>/`, or override with `--prefix` and `--pool-dir`.
 
-| Subcommand  | Purpose                                                                                                     | Key flags                                                                                                                                                                                                              |
-|-------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `roster`    | List Spanish A–Z agent identities and derived GitHub App names                                              | `--repo`, `--org`, `--per-repo`, `--prefix`, `--count <1-26>` (default `3`), `--name <name>`, `--json`                                                                                                                 |
-| `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
-| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                         |
-| `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                             |
-| `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                 |
+| Subcommand  | Purpose                                                                                                     | Key flags                                                                                                                                                                                                                                                        |
+|-------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `roster`    | List Spanish A–Z agent identities and derived GitHub App names                                              | `--repo`, `--org`, `--per-repo`, `--prefix`, `--count <1-26>` (default `3`), `--name <name>`, `--json`                                                                                                                                                           |
+| `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--webhook-url`, `--webhook-secret-file`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
+| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                                                                   |
+| `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                                                                       |
+| `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                                                           |
 
-`fabrica pool env` automatically emits `FABRICA_TRUSTED_AGENT_LOGINS` listing every provisioned write-agent `<slug>[bot]` login from `pool.json` (excluding the shared read-only App) so peer `[bot]` agents trust one another's Tier 1 markers per [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md). It omits `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` by default so pools stay stateless unless telemetry shipping is explicitly configured. When configured, each value resolves independently in precedence order:
+**Optional webhook:** Only when creating the shared read-only App, pair `--webhook-url <https-url>` (no credentials, query or fragment) with `--webhook-secret-file <absolute-output-path>`. The HTTPS receiver is separate from the local browser redirect. Use an existing Unix directory outside Git checkouts that is not group- or world-writable. The output must be new and distinct from pool metadata and keys. Fabrica creates it atomically with mode `0600`; never pass a secret value. `--dry-run` previews the events offline without creating files. `--skip-readonly` conflicts with these flags. Omit both on reruns and use [App settings for existing Apps or recovery](./operations.md#optional-shared-app-webhook).
+
+`fabrica pool env` automatically emits `FABRICA_TRUSTED_AGENT_LOGINS` with every provisioned write-agent `<slug>[bot]` login from `pool.json` (excluding the shared read-only App) as the [trusted agent roster](#trusted-agent-logins). It omits `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` by default so pools stay stateless unless telemetry shipping is explicitly configured. When configured, each value resolves independently in precedence order:
 
 1. Explicit `fabrica pool env` flags (`--telemetry-api-url`, `--telemetry-ingest-token`; prefer environment variables or mode-`0600` `pool.json` over CLI flags for tokens to avoid shell history exposure)
 2. Operator environment variables (`FABRICA_TELEMETRY_API_URL`, `FABRICA_TELEMETRY_INGEST_TOKEN`)
@@ -374,7 +387,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `FABRICA_MAX_AI_CREDITS`           | Per-session Copilot credit ceiling override                                                                     |
 | `FABRICA_MAX_CREDITS_PER_ISSUE`    | Cumulative per-issue Copilot credit ceiling override                                                            |
 | `FABRICA_LOG_FORMAT`               | Structured log format (`json` or `pretty`)                                                                      |
-| `FABRICA_TRUSTED_AGENT_LOGINS`     | Comma-separated GitHub logins trusted for cross-agent Tier 1 markers (overrides `agents.trusted_logins`)        |
+| `FABRICA_TRUSTED_AGENT_LOGINS`     | Comma-separated [automated pool logins](#trusted-agent-logins). Replaces `agents.trusted_logins`.               |
 | `FABRICA_AGENT_APP_ID`             | Per-agent GitHub App ID (must be paired with `FABRICA_AGENT_APP_KEY_FILE`)                                      |
 | `FABRICA_AGENT_APP_KEY_FILE`       | Path to mode-`0400` per-agent GitHub App PEM private key                                                        |
 | `GH_TOKEN`                         | Per-agent machine-user PAT fallback when GitHub App identity is not configured (never passed to Copilot stages) |

@@ -7,6 +7,7 @@ members = [
     "crates/fabrica-observability",
     "crates/fabrica-copilot",
     "crates/fabrica-agent",
+    "crates/fabrica-stage-decomposition",
     "crates/fabrica-telemetry",
     "crates/fabrica-telemetry-api",
     "crates/fabrica-runner",
@@ -46,6 +47,7 @@ fabrica-core = { path = "crates/fabrica-core" }
 fabrica-git = { path = "crates/fabrica-git" }
 fabrica-github = { path = "crates/fabrica-github" }
 fabrica-observability = { path = "crates/fabrica-observability" }
+fabrica-stage-decomposition = { path = "crates/fabrica-stage-decomposition" }
 fabrica-telemetry = { path = "crates/fabrica-telemetry" }
 fabrica-telemetry-postgres = { path = "crates/fabrica-telemetry-postgres" }
 fabrica-telemetry-sqlite = { path = "crates/fabrica-telemetry-sqlite" }

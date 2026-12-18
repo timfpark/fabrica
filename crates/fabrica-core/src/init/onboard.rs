@@ -57,9 +57,11 @@ pub fn native_preview(cfg: &FabricaConfig, graph: Option<&WorkGraphCapabilities>
     lines.push(if !cfg.decomposition.native_sub_issues {
         "Sub-issues: explicitly disabled - decomposition.native_sub_issues=false."
     } else if cfg.decomposition.mode == DecompositionMode::Off {
-        "Sub-issues: unavailable - decomposition is off; automatic attachment is not implemented."
+        "Sub-issues: unavailable - decomposition is off."
+    } else if cfg.backlog.backend == BacklogBackend::ProjectV2 {
+        "Sub-issues: unavailable - decomposition requires the issue backend."
     } else {
-        "Sub-issues: unavailable - automatic attachment is not implemented; verify parent links manually."
+        "Sub-issues: runtime - approved splits attach children where supported; verify parent links and lineage markers."
     }.into());
     lines.push(match cfg.checks.github_check_runs.mode {
         GitHubCheckRunsMode::Off => "Check Runs: explicitly disabled - mode=off; no publication.",

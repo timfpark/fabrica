@@ -61,10 +61,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_work_item_event_indexes",
         sql: include_str!("../migrations/0009_work_item_event_indexes.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_refresh_fleet_escalations",
+        sql: include_str!("../migrations/0010_refresh_fleet_escalations.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "0011_github_webhook_deliveries",
+        sql: include_str!("../migrations/0011_github_webhook_deliveries.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 11;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -177,6 +187,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
         max_applied = max_applied.max(v_u32);
     }
 
+    let had_fleet_escalations = max_applied >= 8;
     for migration in MIGRATIONS {
         if migration.version <= max_applied {
             continue;
@@ -191,7 +202,8 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
             })?;
         }
 
-        if migration.version == 8 {
+        // Applying 0008 in this run already uses the corrected replay order.
+        if migration.version == 8 || (migration.version == 10 && had_fleet_escalations) {
             crate::escalations::backfill(&mut tx).await?;
         }
         let version_i32 = i32::try_from(migration.version).map_err(|_| {

@@ -2,14 +2,15 @@
 
 use crate::agent::{AgentIssue, AgentPortError};
 use crate::backlog::detect_prerequisite_cycles;
-use crate::config::DecompositionConfig;
+use crate::config::{DecompositionConfig, DecompositionMode};
 use crate::copilot::{BoxFuture, IssueCreditBudget};
 use crate::marker::{
     ByteSpan, proposal_parent, strip_non_executable_markdown, strip_up_to_three_spaces,
 };
-use crate::output::{FindingSeverity, ReadinessOutput};
+use crate::output::{FindingSeverity, ReadinessOutput, StageOutput};
+use crate::prompt::PromptContext;
 use crate::stage::ReasoningStage;
-use crate::telemetry::{DecompositionFailure, DecompositionSkip};
+use crate::telemetry::{DecompositionEvent, DecompositionFailure, DecompositionSkip, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +20,22 @@ pub enum TriggerSource {
     Stage2TooComplex,
     ManualLabel,
     ProactiveGrooming,
+}
+
+impl TriggerSource {
+    pub fn validate_policy(self, config: &DecompositionConfig) -> Result<(), DecompositionStop> {
+        if config.mode == DecompositionMode::Off
+            || (self == Self::Stage2TooComplex && config.mode != DecompositionMode::Auto)
+        {
+            return Err(DecompositionStop::Skip(
+                DecompositionSkip::Disabled,
+                "Decomposition is disabled for this trigger.".into(),
+            ));
+        }
+        config.validate().map_err(|e| {
+            DecompositionStop::Failure(DecompositionFailure::SchemaInvalid, e.to_string())
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,12 +56,58 @@ pub struct DecompositionInput<'a> {
     pub seed: Option<&'a ReadinessOutput>,
 }
 
+/// Trusted evidence for one planning run. The caller retains the checkout lease.
+pub struct PlanningSnapshot {
+    pub request: DecompositionRequest,
+    pub prompt: PromptContext,
+    pub issue_hash: String,
+    pub adr_hash: String,
+    pub depth: u32,
+    pub base_sha: String,
+    pub draft_model: String,
+    pub critique_model: String,
+}
+
+/// Only these two read-only stages are available to a planner.
+#[derive(Clone, Copy)]
+pub enum PlanningCall<'a> {
+    Draft(&'a DecompositionRequest),
+    Critique(&'a BTreeSet<String>),
+}
+
+impl PlanningCall<'_> {
+    pub const fn stage(self) -> ReasoningStage {
+        match self {
+            Self::Draft(_) => ReasoningStage::Decomposition,
+            Self::Critique(_) => ReasoningStage::DecompositionCritique,
+        }
+    }
+}
+
+/// Executes bounded attempts against the caller's pinned checkout and policy.
+pub trait PlanningExecution: Send {
+    fn run<'a>(
+        &'a mut self,
+        call: PlanningCall<'a>,
+        prompt: &'a PromptContext,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<(StageOutput, u64), DecompositionStop>>;
+
+    fn redact(&self, value: &serde_json::Value) -> serde_json::Value;
+    fn emit(&mut self, event: &DecompositionEvent<'_>);
+}
+
 pub trait DecompositionPlanner: Send + Sync {
     fn plan<'a>(
         &'a self,
-        input: DecompositionInput<'a>,
+        snapshot: &'a PlanningSnapshot,
+        execution: &'a mut dyn PlanningExecution,
         budget: &'a mut IssueCreditBudget,
     ) -> BoxFuture<'a, Result<DecompositionProposal, DecompositionStop>>;
+}
+
+pub fn fingerprint(text: &str) -> String {
+    sha256_hex(text.as_bytes())[..12].to_owned()
 }
 
 /// A redacted, validated candidate, not authorization to publish or apply it.
@@ -64,6 +127,32 @@ pub struct DecompositionProposal {
     pub payload: String,
     pub plan: DecompositionOutput,
     pub critique: Option<DecompositionCritiqueOutput>,
+}
+
+impl PlanningSnapshot {
+    /// Keep ADR 0011 identity independent of trigger, delivery surface and critique.
+    pub fn proposal(&self, plan: DecompositionOutput) -> DecompositionProposal {
+        let payload = serde_json::json!({
+            "issue_hash": self.issue_hash, "adr_hash": self.adr_hash, "plan": plan
+        })
+        .to_string();
+        let hash = fingerprint(&payload);
+        DecompositionProposal {
+            id: format!("dec-{}-{}", self.request.issue_number, &hash[..8]),
+            hash,
+            issue_number: self.request.issue_number,
+            issue_hash: self.issue_hash.clone(),
+            adr_hash: self.adr_hash.clone(),
+            backlog_hash: fingerprint(&self.prompt.backlog_snapshot),
+            base_sha: self.base_sha.clone(),
+            depth: self.depth,
+            trigger_source: self.request.trigger_source,
+            delivery_surface: self.request.delivery_surface,
+            payload,
+            plan,
+            critique: None,
+        }
+    }
 }
 
 #[derive(Debug)]

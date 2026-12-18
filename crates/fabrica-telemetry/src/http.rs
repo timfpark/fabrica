@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use fabrica_core::pool::validate_repo_slug;
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry::WorkflowId;
 use fabrica_core::telemetry_api::{
@@ -97,8 +98,9 @@ impl TelemetryAuthConfig {
     pub fn resolve(self, bind_addr: SocketAddr) -> Result<ResolvedAuthPolicy, TelemetryApiError> {
         let ingest_token = normalize_secret(self.ingest_token);
         let explicit_read_token = normalize_secret(self.read_token);
+        let read_token_configured = explicit_read_token.is_some();
 
-        let effective_read_token = if explicit_read_token.is_some() {
+        let effective_read_token = if read_token_configured {
             explicit_read_token
         } else if self.allow_insecure_no_auth {
             None
@@ -116,6 +118,7 @@ impl TelemetryAuthConfig {
         Ok(ResolvedAuthPolicy {
             ingest_token,
             read_token: effective_read_token,
+            read_token_configured,
         })
     }
 }
@@ -136,6 +139,7 @@ fn normalize_secret(token: Option<SecretString>) -> Option<SecretString> {
 pub struct ResolvedAuthPolicy {
     ingest_token: Option<SecretString>,
     read_token: Option<SecretString>,
+    read_token_configured: bool,
 }
 
 impl ResolvedAuthPolicy {
@@ -532,13 +536,13 @@ pub struct CiBaselinesQuery {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct StreamEventsQuery {
-    /// Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.
+    /// Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.
     #[param(example = "fleet,lifecycle,events", nullable = false)]
     pub topics: Option<String>,
-    /// Optional `owner/name` repository filter. Omit to stream across all repositories.
+    /// Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.
     #[param(example = "octo/demo", nullable = false)]
     pub repo: Option<String>,
-    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    /// Optional dashboard agent login filter. Not allowed for `wakeups`.
     #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
     pub agent: Option<String>,
 }
@@ -551,8 +555,13 @@ pub fn build_telemetry_router(
     config: TelemetryServerConfig,
 ) -> Router {
     build_router_with_warning_sink(store, repo_sync, redactor, config, |warning| {
-        eprintln!("{warning}");
+        write_rejection_warning(std::io::stderr().lock(), &warning);
     })
+}
+
+fn write_rejection_warning(mut writer: impl std::io::Write, warning: &serde_json::Value) {
+    // The batch may already be persisted; a diagnostic failure must not trigger a retry.
+    let _ = writeln!(writer, "{warning}");
 }
 
 fn build_router_with_warning_sink(
@@ -1214,8 +1223,11 @@ pub(crate) async fn get_agent_activity_handler(
     }
 }
 
-/// Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded
-/// `Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.
+/// Streams dashboard events with bounded replay or private, live-only GitHub wakeups.
+///
+/// `topics=wakeups` requires an explicitly configured read bearer even on loopback.
+/// The repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`
+/// without an SSE id; `Last-Event-ID` is ignored for this topic.
 #[utoipa::path(
     get,
     path = "/v1/stream/events",
@@ -1223,10 +1235,10 @@ pub(crate) async fn get_agent_activity_handler(
     security(("bearer_auth" = [])),
     params(
         StreamEventsQuery,
-        ("Last-Event-ID" = Option<i64>, Header, description = "Last received SSE event sequence number for bounded reconnection replay")
+        ("Last-Event-ID" = Option<i64>, Header, description = "Last received telemetry sequence for bounded dashboard replay; ignored for wakeups")
     ),
     responses(
-        (status = 200, description = "Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames", content_type = "text/event-stream", body = String),
+        (status = 200, description = "Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required.", content_type = "text/event-stream", body = String),
         (status = 400, description = "Invalid stream query parameters", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse)
     )
@@ -1247,27 +1259,51 @@ pub(crate) async fn stream_events_handler(
         }
     };
 
-    let filter = StreamFilter {
-        topics,
-        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
-        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+    let stream = if topics.wakeups {
+        // The read middleware already checked the bearer; neither anonymous reads nor
+        // the dashboard's implicit ingest-token fallback authorize private hints.
+        if !state.auth.read_token_configured {
+            return unauthorized_response();
+        }
+        let Some(repo) = query
+            .repo
+            .filter(|repo| query.agent.is_none() && validate_repo_slug(repo).is_ok())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(
+                    "invalid_query",
+                    "wakeups require exactly one owner/name repository and no agent filter",
+                )),
+            )
+                .into_response();
+        };
+        state.event_hub.spawn_wakeup_stream(
+            repo,
+            state.stream_heartbeat_interval,
+            state.shutdown.clone(),
+        )
+    } else {
+        let filter = StreamFilter {
+            topics,
+            repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+            agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        };
+        let last_event_id = parse_last_event_id(
+            headers
+                .get("last-event-id")
+                .and_then(|value| value.to_str().ok()),
+        );
+        spawn_sse_stream(
+            Arc::clone(&state.store),
+            &state.event_hub,
+            filter,
+            last_event_id,
+            state.stream_replay_window,
+            state.stream_heartbeat_interval,
+            state.shutdown.clone(),
+        )
     };
-
-    let last_event_id = parse_last_event_id(
-        headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok()),
-    );
-
-    let stream = spawn_sse_stream(
-        Arc::clone(&state.store),
-        &state.event_hub,
-        filter,
-        last_event_id,
-        state.stream_replay_window,
-        state.stream_heartbeat_interval,
-        state.shutdown.clone(),
-    );
 
     let mut response = Sse::new(stream).into_response();
     response.headers_mut().insert(
@@ -2975,6 +3011,56 @@ mod tests {
         assert_eq!(
             window.record(boundary + Duration::from_secs(60), oversized.clone()),
             Some(oversized)
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_preserves_partial_success_when_warning_write_fails() {
+        use crate::test_support::sample_log_record;
+        use serde_json::json;
+        use std::io;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BrokenPipe<'a>(&'a AtomicBool);
+
+        impl io::Write for BrokenPipe<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let write_attempted = attempted.clone();
+        let app = build_router_with_warning_sink(
+            Arc::new(InMemoryTelemetryStore::new()),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig::default(),
+            move |warning| write_rejection_warning(BrokenPipe(&write_attempted), &warning),
+        );
+        let valid = sample_log_record("valid", "runner.test", Utc::now());
+        let batch = json!({"events": [valid, valid, null]});
+        let response = app
+            .oneshot(
+                Request::post("/v1/ingest/events")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(attempted.load(Ordering::Relaxed));
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"accepted": 1, "duplicates": 1, "rejected": 1})
         );
     }
 
