@@ -2161,6 +2161,9 @@ impl IssueAgentRunner {
                 .pr
                 .head_sha
                 .eq_ignore_ascii_case(&linked_pr.head_sha)
+            || !self
+                .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                .await
         {
             return Ok(None);
         }
