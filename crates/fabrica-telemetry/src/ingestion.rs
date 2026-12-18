@@ -11,13 +11,32 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentIssueRole, ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest,
     IngestResponse, IssueParticipantRecord, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TopologyEventUnit, WorkflowUnitAttributionInput, attribute_workflow_unit,
-    derive_issue_participant,
+    TelemetryStoreError, TopologyEventUnit, UnitTopologyProjection, WorkflowUnitAttributionInput,
+    attribute_workflow_unit, derive_issue_participant,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex as AsyncMutex;
+
+pub(crate) fn workflow_run_projection(
+    repo: &str,
+    workflow: &WorkflowId,
+    id: &str,
+    history: Vec<StoredTelemetryEvent>,
+) -> UnitTopologyProjection {
+    attribute_workflow_unit(&WorkflowUnitAttributionInput {
+        repo: repo.to_owned(),
+        workflow: workflow.clone(),
+        unit_key: id.to_owned(),
+        issue_number: None,
+        merged_at: None,
+        closed_at: None,
+        as_of: None,
+        runner_events: history.into_iter().map(|event| event.record).collect(),
+        github_events: Vec::new(),
+    })
+}
 
 /// Maximum serialized UTF-8 byte length permitted for a single ingested event or metric
 /// payload per ADR 0007 Section 1 (64 KiB).
@@ -461,17 +480,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             if history.is_empty() {
                 continue;
             }
-            let projection = attribute_workflow_unit(&WorkflowUnitAttributionInput {
-                repo: repo.to_owned(),
-                workflow: workflow.clone(),
-                unit_key: id.to_owned(),
-                issue_number: None,
-                merged_at: None,
-                closed_at: None,
-                as_of: None,
-                runner_events: history.into_iter().map(|event| event.record).collect(),
-                github_events: Vec::new(),
-            });
+            let projection = workflow_run_projection(repo, workflow, id, history);
             self.store
                 .replace_unit_topology_projection(&projection, None)
                 .await?;

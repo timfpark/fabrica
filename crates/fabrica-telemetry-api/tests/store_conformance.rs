@@ -5816,6 +5816,208 @@ async fn escalation_store_conformance() {
 }
 
 #[tokio::test]
+async fn topology_backfill_store_conformance() {
+    use fabrica_core::telemetry_api::TopologyWrite;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+
+    let (client, server) = serve_timeline(axum::Router::new()).await;
+    let check = async |open: &dyn Fn() -> Arc<dyn TelemetryStore>| {
+        let repo = "test/topology";
+        let at = dt("2026-12-14T12:00:00Z");
+        let config = ReconcilerConfig {
+            topology_backfill_limit: 2,
+            ..ReconcilerConfig::for_repos([repo])
+        };
+        let store = open();
+        let mut historical =
+            make_lifecycle(repo, 1, IssueLifecycleStatus::Merged, Some("owner"), at);
+        historical.issue_trace_id = "trace-a".into();
+        historical.rework_ms = 1234;
+        store.upsert_issue_lifecycle(&historical).await.unwrap();
+        let mut empty = make_lifecycle(repo, 2, IssueLifecycleStatus::Closed, None, at);
+        empty.issue_trace_id = "trace-b".into();
+        empty.closed_at = Some(at);
+        store.upsert_issue_lifecycle(&empty).await.unwrap();
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: repo.into(),
+                entity_type: "issue".into(),
+                entity_number: 2,
+                github_event_id: "123".into(),
+                event_type: "labeled".into(),
+                actor: None,
+                label_name: Some("needs-human".into()),
+                pr_number: None,
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: at - Duration::minutes(1),
+            }])
+            .await
+            .unwrap();
+        let mut claim = make_event(
+            "claim",
+            events::WORK_CLAIMED,
+            repo,
+            "agent",
+            at - Duration::minutes(10),
+            Some(1),
+            Some(Stage::Implementation),
+        );
+        claim.issue_trace_id = Some(historical.issue_trace_id.clone());
+        let mut event_only = claim.clone();
+        event_only.event_id = "event-only".into();
+        event_only.issue_number = Some(4);
+        event_only.issue_trace_id = Some("trace-c".into());
+        let mut run = make_event(
+            "first",
+            events::STAGE_TRANSITION,
+            repo,
+            "agent",
+            at,
+            None,
+            None,
+        );
+        run.workflow = WorkflowId::new("pipeline").unwrap();
+        run.fields.insert("workflow_run_id".into(), json!("run"));
+        run.fields.insert("to".into(), json!("gather"));
+        let mut next = run.clone();
+        next.event_id = "second".into();
+        next.ts += Duration::minutes(1);
+        next.fields.insert("to".into(), json!("publish"));
+        let mut foreign = run.clone();
+        foreign.event_id = "foreign".into();
+        foreign.repo = "other/repo".into();
+        store
+            .ingest_events(&[claim, next, foreign, event_only])
+            .await
+            .unwrap();
+        store
+            .ingest_events(std::slice::from_ref(&run))
+            .await
+            .unwrap();
+        let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|u| u.unit_key.as_str())
+                .collect::<Vec<_>>(),
+            ["trace-a", "trace-b", "trace-c", "run", "run"]
+        );
+        let reconciler =
+            GitHubTimelineReconciler::new(store.clone(), client.clone(), config.clone());
+        let cursor = reconciler
+            .backfill_topology(at, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor, pending[1]);
+        assert_eq!(
+            store
+                .topology_backfill_batch(&config.repos, Some(&cursor), 2)
+                .await
+                .unwrap(),
+            [pending[2].clone(), pending[4].clone()]
+        );
+        assert_eq!(
+            store.list_topology_backfill_units(None, 10).await.unwrap(),
+            pending[2..]
+        );
+        let summary = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
+        historical.has_runner_telemetry = true;
+        historical.first_pass_ms = 600_000;
+        assert_eq!(summary, historical);
+        empty.pre_claim_human_wait_ms = 60_000;
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 2).await.unwrap(),
+            Some(empty)
+        );
+        let page = store
+            .query_topology_projections(&TopologyQuery::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.untracked_units_excluded, 1);
+        assert_eq!(page.units.len(), 1);
+        assert_eq!(page.units[0].unit_key, "trace-a");
+        drop(reconciler);
+        drop(store);
+
+        let store = open();
+        let reconciler = GitHubTimelineReconciler::new(store.clone(), client.clone(), config);
+        let query = TopologyQuery {
+            workflow: run.workflow,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(
+                reconciler
+                    .backfill_topology(at, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.list_topology_backfill_units(None, 10).await.unwrap(),
+                pending[3..4]
+            );
+            let trace = store.get_issue_lifecycle(repo, 4).await.unwrap().unwrap();
+            assert_eq!(trace.issue_trace_id, "trace-c");
+            assert!(trace.has_runner_telemetry);
+            let page = store.query_topology_projections(&query, 10).await.unwrap();
+            assert_eq!(page.units.len(), 1);
+            let projected = &page.units[0];
+            assert_eq!(projected.repo, repo);
+            assert_eq!(projected.issue_number, None);
+            assert_eq!(projected.stage_executions[0].wall_clock_ms, 60_000);
+            assert_eq!(projected.transitions[0].to_node, "publish");
+            let mut stale = projected.clone();
+            stale.transitions.clear();
+            assert!(
+                !store
+                    .write_unit_topology_projection(&stale, None, TopologyWrite::Backfill(None))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let mut old = make_lifecycle(repo, 3, IssueLifecycleStatus::Open, None, at);
+        let mut newer = old.clone();
+        newer.owner_agent = Some("newer".into());
+        store.upsert_issue_lifecycle(&newer).await.unwrap();
+        let projection = topology_unit(3, at);
+        let guard = TopologyWrite::Backfill(Some(Box::new(old.clone())));
+        old.has_runner_telemetry = true;
+        assert!(
+            !store
+                .write_unit_topology_projection(&projection, Some(&old), guard)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 3).await.unwrap(),
+            Some(newer)
+        );
+        assert_eq!(
+            store
+                .list_topology_backfill_units(Some(repo), 10)
+                .await
+                .unwrap()[0]
+                .issue_number,
+            Some(3)
+        );
+    };
+    let memory = Arc::new(InMemoryTelemetryStore::default());
+    check(&|| memory.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backfill.db");
+    check(&|| Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(&|| Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn topology_store_conformance() {
     let memory = InMemoryTelemetryStore::default();
     topology_conformance(&memory).await;

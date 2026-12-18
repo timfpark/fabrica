@@ -7,11 +7,38 @@ use fabrica_core::telemetry_api::{
     IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
     TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
-    decompose_issue_timeline, normalize_issue_lifecycle_statuses,
+    TimelinePhaseBreakdown, decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+
+pub(crate) fn stored_issue_breakdown(
+    summary: &IssueLifecycleSummary,
+    runner_events: Vec<LogRecord>,
+    github_events: Vec<StoredGitHubTimelineEvent>,
+    now: DateTime<Utc>,
+) -> TimelinePhaseBreakdown {
+    let earliest = runner_events
+        .first()
+        .map(|e| e.ts)
+        .into_iter()
+        .chain(github_events.first().map(|e| e.occurred_at))
+        .min();
+    decompose_issue_timeline(&TimelineDecompositionInput {
+        issue_created_at: summary
+            .issue_created_at
+            .or(summary.first_claimed_at)
+            .or(earliest)
+            .unwrap_or(summary.updated_at),
+        triage_completed_at: summary.triage_completed_at,
+        merged_at: summary.merged_at,
+        closed_at: summary.closed_at,
+        as_of: Some(now),
+        runner_events,
+        github_events,
+    })
+}
 
 pub(crate) async fn for_each_issue_lifecycle<S: TelemetryStore + ?Sized>(
     store: &S,
@@ -182,22 +209,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             stored_runner.into_iter().map(|ev| ev.record).collect();
         let stage_breakdown = build_stage_breakdown(&runner_records);
 
-        let earliest_event_ts = entries.first().map(|e| e.ts);
-        let decomposition_created_at = summary
-            .issue_created_at
-            .or(summary.first_claimed_at)
-            .or(earliest_event_ts)
-            .unwrap_or(summary.updated_at);
-
-        let breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
-            issue_created_at: decomposition_created_at,
-            triage_completed_at: summary.triage_completed_at,
-            merged_at: summary.merged_at,
-            closed_at: summary.closed_at,
-            as_of: Some(now),
-            runner_events: runner_records,
-            github_events,
-        });
+        let breakdown = stored_issue_breakdown(&summary, runner_records, github_events, now);
 
         Ok(Some(IssueTimelineResponse {
             // The stored summary can lag newly ingested timeline evidence.

@@ -9,6 +9,117 @@ use std::sync::Mutex;
 
 mod projection;
 
+#[tokio::test]
+async fn topology_backfill_advances_past_failed_pages_and_retries_without_github() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let now = dt("2026-12-04T00:00:00Z");
+    for n in 1..=3 {
+        let mut summary = pre_seeded_backlog_lifecycle("octo/demo", n);
+        summary.issue_trace_id = format!("trace-{n}");
+        store.upsert_issue_lifecycle(&summary).await.unwrap();
+    }
+    let mut reconciler = GitHubTimelineReconciler::new(
+        store.clone(),
+        Arc::new(MockGitHubTimelineClient::default()),
+        ReconcilerConfig {
+            topology_backfill_limit: 1,
+            ..Default::default()
+        },
+    );
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = errors.clone();
+    reconciler.diagnostic_sink = Box::new(move |value| sink.lock().unwrap().push(value));
+    let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+    store.fail_next_lifecycle_upsert("transient write failure");
+    let after = reconciler.backfill_topology(now, None).await.unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        pending
+    );
+    assert_eq!(errors.lock().unwrap()[0]["operation"], "topology_backfill");
+    let after = reconciler
+        .backfill_topology(now, after.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        [pending[0].clone(), pending[2].clone()]
+    );
+    assert!(
+        reconciler
+            .backfill_topology(now, after.as_ref())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        pending[..1]
+    );
+    reconciler.config.topology_backfill_limit = 2;
+    let mut fourth = pre_seeded_backlog_lifecycle("octo/demo", 4);
+    fourth.issue_trace_id = "trace-0".into();
+    store.upsert_issue_lifecycle(&fourth).await.unwrap();
+    store.fail_next_lifecycle_upsert("transient write failure");
+    reconciler.backfill_topology(now, None).await.unwrap();
+    let left = store.list_topology_backfill_units(None, 10).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].issue_number, Some(4));
+    reconciler.backfill_topology(now, None).await.unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(reconciler.client.state.lock().unwrap().calls, 0);
+}
+
+#[tokio::test]
+async fn topology_backfill_shares_one_background_budget_across_repos() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let repos = ["octo/one", "octo/two"];
+    for repo in repos {
+        client.set_recent_issues(repo, vec![], "empty");
+        let mut run = make_runner_event(
+            events::STAGE_TRANSITION,
+            "agent",
+            None,
+            1,
+            None,
+            dt("2026-12-04T00:00:00Z"),
+            Map::from_iter([("workflow_run_id".into(), json!("run"))]),
+        );
+        run.repo = repo.into();
+        run.workflow = WorkflowId::new("pipeline").unwrap();
+        run.issue_number = None;
+        run.issue_trace_id = None;
+        store.ingest_events(&[run]).await.unwrap();
+    }
+    let mut reconciler = GitHubTimelineReconciler::new(
+        store.clone(),
+        client,
+        ReconcilerConfig {
+            topology_backfill_limit: 1,
+            ..ReconcilerConfig::for_repos(repos)
+        },
+    );
+    let (tx, rx) = watch::channel(false);
+    reconciler.diagnostic_sink = Box::new(move |record| {
+        if record["event"] == "telemetry.rest_sweep" {
+            tx.send(true).unwrap();
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::new(reconciler).run_until_shutdown(rx),
+    )
+    .await
+    .unwrap();
+    let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].repo, "octo/two");
+}
+
 fn dt(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339)
         .unwrap()

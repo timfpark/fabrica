@@ -14,7 +14,7 @@ use fabrica_core::telemetry_api::{
     MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
     TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
-    UnitTopologyProjection, normalize_issue_lifecycle_statuses,
+    TopologyWrite, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -735,26 +735,42 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            if let Some(summary) = lifecycle {
-                projection.validate_lifecycle(summary)?;
-                state.upsert_lifecycle(summary)?;
-            }
             let key = (
                 projection.workflow.clone(),
                 projection.repo.clone(),
                 projection.unit_key.clone(),
             );
+            if let TopologyWrite::Backfill(previous) = mode {
+                if state.topology.get(&key).is_none_or(|unit| {
+                    unit.projection.is_some() || unit.issue_number != projection.issue_number
+                }) {
+                    return Ok(false);
+                }
+                if let Some(summary) = lifecycle
+                    && state
+                        .lifecycles
+                        .get(&(summary.repo.clone(), summary.issue_number))
+                        != previous.as_deref()
+                {
+                    return Ok(false);
+                }
+            }
+            if let Some(summary) = lifecycle {
+                projection.validate_lifecycle(summary)?;
+                state.upsert_lifecycle(summary)?;
+            }
             let unit = state.topology.entry(key).or_default();
             unit.issue_number = projection.issue_number;
             unit.projection = Some(projection.clone());
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -849,9 +865,10 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
         Box::pin(async move {
@@ -859,8 +876,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
             Ok(state
                 .topology
                 .iter()
-                .filter(|((_, r, _), unit)| {
-                    unit.projection.is_none() && repo.is_none_or(|name| name == r)
+                .filter(|((workflow, r, key), unit)| {
+                    unit.projection.is_none()
+                        && (repos.is_empty() || repos.contains(r))
+                        && after.is_none_or(|a| {
+                            (workflow, r, key) > (&a.workflow, &a.repo, &a.unit_key)
+                        })
                 })
                 .take(limit)
                 .map(|((workflow, repo, key), unit)| TopologyBackfillUnit {

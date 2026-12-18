@@ -22,7 +22,7 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
     MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
     UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
@@ -1029,6 +1029,23 @@ fn decode_merged_issue_throughput_row(
     })
 }
 
+pub(crate) fn read_lifecycle(
+    conn: &Connection,
+    repo: &str,
+    issue_number: u64,
+) -> Result<Option<IssueLifecycleSummary>, TelemetryStoreError> {
+    let base = ISSUE_LIFECYCLE_SELECT.as_str();
+    let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
+    let mut stmt = conn.prepare_cached(&sql).map_err(topology::db_error)?;
+    let mut rows = stmt
+        .query(params![repo, u64_to_i64(issue_number, "issue_number")?])
+        .map_err(topology::db_error)?;
+    rows.next()
+        .map_err(topology::db_error)?
+        .map(decode_issue_lifecycle_row)
+        .transpose()
+}
+
 pub(crate) fn upsert_lifecycle(
     conn: &rusqlite::Transaction<'_>,
     s: &IssueLifecycleSummary,
@@ -2019,15 +2036,18 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         let projection = projection.clone();
         let lifecycle = lifecycle.cloned();
         Box::pin(
-            self.with_conn(move |conn| topology::replace(conn, &projection, lifecycle.as_ref())),
+            self.with_conn(move |conn| {
+                topology::replace(conn, &projection, lifecycle.as_ref(), mode)
+            }),
         )
     }
 
@@ -2048,13 +2068,17 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| topology::page(conn, &query, unit_limit)))
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        let repo = repo.map(str::to_owned);
-        Box::pin(self.with_conn(move |conn| topology::backfill(conn, repo.as_deref(), limit)))
+        let repos = repos.to_vec();
+        let after = after.cloned();
+        Box::pin(
+            self.with_conn(move |conn| topology::backfill(conn, &repos, after.as_ref(), limit)),
+        )
     }
 
     fn get_issue_github_timeline<'a>(
@@ -2700,35 +2724,7 @@ impl TelemetryStore for SqliteTelemetryStore {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         let repo = repo.to_owned();
-        Box::pin(async move {
-            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
-            self.with_conn(move |conn| {
-                let base = ISSUE_LIFECYCLE_SELECT.as_str();
-                let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
-                let mut stmt = conn.prepare(&sql).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed preparing get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed querying get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                if let Some(row) = rows.next().map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed iterating get_issue_lifecycle: {err}"
-                    ))
-                })? {
-                    Ok(Some(decode_issue_lifecycle_row(row)?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await
-        })
+        Box::pin(self.with_conn(move |conn| read_lifecycle(conn, &repo, issue_number)))
     }
 
     fn get_issue_lifecycles_batch<'a>(
