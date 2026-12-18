@@ -74,7 +74,8 @@ pub(crate) mod paired_hold;
 mod planning;
 mod wakeup;
 
-use wakeup::{Poll, PollWait};
+pub(crate) use wakeup::Poll;
+use wakeup::{PollWait, Wakeups};
 
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
@@ -303,7 +304,7 @@ pub struct IssueAgentRunner {
     pub(crate) checks_write: AtomicBool,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     observer: Option<observation::Supervisor>,
-    wakeups: Option<Box<dyn WakeupPort>>,
+    wakeups: Option<tokio::sync::Mutex<Wakeups>>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
@@ -341,7 +342,7 @@ impl IssueAgentRunner {
 
     #[must_use]
     pub fn with_wakeups(mut self, wakeups: Box<dyn WakeupPort>) -> Self {
-        self.wakeups = Some(wakeups);
+        self.wakeups = Some(tokio::sync::Mutex::new(Wakeups::new(wakeups)));
         self
     }
 
@@ -407,7 +408,8 @@ impl IssueAgentRunner {
             .wait(
                 self.ports.runtime.as_ref(),
                 poll_delay,
-                self.wakeups.as_deref_mut(),
+                poll_delay,
+                self.wakeups.as_mut().map(|w| w.get_mut().source.as_mut()),
                 |hint| {
                     hint.repo == self.ctx.repo
                         && matches!(hint.kind, WakeupKind::Discovery | WakeupKind::Ci)
@@ -4528,6 +4530,32 @@ mod tests {
     mod wakeup;
 
     // ---------- Contract test doubles ----------
+
+    struct Clock {
+        start: tokio::time::Instant,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl AgentRuntimePort for Clock {
+        fn now_utc(&self) -> DateTime<Utc> {
+            DateTime::UNIX_EPOCH + self.start.elapsed()
+        }
+        fn is_shutdown(&self) -> bool {
+            *self.shutdown.borrow()
+        }
+        fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                let mut rx = self.shutdown.clone();
+                tokio::select! {
+                    () = tokio::time::sleep(duration) => false,
+                    _ = rx.wait_for(|done| *done) => true,
+                }
+            })
+        }
+        fn claim_jitter_duration(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
 
     struct RecordingTelemetry {
         events: Mutex<Vec<LogRecord>>,
@@ -20322,6 +20350,33 @@ mod tests {
 
     #[tokio::test]
     async fn stage6_and_stage7_merge_close_issue_complete_backlog_and_file_triage_followups() {
+        let stranded = FollowupProposal {
+            category: FollowupCategory::Bug,
+            title: "Resume approved PRs after CI finishes".into(),
+            rationale: "Approval during pending CI leaves the PR off both queues after CI passes."
+                .into(),
+            subsystems: vec!["agent".into()],
+            body_markdown: "Recheck approved PRs on the next poll so green work reaches merge."
+                .into(),
+            source_refs: vec!["PR #101 review:1, queue selection".into()],
+        };
+        let lock_rule = FollowupProposal {
+            category: FollowupCategory::Conventions,
+            title: "Require a lease recheck in the backlog editing guide".into(),
+            rationale: "Two edits following the guide overwrote newer rows after lease expiry."
+                .into(),
+            subsystems: vec!["docs".into(), "agent".into()],
+            body_markdown: "Update AGENTS.md to require verifying the lease before writing and aborting on expiry.".into(),
+            source_refs: vec!["PR #101 review:1, backlog edits".into()],
+        };
+        assert_stage7_delivery(&[]).await;
+        assert_stage7_delivery(std::slice::from_ref(&stranded)).await;
+        assert_stage7_delivery(&[stranded, lock_rule]).await;
+    }
+
+    async fn assert_stage7_delivery(proposals: &[FollowupProposal]) {
+        use fabrica_core::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
+
         let sha_1 = "1".repeat(40);
         let runtime = FakeRuntime::ticking();
         let mut gh_state = FakeGitHubState {
@@ -20357,7 +20412,10 @@ mod tests {
                 author_association: AuthorAssociation::Member,
                 state: "APPROVED".to_string(),
                 commit_id: Some(sha_1.clone()),
-                body: "LGTM".to_string(),
+                body: std::iter::once("Deferred: tidy the heading style.")
+                    .chain(proposals.iter().map(|p| p.rationale.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
             }],
         );
@@ -20384,38 +20442,41 @@ mod tests {
         let telemetry = RecordingTelemetry::new();
         let clock = runtime.clone();
         let sink = telemetry.clone();
+        let items = proposals.to_vec();
         let stages = FakeStageRunner::new(vec![Box::new(move |_, req, budget| {
             assert_eq!(req.stage, Stage::Followup);
+            assert_eq!(
+                req.stage.workspace_mode(),
+                fabrica_core::stage::WorkspaceMode::ReadOnly
+            );
+            assert!(
+                req.rendered_prompt
+                    .contains("Deferred: tidy the heading style.")
+            );
+            for item in &items {
+                assert!(req.rendered_prompt.contains(&item.rationale));
+            }
             record_copilot(&clock, &sink, req);
             budget.record_spend(0.3);
-            Ok(ok_stage_result(
-                StageOutput::Followup(FollowupOutput {
-                    schema_version: 1,
-                    stage: Stage::Followup,
-                    summary: "Identified one conventions update and one deferred story."
-                        .to_string(),
-                    proposals: vec![
-                        FollowupProposal {
-                            category: FollowupCategory::Conventions,
-                            title: "Document Stage 6 merge gate in AGENTS.md".to_string(),
-                            rationale: "Review caught undocumented reserved-path expectation."
-                                .to_string(),
-                            subsystems: vec!["docs".to_string(), "agent".to_string()],
-                            body_markdown: "## Context\n\nAdd reserved-path notes.".to_string(),
-                            source_refs: vec!["PR #101 review".to_string()],
-                        },
-                        FollowupProposal {
-                            category: FollowupCategory::Feature,
-                            title: "Add OTLP batch retry backoff".to_string(),
-                            rationale: "Deferred out of scope.".to_string(),
-                            subsystems: vec!["observability".to_string()],
-                            body_markdown: "## Context\n\nAdd retry backoff.".to_string(),
-                            source_refs: vec![],
-                        },
-                    ],
-                }),
-                0.3,
-            ))
+            let response = if items.is_empty() {
+                let start = req.rendered_prompt.rfind(OUTPUT_START_SENTINEL).unwrap();
+                req.rendered_prompt[start..].to_string()
+            } else {
+                let payload = json!({
+                    "schema_version": 1,
+                    "stage": "followup",
+                    "summary": "Material follow-up work remains.",
+                    "proposals": items,
+                });
+                format!("{OUTPUT_START_SENTINEL}\n```json\n{payload}\n```\n{OUTPUT_END_SENTINEL}")
+            };
+            let parsed = fabrica_core::output::parse_and_validate_stage_output(
+                req.stage,
+                &response,
+                &req.validation_ctx,
+            )
+            .unwrap();
+            Ok(ok_stage_result(parsed.output, 0.3))
         })]);
 
         let mut runner = make_runner(
@@ -20438,7 +20499,7 @@ mod tests {
                 pr_number: 101,
                 merge_commit_sha: "9".repeat(40),
                 backlog_updated: true,
-                followup_issues_filed: 2,
+                followup_issues_filed: proposals.len(),
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
@@ -20450,12 +20511,22 @@ mod tests {
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
         assert!(g.merged_prs[0].4);
         assert_eq!(g.closed_issues, vec![13]);
-        assert_eq!(g.created_issues.len(), 2);
-        assert_eq!(g.created_issues[0].3, vec![LABEL_NEEDS_TRIAGE]);
-        assert_eq!(g.created_issues[0].4, vec!["maintainer-alice"]);
-        assert!(g.created_issues[0].2.contains("`conventions`"));
-        assert!(g.created_issues[0].2.contains("#13"));
-        assert!(g.created_issues[0].2.contains("PR #101"));
+        assert_eq!(g.created_issues.len(), proposals.len());
+        assert!(!g.posted_comments.iter().any(|(number, _)| *number == 13));
+        for ((_, title, body, labels, assignees), proposal) in
+            g.created_issues.iter().zip(proposals)
+        {
+            assert_eq!(title, &proposal.title);
+            assert_eq!(labels, &[LABEL_NEEDS_TRIAGE]);
+            assert_eq!(assignees, &["maintainer-alice"]);
+            assert!(body.contains(&proposal.source_refs[0]));
+            assert!(body.contains(&proposal.rationale));
+            assert!(body.contains("#13"));
+            assert!(body.contains("PR #101"));
+            if proposal.category == FollowupCategory::Conventions {
+                assert!(body.contains("`conventions`"));
+            }
+        }
 
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
@@ -20463,6 +20534,12 @@ mod tests {
         );
 
         let evs = telemetry.events();
+        let completed = evs
+            .iter()
+            .find(|e| e.event == events::ISSUE_COMPLETED)
+            .unwrap();
+        assert_eq!(completed.fields["outcome"], "completed");
+        assert_eq!(completed.fields["followup_issues_filed"], proposals.len());
         assert_merge_timeline(&evs);
         let ingest_json =
             serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {

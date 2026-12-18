@@ -511,7 +511,7 @@ Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by defa
 
 A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
 
-For new or existing runners, enable [idle discovery wakeups](./cli.md#idle-discovery-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval and that polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
+For new or existing runners, enable [idle discovery](./cli.md#idle-discovery-wakeups) and [watched-head CI wakeups](./cli.md#watched-head-ci-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval. During a Stage 5b watch, verify that a matching `ci` event prompts an early PR and CI read, an old SHA does not, and polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
 
 ### SQLite persistence, backup, and retention
 
@@ -614,7 +614,7 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
 * **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Then release the PR hold as described below. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
 * **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
-* **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
+* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution. To measure rollout, track the share of normal Backlog deliveries with zero filings and the number filed per delivery using `issue.completed` (`outcome: completed`, `followup_issues_filed`). Check `followup.failed` separately so failed filings do not count as clean results. Do not replay past sessions or file test issues.
 
 ### Releasing a paired hold
 
