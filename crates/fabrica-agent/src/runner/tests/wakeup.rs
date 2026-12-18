@@ -137,6 +137,72 @@ async fn failed_early_discovery_spends_the_refresh_and_preserves_update_checks()
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_early_review_queue_reads_wait_for_the_original_deadline() {
+    for author in ["agent-alpha", "agent-beta"] {
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let git = FakeGitWorkspace::new();
+        let (mut runner, tx, shutdown) = idle_runner(
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+        );
+        let telemetry = RecordingTelemetry::new();
+        runner.ports.telemetry = telemetry.clone();
+        let repo = runner.ctx.repo.clone();
+        let drive = async {
+            sleep(Duration::from_secs(5)).await;
+            {
+                let mut state = github.0.lock().unwrap();
+                let head = "a".repeat(40);
+                state
+                    .open_prs
+                    .push(make_pr(95, 12, author, &head, &[LABEL_NEEDS_REVIEW], &[]));
+                state.check_runs.insert(head.clone(), green_ci());
+                // Peer quorum requires a live head read before removing the label.
+                state.pr_reviews.insert(
+                    95,
+                    vec![PrReview {
+                        id: 1,
+                        author: "agent-gamma".into(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".into(),
+                        commit_id: Some(head),
+                        body: String::new(),
+                        submitted_at: None,
+                    }],
+                );
+                state
+                    .get_pr_errors
+                    .push_back(Some("temporary read failure".into()));
+            }
+            tx.send(hint(&repo, WakeupKind::Ci)).unwrap();
+            sleep(Duration::from_secs(3)).await;
+            assert!(github.0.lock().unwrap().get_pr_errors.is_empty());
+            assert_eq!(
+                telemetry
+                    .events()
+                    .iter()
+                    .filter(|e| e.event == "wakeup.discovery_failed")
+                    .count(),
+                1
+            );
+            assert_eq!(github.0.lock().unwrap().removed_labels, []);
+            tx.send(Wakeup::Refresh).unwrap();
+            sleep(Duration::from_secs(51)).await;
+            assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 2);
+            sleep(Duration::from_secs(2)).await;
+            shutdown.send_replace(true);
+        };
+        let (summary, ()) = tokio::join!(runner.run_loop(), drive);
+        assert_eq!(summary.unwrap().cycles_executed, 3);
+        assert_eq!(
+            github.0.lock().unwrap().removed_labels.len(),
+            usize::from(author == "agent-beta")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_early_read_finishes_before_overdue_poll_without_replaying_busy_hints() {
     let github = FakeGitHub::new(FakeGitHubState::default());
     let git = FakeGitWorkspace::new();

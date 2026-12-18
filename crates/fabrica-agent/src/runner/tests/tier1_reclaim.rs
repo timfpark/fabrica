@@ -481,6 +481,41 @@ async fn tier1c_resumes_an_authored_pr_only_after_the_issue_hold_is_lifted() {
 }
 
 #[tokio::test]
+async fn only_early_polls_defer_failed_review_claim_reads_before_sync() {
+    let mut state = authored_state();
+    state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert("a".repeat(40), green_ci());
+    state
+        .pr_mergeable
+        .insert(95, (Some(false), Some("dirty".into()), None));
+    state.pr_conversation_error_on_call = Some((1, "comments unavailable".into()));
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    assert_eq!(
+        runner.run_cycle(Poll::Early).await.unwrap(),
+        CycleOutcome::Idle
+    );
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == "wakeup.discovery_failed")
+    );
+
+    github.0.lock().unwrap().pr_conversation_error_on_call =
+        Some((2, "comments unavailable".into()));
+    assert!(matches!(runner.run_cycle(Poll::Scheduled).await,
+        Err(AgentError::Port(AgentPortError::GitHub(message))) if message == "comments unavailable"));
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::WORK_CLAIMED)
+    );
+}
+
+#[tokio::test]
 async fn failed_initial_lookup_keeps_the_claim_and_propagates_the_error() {
     let mut state = authored_state();
     state.pr_conversation_error_on_call = Some((1, "comments unavailable".into()));

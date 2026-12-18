@@ -981,6 +981,35 @@ fn send_command(f: &Fixture, text: &str) {
 }
 
 #[tokio::test]
+async fn early_split_poll_defers_parent_read_failure_but_not_materialization_failure() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("approve-split {id}"));
+    let issue = f.github.0.lock().unwrap().issues.remove(&11).unwrap();
+    assert_eq!(
+        f.runner.run_cycle(Poll::Early).await.unwrap(),
+        CycleOutcome::Idle
+    );
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+
+    f.github.0.lock().unwrap().issues.insert(11, issue);
+    f.backlog
+        .mutation_statuses
+        .lock()
+        .unwrap()
+        .push_back(BacklogMutationStatus::AbortedRowNotFound { issue_number: 11 });
+    assert!(f.runner.run_cycle(Poll::Early).await.is_err());
+    assert_eq!(f.backlog.recorded_mutations.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == "wakeup.discovery_failed")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn split_decline_persists_current_hashes_and_only_emits_once() {
     let (mut f, id) = pending_split().await;
     send_command(&f, &format!("decline-split {id} not needed"));

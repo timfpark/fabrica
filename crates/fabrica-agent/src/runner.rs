@@ -141,6 +141,35 @@ pub enum AgentError {
     Prompt(String),
 }
 
+/// Only explicitly marked discovery reads can defer an early poll. In mixed
+/// read/write helpers, `?` alone always propagates the original failure.
+#[derive(Debug)]
+pub(crate) enum CycleError {
+    DiscoveryRead(AgentPortError),
+    Other(AgentError),
+}
+
+impl CycleError {
+    pub(crate) fn read(error: impl Into<AgentError>) -> Self {
+        match error.into() {
+            AgentError::Port(error) => Self::DiscoveryRead(error),
+            error => Self::Other(error),
+        }
+    }
+}
+
+impl From<AgentError> for CycleError {
+    fn from(error: AgentError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<AgentPortError> for CycleError {
+    fn from(error: AgentPortError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 /// Static and startup-resolved runtime context for [`IssueAgentRunner`].
 #[derive(Debug, Clone)]
 pub struct RunnerContext {
@@ -399,6 +428,15 @@ impl IssueAgentRunner {
         ))
         .await;
         self.drain_observation(workers).await;
+        let result = match result {
+            Err(CycleError::DiscoveryRead(error)) if poll == Poll::Early => {
+                self.warn_discovery_failure(&error);
+                Ok(CycleOutcome::Idle)
+            }
+            Err(CycleError::DiscoveryRead(error)) => Err(error.into()),
+            Err(CycleError::Other(error)) => Err(error),
+            Ok(outcome) => Ok(outcome),
+        };
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
             Ok(_) => self.set_heartbeat_state(RunnerState::Idle),
@@ -858,22 +896,14 @@ impl IssueAgentRunner {
         &mut self,
         workers: Option<&mut tokio::task::JoinSet<()>>,
         early: bool,
-    ) -> Result<CycleOutcome, AgentError> {
+    ) -> Result<CycleOutcome, CycleError> {
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
 
-        // Only pre-claim reads may defer to the ordinary timer. Never catch a
-        // policy, mutation or stage failure around the entire early cycle.
         macro_rules! discovery_read {
             ($read:expr) => {
-                match $read.await.map_err(AgentError::from) {
-                    Err(AgentError::Port(error)) if early => {
-                        self.warn_discovery_failure(&error);
-                        return Ok(CycleOutcome::Idle);
-                    }
-                    result => result?,
-                }
+                $read.await.map_err(CycleError::read)?
             };
         }
 
@@ -890,7 +920,8 @@ impl IssueAgentRunner {
         {
             return Err(AgentError::UnsupportedCapability(
                 "Check Run enforcement requires a GitHub App with checks: write".into(),
-            ));
+            )
+            .into());
         }
 
         let is_bot = self.is_bot_actor();
@@ -1013,7 +1044,7 @@ impl IssueAgentRunner {
                     self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
                     self.start_observation(workers, None, Some(&live_detail.pr));
-                    return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
+                    return Ok(Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await?);
                 }
             }
         } else {
@@ -1051,7 +1082,7 @@ impl IssueAgentRunner {
                     self.emit_interrupted_review_claim(&live_detail.pr, &reviews)
                         .await;
                     self.start_observation(workers, None, Some(&live_detail.pr));
-                    return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
+                    return Ok(Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await?);
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
                     if assigned_draft(&live_detail.pr) {
                         self.release_peer_review_claim(&live_detail.pr).await?;
@@ -1102,7 +1133,9 @@ impl IssueAgentRunner {
 
             let subsystems = extract_subsystems_from_issue_body(&live_issue.body);
             self.start_observation(workers, Some(live_issue.number), None);
-            return Box::pin(self.execute_claimed_issue(live_issue, subsystems, claimed_at)).await;
+            return Ok(
+                Box::pin(self.execute_claimed_issue(live_issue, subsystems, claimed_at)).await?,
+            );
         }
 
         // ---------- Stage 1 Tier 1c: Advance actionable authored PR (Stage 5) ----------
@@ -1234,7 +1267,7 @@ impl IssueAgentRunner {
                 }
                 if (decision == AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
                     && !needs_sync)
-                    || (needs_sync && self.review_in_progress(&live_detail.pr).await?)
+                    || (needs_sync && discovery_read!(self.review_in_progress(&live_detail.pr)))
                 {
                     continue;
                 }
@@ -1495,7 +1528,7 @@ impl IssueAgentRunner {
                 &pr_checks,
             );
             self.start_observation(workers, issue_num, Some(&verified_detail.pr));
-            return Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await;
+            return Ok(Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await?);
         }
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
@@ -1691,12 +1724,12 @@ impl IssueAgentRunner {
                         queue_wait_ms,
                     );
                     self.start_observation(workers, Some(verified_issue.number), None);
-                    return Box::pin(self.execute_claimed_issue(
+                    return Ok(Box::pin(self.execute_claimed_issue(
                         verified_issue,
                         candidate.subsystems,
                         claimed_at,
                     ))
-                    .await;
+                    .await?);
                 }
                 BacklogMutationStatus::AbortedAlreadyClaimed {
                     current_owner,
@@ -1778,7 +1811,7 @@ impl IssueAgentRunner {
     async fn reconcile_closed_backlog_rows(
         &self,
         closed_items: &[ClosedBacklogItem],
-    ) -> Result<ClosedBacklogReconcileOutcome, AgentError> {
+    ) -> Result<ClosedBacklogReconcileOutcome, CycleError> {
         let mut reconciled_any = false;
 
         for item in closed_items
@@ -1795,7 +1828,8 @@ impl IssueAgentRunner {
                 .ports
                 .github
                 .get_issue_uncached(&self.ctx.repo, item.issue_number)
-                .await?;
+                .await
+                .map_err(CycleError::read)?;
             if !live_issue.is_closed_completed() {
                 continue;
             }
@@ -1879,7 +1913,7 @@ impl IssueAgentRunner {
         &self,
         pr: &AgentPullRequest,
         mode: PeerReviewReconcileMode,
-    ) -> Result<Option<Vec<PrReview>>, AgentError> {
+    ) -> Result<Option<Vec<PrReview>>, CycleError> {
         let required_approvals = self.config.review.required_approvals;
         let release_claim = mode == PeerReviewReconcileMode::Tier1aLiveClaimed;
         let pr_author = pr.author.as_deref().unwrap_or("");
@@ -1887,7 +1921,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_reviews(&self.ctx.repo, pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
         let routing = evaluate_peer_review_routing(
             &policy,
@@ -1904,7 +1939,8 @@ impl IssueAgentRunner {
                         .ports
                         .github
                         .get_pr_uncached(&self.ctx.repo, pr.number)
-                        .await?;
+                        .await
+                        .map_err(CycleError::read)?;
                     if !is_current_peer_pr_candidate(
                         &live_detail.pr,
                         &self.ctx.agent_login,
@@ -1916,7 +1952,8 @@ impl IssueAgentRunner {
                         .ports
                         .github
                         .get_pr_reviews(&self.ctx.repo, pr.number)
-                        .await?;
+                        .await
+                        .map_err(CycleError::read)?;
                     let live_routing = evaluate_peer_review_routing(
                         &policy,
                         live_detail.pr.author.as_deref().unwrap_or(pr_author),
@@ -2094,7 +2131,7 @@ impl IssueAgentRunner {
         checks: &[CheckRunInfo],
         ci_summary: &CiChecksSummary,
         claim_timeout: Duration,
-    ) -> Result<Option<CycleOutcome>, AgentError> {
+    ) -> Result<Option<CycleOutcome>, CycleError> {
         if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
             || !review_ci_ready(ci_summary, self.config.review.wait_for_ci)
         {
@@ -2109,7 +2146,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_reviews(&self.ctx.repo, linked_pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
         let active_bot_cr = active_bot_changes_requested_reviews(pr_author, &reviews, &policy);
         if active_bot_cr.is_empty() {
@@ -2120,11 +2158,13 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_conversation_comments(&self.ctx.repo, linked_pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let now = self.ports.runtime.now_utc();
         if self
             .has_live_review_claim(linked_pr, &comments, now, claim_timeout)
-            .await?
+            .await
+            .map_err(CycleError::read)?
         {
             return Ok(None);
         }
@@ -2133,7 +2173,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_needs_human_unlabel_events(&self.ctx.repo, linked_pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let mut check_corr = self.pr_corr(Some(issue_number), linked_pr.number, None);
         check_corr.head_sha = Some(self.redact(&linked_pr.head_sha));
         let (counts, comment_policy) = self
@@ -2180,7 +2221,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_uncached(&self.ctx.repo, linked_pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         if !self.can_advance_owned_pr(&live_detail.pr)
             || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
             || !live_detail
@@ -2194,7 +2236,10 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let live_checks = self.get_ci_checks(&live_detail.pr.head_sha).await?;
+        let live_checks = self
+            .get_ci_checks(&live_detail.pr.head_sha)
+            .await
+            .map_err(CycleError::read)?;
         let live_ci_summary = self.head_ci(&live_detail.pr.head_sha, &live_checks);
         if live_ci_summary.has_any_failure
             || !review_ci_ready(&live_ci_summary, self.config.review.wait_for_ci)
@@ -2210,7 +2255,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_reviews(&self.ctx.repo, live_detail.pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let live_active_bot_cr =
             active_bot_changes_requested_reviews(live_author, &live_reviews, &policy);
         if live_active_bot_cr.is_empty() {
@@ -2221,11 +2267,13 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_pr_conversation_comments(&self.ctx.repo, live_detail.pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let live_now = self.ports.runtime.now_utc();
         if self
             .has_live_review_claim(&live_detail.pr, &live_comments, live_now, claim_timeout)
-            .await?
+            .await
+            .map_err(CycleError::read)?
         {
             return Ok(None);
         }
@@ -2234,7 +2282,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_needs_human_unlabel_events(&self.ctx.repo, live_detail.pr.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let mut live_corr = self.pr_corr(Some(issue_number), live_detail.pr.number, None);
         live_corr.head_sha = Some(self.redact(&live_detail.pr.head_sha));
         let (live_counts, live_comment_policy) = self
@@ -2271,7 +2320,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_issue_uncached(&self.ctx.repo, issue_number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let issue_budget = IssueCreditBudget::new(
             self.config.limits.max_credits_per_issue,
             live_counts.cumulative_credits,

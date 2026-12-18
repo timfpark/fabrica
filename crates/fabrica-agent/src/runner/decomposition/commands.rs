@@ -5,6 +5,7 @@ use super::{
     ReasoningStage, SplitHistory, TriggerSource, comment_actor, fingerprint, issue_hash,
     materialize::ApprovedSplit, verify_release,
 };
+use crate::runner::CycleError;
 use fabrica_core::agent::{LabeledBacklogItem, has_any_label_ci};
 use fabrica_core::backlog::{OUTCOME_IN_PROGRESS, ValidBacklogRow};
 use fabrica_core::decomposition::{SplitAction, parse_split_commands};
@@ -41,7 +42,7 @@ impl IssueAgentRunner {
     pub(in crate::runner) async fn resume_owned_split(
         &self,
         issue: &AgentIssue,
-    ) -> Result<Option<CycleOutcome>, AgentPortError> {
+    ) -> Result<Option<CycleOutcome>, CycleError> {
         if !issue.is_open()
             || issue.is_pull_request
             || issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN])
@@ -56,7 +57,8 @@ impl IssueAgentRunner {
             .ports
             .github
             .get_issue_comments(&self.ctx.repo, issue.number)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         if !comments
             .iter()
             .any(|c| c.body.contains("fabrica:decomposition"))
@@ -72,12 +74,12 @@ impl IssueAgentRunner {
             )
             .await;
         let history = self.split_history(issue.number, &comments, &policy);
-        self.recover_handoff(issue, &history, true).await
+        Ok(self.recover_handoff(issue, &history, true).await?)
     }
 
     pub(in crate::runner) async fn poll_splits(
         &mut self,
-    ) -> Result<Option<CycleOutcome>, AgentPortError> {
+    ) -> Result<Option<CycleOutcome>, CycleError> {
         let items = self
             .ports
             .backlog
@@ -86,7 +88,8 @@ impl IssueAgentRunner {
                 &self.ctx.backlog_target,
                 LABEL_NEEDS_CLARIFICATION,
             )
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         self.observed_split_approvals
             .retain(|number, _| items.iter().any(|item| item.row.issue_number == *number));
         for item in items {
@@ -104,11 +107,16 @@ impl IssueAgentRunner {
     async fn poll_split(
         &mut self,
         item: &LabeledBacklogItem,
-    ) -> Result<Option<CycleOutcome>, AgentPortError> {
+    ) -> Result<Option<CycleOutcome>, CycleError> {
         let row = &item.row;
         let number = row.issue_number;
         let repo = &self.ctx.repo;
-        let comments = self.ports.github.get_issue_comments(repo, number).await?;
+        let comments = self
+            .ports
+            .github
+            .get_issue_comments(repo, number)
+            .await
+            .map_err(CycleError::read)?;
         let commands: Vec<_> = comments
             .iter()
             .filter(|c| c.body.contains("/fabrica"))
@@ -140,7 +148,12 @@ impl IssueAgentRunner {
         if history.open.is_empty() {
             return Ok(None);
         }
-        let issue = self.ports.github.get_issue_uncached(repo, number).await?;
+        let issue = self
+            .ports
+            .github
+            .get_issue_uncached(repo, number)
+            .await
+            .map_err(CycleError::read)?;
         if !issue.is_open()
             || issue.is_pull_request
             || !issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION])
