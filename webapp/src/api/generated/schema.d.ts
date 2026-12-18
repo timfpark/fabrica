@@ -195,7 +195,7 @@ export interface paths {
         };
         /**
          * Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,
-         *     and per-stage breakdown for a single repository-scoped issue.
+         *     per-stage breakdown and Stage 7 follow-up evidence for a single repository-scoped issue.
          */
         get: operations["get_issue_timeline_handler"];
         put?: never;
@@ -218,6 +218,7 @@ export interface paths {
          * @description Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,
          *     active CONWIP and backlog anomalies. For the non-additive Copilot and local check
          *     distributions, the window selects tracked merges, not individual execution events.
+         *     Stage 7 follow-up rates use parent completion times, not merge times.
          */
         get: operations["get_kpis_summary_handler"];
         put?: never;
@@ -624,6 +625,44 @@ export interface components {
         FleetUpdatedEvent: {
             agent: components["schemas"]["FleetAgentView"];
         };
+        /** @enum {string} */
+        FollowupDiscoveryOutcome: "measured" | "skipped_or_failed" | "unknown";
+        /** @enum {string} */
+        FollowupFilingOutcome: "not_attempted" | "not_needed" | "filed" | "partial" | "failed";
+        /** @description Stage 7 coverage and rates per distinct parent in the inclusive completion window. */
+        FollowupSummary: {
+            /** Format: int64 */
+            completions: number;
+            /** Format: double */
+            mean_filed?: number | null;
+            /** Format: double */
+            mean_proposed?: number | null;
+            /**
+             * Format: int64
+             * @description Parents with a validated proposal count, including zero.
+             */
+            measured_discoveries: number;
+            /**
+             * Format: int64
+             * @description Parents with known successful create counts, including legacy evidence but not skips.
+             */
+            measured_filings: number;
+            /** Format: int64 */
+            skipped_or_failed: number;
+            /** Format: int64 */
+            total_filed: number;
+            /** Format: int64 */
+            total_proposed: number;
+            /** Format: int64 */
+            unknown_discoveries: number;
+            /**
+             * Format: double
+             * @description Share of measured discoveries proposing nothing, or null without samples.
+             */
+            zero_proposal_fraction?: number | null;
+            /** Format: int64 */
+            zero_proposals: number;
+        };
         /** @description Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence. */
         GitHubWakeup: {
             head_sha?: string;
@@ -665,6 +704,16 @@ export interface components {
          * @enum {string}
          */
         IssueEscalationFilter: "outstanding";
+        /** @description Stage 7 evidence from the parent completion. Null means unreported, not zero. */
+        IssueFollowups: {
+            discovery_outcome: components["schemas"]["FollowupDiscoveryOutcome"];
+            /** Format: int64 */
+            filed?: number | null;
+            filing_outcome?: null | components["schemas"]["FollowupFilingOutcome"];
+            issue_numbers?: number[] | null;
+            /** Format: int64 */
+            proposed?: number | null;
+        };
         /** @enum {string} */
         IssueLifecycleStatus: "open" | "in_progress" | "awaiting_review" | "awaiting_human_merge" | "merged" | "closed" | "escalated";
         IssueLifecycleSummary: {
@@ -761,6 +810,7 @@ export interface components {
         };
         IssueTimelineResponse: {
             entries: components["schemas"]["TimelineEntry"][];
+            followups?: components["schemas"]["IssueFollowups"];
             loop_cycles?: components["schemas"]["WorkflowLoopCycleItem"][];
             phase_spans: components["schemas"]["PhaseSpan"][];
             /**
@@ -792,6 +842,7 @@ export interface components {
             escalations_by_reason: {
                 [key: string]: number;
             };
+            followups?: components["schemas"]["FollowupSummary"];
             /** Format: int64 */
             human_merged_prs: number;
             lead_time_ms: components["schemas"]["DurationDistribution"];

@@ -1105,9 +1105,31 @@ pub struct ConwipCapacitySummary {
     pub repos: Vec<RepoConwipCapacity>,
 }
 
+/// Stage 7 coverage and rates per distinct parent in the inclusive completion window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FollowupSummary {
+    pub completions: u64,
+    /// Parents with a validated proposal count, including zero.
+    pub measured_discoveries: u64,
+    /// Parents with known successful create counts, including legacy evidence but not skips.
+    pub measured_filings: u64,
+    pub total_proposed: u64,
+    pub total_filed: u64,
+    pub mean_proposed: Option<f64>,
+    pub mean_filed: Option<f64>,
+    pub zero_proposals: u64,
+    /// Share of measured discoveries proposing nothing, or null without samples.
+    pub zero_proposal_fraction: Option<f64>,
+    pub skipped_or_failed: u64,
+    pub unknown_discoveries: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KpisSummaryResponse {
+    #[serde(default)]
+    pub followups: FollowupSummary,
     pub merged_prs: u64,
     pub human_merged_prs: u64,
     pub lead_time_ms: DurationDistribution,
@@ -1743,10 +1765,45 @@ pub struct StageBreakdownItem {
     pub measured_output_tokens: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupDiscoveryOutcome {
+    Measured,
+    /// The runner reports skipped and unavailable discovery together.
+    SkippedOrFailed,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupFilingOutcome {
+    NotAttempted,
+    NotNeeded,
+    Filed,
+    Partial,
+    Failed,
+}
+
+/// Stage 7 evidence from the parent completion. Null means unreported, not zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct IssueFollowups {
+    pub discovery_outcome: FollowupDiscoveryOutcome,
+    pub proposed: Option<u64>,
+    pub filing_outcome: Option<FollowupFilingOutcome>,
+    pub filed: Option<u64>,
+    pub issue_numbers: Option<Vec<u64>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IssueTimelineResponse {
     pub summary: IssueLifecycleSummary,
+    #[serde(default)]
+    pub followups: IssueFollowups,
     pub entries: Vec<TimelineEntry>,
     pub phase_spans: Vec<PhaseSpan>,
     /// Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim
