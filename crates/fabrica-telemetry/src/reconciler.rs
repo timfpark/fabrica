@@ -875,9 +875,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if let Some(pr_num) = pr_number {
                 let mut pr_events = self.store.list_github_work_events(repo, &[pr_num]).await?;
                 pr_events.retain(|ev| ev.entity_type == "pr" && ev.entity_number == pr_num);
-                pr_events.sort_by(|a, b| {
-                    (a.occurred_at, &a.github_event_id).cmp(&(b.occurred_at, &b.github_event_id))
-                });
                 github_events.extend(pr_events);
             }
         }
@@ -1110,7 +1107,7 @@ pub(crate) fn materialize_issue_lifecycle(
     sorted_runner.sort_by_key(|e| e.ts);
 
     let mut sorted_github = github_events.to_vec();
-    sorted_github.sort_by_key(|e| e.occurred_at);
+    sorted_github.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
     let pr_number = resolve_pr_number(&sorted_runner, &sorted_github);
     let existing_matches_pr =

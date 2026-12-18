@@ -5447,6 +5447,128 @@ async fn fleet_escalation_delivery() {
     }
 }
 
+async fn serve_timeline(
+    app: axum::Router,
+) -> (
+    Arc<fabrica_github::timeline::HttpGitHubTimelineClient>,
+    tokio::task::JoinHandle<()>,
+) {
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_github::timeline::HttpGitHubTimelineClient;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpGitHubTimelineClient::from_read_only_token(
+        SecretString::new("github_pat_readonly_test_123"),
+        SecretRedactor::new(),
+    )
+    .unwrap()
+    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (Arc::new(client), server)
+}
+
+#[tokio::test]
+async fn same_time_pr_blocker_store_conformance() {
+    use axum::{Json, Router, routing::get};
+    use fabrica_core::telemetry_api::PhaseBucket;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+
+    let repo = "octo/demo";
+    let start = dt("2026-12-11T10:00:00Z");
+    let tied = start + Duration::minutes(2);
+    let app = Router::new()
+        .route(
+            "/repos/octo/demo/issues/45",
+            get(move || async move {
+                Json(json!({"number":45,"state":"open","created_at":start,"updated_at":tied}))
+            }),
+        )
+        .route(
+            "/repos/octo/demo/issues/45/timeline",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/repos/octo/demo/pulls/71",
+            get(move || async move {
+                Json(json!({"number":71,"state":"open","created_at":start,"updated_at":tied}))
+            }),
+        );
+    let (client, server) = serve_timeline(app).await;
+    let check = async |store: Arc<dyn TelemetryStore>| {
+        let label = |id: &str, action: &str, occurred_at| StoredGitHubTimelineEvent {
+            repo: repo.into(),
+            entity_type: "pr".into(),
+            entity_number: 71,
+            github_event_id: id.into(),
+            event_type: action.into(),
+            actor: None,
+            label_name: Some("needs-human".into()),
+            pr_number: Some(71),
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at,
+        };
+        let link = StoredGitHubTimelineEvent {
+            entity_type: "issue".into(),
+            entity_number: 45,
+            label_name: None,
+            ..label("10", "connected", tied)
+        };
+        // A one-minute wait, then a same-time pair that must not reopen the blocker.
+        // The removal ("2") follows the reapplication ("10") lexically, not numerically.
+        let reapply = label("10", "labeled", tied);
+        let remove = label("2", "unlabeled", tied);
+        store
+            .upsert_github_timeline_events(&[
+                label("8", "labeled", start + Duration::seconds(30)),
+                label("9", "unlabeled", start + Duration::seconds(90)),
+                remove.clone(),
+                reapply.clone(),
+                link.clone(),
+            ])
+            .await
+            .unwrap();
+        let reconciler = GitHubTimelineReconciler::new(
+            store.clone(),
+            client.clone(),
+            ReconcilerConfig::default(),
+        );
+        let issues = IssuesQueryService::new(store.clone());
+        for minute in [4, 5] {
+            let now = start + Duration::minutes(minute);
+            let outcome = reconciler
+                .reconcile_issue(repo, 45, None, now)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.lifecycle.pr_number, Some(71));
+            assert_eq!(outcome.lifecycle.human_wait_ms, 60_000);
+            let timeline = issues
+                .get_issue_timeline(repo, 45, now)
+                .await
+                .unwrap()
+                .unwrap();
+            let wait: u64 = timeline
+                .phase_spans
+                .iter()
+                .filter(|span| span.bucket == PhaseBucket::HumanWait)
+                .map(|span| span.duration_ms)
+                .sum();
+            assert_eq!(wait, 60_000);
+        }
+        let mut joined = store.get_issue_github_timeline(repo, 45).await.unwrap();
+        joined.retain(|event| event.occurred_at == tied);
+        assert_eq!(joined, [link, reapply, remove]);
+    };
+    check(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    check(Arc::new(InMemoryTelemetryStore::default())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn synthetic_cross_reference_store_conformance() {
     check_cross_reference_replay(Arc::new(InMemoryTelemetryStore::default())).await;
@@ -5463,8 +5585,6 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
         extract::Query,
         routing::{get, post},
     };
-    use fabrica_core::secret::{SecretRedactor, SecretString};
-    use fabrica_github::timeline::HttpGitHubTimelineClient;
     use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5552,19 +5672,9 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
                 },
             ),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpGitHubTimelineClient::from_read_only_token(
-        SecretString::new("github_pat_readonly_test_123"),
-        SecretRedactor::new(),
-    )
-    .unwrap()
-    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let reconciler = GitHubTimelineReconciler::new(
-        Arc::clone(&store),
-        Arc::new(client),
-        ReconcilerConfig::default(),
-    );
+    let (client, server) = serve_timeline(app).await;
+    let reconciler =
+        GitHubTimelineReconciler::new(Arc::clone(&store), client, ReconcilerConfig::default());
     let timeline = || store.get_issue_github_timeline(repo, 45);
     let now = at + Duration::minutes(1);
     let sweep = reconciler
