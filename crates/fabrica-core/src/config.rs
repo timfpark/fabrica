@@ -3394,7 +3394,7 @@ mod tests {
         assert!(cfg.review.wait_for_ci);
         assert_eq!(cfg.review.required_approvals, 1);
         assert_eq!(cfg.limits.max_active_issues_per_agent, 2);
-        assert_eq!(cfg.limits.max_active_backlog_items, 4);
+        assert_eq!(cfg.limits.max_active_backlog_items, 6);
         assert_eq!(cfg.limits.max_review_failures, 3);
         assert_eq!(cfg.locks.initial_backoff_ms, 500);
         assert_eq!(cfg.locks.max_verify_retries, 1);
