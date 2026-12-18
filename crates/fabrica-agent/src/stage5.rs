@@ -40,7 +40,7 @@ use fabrica_core::output::{
     OutputValidationContext, StageOutput,
 };
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CiBranchContext, CiRunOutcome, CorrelationContext, DiagnosticTarget, EscalationCheck,
     LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT,
@@ -3440,7 +3440,7 @@ impl IssueAgentRunner {
         }
     }
 
-    /// Executes full Stage 5 Human Escalation per ADR 0002:
+    /// Executes full Stage 5 or 6 Human Escalation per ADR 0002:
     /// posts diagnostic summary on both PR and issue, removes `needs-review`, applies `needs-human`
     /// on both PR and issue, unassigns `@me`, assigns resolved human owner on the issue, clears
     /// Backlog `Owner` (`Needs human`), and emits `escalation.triggered`.
@@ -3448,7 +3448,7 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
@@ -3470,14 +3470,16 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
         checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = pr.number;
-        let mut corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        let stage = stage.into();
+        let mut corr = self.pr_corr(Some(issue_number), pr_number, None);
+        corr.stage = Some(stage.clone());
         corr.head_sha = Some(self.redact(&pr.head_sha));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(

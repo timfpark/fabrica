@@ -20739,7 +20739,7 @@ mod tests {
             FakeStageRunner::new(vec![]),
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
-            telemetry,
+            telemetry.clone(),
         );
 
         let outcome = runner.run_once().await.unwrap();
@@ -20756,6 +20756,7 @@ mod tests {
             g.merge_pr_attempts, 1,
             "permanent merge failure must not retry"
         );
+        escalation_telemetry::assert_merge_escalation(&g, &telemetry, 72, 75, "pr_merge_failed");
         assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
@@ -21593,6 +21594,7 @@ mod tests {
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
             let mut cfg = FabricaConfig::default();
             cfg.review.draft_pr_lifecycle = draft_pr_lifecycle;
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 cfg,
                 github.clone(),
@@ -21610,7 +21612,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             runner.ctx.repo = repo.into();
 
@@ -21629,6 +21631,13 @@ mod tests {
                 assert!(
                     g.merged_prs.is_empty(),
                     "case {label} must not merge Draft PR"
+                );
+                escalation_telemetry::assert_merge_escalation(
+                    &g,
+                    &telemetry,
+                    13,
+                    104,
+                    "pr_still_draft",
                 );
                 assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
                 let pr104 = g.open_prs.iter().find(|p| p.number == 104).unwrap();
