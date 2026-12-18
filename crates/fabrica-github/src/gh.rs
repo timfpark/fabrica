@@ -2,7 +2,7 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    MergePullRequestResult, ReviewRequestOutcome,
+    LabelApplication, MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -42,6 +42,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
+mod delivery;
 mod observation;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
@@ -55,6 +56,21 @@ pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
 const CLOSING_ISSUES_BATCH_SIZE: usize = 20;
 const CLOSING_ISSUES_FIELD: &str = "closingIssuesReferences(first: 100) {
     totalCount pageInfo { hasNextPage } nodes { number repository { nameWithOwner } }
+}";
+
+const REVIEW_COMMENTS_FRAGMENT: &str = "
+fragment ReviewComments on PullRequestReviewCommentConnection {
+  totalCount
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    id
+    databaseId
+    commit { oid }
+    author { __typename login }
+    authorAssociation
+    body
+    createdAt
+  }
 }";
 
 /// Page size for GraphQL `Issue.blockedBy(first: ...)` hydration (ADR 0019 Section 3).
@@ -141,7 +157,9 @@ impl GhExecutor for SystemGhExecutor {
         env_removals: &[String],
     ) -> Result<GhCommandOutput, GhError> {
         let mut cmd = Command::new("gh");
-        cmd.args(args).kill_on_drop(true);
+        cmd.args(args)
+            .env_remove(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV)
+            .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -236,6 +254,9 @@ pub enum GhError {
     #[error("GitHub API pagination error: {0}")]
     Pagination(String),
 
+    #[error("incomplete native dependency graph: {0}")]
+    DependencyGraph(String),
+
     #[error("cannot publish Check Run: {0}")]
     CheckRun(String),
 
@@ -278,6 +299,8 @@ impl GhError {
 pub struct GhIssue {
     #[serde(default)]
     pub id: Option<u64>,
+    #[serde(rename = "type", default)]
+    pub issue_type: Option<GhIssueType>,
     pub number: u64,
     pub title: String,
     #[serde(default)]
@@ -295,6 +318,11 @@ pub struct GhIssue {
     /// Present on GitHub `/issues` responses when the item is actually a pull request.
     #[serde(default)]
     pub pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhIssueType {
+    pub name: String,
 }
 
 impl GhIssue {
@@ -568,24 +596,67 @@ struct GraphqlReviewDecision {
 
 #[derive(Debug, Deserialize)]
 struct GraphqlReviewThreadsNode {
-    #[serde(rename = "reviewThreads", default)]
-    review_threads: Option<GraphqlReviewThreadNodes>,
+    #[serde(rename = "reviewThreads")]
+    review_threads: GraphqlReviewThreadNodes,
 }
 
 #[derive(Debug, Deserialize)]
 struct GraphqlPageInfo {
-    #[serde(rename = "hasNextPage", default)]
+    #[serde(rename = "hasNextPage")]
     has_next_page: bool,
-    #[serde(rename = "endCursor", default)]
+    #[serde(rename = "endCursor")]
     end_cursor: Option<String>,
+}
+
+impl GraphqlPageInfo {
+    fn next_cursor(
+        self,
+        connection: &str,
+        seen: &mut HashSet<String>,
+        max_pages: usize,
+    ) -> Result<Option<String>, GhError> {
+        if !self.has_next_page {
+            return Ok(None);
+        }
+        let cursor = self
+            .end_cursor
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| {
+                GhError::Pagination(format!(
+                    "GraphQL {connection} returned hasNextPage=true without an endCursor"
+                ))
+            })?;
+        if !seen.insert(cursor.clone()) {
+            return Err(GhError::Pagination(format!(
+                "GraphQL {connection} pagination loop detected: repeated cursor"
+            )));
+        }
+        if seen.len() >= max_pages {
+            return Err(GhError::Pagination(format!(
+                "pagination safety limit of {max_pages} pages exceeded for GraphQL {connection}"
+            )));
+        }
+        Ok(Some(cursor))
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct GraphqlReviewThreadNodes {
-    #[serde(rename = "pageInfo", default)]
-    page_info: Option<GraphqlPageInfo>,
-    #[serde(default)]
+    #[serde(rename = "pageInfo")]
+    page_info: GraphqlPageInfo,
     nodes: Vec<GraphqlReviewThread>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlThreadResponse {
+    data: Option<GraphqlThreadData>,
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlThreadData {
+    node: Option<GraphqlReviewThread>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,13 +676,14 @@ struct GraphqlReviewThread {
     diff_side: Option<DiffSide>,
     #[serde(rename = "startDiffSide")]
     start_diff_side: Option<DiffSide>,
-    #[serde(default)]
-    comments: Option<GraphqlThreadCommentNodes>,
+    comments: GraphqlThreadCommentNodes,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GraphqlThreadCommentNodes {
-    #[serde(default)]
+    total_count: usize,
+    page_info: GraphqlPageInfo,
     nodes: Vec<GraphqlThreadComment>,
 }
 
@@ -629,6 +701,22 @@ struct GraphqlThreadComment {
     body: String,
     #[serde(rename = "createdAt", default)]
     created_at: Option<DateTime<Utc>>,
+}
+
+impl From<GraphqlThreadComment> for PrReviewThreadComment {
+    fn from(c: GraphqlThreadComment) -> Self {
+        Self {
+            id: c.id,
+            database_id: c.database_id,
+            commit_id: c.commit.map(|commit| commit.oid),
+            author: c
+                .author
+                .map_or_else(|| "unknown".to_string(), GraphqlActor::into_login),
+            author_association: parse_author_association(c.author_association.as_deref()),
+            body: c.body,
+            created_at: c.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -860,6 +948,8 @@ struct GraphqlWorkGraphProbeResponse {
 #[derive(Debug, Deserialize)]
 struct RawTimelineEvent {
     #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default)]
     event: Option<String>,
     #[serde(default)]
     actor: Option<GhUser>,
@@ -899,8 +989,16 @@ struct MergePrResponse {
 #[derive(Debug, Deserialize)]
 struct CreatedIssueResponse {
     number: u64,
+    id: Option<u64>,
     #[serde(default)]
     html_url: String,
+}
+
+#[derive(Default)]
+pub(crate) struct IssueCreation<'a> {
+    pub assignees: &'a [String],
+    pub issue_type: Option<&'a str>,
+    pub retry_server_errors: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1652,6 +1750,22 @@ impl<E: GhExecutor> GhClient<E> {
         Ok((issues_only, resp))
     }
 
+    pub(crate) async fn list_decomposition_candidates(
+        &self,
+        repo: &str,
+        posted: DateTime<Utc>,
+    ) -> Result<Vec<GhIssue>, GhError> {
+        // REST `since` is exclusive. Include the posting second and avoid search index lag.
+        let since = url_encode_query_component(
+            &(posted - chrono::Duration::seconds(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+        let endpoint = format!("/repos/{repo}/issues?state=all&since={since}&per_page=100");
+        let (mut issues, _) = self.get_paginated_list::<GhIssue>(&endpoint, false).await?;
+        issues.retain(|issue| issue.pull_request.is_none());
+        Ok(issues)
+    }
+
     /// Discovers the central Backlog Issue per ADR 0002 & ADR 0005.
     pub async fn discover_backlog_issue(
         &self,
@@ -2229,7 +2343,12 @@ impl<E: GhExecutor> GhClient<E> {
             .await?;
         if resp.status_code == 422 {
             let lower = resp.body.to_ascii_lowercase();
-            if lower.contains("already") || lower.contains("duplicate") {
+            if lower.contains("already exists")
+                || lower.contains("already_exists")
+                || lower.contains("already a dependency")
+                || lower.contains("already blocked by this issue")
+                || lower.contains("duplicate")
+            {
                 return Ok(false);
             }
             return Err(GhError::ApiStatus {
@@ -2676,12 +2795,12 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
-    pub async fn latest_label_actor(
+    pub async fn latest_label_application(
         &self,
         repo: &str,
         issue_number: u64,
         label: &str,
-    ) -> Result<Option<Actor>, GhError> {
+    ) -> Result<Option<LabelApplication>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
         let (events, _) = self
             .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
@@ -2697,14 +2816,17 @@ impl<E: GhExecutor> GhClient<E> {
                         .is_some_and(|l| l.name.eq_ignore_ascii_case(label))
             })
             .filter(|event| event.event.as_deref() == Some("labeled"))
-            .and_then(|event| event.actor)
-            .filter(|actor| {
+            .and_then(|event| {
+                let actor = event.actor?;
                 actor
                     .user_type
                     .as_deref()
                     .is_none_or(|kind| kind == "User" || kind == "Bot")
-            })
-            .map(|actor| actor.to_actor()))
+                    .then(|| LabelApplication {
+                        actor: actor.to_actor(),
+                        created_at: event.created_at,
+                    })
+            }))
     }
 
     /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
@@ -3223,6 +3345,25 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<(), GhError> {
         let encoded = url_encode_query_component(label);
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/labels/{encoded}");
+        // A retry after a lost response could remove a newly applied human pause.
+        if label.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+            return match self
+                .request(
+                    "DELETE",
+                    &endpoint,
+                    None,
+                    false,
+                    RequestPolicy::SingleAttempt,
+                )
+                .await
+            {
+                Ok(_)
+                | Err(GhError::ApiStatus {
+                    status_code: 404, ..
+                }) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
         let _ = self
             .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404])
             .await?;
@@ -3412,8 +3553,71 @@ impl<E: GhExecutor> GhClient<E> {
         })
     }
 
-    /// Lists all pull request review threads (with resolution state and comments) via GraphQL
-    /// cursor pagination (`pageInfo { hasNextPage endCursor }`).
+    async fn complete_thread_comments(
+        &self,
+        thread_id: &str,
+        first: GraphqlThreadCommentNodes,
+    ) -> Result<Vec<PrReviewThreadComment>, GhError> {
+        let query = "
+query($threadId: ID!, $after: String!) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      id
+      comments(first: 50, after: $after) { ...ReviewComments }
+    }
+  }
+}";
+        let mut comments = first.nodes;
+        let mut page_info = first.page_info;
+        let mut seen_cursors = HashSet::new();
+        while let Some(after) = page_info.next_cursor(
+            "review thread comments",
+            &mut seen_cursors,
+            self.max_pagination_pages,
+        )? {
+            let payload = serde_json::json!({
+                "query": format!("{query}\n{REVIEW_COMMENTS_FRAGMENT}"),
+                "variables": { "threadId": thread_id, "after": after }
+            });
+            let response: GraphqlThreadResponse = self.query_graphql(&payload).await?;
+            if !response.errors.is_empty() {
+                return Err(self.graphql_error(&response.errors, "review thread comments query"));
+            }
+            let page = response
+                .data
+                .and_then(|d| d.node)
+                .filter(|t| t.id == thread_id)
+                .ok_or_else(|| {
+                    GhError::Pagination("Missing or mismatched GraphQL review thread".into())
+                })?
+                .comments;
+            if page.total_count != first.total_count || page.nodes.is_empty() {
+                return Err(GhError::Pagination(
+                    "GraphQL review thread comments changed or missing during pagination".into(),
+                ));
+            }
+            comments.extend(page.nodes);
+            page_info = page.page_info;
+        }
+        if comments.len() != first.total_count {
+            return Err(GhError::Pagination(format!(
+                "Incomplete GraphQL review thread: expected {} comments, received {}",
+                first.total_count,
+                comments.len()
+            )));
+        }
+        if !seen_cursors.is_empty() {
+            let mut ids = HashSet::new();
+            if comments.iter().any(|c| !ids.insert(&c.id)) {
+                return Err(GhError::Pagination(
+                    "Overlapping GraphQL review thread comment pages".into(),
+                ));
+            }
+        }
+        Ok(comments.into_iter().map(Into::into).collect())
+    }
+
+    /// Lists review threads and their complete, ordered discussions with independent cursor limits.
     pub async fn get_pr_review_threads(
         &self,
         repo: &str,
@@ -3440,28 +3644,19 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           startLine
           diffSide
           startDiffSide
-          comments(first: 50) {
-            nodes {
-              id
-              databaseId
-              commit { oid }
-              author { __typename login }
-              authorAssociation
-              body
-              createdAt
-            }
-          }
+          comments(first: 50) { ...ReviewComments }
         }
       }
     }
   }
 }
 ";
+        let query = format!("{query}\n{REVIEW_COMMENTS_FRAGMENT}");
         let mut all_threads = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
 
-        for page_index in 0..self.max_pagination_pages {
+        loop {
             let payload = serde_json::json!({
                 "query": query,
                 "variables": {
@@ -3472,16 +3667,15 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                 }
             });
 
-            let Some(review_threads) = self
+            let review_threads = self
                 .query_pull_request::<GraphqlReviewThreadsNode>(&payload, "reviewThreads")
                 .await?
-                .and_then(|pr| pr.review_threads)
-            else {
-                return Ok(all_threads);
-            };
+                .ok_or_else(|| GhError::Pagination("Missing GraphQL reviewThreads page".into()))?
+                .review_threads;
 
-            all_threads.extend(review_threads.nodes.into_iter().map(|t| {
-                PrReviewThread {
+            for t in review_threads.nodes {
+                let comments = self.complete_thread_comments(&t.id, t.comments).await?;
+                all_threads.push(PrReviewThread {
                     id: t.id,
                     is_resolved: t.is_resolved,
                     is_outdated: t.is_outdated,
@@ -3490,65 +3684,19 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                     start_line: t.start_line,
                     diff_side: t.diff_side,
                     start_diff_side: t.start_diff_side,
-                    comments: t
-                        .comments
-                        .map_or_else(Vec::new, |c| c.nodes)
-                        .into_iter()
-                        .map(|c| PrReviewThreadComment {
-                            id: c.id,
-                            database_id: c.database_id,
-                            commit_id: c.commit.map(|commit| commit.oid),
-                            author: c
-                                .author
-                                .map_or_else(|| "unknown".to_string(), GraphqlActor::into_login),
-                            author_association: parse_author_association(
-                                c.author_association.as_deref(),
-                            ),
-                            body: c.body,
-                            created_at: c.created_at,
-                        })
-                        .collect(),
-                }
-            }));
+                    comments,
+                });
+            }
 
-            let Some(page_info) = review_threads.page_info else {
-                return Ok(all_threads);
-            };
-            if !page_info.has_next_page {
+            cursor = review_threads.page_info.next_cursor(
+                "reviewThreads",
+                &mut seen_cursors,
+                self.max_pagination_pages,
+            )?;
+            if cursor.is_none() {
                 return Ok(all_threads);
             }
-
-            let next_cursor = page_info
-                .end_cursor
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .ok_or_else(|| {
-                    GhError::Pagination(
-                        "GraphQL reviewThreads returned hasNextPage=true without an endCursor"
-                            .to_string(),
-                    )
-                })?;
-
-            if !seen_cursors.insert(next_cursor.clone()) {
-                return Err(GhError::Pagination(self.redact(&format!(
-                    "GraphQL reviewThreads pagination loop detected: repeated cursor '{next_cursor}'"
-                ))));
-            }
-
-            if page_index + 1 >= self.max_pagination_pages {
-                return Err(GhError::Pagination(format!(
-                    "pagination safety limit of {} pages exceeded for GraphQL reviewThreads on '{repo}#{pr_number}'",
-                    self.max_pagination_pages
-                )));
-            }
-
-            cursor = Some(next_cursor);
         }
-
-        Err(GhError::Pagination(format!(
-            "pagination safety limit of {} pages exceeded for GraphQL reviewThreads on '{repo}#{pr_number}'",
-            self.max_pagination_pages
-        )))
     }
 
     /// Posts a reply to a pull request review thread via GraphQL `addPullRequestReviewThreadReply`.
@@ -3632,6 +3780,55 @@ mutation($threadId: ID!) {
                 })
             })
             .collect())
+    }
+
+    pub async fn needs_human_history(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<NeedsHumanEvent>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{number}/timeline?per_page=100");
+        let (events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
+        let invalid = || GhError::Json(format!("ambiguous needs-human timeline on #{number}"));
+        let mut history = Vec::new();
+        let mut ids = HashSet::new();
+        for event in events {
+            let applied = match event.event.as_deref() {
+                Some("labeled") => true,
+                Some("unlabeled") => false,
+                Some(_) => continue,
+                None => return Err(invalid()),
+            };
+            let label = event.label.ok_or_else(invalid)?;
+            if !label.name.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+                continue;
+            }
+            let id = event
+                .id
+                .as_u64()
+                .filter(|id| *id != 0)
+                .ok_or_else(invalid)?;
+            let actor = event.actor.ok_or_else(invalid)?;
+            let created_at = event.created_at.ok_or_else(invalid)?;
+            if !ids.insert(id)
+                || actor.login.trim().is_empty()
+                || !matches!(actor.user_type.as_deref(), Some("User" | "Bot"))
+                || history.last().is_some_and(|last: &NeedsHumanEvent| {
+                    last.applied == applied || last.created_at > created_at
+                })
+            {
+                return Err(invalid());
+            }
+            history.push(NeedsHumanEvent {
+                id,
+                applied,
+                actor: actor.to_actor(),
+                created_at,
+            });
+        }
+        Ok(history)
     }
 
     /// Fetches all `needs-human` `unlabeled` timeline events on a PR across all pages and
@@ -4048,10 +4245,20 @@ mutation($threadId: ID!) {
 
     /// Explicitly closes a GitHub issue as `completed` via `PATCH /repos/{owner}/{repo}/issues/{n}`.
     pub async fn close_issue(&self, repo: &str, issue_number: u64) -> Result<(), GhError> {
+        self.close_issue_with_reason(repo, issue_number, "completed")
+            .await
+    }
+
+    pub(crate) async fn close_issue_with_reason(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        reason: &str,
+    ) -> Result<(), GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}");
         let payload = serde_json::json!({
             "state": "closed",
-            "state_reason": "completed",
+            "state_reason": reason,
         });
         let _ = self
             .api_request("PATCH", &endpoint, Some(&payload), false)
@@ -4068,18 +4275,27 @@ mutation($threadId: ID!) {
         labels: &[String],
         assignees: &[String],
     ) -> Result<CreatedIssue, GhError> {
-        self.create_issue_with_retry(repo, title, body_markdown, labels, assignees, true)
-            .await
+        self.create_issue_with_options(
+            repo,
+            title,
+            body_markdown,
+            labels,
+            IssueCreation {
+                assignees,
+                retry_server_errors: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    pub(crate) async fn create_issue_with_retry(
+    pub(crate) async fn create_issue_with_options(
         &self,
         repo: &str,
         title: &str,
         body_markdown: &str,
         labels: &[String],
-        assignees: &[String],
-        retry_server_errors: bool,
+        creation: IssueCreation<'_>,
     ) -> Result<CreatedIssue, GhError> {
         let endpoint = format!("/repos/{repo}/issues");
         let mut obj = serde_json::Map::new();
@@ -4091,13 +4307,19 @@ mutation($threadId: ID!) {
         if !labels.is_empty() {
             obj.insert("labels".to_string(), serde_json::json!(labels));
         }
-        if !assignees.is_empty() {
-            obj.insert("assignees".to_string(), serde_json::json!(assignees));
+        if !creation.assignees.is_empty() {
+            obj.insert(
+                "assignees".to_string(),
+                serde_json::json!(creation.assignees),
+            );
+        }
+        if let Some(name) = creation.issue_type {
+            obj.insert("type".into(), serde_json::json!(name));
         }
         let payload = serde_json::Value::Object(obj);
         // A lost response may already have created the issue. Reconcile by
         // discovery on the next run rather than blindly replaying a POST.
-        let policy = if retry_server_errors {
+        let policy = if creation.retry_server_errors {
             RequestPolicy::Standard {
                 allowed_statuses: &[],
             }
@@ -4111,6 +4333,7 @@ mutation($threadId: ID!) {
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         Ok(CreatedIssue {
             number: parsed.number,
+            database_id: parsed.id,
             url: parsed.html_url,
         })
     }
@@ -4462,6 +4685,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod delivery;
     mod dismissal;
     mod runner_lease;
 
@@ -5330,6 +5554,123 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn decomposition_scans_all_issue_pages_and_never_replays_ambiguous_creates() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/issues?state=all&page=2>; rel=\"next\"\r\n",
+                r#"[{"number":50,"title":"PR","state":"open","pull_request":{}}]"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"number":51,"title":"Child","state":"closed","body":"marker","user":{"login":"alpha[bot]","type":"Bot"}}]"#,
+            ),
+            pr_rejected(502, "lost response"),
+            http_200_with_headers("", "{}"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let issues = adapter
+            .list_decomposition_candidates("example/demo", DateTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].author.as_ref().unwrap().login, "alpha[bot]");
+        assert_eq!(issues[0].body, "marker");
+        assert!(
+            adapter
+                .create_decomposition_child("example/demo", "Child", "marker", &[], None)
+                .await
+                .is_err()
+        );
+        adapter
+            .close_superseded_issue("example/demo", 42)
+            .await
+            .unwrap();
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0].args[4].contains("state=all&since="));
+        assert_eq!(calls[3].args[4], "/repos/example/demo/issues/42");
+        assert_eq!(
+            check_body(&calls[3]),
+            serde_json::json!({"state":"closed","state_reason":"not_planned"})
+        );
+    }
+
+    #[tokio::test]
+    async fn decomposition_adapter_links_typed_child_by_database_id_across_retries() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::{GitHubAgentPort, IssueLinkMutation::*};
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"id":7042,"number":42,"title":"Parent","state":"open","type":{"name":"Story"}}"#,
+            ),
+            http_200_with_headers("", r#"{"id":8051,"number":51}"#),
+            pr_rejected(501, "Not Implemented"),
+            http_200_with_headers("", "{}"),
+            pr_rejected(422, "Blocked by issue already exists"),
+            pr_rejected(404, "Not Found"),
+            pr_rejected(422, "Cannot add circular dependency"),
+            pr_rejected(422, "Issue already has the maximum number of dependencies"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let repo = "example/demo";
+        let parent = adapter.get_issue_uncached(repo, 42).await.unwrap();
+        let child = adapter
+            .create_decomposition_child(
+                repo,
+                "Child",
+                "marker",
+                &["review".into()],
+                parent.issue_type.as_deref(),
+            )
+            .await
+            .unwrap();
+        let child_id = child.database_id.unwrap();
+        let blocker = AddBlockedBy {
+            issue: 42,
+            blocker_id: child_id,
+        };
+        for link in [
+            AddSubIssue {
+                parent: 42,
+                child_id,
+            },
+            blocker,
+            blocker,
+            RemoveBlockedBy {
+                issue: 60,
+                blocker_id: parent.database_id.unwrap(),
+            },
+        ] {
+            adapter.apply_issue_link(repo, link).await.unwrap();
+        }
+        assert!(adapter.apply_issue_link(repo, blocker).await.is_err());
+        assert!(adapter.apply_issue_link(repo, blocker).await.is_err());
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(
+            check_body(&calls[1]),
+            serde_json::json!({"title":"Child","body":"marker","labels":["review"],"type":"Story"})
+        );
+        assert_eq!(
+            check_body(&calls[2]),
+            serde_json::json!({"sub_issue_id":8051})
+        );
+        assert_eq!(
+            calls[3].args[4],
+            "/repos/example/demo/issues/42/dependencies/blocked_by"
+        );
+        assert_eq!(check_body(&calls[3]), serde_json::json!({"issue_id":8051}));
+        assert_eq!(
+            calls[5].args[4],
+            "/repos/example/demo/issues/60/dependencies/blocked_by/7042"
+        );
+    }
+
+    #[tokio::test]
     async fn human_review_request_posts_one_reviewer_and_preserves_rejection_status() {
         use crate::agent_adapter::GitHubAgentAdapter;
         use fabrica_core::agent::GitHubAgentPort;
@@ -5868,10 +6209,11 @@ X-RateLimit-Remaining: 4990\r\n\
     async fn review_threads_hydrate_suggestion_scope_in_one_query() {
         let resp = http_200_with_headers(
             "",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
             {"id":"t","line":4,"startLine":2,"diffSide":"RIGHT","startDiffSide":"LEFT",
-             "comments":{"nodes":[{"id":"a","commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"id":"b","commit":null}]}},
-            {"id":"single","line":1,"diffSide":"RIGHT","startLine":null,"startDiffSide":null}
+             "comments":{"pageInfo":{"hasNextPage":false},"totalCount":2,"nodes":[{"id":"a","commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"id":"b","commit":null}]}},
+            {"id":"single","line":1,"diffSide":"RIGHT","startLine":null,"startDiffSide":null,
+             "comments":{"pageInfo":{"hasNextPage":false},"totalCount":0,"nodes":[]}}
         ]}}}}}"#,
         );
         let client =
@@ -5906,7 +6248,7 @@ X-RateLimit-Remaining: 4990\r\n\
         let resp = GhCommandOutput {
             status_code: 0,
             stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:45:00 GMT\r\n\r\n\
-{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"id\":\"PRRT_1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"src/lib.rs\",\"line\":10,\"comments\":{\"nodes\":[{\"id\":\"PRRC_1\",\"databaseId\":1,\"author\":{\"__typename\":\"Bot\",\"login\":\"fabrica-alejandro\"},\"authorAssociation\":\"NONE\",\"body\":\"Addressed\",\"createdAt\":\"2026-12-10T21:44:00Z\"},{\"id\":\"PRRC_2\",\"databaseId\":2,\"author\":{\"__typename\":\"User\",\"login\":\"alice\"},\"authorAssociation\":\"MEMBER\",\"body\":\"Thanks\",\"createdAt\":\"2026-12-10T21:44:30Z\"}]}}]}}}}}"
+{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"PRRT_1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"src/lib.rs\",\"line\":10,\"comments\":{\"pageInfo\":{\"hasNextPage\":false},\"totalCount\":2,\"nodes\":[{\"id\":\"PRRC_1\",\"databaseId\":1,\"author\":{\"__typename\":\"Bot\",\"login\":\"fabrica-alejandro\"},\"authorAssociation\":\"NONE\",\"body\":\"Addressed\",\"createdAt\":\"2026-12-10T21:44:00Z\"},{\"id\":\"PRRC_2\",\"databaseId\":2,\"author\":{\"__typename\":\"User\",\"login\":\"alice\"},\"authorAssociation\":\"MEMBER\",\"body\":\"Thanks\",\"createdAt\":\"2026-12-10T21:44:30Z\"}]}}]}}}}}"
                 .to_string(),
             stderr: String::new(),
         };
@@ -6556,6 +6898,58 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn paired_hold_history_paginates_and_refuses_incomplete_newer_evidence() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/demo/issues/42/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"event":"commented"},{"event":"labeled","id":501,"label":{"name":"needs-human"},"actor":{"login":"agent[bot]","type":"Bot"},"created_at":"2026-12-13T16:32:29Z"}]"#,
+        );
+        let last = http_200_with_headers(
+            "",
+            r#"[{"event":"unlabeled","id":502,"label":{"name":"needs-human"},"actor":{"login":"maintainer","type":"User"},"created_at":"2026-12-13T16:32:30Z"}]"#,
+        );
+        let incomplete = http_200_with_headers(
+            "",
+            r#"[{"event":"unlabeled","label":{"name":"needs-human"},"actor":null}]"#,
+        );
+        let mock = MockGhExecutor::new(vec![first.clone(), last, first, incomplete]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let history = client
+            .needs_human_history("example/demo", 42)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0].applied && history[0].actor.is_bot);
+        assert_eq!(history[1].id, 502);
+        assert!(!history[1].applied);
+        assert!(
+            client
+                .needs_human_history("example/demo", 42)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_hold_delete_does_not_retry_an_ambiguous_write() {
+        let mock = MockGhExecutor::new(vec![
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 503 Unavailable\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+            http_200_with_headers("", "[]"),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        assert!(
+            client
+                .remove_label_optional("example/demo", 42, "needs-human")
+                .await
+                .is_err()
+        );
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn needs_human_unlabel_on_page_2_resets_compute_pr_attempt_counts() {
         use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
 
@@ -6657,7 +7051,7 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"[
             {"event":"unlabeled","label":{"name":"needs-decomposition"}},
-            {"event":"labeled","label":{"name":"Needs-Decomposition"},"actor":{"login":"peer","type":"Bot"}},
+            {"event":"labeled","label":{"name":"Needs-Decomposition"},"actor":{"login":"peer","type":"Bot"},"created_at":"2026-12-10T15:00:00Z"},
             {"event":"labeled","label":{"name":"other"},"actor":{"login":"alice","type":"User"}}
         ]"#,
         );
@@ -6669,10 +7063,16 @@ X-RateLimit-Remaining: 4990\r\n\
         ]"#,
         );
         let client = check_client(vec![first, second, removed]);
-        for expected in [Some(Actor::bot("peer")), None] {
+        for expected in [
+            Some(LabelApplication {
+                actor: Actor::bot("peer"),
+                created_at: Some("2026-12-10T15:00:00Z".parse().unwrap()),
+            }),
+            None,
+        ] {
             assert_eq!(
                 client
-                    .latest_label_actor("example-org/example-repo", 77, "needs-decomposition")
+                    .latest_label_application("example-org/example-repo", 77, "needs-decomposition")
                     .await
                     .unwrap(),
                 expected
@@ -7375,18 +7775,150 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn review_threads_use_comment_51_for_feedback_in_both_reply_orders() {
+        use fabrica_core::convergence::{
+            actionable_unresolved_review_threads, build_stage5a_feedback_entries,
+        };
+        use serde_json::json;
+
+        let thread = |id: &str, author: &str| {
+            let nodes: Vec<_> = (1..=50)
+                .map(|n| {
+                    json!({
+                        "id": format!("{id}-{n}"), "databaseId": n,
+                        "author": {"login": author}, "body": format!("comment {n}")
+                    })
+                })
+                .collect();
+            json!({"id": id, "isResolved": false, "comments": {
+                "totalCount": 51, "nodes": nodes,
+                "pageInfo": {"hasNextPage": true, "endCursor": format!("{id}-cursor")}
+            }})
+        };
+        let first = json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": false},
+            "nodes": [thread("correction", "writer[bot]"), thread("answered", "peer")]
+        }}}}});
+        let reply = |id: &str, author: &str| {
+            let page = json!({"data": {"node": {"id": id, "comments": {
+                "totalCount": 51, "pageInfo": {"hasNextPage": false},
+                "nodes": [{
+                    "id": format!("{id}-51"), "databaseId": 51, "commit": {"oid": "abc"},
+                    "author": {"__typename": "Bot", "login": author}, "body": "latest reply"
+                }]
+            }}}});
+            http_200_with_headers("", &page.to_string())
+        };
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers("", &first.to_string()),
+            reply("correction", "peer"),
+            reply("answered", "writer"),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let threads = client
+            .get_pr_review_threads("example/repo", 1)
+            .await
+            .unwrap();
+        let actionable = actionable_unresolved_review_threads("writer[bot]", &threads);
+        let feedback = build_stage5a_feedback_entries(&actionable, &[]);
+        assert_eq!(feedback.expected_ids, ["correction"]);
+        assert!(
+            feedback.thread_entries[0]
+                .body
+                .ends_with("comment 50\n- @peer[bot]:\nlatest reply\n")
+        );
+        assert_eq!(threads.len(), 2);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (thread, call) in threads.iter().zip(&calls[1..]) {
+            assert!(
+                thread
+                    .comments
+                    .iter()
+                    .map(|c| c.database_id)
+                    .eq((1..=51).map(Some))
+            );
+            assert_eq!(thread.comments[50].commit_id.as_deref(), Some("abc"));
+            let body: serde_json::Value =
+                serde_json::from_str(call.input_body.as_deref().unwrap()).unwrap();
+            let query = body["query"].as_str().unwrap();
+            assert!(query.contains("node(id: $threadId)"));
+            assert!(query.contains("comments(first: 50, after: $after)"));
+            assert_eq!(body["variables"]["threadId"], thread.id);
+            assert_eq!(body["variables"]["after"], format!("{}-cursor", thread.id));
+        }
+    }
+
+    #[tokio::test]
+    async fn review_threads_reject_incomplete_comment_pages() {
+        use serde_json::json;
+
+        let first = |page_info: serde_json::Value| {
+            let page = json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [{"id": "t", "comments": {
+                    "totalCount": 3, "nodes": [{"id": "a"}], "pageInfo": page_info
+                }}]
+            }}}}});
+            http_200_with_headers("", &page.to_string())
+        };
+        let more = json!({"hasNextPage": true, "endCursor": "next"});
+        let continued = |info: &serde_json::Value, nodes: serde_json::Value| {
+            let page = json!({"data": {"node": {"id": "t", "comments": {
+                "totalCount": 3, "nodes": nodes, "pageInfo": info
+            }}}});
+            http_200_with_headers("", &page.to_string())
+        };
+        let done = json!({"hasNextPage": false});
+        let one = json!([{"id": "b"}]);
+        for (pages, cap) in [
+            (vec![first(json!(null))], 2),
+            (vec![first(json!({"hasNextPage": true}))], 2),
+            (vec![first(more.clone())], 1),
+            (vec![first(more.clone()), continued(&more, one.clone())], 3),
+            (vec![first(more.clone()), continued(&done, one)], 2),
+            (
+                vec![
+                    first(more.clone()),
+                    continued(&done, json!([{"id": "a"}, {"id": "b"}])),
+                ],
+                2,
+            ),
+            (
+                vec![
+                    first(more),
+                    http_200_with_headers("", r#"{"data":{"node":null}}"#),
+                ],
+                2,
+            ),
+        ] {
+            let expected_calls = pages.len();
+            let client =
+                GhClient::with_executor(MockGhExecutor::new(pages), None, SecretRedactor::new())
+                    .without_sleep()
+                    .with_max_pagination_pages(cap);
+            let result = client.get_pr_review_threads("example/repo", 1).await;
+            assert!(
+                matches!(result, Err(GhError::Pagination(_) | GhError::Json(_))),
+                "{result:?}"
+            );
+            assert_eq!(client.executor.calls.lock().unwrap().len(), expected_calls);
+        }
+    }
+
+    #[tokio::test]
     async fn get_pr_review_threads_paginates_via_graphql_cursor_and_enforces_page_cap() {
         let page1 = http_200_with_headers(
             "",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_1"},"nodes":[{"id":"PRRT_1","isResolved":false,"isOutdated":false,"path":"a.rs","line":1,"comments":{"nodes":[]}}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_1"},"nodes":[{"id":"PRRT_1","isResolved":false,"isOutdated":false,"path":"a.rs","line":1,"comments":{"pageInfo":{"hasNextPage":false},"totalCount":0,"nodes":[]}}]}}}}}"#,
         );
         let page2 = http_200_with_headers(
             "",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_2"},"nodes":[{"id":"PRRT_2","isResolved":true,"isOutdated":false,"path":"b.rs","line":2,"comments":{"nodes":[]}}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_2"},"nodes":[{"id":"PRRT_2","isResolved":true,"isOutdated":false,"path":"b.rs","line":2,"comments":{"pageInfo":{"hasNextPage":false},"totalCount":0,"nodes":[]}}]}}}}}"#,
         );
         let page3 = http_200_with_headers(
             "",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"CURSOR_3"},"nodes":[{"id":"PRRT_3","isResolved":false,"isOutdated":true,"path":"c.rs","line":3,"comments":{"nodes":[]}}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"CURSOR_3"},"nodes":[{"id":"PRRT_3","isResolved":false,"isOutdated":true,"path":"c.rs","line":3,"comments":{"pageInfo":{"hasNextPage":false},"totalCount":0,"nodes":[]}}]}}}}}"#,
         );
 
         let mock = MockGhExecutor::new(vec![page1, page2, page3]);

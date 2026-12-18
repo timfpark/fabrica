@@ -8,6 +8,7 @@ pub mod config;
 pub mod convergence;
 pub mod copilot;
 pub mod decomposition;
+pub mod delivery;
 pub mod diagnostics;
 pub mod escalations;
 pub mod governance;
@@ -25,6 +26,7 @@ pub mod stage;
 pub mod telemetry;
 pub mod telemetry_api;
 pub mod topology;
+pub mod webhook;
 pub mod worktree;
 
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;

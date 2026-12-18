@@ -1,6 +1,8 @@
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
-use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use crate::runner::paired_hold::HoldKind;
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
+use crate::stage_runtime::StageAttemptOutcome;
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
@@ -175,18 +177,12 @@ impl IssueAgentRunner {
             .github
             .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
             .await;
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await?;
+        let kind = if manual_merge_only_reason.is_some() {
+            HoldKind::ManualMerge
+        } else {
+            HoldKind::Author
+        };
+        self.apply_pr_hold(pr, &handoff_corr, kind).await?;
 
         // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
         self.unassign_self_from_issue_if_user(issue_number).await;
@@ -429,7 +425,7 @@ impl IssueAgentRunner {
                 .escalate_pr_to_human(
                     s6.issue.number,
                     live_pr,
-                    Stage::ConflictResolution,
+                    StageId::merge(),
                     "pr_still_draft",
                     &format!(
                         "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
@@ -466,7 +462,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         s6.issue.number,
                         &s6.merge_detail.pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "check_run_publish_failed",
                         &format!(
                             "Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"
@@ -520,6 +516,10 @@ impl IssueAgentRunner {
         let live_pr = &s6.merge_detail.pr;
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
+        if let Err(err) = self.guard_delivery_dispatch(live_pr).await {
+            let _ = s6.feature_worktree.cleanup();
+            return Err(err);
+        }
         let merge = self.stage_phase(&merge_corr, "merge");
         let merge_result = self
             .ports
@@ -607,7 +607,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         live_issue.number,
                         live_pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,
@@ -1006,7 +1006,7 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let attempt = self.run_stage_with_retries(&req, issue_budget).await;
+        let attempt = self.stages().attempts(&req, issue_budget).run().await;
         let _post_run = self.stage_phase(s7_corr, "post_run");
         let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
@@ -1032,7 +1032,6 @@ impl IssueAgentRunner {
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
-                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,

@@ -3,15 +3,43 @@ use chrono::{DateTime, Utc};
 use fabrica_core::escalations::EscalationStatus;
 use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
-    IssueEscalationFilter, IssueLifecycleKey, IssueTimelineResponse, IssuesListResponse,
-    IssuesQuery, PaginationQuery, StageBreakdownItem, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    TimelineDecompositionInput, TimelineEntry, TimelineEntrySource, decompose_issue_timeline,
-    normalize_issue_lifecycle_statuses,
+    IssueEscalationFilter, IssueLifecycleKey, IssueLifecycleSummary, IssueTimelineResponse,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
+    decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+
+pub(crate) async fn for_each_issue_lifecycle<S: TelemetryStore + ?Sized>(
+    store: &S,
+    query: &IssuesQuery,
+    page_size: usize,
+    mut visit: impl FnMut(IssueLifecycleSummary),
+) -> Result<(), TelemetryStoreError> {
+    let mut pagination = PaginationQuery {
+        limit: Some(page_size),
+        cursor: None,
+    };
+    let mut seen = HashSet::new();
+    loop {
+        let page = store.list_issue_lifecycles(query, &pagination).await?;
+        for lifecycle in page.issues {
+            visit(lifecycle);
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok(());
+        };
+        if next.trim().is_empty() || !seen.insert(next.clone()) {
+            return Err(TelemetryStoreError::Query(
+                "issue lifecycle pagination returned an empty or repeated cursor".into(),
+            ));
+        }
+        pagination.cursor = Some(next);
+    }
+}
 
 /// Read-only query service for `GET /v1/issues` and `GET /v1/issues/{issue_number}/timeline`
 /// per ADR 0007 Sections 5–6.
@@ -131,7 +159,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             return Ok(None);
         };
 
-        let stored_runner = self
+        let mut stored_runner = self
             .store
             .get_issue_events(repo, &summary.issue_trace_id)
             .await?;
@@ -140,6 +168,15 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             .get_issue_github_timeline(repo, issue_number)
             .await?;
 
+        stored_runner.sort_by(|a, b| crate::reconciler::runner_replay_order(&a.record, &b.record));
+        // Later evidence can change durations without changing the immutable SSE record.
+        for event in &mut stored_runner {
+            crate::reconciler::update_reconciled_fields(
+                &mut event.record,
+                &summary,
+                &github_events,
+            );
+        }
         let entries = build_timeline_entries(&stored_runner, &github_events);
         let runner_records: Vec<LogRecord> =
             stored_runner.into_iter().map(|ev| ev.record).collect();

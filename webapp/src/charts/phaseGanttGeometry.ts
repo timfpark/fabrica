@@ -824,6 +824,22 @@ function cycleKey(loopId: string, cycle: number): string {
   return `cycle-${loopId}-${cycle}`;
 }
 
+function recordedCycleTiming(record: LoopCycle | undefined) {
+  if (
+    record &&
+    Date.parse(record.started_at) <= Date.parse(record.ended_at) &&
+    Number.isFinite(record.wall_clock_ms) &&
+    record.wall_clock_ms >= 0
+  ) {
+    return {
+      startAt: record.started_at,
+      endAt: record.ended_at,
+      durationMs: record.wall_clock_ms,
+    };
+  }
+  return null;
+}
+
 function fitCycleTrack(
   track: PhaseGanttCycle[],
   viewBoxWidth: number,
@@ -850,6 +866,36 @@ function fitCycleTrack(
       cursor = x + width;
       return { ...cycle, x, width };
     });
+}
+
+function localRetryStage(
+  bars: readonly PhaseGanttBar[],
+  startMs: number,
+  endMs: number,
+): string | null {
+  let best: { stage: string; startMs: number; overlapMs: number } | null = null;
+  for (const bar of bars) {
+    if (bar.bucket !== "active_agent_execution" || bar.stage === null) continue;
+
+    const overlapMs =
+      Math.min(endMs, bar.endMs) - Math.max(startMs, bar.startMs);
+    if (startMs === endMs) {
+      if (startMs < bar.startMs || startMs >= bar.endMs) continue;
+    } else if (overlapMs <= 0) {
+      continue;
+    }
+
+    if (
+      best === null ||
+      overlapMs > best.overlapMs ||
+      (overlapMs === best.overlapMs &&
+        (bar.startMs < best.startMs ||
+          (bar.startMs === best.startMs && bar.stage < best.stage)))
+    ) {
+      best = { stage: bar.stage, startMs: bar.startMs, overlapMs };
+    }
+  }
+  return best?.stage ?? null;
 }
 
 function layoutCycles(
@@ -941,6 +987,11 @@ function layoutCycles(
       if (bar.stage !== null) stages.add(bar.stage);
       for (const agent of bar.agents) agents.add(agent);
     }
+    // Nested retries return to the local_checks gate, not a runner stage.
+    if (members.length === 0 && loopId === "local_check_retry") {
+      const stage = localRetryStage(bars, startMs, endMs);
+      if (stage !== null) stages.add(stage);
+    }
     if (stages.size === 0 && record?.return_node) {
       stages.add(record.return_node);
     }
@@ -956,9 +1007,12 @@ function layoutCycles(
       passKind,
       loopId,
       loopCycle,
-      startAt,
-      endAt,
-      durationMs: endMs - startMs,
+      // Visible members position the control but may omit gaps at either end.
+      ...(recordedCycleTiming(record) ?? {
+        startAt,
+        endAt,
+        durationMs: endMs - startMs,
+      }),
       x,
       width: right - x,
       stages: [...stages],

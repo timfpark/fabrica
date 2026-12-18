@@ -7,6 +7,7 @@ members = [
     "crates/fabrica-observability",
     "crates/fabrica-copilot",
     "crates/fabrica-agent",
+    "crates/fabrica-stage-decomposition",
     "crates/fabrica-telemetry",
     "crates/fabrica-telemetry-api",
     "crates/fabrica-runner",
@@ -46,12 +47,18 @@ fabrica-core = { path = "crates/fabrica-core" }
 fabrica-git = { path = "crates/fabrica-git" }
 fabrica-github = { path = "crates/fabrica-github" }
 fabrica-observability = { path = "crates/fabrica-observability" }
+fabrica-stage-decomposition = { path = "crates/fabrica-stage-decomposition" }
 fabrica-telemetry = { path = "crates/fabrica-telemetry" }
 fabrica-telemetry-postgres = { path = "crates/fabrica-telemetry-postgres" }
 fabrica-telemetry-sqlite = { path = "crates/fabrica-telemetry-sqlite" }
 futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+mime = "0.3"
 process-wrap = { version = "8", default-features = false, features = ["tokio1", "process-session"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.9"

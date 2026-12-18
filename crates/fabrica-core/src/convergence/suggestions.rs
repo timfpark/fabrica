@@ -1,4 +1,4 @@
-use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
     format_suggestion_marker, has_unclosed_html_comment, is_candidate_fabrica_comment,
 };
@@ -74,8 +74,8 @@ pub(super) fn render_review_prose(prose: &str) -> String {
 }
 
 fn suggestion_fence_len(code: &str) -> Option<usize> {
-    let longest = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-    (longest < 16).then_some(3.max(longest + 1))
+    let len = backtick_fence_len(code);
+    (len <= 16).then_some(len)
 }
 
 /// Check the normalized payload before signing or accepting it and return its safe fence length.

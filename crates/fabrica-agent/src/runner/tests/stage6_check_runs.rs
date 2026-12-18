@@ -25,6 +25,66 @@ fn approved_pr(head: &str) -> FakeGitHubState {
 }
 
 #[tokio::test]
+async fn paired_hold_release_cannot_substitute_for_exact_head_human_approval() {
+    let head = "d".repeat(40);
+    let mut state = approved_pr(&head);
+    state.hold_history = HashMap::from([(13, vec![]), (110, vec![])]);
+    state
+        .issues
+        .get_mut(&13)
+        .unwrap()
+        .labels
+        .push(LABEL_REQUIRE_HUMAN_MERGE.into());
+    state.check_runs.insert(head, green_ci());
+    state.write_permission_users.insert("operator".into());
+    state.human_owner = Some("operator".into());
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::HandedOffForHumanMerge { .. }
+    ));
+    {
+        let mut state = github.0.lock().unwrap();
+        state.open_prs[0].labels.clear();
+        state
+            .hold_history
+            .get_mut(&110)
+            .unwrap()
+            .push(NeedsHumanEvent {
+                id: 11001,
+                applied: false,
+                actor: Actor::human("operator"),
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 2, 0).unwrap(),
+            });
+    }
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::HandedOffForHumanMerge { .. }
+    ));
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == "issue.paired_hold" && e.fields["action"] == "released")
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.merge_pr_attempts, 0);
+    assert!(state.issues[&13].has_any_label(&[LABEL_REQUIRE_HUMAN_MERGE]));
+    assert!(state.issues[&13].has_any_label(&[LABEL_NEEDS_HUMAN]));
+}
+
+#[tokio::test]
 async fn review_ci_none_requires_manual_merge_without_a_synthetic_pass() {
     let mut state = approved_pr(&"d".repeat(40));
     state.human_owner = Some("owner".into());
@@ -129,6 +189,87 @@ async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
         assert_eq!(state.merge_pr_attempts, 0);
         assert_eq!(git.live_worktree_count(), 0);
     }
+}
+
+#[tokio::test]
+async fn delivery_drift_after_cycle_preflight_stops_dispatch_and_rediscovery() {
+    type Drift = fn(&mut DeliveryEvidence);
+    for change in [
+        (|e: &mut DeliveryEvidence| e.granted.clear()) as Drift,
+        |e| e.rules.clear(),
+        |e| e.default_branch = "trunk".into(),
+        |e| e.supported.clear(),
+    ] {
+        let head = "d".repeat(40);
+        let mut state = approved_pr(&head);
+        state.check_runs.insert(
+            head,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        let evidence = runner.read_delivery_evidence().await.unwrap();
+        evidence.check(runner.config(), "main").unwrap();
+        runner.delivery = Some(evidence);
+        let pr = github.0.lock().unwrap().open_prs[0].clone();
+        github.0.lock().unwrap().delivery_change = Some(change);
+        assert!(matches!(
+            runner.guard_delivery_dispatch(&pr).await,
+            Err(AgentError::UnsupportedCapability(_))
+        ));
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::UnsupportedCapability(_))
+        ));
+        assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    }
+}
+
+#[tokio::test]
+async fn delivery_check_rejects_new_required_context_after_gate_publication() {
+    let head = "d".repeat(40);
+    let mut state = approved_pr(&head);
+    state.after_gate_publication = Some(|state| {
+        state.delivery_change = Some(|e| {
+            e.classic_checks
+                .push(fabrica_core::governance::RequiredStatusCheck {
+                    context: "new-required".into(),
+                    integration_id: None,
+                });
+        });
+    });
+    state.check_runs.insert(
+        head,
+        vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+    );
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    )
+    .with_checks_write(true);
+    assert!(
+        matches!(runner.run_once().await, Err(AgentError::UnsupportedCapability(reason)) if reason.contains("changed"))
+    );
+    assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    assert_eq!(git.live_worktree_count(), 0);
 }
 
 #[tokio::test]
@@ -276,7 +417,10 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
     }
 }
 
-async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) -> Arc<FakeGitHub> {
+async fn run_gate_failure(
+    mut state: FakeGitHubState,
+    expected: CycleOutcome,
+) -> (Arc<FakeGitHub>, Arc<RecordingTelemetry>) {
     let head = "d".repeat(40);
     state.human_owner = Some("maintainer".into());
     state.write_permission_users.insert("maintainer".into());
@@ -307,6 +451,7 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
     );
     let github = FakeGitHub::new(state);
     let git = FakeGitWorkspace::new();
+    let telemetry = RecordingTelemetry::new();
     let mut config = FabricaConfig::default();
     config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
     let mut runner = make_runner(
@@ -317,7 +462,7 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
         FakeStageRunner::new(vec![]),
         FakeLocalChecks::new(vec![]),
         FakeRuntime::new(),
-        RecordingTelemetry::new(),
+        telemetry.clone(),
     )
     .with_checks_write(true);
     runner
@@ -327,9 +472,12 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
         .unwrap()
         .register_str("synthetic-private-value");
 
-    assert_eq!(runner.run_once().await.unwrap(), expected);
+    assert_eq!(Box::pin(runner.run_once()).await.unwrap(), expected);
     assert_eq!(git.live_worktree_count(), 0);
-    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        Box::pin(runner.run_once()).await.unwrap(),
+        CycleOutcome::Idle
+    );
     {
         let state = github.0.lock().unwrap();
         assert_eq!(state.merged_prs.len(), 0);
@@ -344,12 +492,12 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
             }));
         }
     }
-    github
+    (github, telemetry)
 }
 
 #[tokio::test]
 async fn stage6_gate_failure_escalates_before_merge_and_resumes_polling() {
-    let github = run_gate_failure(
+    let (github, telemetry) = run_gate_failure(
         FakeGitHubState {
             human_gate_publish_error: Some(503),
             ..Default::default()
@@ -363,11 +511,26 @@ async fn stage6_gate_failure_escalates_before_merge_and_resumes_polling() {
     let state = github.0.lock().unwrap();
     assert_eq!(state.merge_pr_attempts, 0);
     assert_eq!(state.published.len(), 1);
+    let escalation = escalation_telemetry::assert_merge_escalation(
+        &state,
+        &telemetry,
+        13,
+        110,
+        "check_run_publish_failed",
+    );
+    let failure = telemetry
+        .events()
+        .into_iter()
+        .find(|event| event.event == events::CHECK_RUN_PUBLISH_FAILED)
+        .unwrap();
+    assert_eq!(escalation.stage, failure.stage);
+    assert_eq!(escalation.issue_trace_id, failure.issue_trace_id);
+    assert_eq!(escalation.head_sha, failure.head_sha);
 }
 
 #[tokio::test]
 async fn stage6_gate_update_failure_preserves_manual_handoff_and_resumes_polling() {
-    let github = run_gate_failure(
+    let (github, _) = run_gate_failure(
         FakeGitHubState {
             merge_pr_error: Some("HTTP 403: cannot merge without `workflows` permission".into()),
             publish_errors: VecDeque::from([None, Some(503)]),

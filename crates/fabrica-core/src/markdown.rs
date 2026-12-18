@@ -6,6 +6,16 @@ pub struct MarkdownFence {
 }
 
 impl MarkdownFence {
+    /// Reads just the delimiter run; callers decide which indentation and info strings are valid.
+    pub(crate) fn from_prefix(line: &str) -> Option<Self> {
+        let &marker = line.as_bytes().first()?;
+        if !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+        let min_len = line.bytes().take_while(|&byte| byte == marker).count();
+        (min_len >= 3).then_some(Self { marker, min_len })
+    }
+
     /// Returns the fence marker character (``'`'`` or `'~'`).
     pub const fn marker(self) -> char {
         self.marker as char
@@ -22,6 +32,11 @@ impl MarkdownFence {
     }
 }
 
+pub(crate) fn backtick_fence_len(code: &str) -> usize {
+    let longest = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    3.max(longest + 1)
+}
+
 /// Detects a `CommonMark` §4.5 opening code fence on a single line.
 ///
 /// Enforces:
@@ -35,26 +50,12 @@ pub fn detect_opening_fence(line: &str) -> Option<MarkdownFence> {
     while i < bytes.len() && i < 3 && bytes[i] == b' ' {
         i += 1;
     }
-    if i >= bytes.len() {
-        return None;
-    }
-    let marker = bytes[i];
-    if marker != b'`' && marker != b'~' {
-        return None;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i] == marker {
-        i += 1;
-    }
-    let min_len = i - start;
-    if min_len < 3 {
-        return None;
-    }
+    let fence = MarkdownFence::from_prefix(&line[i..])?;
     // CommonMark §4.5: backtick code fence info strings cannot contain backticks.
-    if marker == b'`' && bytes[i..].contains(&b'`') {
+    if fence.marker == b'`' && bytes[i + fence.min_len..].contains(&b'`') {
         return None;
     }
-    Some(MarkdownFence { marker, min_len })
+    Some(fence)
 }
 
 /// Returns `true` when `line` is a `CommonMark` §4.5 closing code fence matching `fence`.

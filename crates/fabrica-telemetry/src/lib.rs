@@ -7,11 +7,13 @@ pub mod ingestion;
 pub mod issues;
 pub mod kpis;
 pub mod locks;
+mod merges;
 pub mod openapi;
 pub mod reconciler;
 pub mod reviews;
 pub mod stream;
 pub mod ui;
+pub mod webhook;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support;
@@ -30,10 +32,10 @@ pub use fleet::{
 };
 pub use http::{
     AgentActivityQuery, AgentsQuery, ApiErrorResponse, CiBaselinesQuery, CommandBaselinesQuery,
-    FleetAgentsQuery, IssueTimelineQuery, KpisSummaryQuery, ListIssuesQuery, LocksHealthQuery,
-    MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy,
-    ReviewsEffectivenessQuery, StreamEventsQuery, TelemetryApiError, TelemetryAuthConfig,
-    TelemetryServerConfig, build_telemetry_router,
+    FleetAgentsQuery, GitHubWebhookReceiver, IssueTimelineQuery, KpisSummaryQuery, ListIssuesQuery,
+    LocksHealthQuery, MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider,
+    ResolvedAuthPolicy, ReviewsEffectivenessQuery, StreamEventsQuery, TelemetryApiError,
+    TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
@@ -46,16 +48,18 @@ pub use reconciler::{
     DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_BACKLOG_LABEL, DEFAULT_RECONCILER_AGENT,
     DEFAULT_SWEEP_INTERVAL_SECONDS, DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler,
     ReconcileIssueOutcome, ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
+    WebhookProjection,
 };
 pub use reviews::{ReviewEffectivenessService, compute_reviews_effectiveness};
 pub use stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, DEFAULT_STREAM_CHANNEL_CAPACITY,
-    FleetUpdatedEvent, LifecycleUpdatedEvent, RESYNC_REASON_INVALID_LAST_EVENT_ID,
-    RESYNC_REASON_PROJECTION_TOPIC_RECONNECT, RESYNC_REASON_REPLAY_STORE_ERROR,
-    RESYNC_REASON_REPLAY_WINDOW_EXCEEDED, RESYNC_REASON_STREAM_LAGGED, SSE_EVENT_FLEET_UPDATED,
-    SSE_EVENT_LIFECYCLE_UPDATED, SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED,
-    SSE_EVENT_TELEMETRY_EVENT, StreamFilter, StreamHeartbeatEvent, StreamNotification,
-    StreamResyncRequiredEvent, StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
+    FleetUpdatedEvent, LifecycleUpdatedEvent, RESYNC_REASON_FLEET_PUBLISH_FAILED,
+    RESYNC_REASON_INVALID_LAST_EVENT_ID, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT,
+    RESYNC_REASON_REPLAY_STORE_ERROR, RESYNC_REASON_REPLAY_WINDOW_EXCEEDED,
+    RESYNC_REASON_STREAM_LAGGED, SSE_EVENT_FLEET_UPDATED, SSE_EVENT_LIFECYCLE_UPDATED,
+    SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED, SSE_EVENT_TELEMETRY_EVENT,
+    StreamFilter, StreamHeartbeatEvent, StreamNotification, StreamResyncRequiredEvent,
+    StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
 };
 pub use ui::{
     UI_CACHE_CONTROL_IMMUTABLE, UI_CACHE_CONTROL_NO_CACHE, UI_CONTENT_SECURITY_POLICY,

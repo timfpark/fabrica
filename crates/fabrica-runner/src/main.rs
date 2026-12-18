@@ -18,7 +18,7 @@ use doctor::{
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
 use fabrica_agent::runner::{
-    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts,
+    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts, delivery,
 };
 use fabrica_agent::runner_lease::RunnerLeaseGuard;
 use fabrica_agent::runtime::SystemAgentRuntime;
@@ -51,6 +51,7 @@ use fabrica_observability::metrics::build_metrics_sink;
 use fabrica_observability::shipper::{
     FanoutMetricsSink, FanoutTelemetrySink, TelemetryShipper, TelemetryShipperConfig,
 };
+use fabrica_observability::wakeup::WakeupClient;
 use git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use serde::Serialize;
 use serde_json::{Map, json};
@@ -615,6 +616,34 @@ struct RunSession {
     lost: Arc<AtomicBool>,
 }
 
+fn wakeup_client(
+    args: &RunArgs,
+    repo: &str,
+    interval: Duration,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<WakeupClient>, &'static str> {
+    let Some(origin) = args.wakeup_url.as_deref().filter(|_| !args.once) else {
+        return Ok(None);
+    };
+    let token = lookup(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV)
+        .map(SecretString::new)
+        .ok_or("--wakeup-url requires FABRICA_TELEMETRY_READ_TOKEN")?;
+    for key in [
+        "FABRICA_TELEMETRY_INGEST_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "FABRICA_GITHUB_READ_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+    ] {
+        if lookup(key).is_some_and(|value| value.trim() == token.expose()) {
+            return Err("wakeups require a separate telemetry read token");
+        }
+    }
+    WakeupClient::new(origin, token, repo, interval).map(Some)
+}
+
 async fn run_session(session: RunSession) -> ExitCode {
     let RunSession {
         args,
@@ -635,6 +664,18 @@ async fn run_session(session: RunSession) -> ExitCode {
     let actor_login = corr.agent.clone();
     let target_repo = corr.repo.clone();
     let run_id = corr.run_id.clone();
+    let wakeups = match wakeup_client(
+        &args,
+        &target_repo,
+        Duration::from_secs(config.polling.interval_seconds),
+        |key| std::env::var(key).ok(),
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("fatal_config_error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
     let worktree_root = args
@@ -846,6 +887,7 @@ async fn run_session(session: RunSession) -> ExitCode {
         )),
         git: Arc::new(git_adapter),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
+        decomposition_planner: Arc::new(fabrica_stage_decomposition::SplitPlanner),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),
             shutdown_rx.clone(),
@@ -861,16 +903,33 @@ async fn run_session(session: RunSession) -> ExitCode {
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
         .with_work_graph_capabilities(outcome.work_graph_capabilities);
-    let run_result = if args.once {
-        runner.run_once().await
-    } else if args.exit_on_main_update {
-        runner
-            .run_until_main_update(args.update_baseline_sha.clone())
-            .await
-            .map(|summary| summary.last_outcome)
+    let wakeup_worker = if let Some(client) = wakeups {
+        let (receiver, worker) = client.start(shutdown_rx.clone(), |error| {
+            eprintln!("warning: {error}; continuing to poll");
+        });
+        runner = runner.with_wakeups(Box::new(receiver));
+        Some(worker)
     } else {
-        runner.run_loop().await.map(|summary| summary.last_outcome)
+        None
     };
+    let mode = if args.once {
+        delivery::Mode::Once
+    } else if args.exit_on_main_update {
+        delivery::Mode::UntilMainUpdate {
+            baseline_sha: args.update_baseline_sha,
+        }
+    } else {
+        delivery::Mode::Continuous
+    };
+    let run_result = delivery::run(&mut runner, mode)
+        .await
+        .map(|summary| summary.last_outcome);
+    drop(runner);
+    if let Some(worker) = wakeup_worker
+        && worker.await.is_err()
+    {
+        eprintln!("warning: wakeup subscription worker failed");
+    }
 
     let _ = heartbeat_stop_tx.send(true);
     if let Some(handle) = heartbeat_handle {
@@ -1025,6 +1084,51 @@ mod tests {
     use super::*;
     use fabrica_core::agent::AgentPortError;
     use std::sync::Mutex;
+
+    #[test]
+    fn wakeup_requires_an_explicit_origin_and_separate_read_token_only_for_continuous_runs() {
+        let parse = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(["fabrica", "run"].iter().chain(flags)).unwrap();
+            let Command::Run(args) = cli.command else {
+                unreachable!()
+            };
+            args
+        };
+        let client = |args: &RunArgs, secret: Option<&str>| {
+            wakeup_client(args, "acme/demo", Duration::from_secs(60), |key| {
+                match key {
+                    "FABRICA_TELEMETRY_READ_TOKEN" => secret,
+                    "FABRICA_TELEMETRY_INGEST_TOKEN" => Some("synthetic-ingest"),
+                    "GH_TOKEN" => Some("synthetic-writer"),
+                    "FABRICA_GITHUB_READ_TOKEN" => Some("synthetic-context"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        let origin = "https://private.example";
+        let read = "synthetic-read-secret";
+        assert!(client(&parse(&[]), None).unwrap().is_none());
+        assert!(client(&parse(&[]), Some(read)).unwrap().is_none());
+        assert!(
+            client(&parse(&["--once", "--wakeup-url", origin]), None)
+                .unwrap()
+                .is_none()
+        );
+        let enabled = parse(&["--wakeup-url", origin, "--exit-on-main-update"]);
+        assert!(client(&enabled, Some(read)).unwrap().is_some());
+        for invalid in [
+            None,
+            Some(""),
+            Some("synthetic-ingest"),
+            Some("synthetic-writer"),
+            Some("synthetic-context"),
+        ] {
+            assert!(client(&enabled, invalid).is_err());
+        }
+        let rejected = parse(&["--wakeup-url", "http://private.example"]);
+        assert!(!client(&rejected, Some(read)).err().unwrap().contains(read));
+    }
 
     #[derive(Default)]
     struct RecordingSink {

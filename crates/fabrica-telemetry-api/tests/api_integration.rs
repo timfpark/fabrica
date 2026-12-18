@@ -8,9 +8,9 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
     FleetAgentStatus, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
-    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, HealthResponse,
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
-    IssueLifecycleSummary, StoredGitHubTimelineEvent, TelemetryStore,
+    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget,
+    HealthResponse, IngestEventsRequest, IngestMetricsRequest, IngestResponse,
+    IssueLifecycleStatus, IssueLifecycleSummary, StoredGitHubTimelineEvent, TelemetryStore,
 };
 use fabrica_telemetry::{
     ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
@@ -403,6 +403,15 @@ async fn bearer_auth_and_allow_insecure_no_auth_ingest_enforcement() {
         .expect("health");
     assert_eq!(health.status(), reqwest::StatusCode::OK);
 
+    let webhook = client
+        .post(format!("{url_a}/v1/webhooks/github"))
+        .bearer_auth("secret-ingest-1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("disabled webhook");
+    assert_eq!(webhook.status(), reqwest::StatusCode::NOT_FOUND);
+
     // Ingest without token -> 401
     let resp = client
         .post(format!("{url_a}/v1/ingest/events"))
@@ -511,10 +520,10 @@ struct RecordingTimelineClient {
 }
 
 impl GitHubTimelineClient for RecordingTimelineClient {
-    fn fetch_issue_timeline<'a>(
+    fn fetch_timeline<'a>(
         &'a self,
         _repo: &'a str,
-        _issue_number: u64,
+        _target: GitHubTimelineTarget,
         _etag: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
     {
@@ -741,6 +750,23 @@ async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     append(7, "labeled", 2);
     append(17, "labeled", 1);
     append(17, "closed", 3);
+    let mut review = json!({
+        "id": 99, "state": "changes_requested", "user": {"login":"peer"},
+        "submitted_at": at(2), "body":"Related to #11"
+    });
+    let delivery = json!({
+        "action":"submitted", "repository":{"id":31, "full_name":repo},
+        "installation":{"id":21}, "pull_request":{"number":17}, "review":review
+    });
+    let receipt = fabrica_telemetry::webhook::normalize_webhook(
+        "pull_request_review",
+        &serde_json::to_vec(&delivery).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    review["event"] = json!("reviewed");
+    review["state"] = json!("CHANGES_REQUESTED");
+    timelines.lock().unwrap().get_mut(&17).unwrap().push(review);
     assert_eq!(poll().await.unwrap().failed_issues, 0);
     // Only the PR was blocked during the first minute of the wait.
     let first = store.get_issue_lifecycle(repo, 7).await.unwrap().unwrap();
@@ -754,6 +780,25 @@ async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     append(17, "unlabeled", 6);
     poll().await.unwrap();
     server.abort();
+    let linked = store.get_issue_github_timeline(repo, 7).await.unwrap();
+    let reviews: Vec<_> = linked
+        .iter()
+        .filter(|e| e.event_type == "reviewed")
+        .collect();
+    assert_eq!(reviews.len(), 1);
+    let row = reviews[0];
+    let fact = &receipt.facts[0];
+    let fabrica_core::webhook::TimelineChange::Reviewed { state, .. } = fact.change else {
+        panic!("expected submitted review")
+    };
+    assert_eq!(row.repo, receipt.wakeup.repo);
+    assert_eq!(row.entity_type, "pr");
+    assert_eq!(row.entity_number, receipt.wakeup.pr.unwrap().get());
+    assert_eq!(row.github_event_id, fact.change.stable_id().unwrap());
+    assert_eq!(row.occurred_at, fact.occurred_at);
+    assert_eq!(row.actor, fact.actor);
+    assert_eq!(json!(row.state_reason), json!(state));
+    assert_eq!(store.get_issue_github_timeline(repo, 17).await.unwrap(), []);
     let snapshot = query().await.unwrap();
     assert_eq!(snapshot.items.len(), 2);
     assert_eq!(
@@ -791,13 +836,18 @@ impl ReqwestSseReader {
 
     async fn next_frame(&mut self) -> Option<SseFrame> {
         loop {
+            if let Some(frame) = parse_sse_frame(&self.next_block().await?) {
+                return Some(frame);
+            }
+        }
+    }
+
+    async fn next_block(&mut self) -> Option<String> {
+        loop {
             if let Some(idx) = self.buffer.find("\n\n") {
                 let block = self.buffer[..idx].to_string();
                 self.buffer.drain(..idx + 2);
-                if let Some(frame) = parse_sse_frame(&block) {
-                    return Some(frame);
-                }
-                continue;
+                return Some(block);
             }
             let chunk = self.response.chunk().await.expect("SSE chunk")?;
             let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
@@ -1013,14 +1063,131 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
 }
 
 #[tokio::test]
+async fn wakeups_are_live_only_and_isolated_from_other_repositories_and_dashboard_replay() {
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::webhook::{GitHubWakeup, WakeupKind};
+    use fabrica_telemetry::TelemetryAuthConfig;
+    use std::num::NonZeroU64;
+
+    let store = Arc::new(SqliteTelemetryStore::open_in_memory().unwrap());
+    let hub = TelemetryEventHub::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth = TelemetryAuthConfig {
+        read_token: Some(SecretString::new("read")),
+        ..Default::default()
+    }
+    .resolve(addr)
+    .unwrap();
+    let router = build_telemetry_router(
+        store.clone(),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::new(),
+        TelemetryServerConfig {
+            auth,
+            event_hub: Some(hub.clone()),
+            ..Default::default()
+        },
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let subscribe = async |query: &str, last_id: Option<&str>| {
+        let mut req = client
+            .get(format!("http://{addr}/v1/stream/events{query}"))
+            .bearer_auth("read");
+        if let Some(id) = last_id {
+            req = req.header("last-event-id", id);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        ReqwestSseReader::new(response)
+    };
+    let demo = "?topics=wakeups&repo=acme%2Fdemo";
+    let mut first = subscribe(demo, None).await;
+    let mut second = subscribe("?topics=wakeups&repo=acme%2Fother", None).await;
+    let mut dashboard = subscribe("", None).await;
+    let mut empty = subscribe("?topics=", None).await;
+    let discovery = |number| {
+        GitHubWakeup::new(
+            "acme/demo".into(),
+            WakeupKind::Discovery,
+            NonZeroU64::new(number),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let ci = GitHubWakeup::new(
+        "acme/other".into(),
+        WakeupKind::Ci,
+        None,
+        NonZeroU64::new(42),
+        Some("0123456789abcdef0123456789abcdef01234567".into()),
+    )
+    .unwrap();
+    hub.publish_wakeup(discovery(7));
+    hub.publish_wakeup(ci);
+    let event = sample_heartbeat("ev-1", "acme/demo", "alice", "run", Utc::now());
+    TelemetryIngestionService::new(store.clone())
+        .with_event_hub(hub.clone())
+        .ingest_events(IngestEventsRequest {
+            events: vec![event],
+        })
+        .await
+        .unwrap();
+    hub.publish_wakeup(discovery(8));
+    for (reader, expected) in [
+        (
+            &mut first,
+            r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":7}"#,
+        ),
+        (
+            &mut second,
+            r#"{"v":1,"repo":"acme/other","kind":"ci","pr":42,"head_sha":"0123456789abcdef0123456789abcdef01234567"}"#,
+        ),
+    ] {
+        assert_eq!(
+            reader.next_block().await.unwrap(),
+            format!("event: github.wakeup\ndata: {expected}")
+        );
+    }
+    assert_eq!(
+        first.next_frame().await.unwrap().data,
+        r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":8}"#
+    );
+    drop(first);
+    hub.publish_wakeup(discovery(9));
+    let mut reconnected = subscribe(demo, Some("0")).await;
+    hub.publish_wakeup(discovery(10));
+    let frame = reconnected.next_frame().await.unwrap();
+    assert_eq!(frame.id, None);
+    assert_eq!(
+        frame.data,
+        r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":10}"#
+    );
+
+    let mut replay = subscribe("?topics=events", Some("0")).await;
+    for reader in [&mut dashboard, &mut empty, &mut replay] {
+        let frame = reader.next_frame().await.unwrap();
+        assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        assert_eq!(frame.id.as_deref(), Some("1"));
+    }
+    assert_eq!(store.latest_event_seq().await.unwrap(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
     struct SingleIssueClient;
 
     impl GitHubTimelineClient for SingleIssueClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1223,10 +1390,10 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     struct StaticIssueClient;
 
     impl GitHubTimelineClient for StaticIssueClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1732,10 +1899,10 @@ mod process_shutdown {
 async fn graceful_shutdown_closes_active_sse_stream_and_exits_promptly() {
     struct IdleGitHubClient;
     impl GitHubTimelineClient for IdleGitHubClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,

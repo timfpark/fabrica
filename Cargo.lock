@@ -555,6 +555,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "fabrica-core",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",
@@ -576,6 +577,7 @@ dependencies = [
  "fabrica-git",
  "fabrica-github",
  "fabrica-observability",
+ "fabrica-stage-decomposition",
  "semver",
  "serde",
  "serde_json",
@@ -586,6 +588,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabrica-stage-decomposition"
+version = "0.1.0"
+dependencies = [
+ "fabrica-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fabrica-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +604,11 @@ dependencies = [
  "chrono",
  "fabrica-core",
  "futures-core",
+ "futures-util",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "mime",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -600,6 +616,7 @@ dependencies = [
  "tokio",
  "tower",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]

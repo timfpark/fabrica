@@ -20,6 +20,7 @@ estimated_reading_time: 1
 `fabrica-copilot` encapsulates non-interactive GitHub Copilot CLI (`copilot`) stage execution per ADR 0003:
 
 * `ephemeral`: RAII mode-`0700` ephemeral stage directories, mode-`0600` `prompt.md`, isolated `GH_CONFIG_DIR` provisioning and unconditional cleanup, and redacted `copilot-logs/` failure retention.
+  * Neither the `gh` provisioning process nor the Copilot stage inherits the [wakeup read token](../../docs/cli.md#idle-discovery-wakeups).
 * `settings`: `COPILOT_HOME/settings.json` sandbox auth verification (`sandbox.auth.gh: false`, `sandbox.auth.git: false`).
 * `harness`: POSIX session/process-group (`setsid`) subprocess launcher, streaming `--output-format json` tool-event telemetry, tool-thrashing early termination, wall-clock timeouts (`SIGTERM` -> 15s -> `SIGKILL`), graceful shutdown cancellation, Git post-condition verification with redacted violation details, cumulative per-issue credit accounting, and single non-mutating output repair pass.
   * The auxiliary `decomposition` and `decomposition_critique` contracts use the same validation context on repair and always require sandboxed, read-only execution without custom instructions.

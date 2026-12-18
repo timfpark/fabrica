@@ -12,6 +12,10 @@ use fabrica_core::telemetry::{
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+// Bound both wide graphs and serial reads along a chain while holding the backlog lease.
+const MAX_GRAPH_ISSUES: usize = 1_000;
+const MAX_GRAPH_ROUNDS: usize = 32;
+
 /// Recorded live prerequisite anomaly for an unclaimed backlog row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePrerequisiteAnomaly {
@@ -127,37 +131,38 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         Ok(())
     }
 
+    fn backlog_issue_numbers(&self, doc: &BacklogDocument) -> Result<BTreeSet<u64>, GhError> {
+        let table_cycles = if self.dependency_source == DependencySource::Table {
+            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new())
+        } else {
+            BTreeMap::new()
+        };
+        let mut numbers = BTreeSet::new();
+        for (_, row) in doc.valid_rows() {
+            numbers.insert(row.issue_number);
+            let include_prerequisites = match self.dependency_source {
+                // Even an owned row's off-table prerequisite can close a hybrid cycle.
+                DependencySource::Merged => true,
+                DependencySource::Native => false,
+                DependencySource::Table => {
+                    row.owner.is_none() && !table_cycles.contains_key(&row.issue_number)
+                }
+            };
+            if include_prerequisites {
+                numbers.extend(row.prerequisites.iter().copied());
+            }
+        }
+        if self.dependency_source != DependencySource::Table {
+            check_graph_size(numbers.len())?;
+        }
+        Ok(numbers)
+    }
+
     /// Pre-populates the per-poll cache with live GitHub states (and native `blockedBy`
     /// relationships when `dependency_source` is `Merged` or `Native`) for all valid backlog rows
     /// and applicable table prerequisites in batched GraphQL requests.
     pub async fn prefetch_for_backlog(&mut self, doc: &BacklogDocument) -> Result<(), GhError> {
-        let mut numbers = BTreeSet::new();
-        match self.dependency_source {
-            DependencySource::Table => {
-                let cycle_anomalies =
-                    detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                    if valid.owner.is_none() && !cycle_anomalies.contains_key(&valid.issue_number) {
-                        numbers.extend(valid.prerequisites.iter().copied());
-                    }
-                }
-            }
-            DependencySource::Merged => {
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                    if valid.owner.is_none() {
-                        numbers.extend(valid.prerequisites.iter().copied());
-                    }
-                }
-            }
-            DependencySource::Native => {
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                }
-            }
-        }
-        let list: Vec<u64> = numbers.into_iter().collect();
+        let list: Vec<u64> = self.backlog_issue_numbers(doc)?.into_iter().collect();
         self.prefetch_issue_states(&list).await
     }
 
@@ -237,21 +242,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             doc.prerequisite_edges()
         };
 
-        let mut to_hydrate = BTreeSet::new();
-        to_hydrate.insert(issue_number);
-        for (_, valid) in doc.valid_rows() {
-            to_hydrate.insert(valid.issue_number);
-            if self.dependency_source == DependencySource::Merged {
-                to_hydrate.extend(valid.prerequisites.iter().copied());
-            }
-        }
-        if self.dependency_source == DependencySource::Merged {
-            to_hydrate.extend(prerequisites.iter().copied());
-        }
-        let list: Vec<u64> = to_hydrate.into_iter().collect();
-        self.prefetch_issue_states(&list).await?;
-
-        let native_edges = self.same_repo_native_edges();
+        let native_edges = self.hydrate_cycle_edges(doc).await?;
         let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
         if let Some(cycle) = cycle_anomalies.get(&issue_number) {
             let source = self.cycle_anomaly_source(cycle, &table_edges);
@@ -423,27 +414,59 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         ))
     }
 
-    pub(crate) fn same_repo_native_edges(&self) -> BTreeMap<u64, Vec<u64>> {
+    /// Each GraphQL snapshot contains only direct blockers. Expand one frontier at a time,
+    /// including cached roots and closed issues, before handing the graph to the core DFS.
+    pub(crate) async fn hydrate_cycle_edges(
+        &mut self,
+        doc: &BacklogDocument,
+    ) -> Result<BTreeMap<u64, Vec<u64>>, GhError> {
         let mut edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for (&issue_number, snapshot_opt) in &self.blocked_by_cache {
-            let Some(snapshot) = snapshot_opt else {
-                continue;
-            };
-            let mut local_blockers = Vec::new();
-            for node in &snapshot.nodes {
-                let is_same_repo = node
-                    .repo_name_with_owner
-                    .as_deref()
-                    .is_none_or(|r| r.eq_ignore_ascii_case(&self.repo));
-                if is_same_repo && !local_blockers.contains(&node.number) {
-                    local_blockers.push(node.number);
+        if self.dependency_source == DependencySource::Table {
+            return Ok(edges);
+        }
+
+        let mut seen = self.backlog_issue_numbers(doc)?;
+        let mut frontier: Vec<_> = seen.iter().copied().collect();
+        for _ in 0..MAX_GRAPH_ROUNDS {
+            self.prefetch_issue_states(&frontier).await?;
+            let mut next = Vec::new();
+            for issue in frontier {
+                let Some(snapshot) = self.blocked_by_cache.get(&issue).and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                for node in &snapshot.nodes {
+                    if node
+                        .repo_name_with_owner
+                        .as_deref()
+                        .is_some_and(|repo| !repo.eq_ignore_ascii_case(&self.repo))
+                    {
+                        continue;
+                    }
+                    edges.entry(issue).or_default().push(node.number);
+                    if seen.insert(node.number) {
+                        check_graph_size(seen.len())?;
+                        next.push(node.number);
+                    }
                 }
             }
-            if !local_blockers.is_empty() {
-                edges.insert(issue_number, local_blockers);
+            if next.is_empty() {
+                // Missing/PR table references are live-state anomalies, but a visible native
+                // blocker is an Issue and must itself have a readable blockedBy connection.
+                for blocker in edges.values().flatten() {
+                    if !matches!(self.blocked_by_cache.get(blocker), Some(Some(_))) {
+                        return Err(GhError::DependencyGraph(format!(
+                            "unreadable local blocker #{blocker}"
+                        )));
+                    }
+                }
+                return Ok(edges);
             }
+            frontier = next;
         }
-        edges
+        Err(GhError::DependencyGraph(format!(
+            "exceeded {MAX_GRAPH_ROUNDS} hydration rounds"
+        )))
     }
 
     /// Runs a strictly read-only Stage 1 Tier 3 eligibility scan over a parsed `BacklogDocument`:
@@ -488,28 +511,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             doc.prerequisite_edges()
         };
 
-        let native_edges = if self.dependency_source == DependencySource::Table {
-            BTreeMap::new()
-        } else {
-            let mut to_hydrate = BTreeSet::new();
-            for (_, valid) in doc.valid_rows() {
-                if !self.blocked_by_cache.contains_key(&valid.issue_number) {
-                    to_hydrate.insert(valid.issue_number);
-                }
-                if self.dependency_source == DependencySource::Merged && valid.owner.is_none() {
-                    for &prereq in &valid.prerequisites {
-                        if !self.blocked_by_cache.contains_key(&prereq) {
-                            to_hydrate.insert(prereq);
-                        }
-                    }
-                }
-            }
-            if !to_hydrate.is_empty() {
-                let list: Vec<u64> = to_hydrate.into_iter().collect();
-                self.prefetch_issue_states(&list).await?;
-            }
-            self.same_repo_native_edges()
-        };
+        let native_edges = self.hydrate_cycle_edges(doc).await?;
 
         let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
         for anomaly in cycle_anomalies.values() {
@@ -528,7 +530,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         let mut live_anomalies = Vec::new();
 
         for (_, valid) in doc.valid_rows() {
-            // Claimed rows are already owned; skip live prerequisite queries.
+            // Owned rows contribute to the graph but are not claim candidates.
             if valid.owner.is_some() {
                 continue;
             }
@@ -605,6 +607,15 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             fields,
         ));
     }
+}
+
+fn check_graph_size(count: usize) -> Result<(), GhError> {
+    if count > MAX_GRAPH_ISSUES {
+        return Err(GhError::DependencyGraph(format!(
+            "exceeded {MAX_GRAPH_ISSUES} distinct issues"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -865,7 +876,8 @@ mod tests {
                     "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
                     "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
                     "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
-                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
+                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i999": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
                 }
             }
         });
@@ -883,20 +895,133 @@ mod tests {
             ..Default::default()
         };
 
-        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr);
+        for (source, cached, eligible) in [
+            (DependencySource::Merged, 6, vec![10]),
+            (DependencySource::Table, 5, vec![10]),
+            (DependencySource::Native, 3, vec![10, 11]),
+        ] {
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
+                .with_dependency_source(source);
+            resolver.prefetch_for_backlog(&doc).await.unwrap();
+            assert_eq!(resolver.cached_issue_count(), cached);
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert_eq!(report.eligible_issues, eligible);
+            assert_eq!(
+                resolver.resolve_issue_state(12).await.unwrap(),
+                LiveIssueState::Closed {
+                    state_reason: Some(IssueStateReason::Completed),
+                }
+            );
+            let mut batch = calls.lock().unwrap();
+            assert_eq!(batch.len(), 1);
+            batch.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_scan_detects_cycle_through_owned_rows_off_table_prerequisite() {
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(
+            "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Owned | `backlog` | `@agent-alpha` | In progress | #11 |
+| 12 | #12 Unclaimed | `backlog` | | Blocked | #10 |
+",
+            Some(repo),
+        )
+        .unwrap();
+        let empty = json!({
+            "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": []
+        });
+        let body = json!({ "data": { "repository": {
+            "i10": { "__typename": "Issue", "state": "OPEN", "blockedBy": empty },
+            "i11": { "__typename": "Issue", "state": "OPEN", "blockedBy": {
+                "totalCount": 1, "pageInfo": { "hasNextPage": false },
+                "nodes": [{ "number": 12, "state": "OPEN", "repository": { "nameWithOwner": repo } }]
+            }},
+            "i12": { "__typename": "Issue", "state": "OPEN", "blockedBy": empty }
+        }}});
+
+        for prefetch in [false, true] {
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let executor = GraphqlOnlyExecutor {
+                response: ok_http(&body.to_string()),
+                calls: std::sync::Arc::clone(&calls),
+            };
+            let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+            let sink = RecordingSink::new();
+            let mut resolver =
+                PrerequisiteResolver::new(&gh, repo, 1, &sink, CorrelationContext::default());
+            if prefetch {
+                resolver.prefetch_for_backlog(&doc).await.unwrap();
+            }
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert!(matches!(
+                report.blocked_issues.get(&12),
+                Some(RowEligibilityStatus::BlockedCycle { anomaly })
+                    if anomaly.cycle_path == [10, 11, 12, 10]
+            ));
+            assert_eq!(report.eligible_issues, Vec::<u64>::new());
+            assert!(!report.blocked_issues.contains_key(&10));
+            assert_eq!(report.active_owner_count, 1);
+            assert!(sink.records().iter().any(|r| {
+                r.event == events::BACKLOG_PREREQUISITE_ANOMALY
+                    && r.issue_number == Some(12)
+                    && r.fields["reason_code"] == json!("cyclic_prerequisite")
+                    && r.fields["prerequisite_ref"] == json!("#10")
+                    && r.fields["cycle_path"] == json!([10, 11, 12, 10])
+            }));
+            assert_eq!(calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_one_batches_shared_off_table_blockers_and_skips_foreign_edges() {
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(
+            "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n\
+             |---|---|---|---|---|---|\n\
+             | 10 | #10 Candidate | | | Ready | #11 |\n\
+             | 20 | #20 Other | | | Ready | None |\n",
+            Some(repo),
+        )
+        .unwrap();
+        let issue =
+            |state: &str, blockers: &[(u64, &str)]| {
+                let nodes: Vec<_> = blockers.iter().map(|(number, name)| {
+                json!({
+                    "number": number, "state": "CLOSED", "repository": {"nameWithOwner": name}
+                })
+            }).collect();
+                json!({"__typename": "Issue", "state": state, "blockedBy": {
+                    "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+                }})
+            };
+        let graph = json!({"data":{"repository":{
+            "i10": issue("OPEN", &[]),
+            "i11": issue("CLOSED", &[(12, repo), (13, repo)]),
+            "i20": issue("OPEN", &[(13, repo), (99, "other-org/repo")]),
+            "i12": issue("CLOSED", &[(10, repo)]),
+            "i13": issue("CLOSED", &[]),
+        }}});
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let executor = GraphqlOnlyExecutor {
+            response: ok_http(&graph.to_string()),
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let mut resolver =
+            PrerequisiteResolver::new(&gh, repo, 1, &sink, CorrelationContext::default());
         resolver.prefetch_for_backlog(&doc).await.unwrap();
         let report = resolver.evaluate_backlog(&doc).await.unwrap();
-
-        assert_eq!(report.eligible_issues, vec![10]);
-        assert_eq!(
-            resolver.resolve_issue_state(12).await.unwrap(),
-            LiveIssueState::Closed {
-                state_reason: Some(IssueStateReason::Completed),
-            }
-        );
-        // Claimed row #12's prerequisite #999 is not prefetched; 5 distinct issues cached (#10, #11, #12, #100, #101).
+        assert_eq!(report.eligible_issues, [20]);
+        assert_eq!(report.cycle_anomalies[&10].cycle_path, [10, 11, 12, 10]);
         assert_eq!(resolver.cached_issue_count(), 5);
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -915,7 +1040,7 @@ mod tests {
         let repo = "example-org/example-repo";
         let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
 
-        let graphql_body = json!({
+        let mut graphql_body = json!({
             "data": {
                 "repository": {
                     "i10": {
@@ -994,6 +1119,12 @@ mod tests {
             }
         });
 
+        for number in [100, 101, 102, 103, 200] {
+            graphql_body["data"]["repository"][format!("i{number}")] = json!({
+                "__typename": "Issue", "state": "OPEN",
+                "blockedBy": {"totalCount": 0, "pageInfo": {"hasNextPage": false}, "nodes": []}
+            });
+        }
         let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
         let executor = GraphqlOnlyExecutor {
             response: ok_http(&graphql_body.to_string()),
@@ -1065,7 +1196,7 @@ mod tests {
         // Normal open blockers (#11, #16) must not emit anomaly events.
         assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(11)));
         assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(16)));
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

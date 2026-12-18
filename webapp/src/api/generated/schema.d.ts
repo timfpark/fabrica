@@ -298,12 +298,34 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded
-         *     `Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.
+         * Streams dashboard events with bounded replay or private, live-only GitHub wakeups.
+         * @description `topics=wakeups` requires an explicitly configured read bearer even on loopback.
+         *     The repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`
+         *     without an SSE id; `Last-Event-ID` is ignored for this topic.
          */
         get: operations["stream_events_handler"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhooks/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).
+         *     Bearer tokens do not authenticate this operation. Disabled in the production binary.
+         */
+        post: operations["github_webhook_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -594,6 +616,18 @@ export interface components {
         /** @description SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes. */
         FleetUpdatedEvent: {
             agent: components["schemas"]["FleetAgentView"];
+        };
+        /** @description Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence. */
+        GitHubWakeup: {
+            head_sha?: string;
+            /** Format: int64 */
+            issue?: number;
+            kind: components["schemas"]["WakeupKind"];
+            /** Format: int64 */
+            pr?: number;
+            repo: string;
+            /** Format: int32 */
+            v: number;
         };
         HealthResponse: {
             repo_sync: components["schemas"]["RepoSyncStatus"][];
@@ -968,17 +1002,15 @@ export interface components {
             server_time: string;
         };
         /**
-         * @description SSE `stream.resync_required` payload signaling that the client must execute a full REST
-         *     snapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an
-         *     invalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live
-         *     projection topics (`fleet` or `lifecycle`).
+         * @description SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or
+         *     live delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.
          */
         StreamResyncRequiredEvent: {
             /** Format: int64 */
             last_event_id?: number | null;
             /**
              * @description Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,
-             *     `replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`).
+             *     `replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`).
              */
             reason: string;
             replay_window: number;
@@ -1062,6 +1094,8 @@ export interface components {
          * @enum {string}
          */
         TopologyLoopKind: "backward" | "intra_phase";
+        /** @enum {string} */
+        WakeupKind: "discovery" | "ci";
         /**
          * @description Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.
          *
@@ -2179,23 +2213,23 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.
+                 * @description Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.
                  * @example fleet,lifecycle,events
                  */
                 topics?: string;
                 /**
-                 * @description Optional `owner/name` repository filter. Omit to stream across all repositories.
+                 * @description Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.
                  * @example octo/demo
                  */
                 repo?: string;
                 /**
-                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @description Optional dashboard agent login filter. Not allowed for `wakeups`.
                  * @example octo-agent-alejandro[bot]
                  */
                 agent?: string;
             };
             header?: {
-                /** @description Last received SSE event sequence number for bounded reconnection replay */
+                /** @description Last received telemetry sequence for bounded dashboard replay; ignored for wakeups */
                 "Last-Event-ID"?: number | null;
             };
             path?: never;
@@ -2203,7 +2237,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames */
+            /** @description Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2223,6 +2257,105 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    github_webhook_handler: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description sha256= followed by the 64 hex digits of the HMAC-SHA256 */
+                "X-Hub-Signature-256": string;
+                /** @description Hyphenated delivery UUID */
+                "X-GitHub-Delivery": string;
+                /** @description GitHub event matching the signed body */
+                "X-GitHub-Event": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description New receipt committed */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Duplicate, ping or ignored action */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid delivery, event or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid signature */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Installation or repository not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Receiver disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Delivery exceeds 1 MiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unencoded JSON required */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Overloaded, timed out or commit not confirmed */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -3,7 +3,7 @@ use crate::attempt::{
 };
 use crate::backlog::{
     BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
-    WorkGraphCapabilities,
+    ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -15,9 +15,9 @@ use crate::convergence::{
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
-    ThrashingAlert,
+    ThrashingAlert, dirty_worktree_prefix,
 };
-use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
     ActorUserType, ByteSpan, MarkerActor, TraceVerificationContext, TrustedActorPolicy,
     VerifiedTraceAnchor, extract_local_closing_issues, strip_atx_closing_hashes,
@@ -29,7 +29,7 @@ use crate::output::{
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
-use crate::stage::{ReasoningStage, Stage};
+use crate::stage::{ReasoningStage, Stage, StageId};
 use crate::telemetry::{
     CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile, RepoOwnerType,
 };
@@ -90,6 +90,10 @@ static LOCAL_GATE_CRASH_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentIssue {
     pub number: u64,
+    #[serde(default)]
+    pub database_id: Option<u64>,
+    #[serde(default)]
+    pub issue_type: Option<String>,
     pub title: String,
     pub body: String,
     pub state: String,
@@ -137,6 +141,21 @@ pub struct AgentIssueComment {
     pub author_user_type: Option<ActorUserType>,
     pub body: String,
     pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelApplication {
+    pub actor: Actor,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// One native `needs-human` transition. GitHub event IDs distinguish same-second reapplications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsHumanEvent {
+    pub id: u64,
+    pub applied: bool,
+    pub actor: Actor,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,13 +247,29 @@ pub struct MergePullRequestResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedIssue {
     pub number: u64,
+    #[serde(default)]
+    pub database_id: Option<u64>,
     pub url: String,
+}
+
+/// GitHub addresses the target by repository issue number and the related issue by database ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueLinkMutation {
+    AddSubIssue { parent: u64, child_id: u64 },
+    AddBlockedBy { issue: u64, blocker_id: u64 },
+    RemoveBlockedBy { issue: u64, blocker_id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EligibleBacklogItem {
     pub issue_number: u64,
     pub subsystems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabeledBacklogItem {
+    pub row: ValidBacklogRow,
+    pub labels: Vec<String>,
 }
 
 /// A valid backlog row whose linked GitHub issue was observed as `CLOSED` (`COMPLETED` or `null`)
@@ -759,6 +794,54 @@ pub struct AdrSelection {
     pub unmatched_subsystem_count: usize,
 }
 
+fn adr_columns(header: &[&str]) -> Option<(usize, usize)> {
+    let unique = |name: &str| {
+        let index = header.iter().position(|cell| *cell == name)?;
+        (!header[index + 1..].contains(&name)).then_some(index)
+    };
+    if unique("ADR")? != 0 {
+        return None;
+    }
+    Some((unique("Subsystems")?, unique("Status")?))
+}
+
+fn accepted_adr_rows(index: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Accept standalone table fragments; in a document, wait for the Records heading.
+    let mut expect_header = index
+        .lines()
+        .all(|line| line.starts_with('|') || line.trim().is_empty());
+    let mut columns = None;
+    let mut fence: Option<MarkdownFence> = None;
+    index.lines().filter_map(move |line| {
+        if let Some(active) = fence {
+            if active.is_closed_by(line) {
+                fence = None;
+            }
+            return None;
+        }
+        fence = detect_opening_fence(line);
+        if let Some((level @ ("#" | "##"), title)) = line.split_once(char::is_whitespace) {
+            expect_header = level == "##" && title.trim() == "Records";
+            columns = None;
+        }
+        if !line.starts_with('|') {
+            return None;
+        }
+        if expect_header {
+            columns = adr_columns(&pipe_row_cells(line));
+            expect_header = false;
+            return None;
+        }
+        let (subsystems, status) = columns?;
+        let cells = pipe_row_cells(line);
+        if !cells.get(status)?.eq_ignore_ascii_case("accepted") {
+            return None;
+        }
+        let filename = ADR_MD_LINK_RE.captures(cells.first()?)?.get(1)?.as_str();
+        Some((filename, *cells.get(subsystems)?))
+    })
+}
+
 /// Returns accepted ADR paths with scope-match flags while distinguishing unmatched
 /// subsystem input from the normal unfiltered, empty-input case.
 pub fn select_relevant_adrs(
@@ -782,34 +865,14 @@ pub fn select_relevant_adrs(
     let mut paths = Vec::new();
     let mut any_subsystem_matched = false;
 
-    for line in adr_index_md.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<&str> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect();
-        if cells.len() < 5
-            || !cells
-                .last()
-                .is_some_and(|s| s.eq_ignore_ascii_case("accepted"))
-        {
-            continue;
-        }
-        let Some(caps) = ADR_MD_LINK_RE.captures(cells[0]) else {
-            continue;
-        };
-        let filename = caps.get(1).unwrap().as_str();
+    for (filename, subsystem_cell) in accepted_adr_rows(adr_index_md) {
         if !seen.insert(&filename[..4]) {
             continue;
         }
         let path = format!("docs/adrs/{filename}");
         let mut matches_subsystem = false;
         let mut matches_file_token = false;
-        for raw in cells[2].split(',') {
+        for raw in unescape_gfm_pipes(subsystem_cell).split(',') {
             let tag = raw.trim().trim_matches('`').to_ascii_lowercase();
             if tag.is_empty() {
                 continue;
@@ -839,38 +902,102 @@ pub fn select_relevant_adrs(
     }
 }
 
-/// Extracts the `## Decision summary` section from an ADR Markdown file (falling back to the
-/// leading content if no explicit `## Decision summary` heading exists).
+/// Extracts the first visible `## Decision summary` up to the next level-one or
+/// level-two heading. Without that section, returns the first 30 source lines.
 pub fn extract_decision_summary(adr_markdown: &str) -> String {
+    let mut in_frontmatter = adr_markdown.lines().next() == Some("---");
+    let mut in_comment = false;
+    let mut fence: Option<MarkdownFence> = None;
     let mut in_summary = false;
-    let mut lines = Vec::new();
+    let mut result = String::new();
 
-    for line in adr_markdown.lines() {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("## Decision summary") {
-            in_summary = true;
-            continue;
+    for (index, mut line) in adr_markdown.lines().enumerate() {
+        // As in tools/check, recognize fences before comments, at any indentation.
+        let literal = if in_frontmatter {
+            in_frontmatter = index == 0 || line != "---";
+            true
+        } else if let Some(open) = fence {
+            if open.is_closed_by(line.trim()) {
+                fence = None;
+            }
+            true
+        } else if in_comment {
+            false
+        } else {
+            fence = MarkdownFence::from_prefix(line.trim_start());
+            fence.is_some()
+        };
+
+        let visible;
+        if !literal && (in_comment || line.contains("<!--")) {
+            visible = strip_adr_comments(line, &mut in_comment);
+            if visible.trim().is_empty() {
+                continue;
+            }
+            line = &visible;
         }
-        if in_summary {
-            if trimmed.starts_with("## ") {
+        if !literal
+            && line
+                .strip_prefix("##")
+                .or_else(|| line.strip_prefix('#'))
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            if in_summary {
                 break;
             }
-            lines.push(line);
+            if line.trim_end().eq_ignore_ascii_case("## Decision summary") {
+                result.clear();
+                in_summary = true;
+                continue;
+            }
+        }
+        if in_summary || index < 30 {
+            result.push_str(line);
+            result.push('\n');
         }
     }
+    result.trim().to_string()
+}
 
-    let extracted = lines.join("\n").trim().to_string();
-    if !extracted.is_empty() {
-        return extracted;
+fn strip_adr_comments(mut line: &str, in_comment: &mut bool) -> String {
+    const PREFIX: &str = "text ";
+
+    if *in_comment {
+        let Some((_, rest)) = line.split_once("-->") else {
+            return String::new();
+        };
+        *in_comment = false;
+        line = rest;
     }
 
-    adr_markdown
-        .lines()
-        .take(30)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    // Force inline parsing so a leading HTML block cannot hide later literal marker examples.
+    let paragraph = format!("{PREFIX}{line}");
+    let mut code = pulldown_cmark::Parser::new(&paragraph)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, pulldown_cmark::Event::Code(_)).then_some(range)
+        })
+        .peekable();
+    let mut visible = String::new();
+    let mut cursor = PREFIX.len();
+    for (start, _) in paragraph.match_indices("<!--") {
+        if start < cursor {
+            continue;
+        }
+        while code.next_if(|range| range.end <= start).is_some() {}
+        if code.peek().is_some_and(|range| range.contains(&start)) {
+            continue;
+        }
+        visible.push_str(&paragraph[cursor..start]);
+        let after = start + "<!--".len();
+        let Some(end) = paragraph[after..].find("-->") else {
+            *in_comment = true;
+            return visible;
+        };
+        cursor = after + end + "-->".len();
+    }
+    visible.push_str(&paragraph[cursor..]);
+    visible
 }
 
 pub(crate) fn normalize_issue_subsystems<'a>(
@@ -1030,18 +1157,19 @@ pub fn format_readiness_too_complex_comment(output: &ReadinessOutput) -> String 
 
 pub fn format_escalation_comment(
     reason_code: &str,
-    stage: Stage,
+    stage: impl Into<StageId>,
     detail: &str,
     local_fix_attempts: u32,
     credits_spent: f64,
     credit_limit: Option<f64>,
 ) -> String {
+    let stage = stage.into();
     let mut out = String::new();
     let _ = writeln!(
         out,
         "## Human Escalation Required (`{LABEL_NEEDS_HUMAN}`)\n"
     );
-    let _ = writeln!(out, "- **Stage:** `{}`", stage.as_str());
+    let _ = writeln!(out, "- **Stage:** `{stage}`");
     let _ = writeln!(out, "- **Reason:** `{reason_code}`");
     if local_fix_attempts > 0 {
         let _ = writeln!(out, "- **Local fix attempts:** {local_fix_attempts}");
@@ -1052,7 +1180,13 @@ pub fn format_escalation_comment(
             "- **Issue AI credits:** {credits_spent:.2} / {limit:.2}"
         );
     }
-    if !detail.trim().is_empty() {
+    if reason_code == StageOutcome::ContractViolation.as_str()
+        && let Ok(reasoning_stage) = stage.as_str().parse()
+        && detail.starts_with(&dirty_worktree_prefix(reasoning_stage))
+    {
+        let fence = "`".repeat(backtick_fence_len(detail));
+        let _ = writeln!(out, "\n### Diagnostics\n\n{fence}\n{detail}\n{fence}");
+    } else if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
     if stage == Stage::Implementation
@@ -1391,18 +1525,26 @@ pub trait WorktreeLease: Send + Sync {
 
 /// Outbound port for GitHub issue/PR queries and mutations (implemented by `fabrica-github`).
 pub trait GitHubAgentPort: Send + Sync {
+    /// Read uncached ADR 0023 evidence with the identity that would dispatch the write.
+    fn delivery_evidence<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        config: &'a FabricaConfig,
+    ) -> BoxFuture<'a, Result<crate::delivery::DeliveryEvidence, AgentPortError>>;
+
     fn get_parent_chain<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>>;
 
-    fn latest_label_actor<'a>(
+    fn latest_label_application<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>>;
+    ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>>;
 
     fn list_assigned_open_issues<'a>(
         &'a self,
@@ -1601,6 +1743,13 @@ pub trait GitHubAgentPort: Send + Sync {
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
 
+    /// Complete, uncached, oldest-first label history for an issue or PR.
+    fn needs_human_history<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<NeedsHumanEvent>, AgentPortError>>;
+
     /// Checks whether `username` holds repository `write`, `maintain`, or `admin` permission.
     fn user_has_write_permission<'a>(
         &'a self,
@@ -1667,6 +1816,37 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    /// Close a replaced parent as `not_planned`, never as a satisfied prerequisite.
+    fn close_superseded_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    /// Uncached issues (including closed issues) updated since the proposal was posted.
+    fn list_decomposition_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        posted: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>>;
+
+    /// Do not replay an ambiguous POST. The next attempt reconciles by marker first.
+    fn create_decomposition_child<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        issue_type: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
+
+    /// Replaying an existing link or removing an absent blocker is idempotent.
+    fn apply_issue_link<'a>(
+        &'a self,
+        repo: &'a str,
+        link: IssueLinkMutation,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
     fn create_issue<'a>(
         &'a self,
         repo: &'a str,
@@ -1693,7 +1873,7 @@ pub trait BacklogPort: Send + Sync {
         repo: &'a str,
         target: &'a BacklogTarget,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>>;
+    ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>>;
 
     /// Includes blocked and owned rows, not just Stage 1 candidates.
     fn prerequisite_edges<'a>(
@@ -1995,6 +2175,8 @@ mod tests {
     fn make_issue(number: u64, labels: &[&str], assignees: &[&str]) -> AgentIssue {
         AgentIssue {
             number,
+            database_id: None,
+            issue_type: None,
             title: format!("Issue #{number}"),
             body: "Spec".to_string(),
             state: "open".to_string(),
@@ -2510,6 +2692,85 @@ mod tests {
         );
     }
 
+    fn dirty_worktree_escalation(porcelain: &str) -> (String, String) {
+        use crate::copilot::{
+            GitCommitExpectation, GitWorktreeState, check_git_post_conditions, summarize_git_status,
+        };
+        use crate::secret::SecretRedactor;
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register_str("synthetic-value");
+        let worktree = GitWorktreeState {
+            clean: false,
+            status_summary: summarize_git_status(porcelain, &redactor),
+            head_sha: "a".repeat(40),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        let detail = check_git_post_conditions(
+            Stage::Implementation,
+            &worktree.head_sha,
+            &worktree,
+            GitCommitExpectation::RequireNewCommits,
+        )
+        .unwrap_err();
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            &detail,
+            0,
+            0.0,
+            None,
+        );
+        (detail, comment)
+    }
+
+    #[test]
+    fn escalation_preserves_dirty_worktree_columns_and_literal_filenames() {
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+        let (detail, comment) =
+            dirty_worktree_escalation(" M tracked.rs\nM  staged.rs\n?? [*a*](b)````.md\n");
+        assert!(comment.contains("\n### Diagnostics\n\n`````\n"));
+        assert!(detail.ends_with("worktree:  M tracked.rs; M  staged.rs; ?? [*a*](b)````.md"));
+        let mut events = Parser::new(&comment);
+        assert!(events.any(|event| matches!(event, Event::Start(Tag::CodeBlock(_)))));
+        assert_eq!(
+            events.next(),
+            Some(Event::Text(format!("{detail}\n").into()))
+        );
+        assert_eq!(events.next(), Some(Event::End(TagEnd::CodeBlock)));
+    }
+
+    #[test]
+    fn escalation_fences_the_entire_redacted_truncated_dirty_worktree_detail() {
+        let (detail, comment) = dirty_worktree_escalation(&format!(
+            "?? synthetic-value-{}.rs\n M extra.rs\n",
+            "x".repeat(2500)
+        ));
+        assert!(!comment.contains("synthetic-value"));
+        assert!(comment.contains("?? [REDACTED]-"));
+        assert!(detail.len() <= 2048);
+        assert!(detail.contains(" bytes omitted)"));
+        assert!(detail.ends_with(".rs; ... (1 of 2 omitted)"));
+        assert!(comment.contains(&format!("\n```\n{detail}\n```\n")));
+    }
+
+    #[test]
+    fn escalation_keeps_other_contract_violations_as_markdown() {
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            "  No commits ahead of `base_sha`.  ",
+            0,
+            0.0,
+            None,
+        );
+        assert!(comment.contains("\n### Diagnostics\n\nNo commits ahead of `base_sha`.\n\n"));
+    }
+
     #[test]
     fn readiness_comment_formatters_include_structured_details() {
         let clarif = ReadinessOutput {
@@ -2648,6 +2909,83 @@ _No response_
     }
 
     #[test]
+    fn selects_relevant_adrs_from_named_records_columns() {
+        let index = r"## Examples
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
+| [0009](./0009-example.md) | Example | `agent` | Example | Accepted |
+
+## Records
+
+| ADR | Title \| Notes | Status | Subsystems | Summary |
+|---|---|---|---|---|
+| [0002](./0002-second-decision.md) | Second \| Decision | Accepted | `agent` | Later |
+| [0001](./0001-first-decision.md) | First | Accepted | `tools`, `repo` | Earlier |
+| [0003](./0003-old.md) | Old | Superseded | `legacy` | Accepted |
+
+## Appendix
+| [0004](./0004-extra.md) | Extra | Accepted | `legacy` | Accepted |
+";
+        let selection = select_relevant_adrs(index, &["agent".into()], &[]);
+        assert_eq!(
+            selection.paths,
+            [
+                ("docs/adrs/0002-second-decision.md".into(), true),
+                ("docs/adrs/0001-first-decision.md".into(), false),
+            ]
+        );
+        assert_eq!(selection.unmatched_subsystem_count, 0);
+
+        let unmatched = select_relevant_adrs(index, &["legacy".into()], &["tools/check".into()]);
+        assert_eq!(
+            unmatched.paths,
+            [
+                ("docs/adrs/0002-second-decision.md".into(), false),
+                ("docs/adrs/0001-first-decision.md".into(), true),
+            ]
+        );
+        assert_eq!(unmatched.unmatched_subsystem_count, 1);
+    }
+
+    #[test]
+    fn selects_relevant_adrs_with_subsystems_before_title() {
+        let index = r"## Records
+| ADR | Subsystems | Title | Status |
+|---|---|---|---|
+| [0001](./0001-first-decision.md) | `tools`, `repo` | agent | Accepted |
+| [0002](./0002-second-decision.md) | `agent` | Second \| Decision | Accepted |
+";
+        let selection = select_relevant_adrs(index, &["agent".into()], &[]);
+        assert_eq!(
+            selection.paths,
+            [
+                ("docs/adrs/0001-first-decision.md".into(), false),
+                ("docs/adrs/0002-second-decision.md".into(), true),
+            ]
+        );
+        assert_eq!(selection.unmatched_subsystem_count, 0);
+    }
+
+    #[test]
+    fn selects_no_adrs_when_records_headers_are_missing_or_ambiguous() {
+        for header in [
+            "ADR | Title | Tags | Summary | Status",
+            "ADR | Title | Subsystems | Summary | State",
+            "ADR | Subsystems | Subsystems | Summary | Status",
+            "ADR | Title | Subsystems | Status | Status",
+            "Title | ADR | Subsystems | Summary | Status",
+        ] {
+            let index = format!(
+                "## Records\n| {header} |\n|---|---|---|---|---|\n\
+                 | [0001](./0001-first.md) | First | `agent` | Overview | Accepted |"
+            );
+            let selection = select_relevant_adrs(&index, &["agent".into()], &[]);
+            assert!(selection.paths.is_empty(), "{header}");
+            assert_eq!(selection.unmatched_subsystem_count, 1, "{header}");
+        }
+    }
+
+    #[test]
     fn selects_relevant_adrs_by_subsystem_and_extracts_decision_summary() {
         let index = "\
 | ADR | Title | Subsystems | Summary | Status |
@@ -2699,6 +3037,55 @@ _No response_
         let adr_md =
             "# Title\n\n## Decision summary\n\n* Rule A\n* Rule B\n\n## Context\n\nMore text\n";
         assert_eq!(extract_decision_summary(adr_md), "* Rule A\n* Rule B");
+    }
+
+    #[test]
+    fn decision_summary_ignores_hidden_and_example_headings() {
+        let adr = "---\n## Decision summary\n---\n\
+                   <!--\n## Decision summary\n```\n-->\nObsolete\n## Context\n\
+                   ````markdown\n```\n## Decision summary\nExample\n````\n\
+                   ~~~\n## Decision summary\n<!--\n~~~~\n\
+                   <!-- note -->## DECISION SUMMARY <!-- draft -->\nCurrent\n";
+        assert_eq!(extract_decision_summary(adr), "Current");
+    }
+
+    #[test]
+    fn decision_summary_preserves_visible_text_and_literal_examples() {
+        let adr = "## Decision summary\n\
+                   Before<!-- one --> and <!-- two -->after\n\
+                   Left<!--\n# Hidden\n--><!-- more -->Right\n\
+                   ### Examples\n<!-- draft -->`<!-- marker -->` and `<!--`\n\
+                   ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+                   Still here\n# Context\nNot included";
+        assert_eq!(
+            extract_decision_summary(adr),
+            "Before and after\nLeft\nRight\n\
+             ### Examples\n`<!-- marker -->` and `<!--`\n\
+             ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+             Still here"
+        );
+    }
+
+    #[test]
+    fn decision_summary_stops_at_visible_top_level_sections_only() {
+        for boundary in [
+            "# Context",
+            "##\tContext",
+            "<!-- end -->## Decision summary",
+        ] {
+            let adr = format!("## Decision summary\nRule\n  ## Indented\n{boundary}\nMore");
+            assert_eq!(extract_decision_summary(&adr), "Rule\n  ## Indented");
+        }
+    }
+
+    #[test]
+    fn decision_summary_falls_back_to_the_first_thirty_lines_without_comments() {
+        let lines = "Leading text\n".repeat(28);
+        let adr = format!("Title<!-- draft -->\n{lines}Last\nNot included");
+        assert_eq!(
+            extract_decision_summary(&adr),
+            format!("Title\n{lines}Last")
+        );
     }
 
     #[test]

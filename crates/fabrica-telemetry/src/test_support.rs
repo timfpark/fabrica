@@ -8,13 +8,16 @@ use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, Workflo
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
-    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
+    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
     normalize_issue_lifecycle_statuses,
+};
+use fabrica_core::webhook::{
+    MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
 };
 #[cfg(test)]
 use fabrica_core::{TELEMETRY_SCHEMA_VERSION, config::LogLevel, stage::Stage};
@@ -85,6 +88,8 @@ impl IndexedUnit {
 
 #[derive(Default)]
 struct StoreState {
+    pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
+    completed_webhooks: BTreeMap<WebhookDeliveryKey, DateTime<Utc>>,
     next_seq: i64,
     event_ids: HashSet<String>,
     events: Vec<StoredTelemetryEvent>,
@@ -101,7 +106,7 @@ struct StoreState {
     fail_next_lifecycle_upsert: Option<String>,
     fail_next_lifecycle_delete: Option<String>,
     fail_next_latest_event_seq: Option<String>,
-    fail_next_fleet_agents: Option<String>,
+    fleet_agent_read_failures: usize,
 }
 
 impl StoreState {
@@ -200,8 +205,8 @@ impl InMemoryTelemetryStore {
         self.inner.lock().unwrap().fail_next_latest_event_seq = Some(msg.into());
     }
 
-    pub(crate) fn fail_next_fleet_agents(&self, msg: impl Into<String>) {
-        self.inner.lock().unwrap().fail_next_fleet_agents = Some(msg.into());
+    pub(crate) fn fail_fleet_agent_reads(&self, count: usize) {
+        self.inner.lock().unwrap().fleet_agent_read_failures = count;
     }
 }
 
@@ -282,6 +287,140 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if state.completed_webhooks.contains_key(&delivery.key)
+                || state.pending_webhooks.contains_key(&delivery.key)
+            {
+                return Ok(WebhookInsert::Duplicate);
+            }
+            state.pending_webhooks.insert(
+                delivery.key,
+                PendingWebhook {
+                    delivery,
+                    attempts: 0,
+                    last_attempt_at: None,
+                },
+            );
+            Ok(WebhookInsert::Inserted)
+        })
+    }
+
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut rows: Vec<_> = state
+                .pending_webhooks
+                .values()
+                .filter(|row| row.last_attempt_at.is_none_or(|t| t < retry_before))
+                .collect();
+            rows.sort_unstable_by_key(|row| (row.delivery.received_at, row.delivery.key));
+            Ok(rows
+                .into_iter()
+                .take(limit.min(MAX_PENDING_WEBHOOKS) as usize)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .pending_webhooks
+                .values()
+                .map(|row| row.delivery.received_at)
+                .min())
+        })
+    }
+
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let row = state
+                .pending_webhooks
+                .get_mut(&key)
+                .filter(|row| row.last_attempt_at.is_none_or(|t| t < attempted_at))
+                .ok_or_else(|| TelemetryStoreError::Query("webhook attempt not recorded".into()))?;
+            row.attempts = row
+                .attempts
+                .checked_add(1)
+                .ok_or_else(|| TelemetryStoreError::Query("webhook attempt overflow".into()))?;
+            row.last_attempt_at = Some(attempted_at);
+            Ok(())
+        })
+    }
+
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if state
+                .pending_webhooks
+                .get(&key)
+                .and_then(|row| row.last_attempt_at)
+                != Some(attempted_at)
+            {
+                return Err(TelemetryStoreError::Query(
+                    "webhook attempt no longer pending".into(),
+                ));
+            }
+            state.pending_webhooks.remove(&key);
+            state.completed_webhooks.insert(key, completed_at);
+            Ok(())
+        })
+    }
+
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let count = state.completed_webhooks.len();
+            state
+                .completed_webhooks
+                .retain(|_, t| *t >= completed_before);
+            Ok(count - state.completed_webhooks.len())
+        })
+    }
+
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .unwrap()
+                .github_events
+                .iter()
+                .filter(|row| row.repo == repo && row.is_provisional())
+                .map(|row| GitHubTimelineTarget::from_entity(&row.entity_type, row.entity_number))
+                .collect()
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -290,6 +429,15 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut state = self.inner.lock().unwrap();
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
+            }
+            if let Some(coverage) = batch.replacement_coverage()? {
+                state.github_events.retain(|row| {
+                    !(row.repo == coverage.repo
+                        && row.entity_type == coverage.target.entity_type()
+                        && row.entity_number == coverage.target.number()
+                        && row.occurred_at < coverage.before
+                        && row.is_provisional())
+                });
             }
             let mut inserted = 0usize;
             for ev in batch.events {
@@ -398,8 +546,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            if let Some(msg) = state.fail_next_fleet_agents.take() {
-                return Err(TelemetryStoreError::Query(msg));
+            if state.fleet_agent_read_failures > 0 {
+                state.fleet_agent_read_failures -= 1;
+                return Err(TelemetryStoreError::Query("snapshot unavailable".into()));
             }
             let list = state
                 .fleet_state
@@ -681,12 +830,43 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .filter(|e| {
                     e.repo == repo
                         && ((e.entity_type == "issue" && e.entity_number == issue_number)
-                            || (e.entity_type == "pr" && linked_pr == Some(e.entity_number)))
+                            || (e.entity_type == "pr"
+                                && linked_pr == Some(e.entity_number)
+                                && e.github_event_id
+                                    != format!("snapshot:pr:{}:merged", e.entity_number)))
                 })
                 .cloned()
                 .collect();
-            list.sort_by_key(|e| e.occurred_at);
+            list.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
             Ok(list)
+        })
+    }
+
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let runner = state
+                .events
+                .iter()
+                .map(|e| &e.record)
+                .filter(|e| e.repo == repo && e.pr_number == Some(pr))
+                .filter_map(|e| e.issue_number.filter(|n| *n > 0));
+            let github = state
+                .github_events
+                .iter()
+                .filter(|e| {
+                    e.repo == repo
+                        && e.entity_type == "issue"
+                        && e.entity_number != pr
+                        && e.pr_number == Some(pr)
+                        && e.event_type.eq_ignore_ascii_case("connected")
+                })
+                .map(|e| e.entity_number);
+            Ok(runner.chain(github).collect())
         })
     }
 
@@ -709,7 +889,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                         && matches!(e.entity_type.as_str(), "issue" | "pr")
                         && matches!(
                             e.event_type.as_str(),
-                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
                         )
                         && (numbers.contains(&e.entity_number)
                             || (e.event_type == "merged"

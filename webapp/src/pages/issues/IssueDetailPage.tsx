@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { apiClient } from "../../api/client";
 import { SSE_EVENT_LIFECYCLE_UPDATED } from "../../api/stream";
-import type { LoopCycle } from "../../charts/phaseGanttGeometry";
+import type {
+  LoopCycle,
+  PhaseGanttSelection,
+} from "../../charts/phaseGanttGeometry";
 import {
   DataTable,
   dataTableClasses,
@@ -32,6 +35,7 @@ import {
   formatIssueLifecycleStatus,
   formatTimelineDetails,
   formatTimelineSourceLabel,
+  highlightedTraceEntries,
   isActiveIssueStatus,
   isAlertTimelineEvent,
   parsePositiveIssueNumber,
@@ -40,10 +44,7 @@ import {
 } from "./issueHelpers";
 import type {
   IssueLifecycleStatus,
-  IssueLifecycleSummary,
   IssueTimelineResponse,
-  PhaseSpan,
-  StageBreakdownItem,
   TimelineEntry,
   TimelineEntrySource,
 } from "./issueHelpers";
@@ -58,19 +59,11 @@ interface TimelineFetchResult {
   readonly errorMessage: string | null;
 }
 
-interface IssueDetailState {
+interface IssueDetailState extends TimelineFetchResult {
   readonly key: string;
-  readonly summary: IssueLifecycleSummary | null;
-  readonly stageBreakdown: ReadonlyArray<StageBreakdownItem>;
-  readonly phaseSpans: ReadonlyArray<PhaseSpan>;
-  readonly loopCycles: readonly LoopCycle[];
-  readonly entries: ReadonlyArray<TimelineEntry>;
-  readonly notFound: boolean;
-  readonly errorMessage: string | null;
 }
 
-const EMPTY_STAGE_BREAKDOWN: ReadonlyArray<StageBreakdownItem> = [];
-const EMPTY_PHASE_SPANS: ReadonlyArray<PhaseSpan> = [];
+const TRACE_RELOAD_DEBOUNCE_MS = 250;
 const EMPTY_LOOP_CYCLES: readonly LoopCycle[] = [];
 const EMPTY_ENTRIES: ReadonlyArray<TimelineEntry> = [];
 
@@ -137,14 +130,10 @@ export function IssueDetailPage() {
 
   const isCurrentLoaded =
     currentIssueKey !== null && detailState?.key === currentIssueKey;
-  const activeSummary = isCurrentLoaded ? detailState.summary : null;
-  const activeStageBreakdown = isCurrentLoaded
-    ? detailState.stageBreakdown
-    : EMPTY_STAGE_BREAKDOWN;
-  const activePhaseSpans = isCurrentLoaded
-    ? detailState.phaseSpans
-    : EMPTY_PHASE_SPANS;
-  const activeEntries = isCurrentLoaded ? detailState.entries : EMPTY_ENTRIES;
+  const timeline = isCurrentLoaded ? detailState.data : null;
+  const activeSummary = timeline?.summary ?? null;
+  const activeStageBreakdown = timeline?.stage_breakdown ?? [];
+  const activeEntries = timeline?.entries ?? EMPTY_ENTRIES;
   const activeNotFound = isCurrentLoaded ? detailState.notFound : false;
   const activeErrorMessage = isCurrentLoaded ? detailState.errorMessage : null;
   const isLoading = currentIssueKey !== null && !isCurrentLoaded;
@@ -167,42 +156,11 @@ export function IssueDetailPage() {
         return;
       }
       setDetailState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            summary: result.data.summary,
-            stageBreakdown: result.data.stage_breakdown,
-            phaseSpans: result.data.phase_spans,
-            loopCycles: result.data.loop_cycles ?? EMPTY_LOOP_CYCLES,
-            entries: result.data.entries,
-            notFound: false,
-            errorMessage: null,
-          };
-        }
-        if (result.notFound) {
-          return {
-            key: targetKey,
-            summary: null,
-            stageBreakdown: EMPTY_STAGE_BREAKDOWN,
-            phaseSpans: EMPTY_PHASE_SPANS,
-            loopCycles: EMPTY_LOOP_CYCLES,
-            entries: EMPTY_ENTRIES,
-            notFound: true,
-            errorMessage: null,
-          };
-        }
-        const isSameKey = prev !== null && prev.key === targetKey;
+        const retain = result.errorMessage !== null && prev?.key === targetKey;
         return {
           key: targetKey,
-          summary: isSameKey ? prev.summary : null,
-          stageBreakdown: isSameKey
-            ? prev.stageBreakdown
-            : EMPTY_STAGE_BREAKDOWN,
-          phaseSpans: isSameKey ? prev.phaseSpans : EMPTY_PHASE_SPANS,
-          loopCycles: isSameKey ? prev.loopCycles : EMPTY_LOOP_CYCLES,
-          entries: isSameKey ? prev.entries : EMPTY_ENTRIES,
-          notFound: false,
-          errorMessage: result.errorMessage,
+          ...result,
+          data: retain ? prev.data : result.data,
         };
       });
     },
@@ -251,7 +209,8 @@ export function IssueDetailPage() {
     if (issueNumber === null || repo === null) {
       return undefined;
     }
-    return subscribeToStream((frame) => {
+    let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribeToStream((frame) => {
       if (frame.type !== SSE_EVENT_LIFECYCLE_UPDATED) {
         return;
       }
@@ -264,19 +223,25 @@ export function IssueDetailPage() {
         isActiveIssueStatus(summaryStatusRef.current);
       const isNowActive = isActiveIssueStatus(updated.status);
       setDetailState((prev) => {
-        if (prev !== null && prev.key === currentIssueKey) {
+        if (prev?.key === currentIssueKey && prev.data !== null) {
           return {
             ...prev,
-            summary: updated,
-            notFound: false,
+            data: { ...prev.data, summary: updated },
           };
         }
         return prev;
       });
       if (wasActive || isNowActive) {
-        void loadTimeline();
+        clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          void loadTimeline();
+        }, TRACE_RELOAD_DEBOUNCE_MS);
       }
     });
+    return () => {
+      clearTimeout(reloadTimer);
+      unsubscribe();
+    };
   }, [issueNumber, repo, currentIssueKey, subscribeToStream, loadTimeline]);
 
   const handleRetry = useCallback(() => {
@@ -287,6 +252,18 @@ export function IssueDetailPage() {
 
   const sortedEntries = useMemo(
     () => sortTimelineEntriesChronologically(activeEntries),
+    [activeEntries],
+  );
+
+  // Match by entry identity so a new snapshot never inherits the old rows.
+  const [highlighted, setHighlighted] =
+    useState<ReadonlySet<TimelineEntry> | null>(null);
+  const onSelectionChange = useCallback(
+    (selection: PhaseGanttSelection | null) => {
+      setHighlighted(
+        selection && highlightedTraceEntries(activeEntries, selection),
+      );
+    },
     [activeEntries],
   );
 
@@ -530,7 +507,7 @@ export function IssueDetailPage() {
           description={activeErrorMessage}
           onRetry={handleRetry}
         />
-      ) : activeSummary !== null ? (
+      ) : activeSummary !== null && timeline !== null ? (
         <>
           {activeErrorMessage !== null ? (
             <StateNotice
@@ -594,12 +571,13 @@ export function IssueDetailPage() {
           </section>
 
           <PhaseTimelineSlot
-            phaseSpans={activePhaseSpans}
-            loopCycles={
-              isCurrentLoaded ? detailState.loopCycles : EMPTY_LOOP_CYCLES
-            }
-            entries={activeEntries}
+            key={JSON.stringify([currentIssueKey, filters])}
+            phaseSpans={timeline.phase_spans}
+            loopCycles={timeline.loop_cycles ?? EMPTY_LOOP_CYCLES}
+            postEscalationRequeueMs={timeline.post_escalation_requeue_ms}
+            entries={sortedEntries}
             summary={activeSummary}
+            onActiveSelectionChange={onSelectionChange}
           />
 
           <Panel
@@ -750,13 +728,22 @@ export function IssueDetailPage() {
                     entry.pr_number !== null &&
                     isPositiveInteger(entry.pr_number);
                   const isAlert = isAlertTimelineEvent(entry.event);
+                  const matchesSelection = highlighted?.has(entry);
 
                   return (
                     <li
                       key={`${entry.ts}-${entry.source}-${entry.event}-${idx}`}
-                      className={styles["traceRow"]}
+                      className={cx(
+                        styles["traceRow"],
+                        matchesSelection && styles["traceMatch"],
+                      )}
                     >
                       <div className={styles["tracePrimary"]}>
+                        {matchesSelection && (
+                          <span className={styles["matchLabel"]}>
+                            Timeline match
+                          </span>
+                        )}
                         <time
                           dateTime={entry.ts}
                           title={formatCompactUtc(entry.ts)}

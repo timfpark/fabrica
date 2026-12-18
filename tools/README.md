@@ -41,7 +41,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 
 `tools/setup` is the zero-binary shell fallback to [`fabrica init`](../docs/cli.md#fabrica-init). It idempotently provisions a GitHub repository resolved from the `origin` Git remote when the `fabrica` binary is unavailable:
 
-1. Ensures all seven [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels exist in the repository without overwriting existing labels.
+1. Ensures all [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels exist without overwriting existing labels. Creating `needs-decomposition` does not enable [split proposals](../docs/operations.md#approve-a-proposed-split).
 2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md), [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
 
 If a single open `fabrica:backlog` issue already exists, the script leaves its contents untouched and pins it if needed. If multiple open `fabrica:backlog` issues exist, the script exits with an error instead of creating another duplicate. Repository-tracked configuration lives in [.fabrica/config.yml](../.fabrica/config.yml) and human-filed issue templates live in [.github/ISSUE_TEMPLATE/](../.github/ISSUE_TEMPLATE/).
@@ -53,6 +53,7 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 | `fabrica:backlog`     | `#1d76db` | Identifies the open central Backlog Issue                            |
 | `needs-review`        | `#fbca04` | Pull request awaits Stage 4 peer review                              |
 | `needs-clarification` | `#d93f0b` | Specification needs human answers or decomposition before claiming   |
+| `needs-decomposition` | `#7057ff` | Request agent-assisted issue decomposition                           |
 | `needs-human`         | `#b60205` | Requires human intervention, close confirmation, or manual merge     |
 | `needs-triage`        | `#5319e7` | New or follow-up issue awaiting human triage before entering backlog |
 | `require-human-merge` | `#e99695` | Forces Stage 6 to stop at the human merge gate before merging        |
@@ -260,7 +261,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
    * **Filename-to-frontmatter title parity:** each ADR's YAML `title` starts with `ADR NNNN:` matching its filename prefix.
    * **Decision summary:** each ADR has a `## Decision summary` section with content before the next top-level or second-level heading or the end of the file. HTML comments and fenced code do not count as headings or content.
-   * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
+   * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file. `ADR` must be the first column. `Subsystems` and `Status` can appear in either order anywhere after it. Each required header must occur exactly once. Escaped pipes (`\|`) stay inside their cells.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
 8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture, Rust command selection and launcher builds (skipped when explicit Markdown path arguments are passed).

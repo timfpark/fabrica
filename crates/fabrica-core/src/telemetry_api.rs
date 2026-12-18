@@ -21,6 +21,7 @@ use crate::topology::{
     ResolvedWaitIntervals, UnitAttributionBounds, attribute_unit_with_waits,
     correlate_local_gate_repairs, is_active_command_source, split_spans_with_pass_kind,
 };
+use crate::webhook::{PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -786,12 +787,83 @@ pub struct AgentActivityResponse {
     pub next_cursor: Option<String>,
 }
 
+/// GitHub serves both kinds of thread at the same timeline endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitHubTimelineTarget {
+    Issue(u64),
+    Pr(u64),
+}
+
+impl GitHubTimelineTarget {
+    pub fn entity_type(self) -> &'static str {
+        match self {
+            Self::Issue(_) => "issue",
+            Self::Pr(_) => "pr",
+        }
+    }
+
+    pub fn from_entity(kind: &str, number: u64) -> Result<Self, TelemetryStoreError> {
+        match kind {
+            "issue" => Ok(Self::Issue(number)),
+            "pr" => Ok(Self::Pr(number)),
+            _ => Err(TelemetryStoreError::Validation(
+                "invalid timeline entity".into(),
+            )),
+        }
+    }
+
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Issue(n) | Self::Pr(n) => n,
+        }
+    }
+}
+
+/// Complete history of this thread from inception up to (excluding) `before`.
+/// Later or simultaneous transitions may have raced the first page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubTimelineCoverage {
+    pub repo: String,
+    pub target: GitHubTimelineTarget,
+    pub before: DateTime<Utc>,
+}
+
 /// One thread's observations. Only a complete, authoritative fetch can identify
 /// unambiguous former synthetic connections, keyed by the replacement event ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitHubTimelineBatch {
     pub events: Vec<StoredGitHubTimelineEvent>,
+    /// Only positive coverage permits retiring provisional webhook transitions.
+    /// Neither the presence of events nor the cache validator provides coverage.
+    pub coverage: Option<GitHubTimelineCoverage>,
     pub legacy_links: BTreeMap<String, LegacyTimelineLink>,
+    /// At least one PR's linkage evidence was unavailable. An absent REST
+    /// `ETag` alone says nothing about the completeness of this evidence.
+    pub incomplete_linkage: bool,
+}
+
+impl GitHubTimelineBatch {
+    /// An empty complete history can also supersede provisional evidence.
+    pub fn replacement_coverage(
+        &self,
+    ) -> Result<Option<&GitHubTimelineCoverage>, TelemetryStoreError> {
+        let Some(coverage) = &self.coverage else {
+            return Ok(None);
+        };
+        if self.incomplete_linkage
+            || self.events.iter().any(|event| {
+                event.repo != coverage.repo
+                    || event.entity_type != coverage.target.entity_type()
+                    || event.entity_number != coverage.target.number()
+                    || event.is_provisional()
+            })
+        {
+            return Err(TelemetryStoreError::Validation(
+                "inconsistent timeline coverage".into(),
+            ));
+        }
+        Ok(Some(coverage))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -822,6 +894,29 @@ pub struct StoredGitHubTimelineEvent {
 }
 
 impl StoredGitHubTimelineEvent {
+    pub fn is_transition(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            "labeled" | "unlabeled" | "closed" | "reopened"
+        )
+    }
+
+    pub fn is_provisional(&self) -> bool {
+        self.is_transition()
+            && self
+                .github_event_id
+                .starts_with(crate::webhook::PROVISIONAL_TIMELINE_PREFIX)
+    }
+
+    /// Replay within one repository by time, then lexical ID. IDs can repeat across threads.
+    pub fn cmp_replay_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.occurred_at
+            .cmp(&other.occurred_at)
+            .then_with(|| self.github_event_id.cmp(&other.github_event_id))
+            .then_with(|| self.entity_type.cmp(&other.entity_type))
+            .then_with(|| self.entity_number.cmp(&other.entity_number))
+    }
+
     pub fn is_issue_triage_removal(&self) -> bool {
         self.entity_type == "issue"
             && self.event_type.eq_ignore_ascii_case("unlabeled")
@@ -2273,11 +2368,12 @@ fn post_escalation_requeue_ms(
             && e.issue_trace_id == first.issue_trace_id
     }) {
         let trigger = ev.event == events::ESCALATION_TRIGGERED;
-        // Older first claims may lack a target type; never infer a reclaim.
-        let reclaim = is_issue_claim(ev)
-            && ev.fields.get("tier").and_then(serde_json::Value::as_u64) == Some(3)
-            && ev.fields.contains_key("target_type");
-        if !trigger && !reclaim {
+        // Older first claims may lack a target type; never infer a resume or reclaim.
+        let tier = ev.fields.get("tier").and_then(serde_json::Value::as_u64);
+        let claim = matches!(tier, Some(1 | 3))
+            && ev.fields.contains_key("target_type")
+            && is_issue_claim(ev);
+        if !trigger && !claim {
             continue;
         }
         // Consume tied removals before a trigger: they cannot prove a later release.
@@ -2297,20 +2393,23 @@ fn post_escalation_requeue_ms(
             }
         }
         if trigger {
-            if let Some(value) = ev.fields.get("label") {
-                let Some(label) = value.as_str().and_then(blocker) else {
-                    continue;
-                };
-                blockers.insert(label);
-            }
+            let Some(label) = ev
+                .fields
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .and_then(blocker)
+            else {
+                continue;
+            };
+            blockers.insert(label);
             escalated = true;
             continue;
         }
 
-        // A claim consumes the episode even if the release is missing or reversed.
+        // Both tiers consume the episode, but only a Tier 3 reclaim earns requeue time.
         blockers.clear();
         escalated = false;
-        if let Some(start) = released_at.take() {
+        if let (Some(3), Some(start)) = (tier, released_at.take()) {
             let end = ev.ts.timestamp_millis();
             let from = gaps.partition_point(|gap| gap.end_ms <= start);
             for gap in gaps[from..].iter().take_while(|gap| gap.start_ms < end) {
@@ -2369,7 +2468,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     runner_events.sort_by_key(|e| e.ts);
 
     let mut github_events = input.github_events.clone();
-    github_events.sort_by_key(|e| e.occurred_at);
+    github_events.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
     let first_claimed_ms = runner_events
         .iter()
@@ -3238,6 +3337,47 @@ pub trait TelemetryStore: Send + Sync {
         metrics: &'a [MetricRecord],
     ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
 
+    /// Commit a normalized delivery once. A duplicate never changes the existing row.
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>>;
+
+    /// Oldest first, at most `min(limit, MAX_PENDING_WEBHOOKS)`. Include unattempted
+    /// work and attempts strictly before the current reconciliation tick.
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>>;
+
+    /// Original receipt time, including work awaiting its next retry.
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>>;
+
+    /// Record a strictly newer attempt before starting idempotent projection work.
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    /// After durable projection, purge the receipt only for the latest recorded
+    /// attempt. Missing, completed and superseded attempts return an error.
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    /// Remove only keys completed strictly before the operator's retention cutoff.
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>>;
+
     fn upsert_github_timeline_events<'a>(
         &'a self,
         events: &'a [StoredGitHubTimelineEvent],
@@ -3248,8 +3388,16 @@ pub trait TelemetryStore: Send + Sync {
         })
     }
 
-    /// Atomically upsert observations and retire only matching legacy `connected`
-    /// rows with the same target, former ID, occurrence time, actor and source PR.
+    /// Discover outstanding repairs independently of receipts and lifecycle state.
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>;
+
+    /// Atomically upsert observations, retire provisional transitions strictly
+    /// within replacement coverage and refresh affected work projections.
+    /// Retire legacy `connected` rows only with the same target, former ID,
+    /// occurrence time, actor and source PR.
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -3374,13 +3522,22 @@ pub trait TelemetryStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
     /// Read an issue timeline together with milestones on its currently linked PR.
+    /// Return events in [`StoredGitHubTimelineEvent::cmp_replay_order`] order.
     fn get_issue_github_timeline<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>;
 
-    /// Read label and completion evidence for explicit issue/PR numbers, including
+    /// Candidate issues from runner correlations and verified GitHub connections.
+    /// Recheck the current link against the issue's ordered evidence before use.
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>>;
+
+    /// Read label, review and completion evidence for explicit issue/PR numbers, including
     /// PR merges recorded on issue timelines. Never follow current lifecycle links.
     /// Empty input returns no rows. Callers order rows by occurrence and stable ID.
     fn list_github_work_events<'a>(
@@ -3626,6 +3783,70 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded insert_webhook [$($except)*] {
+            fn insert_webhook(
+                &$self,
+                delivery: $crate::webhook::WebhookDelivery,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<$crate::webhook::WebhookInsert, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.insert_webhook(delivery)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded pending_webhooks [$($except)*] {
+            fn pending_webhooks(
+                &$self,
+                retry_before: $crate::telemetry_api::__DelegateUtcDateTime,
+                limit: u32,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<::std::vec::Vec<$crate::webhook::PendingWebhook>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.pending_webhooks(retry_before, limit)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded oldest_pending_webhook [$($except)*] {
+            fn oldest_pending_webhook(
+                &$self,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<::core::option::Option<$crate::telemetry_api::__DelegateUtcDateTime>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.oldest_pending_webhook()
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded record_webhook_attempt [$($except)*] {
+            fn record_webhook_attempt(
+                &$self,
+                key: $crate::webhook::WebhookDeliveryKey,
+                attempted_at: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.record_webhook_attempt(key, attempted_at)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded complete_webhook [$($except)*] {
+            fn complete_webhook(
+                &$self,
+                key: $crate::webhook::WebhookDeliveryKey,
+                attempted_at: $crate::telemetry_api::__DelegateUtcDateTime,
+                completed_at: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.complete_webhook(key, attempted_at, completed_at)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded expire_webhooks [$($except)*] {
+            fn expire_webhooks(
+                &$self,
+                completed_before: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.expire_webhooks(completed_before)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded upsert_github_timeline_events [$($except)*] {
             fn upsert_github_timeline_events<'a>(
                 &'a $self,
@@ -3637,6 +3858,20 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.upsert_github_timeline_events(events)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded pending_timeline_repairs [$($except)*] {
+            fn pending_timeline_repairs<'a>(
+                &'a $self,
+                repo: &'a str,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<
+                ::std::collections::BTreeSet<$crate::telemetry_api::GitHubTimelineTarget>,
+                $crate::telemetry_api::TelemetryStoreError,
+            >> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.pending_timeline_repairs(repo)
             }
         });
 
@@ -3933,6 +4168,21 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded list_pr_issue_candidates [$($except)*] {
+            fn list_pr_issue_candidates<'a>(
+                &'a $self,
+                repo: &'a str,
+                pr: u64,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<
+                ::std::collections::BTreeSet<u64>,
+                $crate::telemetry_api::TelemetryStoreError,
+            >> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_pr_issue_candidates(repo, pr)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_github_work_events [$($except)*] {
             fn list_github_work_events<'a>(
                 &'a $self,
@@ -4184,7 +4434,28 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except insert_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except pending_webhooks $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except oldest_pending_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except record_webhook_attempt $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except complete_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except expire_webhooks $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except upsert_github_timeline_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except pending_timeline_repairs $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except apply_github_timeline $($rest:ident)*) => {
@@ -4238,6 +4509,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except get_issue_github_timeline $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except list_pr_issue_candidates $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_github_work_events $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4285,7 +4559,14 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded schema_version [schema_version $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded record_webhook_attempt [record_webhook_attempt $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded complete_webhook [complete_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded expire_webhooks [expire_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded pending_timeline_repairs [pending_timeline_repairs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4303,6 +4584,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded query_topology_projections [query_topology_projections $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_topology_backfill_units [list_topology_backfill_units $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_pr_issue_candidates [list_pr_issue_candidates $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_github_work_events [list_github_work_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycle [get_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4378,12 +4660,24 @@ pub struct GitHubPrSnapshot {
 /// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
 /// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
 pub trait GitHubTimelineClient: Send + Sync {
+    /// Pass `None` for an unconditional refresh of a specific thread, including
+    /// a closed PR. Even a modified result need not supply replacement coverage.
+    fn fetch_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>;
+
     fn fetch_issue_timeline<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         etag: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>;
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
+    {
+        self.fetch_timeline(repo, GitHubTimelineTarget::Issue(issue_number), etag)
+    }
 
     fn fetch_issue_snapshot<'a>(
         &'a self,
@@ -4814,6 +5108,111 @@ mod tests {
             .runner_events
             .retain(|e| e.event != events::ESCALATION_TRIGGERED);
         assert_eq!(b.spans, decompose_issue_timeline(&baseline).spans);
+    }
+
+    #[test]
+    fn requeue_tier_one_issue_resume_consumes_pending_or_released_escalation() {
+        let mut resume = issue_claim(40);
+        resume.fields["tier"] = json!(1);
+        let mut input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(120)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                issue_claim(10),
+                requeue_event(
+                    20,
+                    events::ESCALATION_TRIGGERED,
+                    json!({"label": "needs-human"}),
+                ),
+                resume,
+                issue_claim(80),
+            ],
+            github_events: vec![gh_label_event(
+                "release",
+                42,
+                "unlabeled",
+                "needs-human",
+                ms_to_dt(30),
+            )],
+        };
+        for resume_at in [40, 25] {
+            input.runner_events[2].ts = ms_to_dt(resume_at);
+            assert_eq!(
+                decompose_issue_timeline(&input).post_escalation_requeue_ms,
+                0
+            );
+        }
+
+        input.runner_events[2].ts = ms_to_dt(40);
+        input.runner_events.extend([
+            requeue_event(
+                90,
+                events::ESCALATION_TRIGGERED,
+                json!({"label": "needs-clarification"}),
+            ),
+            requeue_event(
+                105,
+                events::WORK_CLAIMED,
+                json!({"tier": 1, "target_type": "pr", "target_number": 77}),
+            ),
+            issue_claim(120),
+        ]);
+        input.github_events.push(gh_label_event(
+            "second-release",
+            42,
+            "unlabeled",
+            "needs-clarification",
+            ms_to_dt(100),
+        ));
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            20
+        );
+    }
+
+    #[test]
+    fn requeue_requires_a_recognized_trigger_label_even_with_a_github_blocker() {
+        let mut input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(80)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                issue_claim(10),
+                requeue_event(20, events::ESCALATION_TRIGGERED, json!({})),
+                requeue_event(
+                    25,
+                    events::ESCALATION_TRIGGERED,
+                    json!({"label": "needs-triage"}),
+                ),
+                issue_claim(80),
+            ],
+            github_events: vec![
+                gh_label_event("hold", 42, "labeled", "needs-human", ms_to_dt(15)),
+                gh_label_event("release", 42, "unlabeled", "needs-human", ms_to_dt(30)),
+            ],
+        };
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            0
+        );
+
+        input.runner_events.extend([
+            requeue_event(
+                16,
+                events::ESCALATION_TRIGGERED,
+                json!({"label": "needs-human"}),
+            ),
+            requeue_event(35, events::ESCALATION_TRIGGERED, json!({})),
+        ]);
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            50
+        );
     }
 
     #[test]
@@ -8421,6 +8820,51 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn insert_webhook(
+                &self,
+                _: WebhookDelivery,
+            ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+                Box::pin(ready(Ok(WebhookInsert::Inserted)))
+            }
+
+            fn pending_webhooks(
+                &self,
+                _: DateTime<Utc>,
+                _: u32,
+            ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn oldest_pending_webhook(
+                &self,
+            ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(None)))
+            }
+
+            fn record_webhook_attempt(
+                &self,
+                _: WebhookDeliveryKey,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn complete_webhook(
+                &self,
+                _: WebhookDeliveryKey,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn expire_webhooks(
+                &self,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+                Box::pin(ready(Ok(0)))
+            }
+
             fn get_workflow_run_events<'a>(
                 &'a self,
                 _: &'a str,
@@ -8482,6 +8926,14 @@ mod tests {
                 _metrics: &'a [MetricRecord],
             ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
                 Box::pin(ready(Ok(IngestResponse::default())))
+            }
+
+            fn pending_timeline_repairs<'a>(
+                &'a self,
+                _repo: &'a str,
+            ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(BTreeSet::new())))
             }
 
             fn apply_github_timeline(
@@ -8574,6 +9026,14 @@ mod tests {
                 _issue_trace_id: &'a str,
             ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
                 Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_pr_issue_candidates<'a>(
+                &'a self,
+                _repo: &'a str,
+                _pr: u64,
+            ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(BTreeSet::new())))
             }
 
             fn list_github_work_events<'a>(

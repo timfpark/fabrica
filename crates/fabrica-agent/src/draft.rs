@@ -1,4 +1,4 @@
-use crate::runner::{AgentError, IssueAgentRunner};
+use crate::runner::{AgentError, CycleError, IssueAgentRunner};
 use fabrica_core::agent::{
     AgentPullRequest, DraftTransitionOutcome, LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
@@ -114,13 +114,14 @@ impl IssueAgentRunner {
         &self,
         pr: &AgentPullRequest,
         issue: u64,
-    ) -> Result<Option<QueueObservation>, AgentError> {
+    ) -> Result<Option<QueueObservation>, CycleError> {
         if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
             return Ok(None);
         }
         let checks = self
             .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
-            .await?;
+            .await
+            .map_err(CycleError::read)?;
         let summary = self.head_ci(&pr.head_sha, &checks);
         let mut decision = self.authored_pr_decision(pr, &pr.head_sha, &summary);
         if summary.status != CiCheckStatus::Unavailable
@@ -132,7 +133,8 @@ impl IssueAgentRunner {
             let promote = decision == AuthoredPrDecision::EligibleForPromotion;
             let Some(mut live) = self
                 .review_head(pr.number, &pr.head_sha, &pr.head_ref, issue, promote)
-                .await?
+                .await
+                .map_err(CycleError::read)?
             else {
                 return Ok(None);
             };
@@ -143,7 +145,11 @@ impl IssueAgentRunner {
             if needs_pre_review_sync(&live, self.config.merge.mode) {
                 decision = AuthoredPrDecision::Foreground(ForegroundReason::BaseSync);
             } else if promote && decision == AuthoredPrDecision::EligibleForPromotion {
-                if !self.issue_allows_work(issue).await? {
+                if !self
+                    .issue_allows_work(issue)
+                    .await
+                    .map_err(CycleError::read)?
+                {
                     return Ok(None);
                 }
                 let mut corr = self.pr_corr(Some(issue), pr.number, None);
