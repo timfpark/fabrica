@@ -3,7 +3,7 @@ use crate::attempt::{
 };
 use crate::backlog::{
     BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
-    ValidBacklogRow, WorkGraphCapabilities,
+    ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -785,6 +785,54 @@ pub struct AdrSelection {
     pub unmatched_subsystem_count: usize,
 }
 
+fn adr_columns(header: &[&str]) -> Option<(usize, usize)> {
+    let unique = |name: &str| {
+        let index = header.iter().position(|cell| *cell == name)?;
+        (!header[index + 1..].contains(&name)).then_some(index)
+    };
+    if unique("ADR")? != 0 {
+        return None;
+    }
+    Some((unique("Subsystems")?, unique("Status")?))
+}
+
+fn accepted_adr_rows(index: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Accept standalone table fragments; in a document, wait for the Records heading.
+    let mut expect_header = index
+        .lines()
+        .all(|line| line.starts_with('|') || line.trim().is_empty());
+    let mut columns = None;
+    let mut fence: Option<MarkdownFence> = None;
+    index.lines().filter_map(move |line| {
+        if let Some(active) = fence {
+            if active.is_closed_by(line) {
+                fence = None;
+            }
+            return None;
+        }
+        fence = detect_opening_fence(line);
+        if let Some((level @ ("#" | "##"), title)) = line.split_once(char::is_whitespace) {
+            expect_header = level == "##" && title.trim() == "Records";
+            columns = None;
+        }
+        if !line.starts_with('|') {
+            return None;
+        }
+        if expect_header {
+            columns = adr_columns(&pipe_row_cells(line));
+            expect_header = false;
+            return None;
+        }
+        let (subsystems, status) = columns?;
+        let cells = pipe_row_cells(line);
+        if !cells.get(status)?.eq_ignore_ascii_case("accepted") {
+            return None;
+        }
+        let filename = ADR_MD_LINK_RE.captures(cells.first()?)?.get(1)?.as_str();
+        Some((filename, *cells.get(subsystems)?))
+    })
+}
+
 /// Returns accepted ADR paths with scope-match flags while distinguishing unmatched
 /// subsystem input from the normal unfiltered, empty-input case.
 pub fn select_relevant_adrs(
@@ -808,34 +856,14 @@ pub fn select_relevant_adrs(
     let mut paths = Vec::new();
     let mut any_subsystem_matched = false;
 
-    for line in adr_index_md.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<&str> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect();
-        if cells.len() < 5
-            || !cells
-                .last()
-                .is_some_and(|s| s.eq_ignore_ascii_case("accepted"))
-        {
-            continue;
-        }
-        let Some(caps) = ADR_MD_LINK_RE.captures(cells[0]) else {
-            continue;
-        };
-        let filename = caps.get(1).unwrap().as_str();
+    for (filename, subsystem_cell) in accepted_adr_rows(adr_index_md) {
         if !seen.insert(&filename[..4]) {
             continue;
         }
         let path = format!("docs/adrs/{filename}");
         let mut matches_subsystem = false;
         let mut matches_file_token = false;
-        for raw in cells[2].split(',') {
+        for raw in unescape_gfm_pipes(subsystem_cell).split(',') {
             let tag = raw.trim().trim_matches('`').to_ascii_lowercase();
             if tag.is_empty() {
                 continue;
@@ -2814,6 +2842,83 @@ _No response_
             extract_subsystems_from_issue_body(body),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn selects_relevant_adrs_from_named_records_columns() {
+        let index = r"## Examples
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
+| [0009](./0009-example.md) | Example | `agent` | Example | Accepted |
+
+## Records
+
+| ADR | Title \| Notes | Status | Subsystems | Summary |
+|---|---|---|---|---|
+| [0002](./0002-second-decision.md) | Second \| Decision | Accepted | `agent` | Later |
+| [0001](./0001-first-decision.md) | First | Accepted | `tools`, `repo` | Earlier |
+| [0003](./0003-old.md) | Old | Superseded | `legacy` | Accepted |
+
+## Appendix
+| [0004](./0004-extra.md) | Extra | Accepted | `legacy` | Accepted |
+";
+        let selection = select_relevant_adrs(index, &["agent".into()], &[]);
+        assert_eq!(
+            selection.paths,
+            [
+                ("docs/adrs/0002-second-decision.md".into(), true),
+                ("docs/adrs/0001-first-decision.md".into(), false),
+            ]
+        );
+        assert_eq!(selection.unmatched_subsystem_count, 0);
+
+        let unmatched = select_relevant_adrs(index, &["legacy".into()], &["tools/check".into()]);
+        assert_eq!(
+            unmatched.paths,
+            [
+                ("docs/adrs/0002-second-decision.md".into(), false),
+                ("docs/adrs/0001-first-decision.md".into(), true),
+            ]
+        );
+        assert_eq!(unmatched.unmatched_subsystem_count, 1);
+    }
+
+    #[test]
+    fn selects_relevant_adrs_with_subsystems_before_title() {
+        let index = r"## Records
+| ADR | Subsystems | Title | Status |
+|---|---|---|---|
+| [0001](./0001-first-decision.md) | `tools`, `repo` | agent | Accepted |
+| [0002](./0002-second-decision.md) | `agent` | Second \| Decision | Accepted |
+";
+        let selection = select_relevant_adrs(index, &["agent".into()], &[]);
+        assert_eq!(
+            selection.paths,
+            [
+                ("docs/adrs/0001-first-decision.md".into(), false),
+                ("docs/adrs/0002-second-decision.md".into(), true),
+            ]
+        );
+        assert_eq!(selection.unmatched_subsystem_count, 0);
+    }
+
+    #[test]
+    fn selects_no_adrs_when_records_headers_are_missing_or_ambiguous() {
+        for header in [
+            "ADR | Title | Tags | Summary | Status",
+            "ADR | Title | Subsystems | Summary | State",
+            "ADR | Subsystems | Subsystems | Summary | Status",
+            "ADR | Title | Subsystems | Status | Status",
+            "Title | ADR | Subsystems | Summary | Status",
+        ] {
+            let index = format!(
+                "## Records\n| {header} |\n|---|---|---|---|---|\n\
+                 | [0001](./0001-first.md) | First | `agent` | Overview | Accepted |"
+            );
+            let selection = select_relevant_adrs(&index, &["agent".into()], &[]);
+            assert!(selection.paths.is_empty(), "{header}");
+            assert_eq!(selection.unmatched_subsystem_count, 1, "{header}");
+        }
     }
 
     #[test]

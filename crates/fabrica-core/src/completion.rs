@@ -639,6 +639,8 @@ mod tests {
         use crate::agent::{extract_subsystems_from_issue_body, select_relevant_adrs};
 
         let index = "\
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
 | [0001](./0001-repo.md) | Repo | `repo` | Layout | Accepted |
 | [0002](./0002-tools.md) | Tools | `tools`, `agent` | Helpers | Accepted |
 | [0003](./0003-ui.md) | UI | `webapp` | Views | Accepted |

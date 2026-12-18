@@ -2377,6 +2377,8 @@ mod tests {
     #[test]
     fn adr_ranking_uses_only_indexed_references_scope_and_direct_amendments() {
         let index = "\
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
 | [0001](./0001-base.md) | Base | `repo` | Base | Accepted |
 | [0002](./0002-update.md) | Update | `repo` | Update | Accepted |
 | [0003](./0003-scope.md) | Scope | `widget` | Scope | Accepted |
