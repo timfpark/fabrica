@@ -1643,7 +1643,8 @@
         "tags": [
           "webhooks"
         ],
-        "summary": "Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens do not authenticate this operation. Disabled in the production binary.",
+        "summary": "Receive a signed delivery for the configured shared GitHub App.",
+        "description": "Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.",
         "operationId": "github_webhook_handler",
         "parameters": [
           {
@@ -1722,7 +1723,7 @@
             }
           },
           "404": {
-            "description": "Receiver disabled",
+            "description": "Receiver disabled or paused",
             "content": {
               "application/json": {
                 "schema": {
@@ -1761,7 +1762,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "github_webhook_hmac": []
+          }
+        ]
       }
     }
   },
@@ -4402,6 +4408,12 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Bearer token authentication (FABRICA_TELEMETRY_INGEST_TOKEN for /v1/ingest/*, FABRICA_TELEMETRY_READ_TOKEN for read-only /v1/* routes)"
+      },
+      "github_webhook_hmac": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Hub-Signature-256",
+        "description": "Per-delivery sha256=<hex HMAC-SHA256 of the exact request body>. Never send the App secret."
       }
     }
   },

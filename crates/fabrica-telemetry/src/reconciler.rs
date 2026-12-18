@@ -136,6 +136,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     redactor: SecretRedactor,
     diagnostic_sink: Box<dyn Fn(Value) + Send + Sync>,
     event_hub: Option<TelemetryEventHub>,
+    receiver: Option<Arc<crate::GitHubWebhookReceiver>>,
     webhooks: drain::WebhookWorker,
     etags: RwLock<HashMap<EtagKey, String>>,
     linkage_retries: RwLock<HashMap<String, HashMap<u64, u8>>>,
@@ -153,6 +154,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             redactor: SecretRedactor::new(),
             diagnostic_sink: Box::new(|record| eprintln!("{record}")),
             event_hub: None,
+            receiver: None,
             webhooks: drain::WebhookWorker::default(),
             etags: RwLock::new(HashMap::new()),
             linkage_retries: RwLock::new(HashMap::new()),
@@ -173,6 +175,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     #[must_use]
     pub fn with_event_hub(mut self, hub: TelemetryEventHub) -> Self {
         self.event_hub = Some(hub);
+        self
+    }
+
+    /// Include the receiver's private counters and sweep its repositories even
+    /// before the first delivery or runner heartbeat.
+    #[must_use]
+    pub fn with_webhook_receiver(mut self, receiver: Arc<crate::GitHubWebhookReceiver>) -> Self {
+        self.receiver = Some(receiver);
         self
     }
 
@@ -224,6 +234,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
 
         let mut discovered = BTreeSet::new();
+        if let Some(receiver) = &self.receiver {
+            discovered.extend(receiver.repositories().cloned());
+        }
 
         for agent in self.store.list_fleet_agents(None, None).await? {
             let repo = agent.repo.trim();
