@@ -506,7 +506,9 @@ fn cli_render_prompt_fixture_is_local_and_matches_budgeted_review_renderer() {
     );
     write(".fabrica/prompts/review.append.md", "Local appendix");
     std::fs::create_dir_all(repo.join("docs/adrs")).unwrap();
-    let index = "| [0001](./0001-first.md) | First | agent | Early | Accepted |\n\
+    let index = "| ADR | Title | Subsystems | Summary | Status |\n\
+                 |---|---|---|---|---|\n\
+                 | [0001](./0001-first.md) | First | agent | Early | Accepted |\n\
                  | [0099](./0099-last.md) | Last | other | Late | Accepted |";
     write("docs/adrs/README.md", index);
     write(

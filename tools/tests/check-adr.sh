@@ -128,6 +128,46 @@ test_real_repo_adrs_pass() {
   assert_passes "real_repo_adrs_pass" "${TEST_REPO_ROOT}/docs/adrs"
 }
 
+test_records_columns() {
+  local dir="${TMP_ROOT}/records-columns"
+  create_valid_fixture "$dir"
+  cat > "${dir}/README.md" <<'EOF'
+## Records
+| ADR | Subsystems | Title | Status |
+|---|---|---|---|
+| [0001](./0001-first-decision.md) | `tools`, `repo` | agent | Accepted |
+| [0002](./0002-second-decision.md) | `agent` | Second \| Decision | Accepted |
+EOF
+  assert_passes "subsystems_before_title" "$dir"
+
+  cat > "${dir}/README.md" <<'EOF'
+## Records
+| ADR | Title \| Notes | Status | Subsystems | Summary |
+|---|---|---|---|---|
+| [0002](./0002-second-decision.md) | Second \| Decision | Accepted | `agent` | Later |
+| [0001](./0001-first-decision.md) | First | Accepted | `tools`, `repo` | Earlier |
+EOF
+  assert_passes "escaped_pipes_and_reordered_status" "$dir"
+  sed 's/`agent`/`other`/' "${dir}/README.md" > "${dir}/index"
+  mv "${dir}/index" "${dir}/README.md"
+  assert_fails_with "drift_after_escaped_pipe" "$dir" "missing 'agent'"
+}
+
+test_required_records_headers() {
+  local dir="${TMP_ROOT}/records-headers"
+  create_valid_fixture "$dir"
+  cp "${dir}/README.md" "${dir}/original"
+  local header
+  for header in ADR Subsystems Status; do
+    sed "s/${header}/Other/" "${dir}/original" > "${dir}/README.md"
+    assert_fails_with "missing_${header}" "$dir" "missing ${header} column"
+    sed "s/Title/${header}/" "${dir}/original" > "${dir}/README.md"
+    assert_fails_with "duplicate_${header}" "$dir" "duplicate ${header} column"
+  done
+  sed 's/| ADR  *| Title/| Title | ADR/' "${dir}/original" > "${dir}/README.md"
+  assert_fails_with "misplaced_adr" "$dir" "ADR must be the first column"
+}
+
 test_decision_summary_required() {
   local dir="${TMP_ROOT}/summary"
   create_valid_fixture "$dir"
@@ -654,6 +694,8 @@ EOF
 main() {
   test_clean_fixture_passes
   test_real_repo_adrs_pass
+  test_records_columns
+  test_required_records_headers
   test_decision_summary_required
   test_summary_comments
   test_subsystem_list_items
