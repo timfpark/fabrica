@@ -1194,6 +1194,9 @@ pub(crate) fn upsert_lifecycle(
         TelemetryStoreError::Query(format!("failed upserting issue_lifecycles: {err}"))
     })?;
 
+    if let Some(key) = MergeKey::from_lifecycle(s) {
+        enqueue_merge_ci(conn, &key)?;
+    }
     crate::escalations::refresh(conn, &s.repo, Some(issue_i64), None)
 }
 
@@ -1203,6 +1206,18 @@ fn webhook_error(err: impl std::fmt::Display) -> TelemetryStoreError {
 
 fn merge_ci_error(err: impl std::fmt::Display) -> TelemetryStoreError {
     TelemetryStoreError::Query(format!("merge CI: {err}"))
+}
+
+fn enqueue_merge_ci(
+    tx: &rusqlite::Transaction<'_>,
+    key: &MergeKey,
+) -> Result<(), TelemetryStoreError> {
+    tx.execute(
+        "INSERT INTO merge_ci (repo, pr_number) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        params![key.repo, key.pr_number],
+    )
+    .map_err(merge_ci_error)?;
+    Ok(())
 }
 
 impl TelemetryStore for SqliteTelemetryStore {
@@ -1357,8 +1372,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     resp.accepted += 1;
                     let seq = tx.last_insert_rowid();
                     if let Some(key) = MergeKey::from_record(record) {
-                        tx.execute("INSERT INTO merge_ci (repo, pr_number) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                            params![key.repo, key.pr_number]).map_err(merge_ci_error)?;
+                        enqueue_merge_ci(&tx, &key)?;
                     }
                     if fabrica_core::escalations::affects_escalations(&record.event) {
                         crate::escalations::on_event(&tx, record, issue_i64, pr_i64)?;

@@ -589,6 +589,9 @@ pub(crate) async fn upsert_lifecycle(
     .await
     .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}")))?;
 
+    if let Some(key) = MergeKey::from_lifecycle(summary) {
+        enqueue_merge_ci(tx, &key).await?;
+    }
     crate::escalations::refresh(tx, &summary.repo, Some(issue_number), None).await
 }
 
@@ -610,6 +613,19 @@ fn webhook_error(err: impl fmt::Display) -> TelemetryStoreError {
 
 fn merge_ci_error(err: impl fmt::Display) -> TelemetryStoreError {
     TelemetryStoreError::Query(format!("merge CI: {err}"))
+}
+
+async fn enqueue_merge_ci(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &MergeKey,
+) -> Result<(), TelemetryStoreError> {
+    query("INSERT INTO merge_ci (repo, pr_number) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(&key.repo)
+        .bind(u64_to_i64(key.pr_number, "pr_number")?)
+        .execute(&mut **tx)
+        .await
+        .map_err(merge_ci_error)?;
+    Ok(())
 }
 
 impl TelemetryStore for PostgresTelemetryStore {
@@ -806,8 +822,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 accepted_event_ids.push(record.event_id.clone());
                 accepted_event_seqs.push((record.event_id.clone(), seq));
                 if let Some(key) = MergeKey::from_record(record) {
-                    query("INSERT INTO merge_ci (repo, pr_number) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                        .bind(key.repo).bind(pr_number).execute(&mut *tx).await.map_err(merge_ci_error)?;
+                    enqueue_merge_ci(&mut tx, &key).await?;
                 }
                 if fabrica_core::escalations::affects_escalations(&record.event) {
                     crate::escalations::on_event(&mut tx, record, issue_number, pr_number).await?;

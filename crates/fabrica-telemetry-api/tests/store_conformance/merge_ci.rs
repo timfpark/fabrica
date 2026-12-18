@@ -13,6 +13,77 @@ const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[tokio::test]
+async fn merge_ci_queues_human_merges_without_handoff() {
+    async fn check(store: &dyn TelemetryStore) {
+        let at = dt("2025-01-01T10:00:00Z");
+        let mut human = make_lifecycle(REPO, 1, IssueLifecycleStatus::Escalated, None, at);
+        human.pr_number = Some(7);
+        store.upsert_issue_lifecycle(&human).await.unwrap();
+        let mut other = make_lifecycle(REPO, 2, IssueLifecycleStatus::Merged, None, at);
+        other.workflow = WorkflowId::new("alternate").unwrap();
+        store.upsert_issue_lifecycle(&other).await.unwrap();
+        assert_eq!(store.due_merge_ci(&[], at).await.unwrap(), []);
+
+        human.status = IssueLifecycleStatus::Merged;
+        human.merged_at = Some(at);
+        human.merged_by = Some("operator".into());
+        store.upsert_issue_lifecycle(&human).await.unwrap();
+        let key = MergeKey {
+            repo: REPO.into(),
+            pr_number: 7,
+        };
+        assert_eq!(
+            store.due_merge_ci(&[], at).await.unwrap(),
+            std::slice::from_ref(&key)
+        );
+        store
+            .record_merge_ci(MergeCiUpdate {
+                key,
+                checked_at: at,
+                next_check: None,
+                evidence: MergeCi::default(),
+            })
+            .await
+            .unwrap();
+        store.upsert_issue_lifecycle(&human).await.unwrap();
+        let mut event = make_event(
+            "late",
+            events::PR_MERGED_RECONCILED,
+            REPO,
+            "bot",
+            at,
+            Some(1),
+            None,
+        );
+        event.pr_number = human.pr_number;
+        store.ingest_events(&[event]).await.unwrap();
+        assert_eq!(store.due_merge_ci(&[], at).await.unwrap(), []);
+
+        let unit = topology_unit(3, at);
+        let mut projected = make_lifecycle(&unit.repo, 3, IssueLifecycleStatus::Merged, None, at);
+        projected.has_runner_telemetry = true;
+        projected.pr_number = Some(8);
+        store
+            .replace_unit_topology_projection(&unit, Some(&projected))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.due_merge_ci(&[], at).await.unwrap(),
+            [MergeKey {
+                repo: unit.repo,
+                pr_number: 8
+            }]
+        );
+    }
+    check(&InMemoryTelemetryStore::default()).await;
+    check(&SqliteTelemetryStore::open_in_memory().unwrap()).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(&env.store).await;
+        env.teardown().await;
+    }
+}
+
+#[tokio::test]
 async fn merge_ci_replay_and_late_attempts() {
     exercise(Arc::new(InMemoryTelemetryStore::default())).await;
     exercise(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
@@ -120,7 +191,15 @@ async fn merge_ci_upgrade_and_restart() {
         VALUES ('a',1,'2025-01-01T00:00:00Z','info','pr.merged','bot','sample/widget','r',7,'feature_delivery','{}'),
                ('b',1,'2025-01-01T00:00:00Z','info','pr.merged_reconciled','bot','sample/widget','r',7,'feature_delivery','{}'),
                ('c',1,'2025-01-01T00:00:00Z','info','pr.merged','bot','sample/widget','r',8,'other','{}'),
-               ('d',1,'2025-01-01T00:00:00Z','info','pr.handoff_human_merge','bot','sample/widget','r',9,'feature_delivery','{}');";
+               ('d',1,'2025-01-01T00:00:00Z','info','pr.handoff_human_merge','bot','sample/widget','r',9,'feature_delivery','{}');
+        INSERT INTO issue_lifecycles (repo, issue_number, issue_trace_id, pr_number, workflow, status, updated_at,
+            pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, remote_ci_wait_ms,
+            peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, rework_ms, rework_rounds,
+            review_rounds, escalation_count, total_ai_credits, total_input_tokens, total_output_tokens)
+        VALUES ('sample/widget',1,'a',7,'feature_delivery','merged','2025-01-01T00:00:00Z',0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+               ('sample/widget',2,'b',6,'feature_delivery','merged','2025-01-01T00:00:00Z',0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+               ('sample/widget',3,'c',8,'other','merged','2025-01-01T00:00:00Z',0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+               ('sample/widget',4,'d',9,'feature_delivery','closed','2025-01-01T00:00:00Z',0,0,0,0,0,0,0,0,0,0,0,0,0,0);";
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ci.db");
     {
@@ -133,10 +212,14 @@ async fn merge_ci_upgrade_and_restart() {
         pr_number: 7,
     };
     let at = dt("2025-01-02T10:00:00Z");
+    let human = MergeKey {
+        repo: REPO.into(),
+        pr_number: 6,
+    };
     let before = SqliteTelemetryStore::open(&path).unwrap();
     assert_eq!(
         before.due_merge_ci(&[], at).await.unwrap(),
-        std::slice::from_ref(&key)
+        [key.clone(), human.clone()]
     );
     before
         .record_merge_ci(MergeCiUpdate {
@@ -149,19 +232,22 @@ async fn merge_ci_upgrade_and_restart() {
         .unwrap();
     drop(before);
     let after = SqliteTelemetryStore::open(&path).unwrap();
-    assert_eq!(after.due_merge_ci(&[], at).await.unwrap(), []);
+    assert_eq!(
+        after.due_merge_ci(&[], at).await.unwrap(),
+        std::slice::from_ref(&human)
+    );
     assert_eq!(
         after
             .due_merge_ci(&[], at + Duration::hours(1))
             .await
             .unwrap(),
-        std::slice::from_ref(&key)
+        [human.clone(), key.clone()]
     );
     if let Some(env) = IsolatedPostgresSchema::empty(1).await {
         init_postgres_schema(env.store.pool(), 15).await;
         env.store.pool().execute(OLD_EVENTS).await.unwrap();
         env.store.migrate().await.unwrap();
-        assert_eq!(env.store.due_merge_ci(&[], at).await.unwrap(), [key]);
+        assert_eq!(env.store.due_merge_ci(&[], at).await.unwrap(), [key, human]);
         env.teardown().await;
     }
 }

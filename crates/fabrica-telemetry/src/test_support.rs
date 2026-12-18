@@ -145,6 +145,9 @@ impl StoreState {
         if let Some(msg) = self.fail_next_lifecycle_upsert.take() {
             return Err(TelemetryStoreError::Connection(msg));
         }
+        if let Some(key) = MergeKey::from_lifecycle(summary) {
+            self.merge_ci.entry(key).or_default();
+        }
         let unit = self
             .topology
             .entry((
