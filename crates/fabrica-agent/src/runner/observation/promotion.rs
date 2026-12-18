@@ -112,10 +112,8 @@ impl Worker {
         {
             return Err("mergeability");
         }
-        if snapshot.delivery_pending
-            || snapshot.blocking_review
-            || detail.review_decision.as_deref() == Some("CHANGES_REQUESTED")
-        {
+        // GitHub's aggregate review decision can retain requests from before a rework push.
+        if snapshot.delivery_pending || snapshot.blocking_review {
             return Err("delivery_or_review_pending");
         }
         if pr.closing_issues.as_deref() != Some(&[issue])

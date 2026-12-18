@@ -272,7 +272,11 @@ impl ObservationPort for Reads {
                     pr,
                     mergeable: Some(self.scenario != Some("conflict")),
                     mergeable_state: Some("clean".into()),
-                    review_decision: None,
+                    review_decision: matches!(
+                        self.scenario,
+                        Some("prior_head_request" | "current_head_request")
+                    )
+                    .then(|| "CHANGES_REQUESTED".into()),
                     created_at: None,
                 },
                 default_branch: "main".into(),
@@ -290,7 +294,7 @@ impl ObservationPort for Reads {
                 },
                 backlog_owner: None,
                 delivery_pending: self.scenario == Some("delivery"),
-                blocking_review: self.scenario == Some("blocking"),
+                blocking_review: matches!(self.scenario, Some("blocking" | "current_head_request")),
                 history,
             })
         })
@@ -426,13 +430,13 @@ fn enabled_fixture(
 
 #[tokio::test(start_paused = true)]
 async fn ready_within_one_minute_during_unrelated_ten_minute_stage() {
-    for scenario in ["success", "lost_response"] {
+    for scenario in ["success", "lost_response", "prior_head_request"] {
         let (mut runner, reads, log) = enabled_fixture(scenario);
         let summary = runner.run_loop().await.unwrap();
         assert_eq!(summary.cycles_executed, 1);
         assert_eq!(summary.last_outcome, CycleOutcome::Shutdown);
         assert_eq!(reads.start.unwrap().elapsed().as_secs(), 600);
-        assert_eq!(reads.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.writes.load(Ordering::SeqCst), 1, "{scenario}");
         assert_eq!(reads.fences.load(Ordering::SeqCst), 2);
         let records = log.events();
         let changes: Vec<_> = records
@@ -480,6 +484,7 @@ async fn enabled_promotion_fails_closed_on_live_ineligibility_and_ambiguous_writ
         "unowned",
         "delivery",
         "blocking",
+        "current_head_request",
         "race",
         "ambiguous",
         "unsupported",
@@ -532,7 +537,12 @@ async fn foreground_reservation_waits_for_readback_and_prevents_new_writes() {
 
 #[tokio::test(start_paused = true)]
 async fn enabled_once_uses_the_same_live_fence_and_never_replays_ready() {
-    for scenario in ["success", "human"] {
+    for scenario in [
+        "success",
+        "human",
+        "prior_head_request",
+        "current_head_request",
+    ] {
         let (mut runner, reads, log) = enabled_fixture(scenario);
         let pr = reads.pr(2);
         let mut state = FakeGitHubState {
@@ -551,8 +561,8 @@ async fn enabled_once_uses_the_same_live_fence_and_never_replays_ready() {
         for _ in 0..2 {
             assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         }
-        let expected = usize::from(scenario == "success");
-        assert_eq!(reads.writes.load(Ordering::SeqCst), expected);
+        let expected = usize::from(matches!(scenario, "success" | "prior_head_request"));
+        assert_eq!(reads.writes.load(Ordering::SeqCst), expected, "{scenario}");
         assert_eq!(github.0.lock().unwrap().draft_transitions, []);
         assert_eq!(
             log.events()
