@@ -19,13 +19,22 @@ estimated_reading_time: 1
 * **Crate kind:** Implementation (library only)
 * **Workspace dependencies:** `fabrica-core`
 
-`fabrica-observability` owns Fabrica's logging, host profiling, metrics export, HTTP telemetry shipping, and live runner heartbeats per ADRs 0003 and 0007:
+`fabrica-observability` owns Fabrica's logging, host profiling, metrics export, HTTP telemetry shipping, live runner heartbeats and optional wakeup subscription:
 
 * `logger`: Four-layer redacting NDJSON (`stderr`) and pretty structured logger with `LogLevel` filtering and injectable writers.
 * `host`: Execution-environment `HostProfile` detection (`os`, `arch`, `cpu_count`, `containerized`).
 * `metrics`: Pluggable `MetricsSinkPort` implementations (`none`, `jsonl`, and `otlp` HTTP via `rustls`).
 * `shipper`: Non-blocking batched HTTP telemetry exporter (`TelemetryShipper`) with bounded event/metric buffers, optional bounded per-`(repo, agent)` on-shutdown NDJSON disk spooling and startup replay, and fan-out adapters (`FanoutTelemetrySink`, `FanoutMetricsSink`) posting to `fabrica-telemetry-api`.
 * `heartbeat`: Periodic background runner liveness reporter (`HeartbeatReporter`) emitting `runner.heartbeat` events with current stage, issue, PR state, and dynamically refreshed runtime configuration (`polling_interval_seconds` and CONWIP cap `max_active_backlog_items`), including immediate `info` heartbeats when `max_active_backlog_items` changes.
+* `wakeup`: Outbound, live-only [ADR 0024](../../docs/adrs/0024-github-app-webhooks.md) SSE client implementing `WakeupPort` through a single bounded receiver.
+
+## Private wakeup subscription
+
+Polling remains the default. This adapter adds no CLI or stage wiring. Construct `WakeupClient` only with an operator-pinned HTTPS origin, a dedicated telemetry read token, one repository and the discovery interval. Never use repository settings or the shipper's ingest URL or credentials. The read token grants API-wide access; the repository filter is not authorization.
+
+`start` returns immediately. Its worker requests only `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` for `acme/demo`, with a sensitive bearer header, no redirects and no replay IDs. Only valid live frames reset the 45-second silence deadline. Lag, resync, disconnect, silence and reconnect signal a refresh through the same one-slot channel. Failures report only a category or HTTP status and retry with exponential jitter capped at the discovery interval. Shutdown or dropping the receiver cancels the worker.
+
+Run `cargo test -p fabrica-observability wakeup` to verify the subscription with synthetic loopback responses and a paused clock. No API deployment or GitHub credentials are required.
 
 ## Telemetry spool lifecycle and failure isolation
 
