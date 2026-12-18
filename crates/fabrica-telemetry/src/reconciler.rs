@@ -10,7 +10,7 @@ use fabrica_core::telemetry_api::{
     GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget,
     IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, RepoSyncStatus,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineDecompositionInput, decompose_issue_timeline,
+    TimeRangeQuery, TimelineDecompositionInput, UnitTopologyProjection, decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -867,7 +867,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     /// Reconciles a single `(repo, issue_number)` against GitHub's timeline and issue/PR
     /// snapshots, deduplicates milestones into `github_timeline_events`, emits synthetic
     /// `pr.merged_reconciled` / `issue.completed_reconciled` events when a human merges a
-    /// `pr.handoff_human_merge` PR, and materializes `issue_lifecycles`.
+    /// `pr.handoff_human_merge` PR, and atomically replaces the issue lifecycle and topology.
     ///
     /// Returns `Ok(None)` without materializing `issue_lifecycles` (and purges any
     /// pre-existing `issue_lifecycles` and `issue_participants` rows) when the issue
@@ -1035,7 +1035,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
 
         // 3. Load runner events + stored GitHub timeline events to determine linked PR
-        let issue_trace_id = compute_issue_trace_id(repo, issue_number);
+        let issue_trace_id = existing.map_or_else(
+            || compute_issue_trace_id(repo, issue_number),
+            |lc| lc.issue_trace_id.clone(),
+        );
         let mut runner_events: Vec<LogRecord> = self
             .store
             .get_issue_events(repo, &issue_trace_id)
@@ -1143,27 +1146,27 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             github_events.push(event);
         }
 
-        // 5. Materialize lifecycle using fabrica-core's phase-decomposition calculator
+        // 5. Derive the lifecycle and topology from the same timeline decomposition.
         // A repaired label or closure must not survive through a cached summary.
         let mut previous = existing.cloned();
         if let (Some(before), Some(lc)) = (coverage, previous.as_mut()) {
             lc.triage_completed_at = lc.triage_completed_at.filter(|at| *at >= before);
             lc.closed_at = lc.closed_at.filter(|at| *at >= before);
         }
-        let lifecycle = materialize_issue_lifecycle(
-            repo,
-            issue_number,
-            &issue_trace_id,
-            &runner_events,
-            &github_events,
-            fetched_snapshot.as_ref(),
-            pr_snapshot.as_ref(),
-            previous.as_ref(),
-            now,
-        );
-        if matches!(read, IssueRead::Stored) && existing == Some(&lifecycle) {
-            return Ok(None);
-        }
+        let materialize = |records: &[LogRecord]| {
+            materialize_issue_projection(
+                repo,
+                issue_number,
+                &issue_trace_id,
+                records,
+                &github_events,
+                fetched_snapshot.as_ref(),
+                pr_snapshot.as_ref(),
+                previous.as_ref(),
+                now,
+            )
+        };
+        let (mut lifecycle, mut topology) = materialize(&runner_events);
 
         // 6. Emit synthetic reconciled milestones for Stage 6 human-merge close-out
         let synthetic = build_human_merge_reconciled_events(
@@ -1182,7 +1185,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 .iter()
                 .map(|(id, seq)| (id.as_str(), *seq))
                 .collect();
-            for ev in &synthetic {
+            for ev in synthetic {
                 if outcome.accepted_event_ids.contains(&ev.event_id) {
                     emitted_reconciled_events.push(ev.event.clone());
                     if let Some(&seq) = seq_by_id.get(ev.event_id.as_str()) {
@@ -1195,13 +1198,23 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                             });
                         }
                     }
+                    runner_events.push(ev);
                 }
+            }
+            // Include newly persisted merge milestones just as a subsequent replay would.
+            if !emitted_reconciled_events.is_empty() {
+                (lifecycle, topology) = materialize(&runner_events);
             }
         }
 
-        // 7. Persist materialized issue_lifecycles row before caching ETags so a transient
-        // store failure cannot cause subsequent polls to short-circuit on 304 Not Modified.
-        self.store.upsert_issue_lifecycle(&lifecycle).await?;
+        // 7. Even unchanged totals can hide revised visits or an empty projection.
+        // Commit both before publishing the lifecycle or advancing validators.
+        self.store
+            .replace_unit_topology_projection(&topology, Some(&lifecycle))
+            .await?;
+        if matches!(read, IssueRead::Stored) && existing == Some(&lifecycle) {
+            return Ok(None);
+        }
         if let Some(incomplete) = incomplete_linkage {
             self.set_incomplete_linkage(repo, issue_number, incomplete);
         }
@@ -1437,7 +1450,7 @@ fn resolve_pr_link(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn materialize_issue_lifecycle(
+pub(crate) fn materialize_issue_projection(
     repo: &str,
     issue_number: u64,
     issue_trace_id: &str,
@@ -1447,7 +1460,7 @@ pub(crate) fn materialize_issue_lifecycle(
     pr_snapshot: Option<&GitHubPrSnapshot>,
     existing: Option<&IssueLifecycleSummary>,
     now: DateTime<Utc>,
-) -> IssueLifecycleSummary {
+) -> (IssueLifecycleSummary, UnitTopologyProjection) {
     let mut sorted_runner = runner_events.to_vec();
     sorted_runner.sort_by(runner_replay_order);
 
@@ -1651,7 +1664,7 @@ pub(crate) fn materialize_issue_lifecycle(
         }
     }
 
-    IssueLifecycleSummary {
+    let lifecycle = IssueLifecycleSummary {
         repo: repo.to_string(),
         issue_number,
         issue_trace_id: issue_trace_id.to_string(),
@@ -1700,7 +1713,18 @@ pub(crate) fn materialize_issue_lifecycle(
         total_input_tokens,
         total_output_tokens,
         updated_at,
-    }
+    };
+    let topology = UnitTopologyProjection {
+        repo: lifecycle.repo.clone(),
+        workflow: lifecycle.workflow.clone(),
+        unit_key: lifecycle.issue_trace_id.clone(),
+        issue_number: Some(lifecycle.issue_number),
+        has_runner_telemetry: lifecycle.has_runner_telemetry,
+        stage_executions: breakdown.stage_executions,
+        transitions: breakdown.transitions,
+        loop_cycles: breakdown.loop_cycles,
+    };
+    (lifecycle, topology)
 }
 
 fn resolve_closed_at(
@@ -1912,7 +1936,7 @@ fn build_human_merge_reconciled_events(
         agent: reconciler_agent.to_string(),
         repo: lifecycle.repo.clone(),
         run_id: "reconciler".to_string(),
-        workflow: None,
+        workflow: Some(lifecycle.workflow.clone()),
         stage: None,
         issue_number: Some(lifecycle.issue_number),
         issue_trace_id: Some(lifecycle.issue_trace_id.clone()),

@@ -155,6 +155,63 @@ async fn reclaim_authored(state: FakeGitHubState, expected: Option<(&str, u64)>)
 }
 
 #[tokio::test]
+async fn tier1c_uses_backlog_order_across_owned_and_rediscovered_prs() {
+    for login in ["agent-alpha[bot]", "agent-alpha"] {
+        let mut state = FakeGitHubState::default();
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        for (pr, issue, sha) in [
+            (94, 44, "d"),
+            (91, 11, "a"),
+            (90, 55, "e"),
+            (92, 22, "b"),
+            (93, 33, "c"),
+        ] {
+            let mut item = base_issue(issue, &[], &[]);
+            if issue == 11 && !is_bot_login(login) {
+                item.assignees.push(login.into());
+            }
+            state.issues.insert(issue, item);
+            state
+                .open_prs
+                .push(make_pr(pr, issue, login, &sha.repeat(40), &[], &[]));
+        }
+        *backlog.labeled_items.lock().unwrap() = [33, 22, 11]
+            .map(|number| LabeledBacklogItem {
+                row: fabrica_core::backlog::ValidBacklogRow {
+                    issue_number: number,
+                    work_item: format!("Work #{number}"),
+                    subsystems: vec![],
+                    owner: (number == 11).then(|| login.into()),
+                    outcome: String::new(),
+                    prerequisites: vec![],
+                },
+                labels: vec![],
+            })
+            .into();
+        let github = FakeGitHub::new(state);
+        let mut runner = author_runner(&github, &RecordingTelemetry::new());
+        runner.ctx.agent_login = login.into();
+        runner.ports.backlog = backlog.clone();
+
+        // Each selected PR goes back to the review queue and must not block the next one.
+        for expected in [93, 92, 91, 94, 90] {
+            let outcome = runner.run_once().await.unwrap();
+            assert!(
+                matches!(outcome, CycleOutcome::PrAwaitingReview { pr_number, .. } if pr_number == expected),
+                "{login}: expected PR #{expected}, got {outcome:?}"
+            );
+        }
+        assert!(
+            backlog
+                .recorded_dependency_sources
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
 async fn review_ci_tracks_external_contexts_only_on_the_current_head() {
     let mut state = authored_state();
     let pr = &mut state.open_prs[0];

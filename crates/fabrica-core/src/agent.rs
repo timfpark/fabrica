@@ -2,8 +2,8 @@ use crate::attempt::{
     MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
 };
 use crate::backlog::{
-    BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
-    ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
+    BacklogDocument, BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason,
+    RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -264,6 +264,42 @@ pub enum IssueLinkMutation {
 pub struct EligibleBacklogItem {
     pub issue_number: u64,
     pub subsystems: Vec<String>,
+}
+
+/// Ownership and priority from one backlog read, independent of Tier 3 claim eligibility.
+#[derive(Debug, Default)]
+pub struct Tier1Backlog {
+    pub owned: Vec<EligibleBacklogItem>,
+    pub priority: BTreeMap<u64, usize>,
+}
+
+impl Tier1Backlog {
+    pub fn from_document(doc: &BacklogDocument, owner_login: &str) -> Self {
+        let owner = owner_login.trim().trim_start_matches('@');
+        let mut snapshot = Self::default();
+        for row in &doc.rows {
+            if let Some(valid) = row.as_valid() {
+                snapshot
+                    .priority
+                    .insert(valid.issue_number, row.raw.row_index);
+            }
+            // Malformed rows can still carry ownership, but cannot establish priority.
+            if let Some(issue_number) = row.parsed_issue_number()
+                && row.conwip_owner.as_deref().is_some_and(|login| {
+                    login
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(owner)
+                })
+            {
+                snapshot.owned.push(EligibleBacklogItem {
+                    issue_number,
+                    subsystems: row.as_valid().map_or_default(|v| v.subsystems.clone()),
+                });
+            }
+        }
+        snapshot
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1915,15 +1951,21 @@ pub trait BacklogPort: Send + Sync {
         self.apply_mutation(repo, target, config, mutation, corr)
     }
 
-    /// Lists open backlog items currently owned by `owner_login` (used by `[bot]` agents
-    /// in Stage 1 Tier 1 since GitHub rejects assigning regular GitHub App bots to issues).
+    /// Read all valid row priorities alongside the caller's owned items without resolving prerequisites.
+    fn tier1_backlog<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        owner_login: &'a str,
+    ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>>;
+
     fn list_owned_backlog_issues<'a>(
         &'a self,
-        _repo: &'a str,
-        _target: &'a BacklogTarget,
-        _owner_login: &'a str,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        owner_login: &'a str,
     ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move { Ok(self.tier1_backlog(repo, target, owner_login).await?.owned) })
     }
 
     /// Probes the target repository's GitHub host for ADR 0019 native work-graph capabilities
@@ -2246,6 +2288,29 @@ mod tests {
         let mut closed = make_issue(11, &[], &[]);
         closed.state = "closed".to_string();
         assert!(!is_issue_eligible_for_tier3_claim(&closed));
+    }
+
+    #[test]
+    fn tier1_ranks_valid_rows_independently_of_ownership_and_prerequisites() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 27 | #27 Recovered | `agent` | | Waiting | #12 |
+| 19 | #19 Malformed | `agent` | `@agent-alpha[bot]` | | TBD |
+| 12 | #12 Owned | `agent` | `@agent-alpha[bot]` | | None |
+";
+        let doc = crate::backlog::parse_backlog_document(body, None).unwrap();
+        let snapshot = Tier1Backlog::from_document(&doc, "Agent-Alpha[bot]");
+        assert!(snapshot.priority[&27] < snapshot.priority[&12]);
+        assert!(!snapshot.priority.contains_key(&19));
+        assert_eq!(
+            snapshot
+                .owned
+                .iter()
+                .map(|item| item.issue_number)
+                .collect::<Vec<_>>(),
+            [19, 12]
+        );
     }
 
     #[test]
