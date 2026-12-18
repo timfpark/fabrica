@@ -67,7 +67,7 @@ impl<S: TelemetryStore + ?Sized> ReviewEffectivenessService<S> {
         if !initial_targets.is_empty() {
             let context_event_names: &[&str] = if range.from.is_some() {
                 // Include `review.submitted` to recover pre-window reviews on the same work items
-                // for accurate `first_pass_approved` status and feedback attribution.
+                // for claim matching, first-pass status and feedback attribution.
                 &[
                     events::REVIEW_SUBMITTED,
                     events::FEEDBACK_COMPLETED,
@@ -410,13 +410,11 @@ fn insert_higher_priority<K: Eq + std::hash::Hash>(
 struct MatchedReview {
     work_item: WorkItemKey,
     group_key: (String, String),
-    ts: DateTime<Utc>,
-    reviewer_agent: String,
     blocking_count: u64,
     non_blocking_count: u64,
     is_approve: bool,
     is_request_changes: bool,
-    direct_queue_wait_ms: Option<u64>,
+    queue_wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -425,15 +423,6 @@ struct ItemReviewRef {
     seq: i64,
     is_approve: bool,
     matched_idx: Option<usize>,
-}
-
-#[derive(Debug, Clone)]
-struct ReviewClaim {
-    work_item: WorkItemKey,
-    agent: String,
-    ts: DateTime<Utc>,
-    queue_wait_ms: u64,
-    consumed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -466,7 +455,6 @@ pub fn compute_reviews_effectiveness(
     ordered.sort_by_key(|ev| (ev.record.ts, ev.seq));
 
     let mut author_ctx = AuthorContextIndex::default();
-    let mut review_claims: Vec<ReviewClaim> = Vec::new();
 
     for stored in &ordered {
         let rec = &stored.record;
@@ -506,30 +494,29 @@ pub fn compute_reviews_effectiveness(
             events::FEEDBACK_COMPLETED => {
                 author_ctx.record_author_agent(rec);
             }
-            events::WORK_CLAIMED if is_pr_review_claim(rec) => {
-                if let Some(wait_ms) = peer_review_claim_wait_ms(rec) {
-                    review_claims.push(ReviewClaim {
-                        work_item: work_item_key(rec),
-                        agent: rec.agent.clone(),
-                        ts: rec.ts,
-                        queue_wait_ms: wait_ms,
-                        consumed: false,
-                    });
-                }
-            }
             _ => {}
         }
     }
 
     let mut matched_reviews: Vec<MatchedReview> = Vec::new();
     let mut all_reviews_by_item: HashMap<WorkItemKey, Vec<ItemReviewRef>> = HashMap::new();
+    let mut pending_waits: HashMap<(WorkItemKey, &str), Vec<u64>> = HashMap::new();
 
     for stored in &ordered {
         let rec = &stored.record;
-        if rec.event != events::REVIEW_SUBMITTED {
-            continue;
-        }
         if to.is_some_and(|end| rec.ts > end) {
+            break;
+        }
+        if rec.event == events::WORK_CLAIMED
+            && is_pr_review_claim(rec)
+            && let Some(wait_ms) = peer_review_claim_wait_ms(rec)
+        {
+            pending_waits
+                .entry((work_item_key(rec), rec.agent.as_str()))
+                .or_default()
+                .push(wait_ms);
+        }
+        if rec.event != events::REVIEW_SUBMITTED {
             continue;
         }
 
@@ -537,6 +524,12 @@ pub fn compute_reviews_effectiveness(
         let is_approve = is_approve_verdict(verdict);
         let is_request_changes = is_request_changes_verdict(verdict);
         let item_key = work_item_key(rec);
+
+        // In (timestamp, seq) order, every submission consumes the newest eligible claim
+        // for this work item and reviewer, even when the report excludes the submission.
+        let claimed_wait = pending_waits
+            .get_mut(&(item_key.clone(), rec.agent.as_str()))
+            .and_then(Vec::pop);
 
         let in_window = from.is_none_or(|start| rec.ts >= start);
         let matches_agent = match agent_filter {
@@ -558,13 +551,12 @@ pub fn compute_reviews_effectiveness(
             matched_reviews.push(MatchedReview {
                 work_item: item_key.clone(),
                 group_key: (author_model, reviewer_model),
-                ts: rec.ts,
-                reviewer_agent: rec.agent.clone(),
                 blocking_count: field_u64(rec, "blocking_count").unwrap_or(0),
                 non_blocking_count: field_u64(rec, "non_blocking_count").unwrap_or(0),
                 is_approve,
                 is_request_changes,
-                direct_queue_wait_ms: field_u64(rec, "review_queue_wait_ms")
+                queue_wait_ms: claimed_wait
+                    .or_else(|| field_u64(rec, "review_queue_wait_ms"))
                     .or_else(|| field_u64(rec, event_fields::QUEUE_WAIT_MS)),
             });
             Some(idx)
@@ -605,24 +597,7 @@ pub fn compute_reviews_effectiveness(
             item_stats.rework_rounds = item_stats.rework_rounds.saturating_add(1);
         }
 
-        // Pair with the most recent unconsumed PR review claim by the same reviewer at or before
-        // `review.ts` for this work item; fall back to a direct queue_wait_ms field on the review.
-        let paired_wait = review_claims
-            .iter_mut()
-            .rev()
-            .find(|claim| {
-                !claim.consumed
-                    && claim.work_item == review.work_item
-                    && claim.agent == review.reviewer_agent
-                    && claim.ts <= review.ts
-            })
-            .map(|claim| {
-                claim.consumed = true;
-                claim.queue_wait_ms
-            })
-            .or(review.direct_queue_wait_ms);
-
-        if let Some(wait_ms) = paired_wait {
+        if let Some(wait_ms) = review.queue_wait_ms {
             acc.review_queue_waits.push(wait_ms);
         }
     }
@@ -1001,6 +976,117 @@ mod tests {
                 (tier != Some(1)).then_some(30_000.0)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_window_review_consumes_its_claim_before_waits_are_reported() {
+        let repo = "octo/demo";
+        let at = |minute| dt("2026-12-11T10:00:00Z") + chrono::Duration::minutes(minute);
+        for (reclaim, direct_wait) in [(false, None), (true, None), (true, Some(7_000))] {
+            let store = Arc::new(InMemoryTelemetryStore::new());
+            let ingestion = TelemetryIngestionService::new(store.clone());
+            let service = ReviewEffectivenessService::new(store);
+            let mut events = vec![
+                pr_opened("open", repo, "author", 1, 2, at(0)),
+                pr_review_claim("claim", repo, "peer", 1, 2, 30_000, at(1)),
+                review_submitted(
+                    "first",
+                    repo,
+                    "peer",
+                    1,
+                    2,
+                    "request_changes",
+                    1,
+                    0,
+                    "model",
+                    at(2),
+                ),
+                feedback_completed("feedback", repo, "author", 1, 2, 1, 0, 0, at(3)),
+            ];
+            if reclaim {
+                let mut resume = pr_review_claim("resume", repo, "peer", 1, 2, 5_000, at(4));
+                resume.fields.insert("tier".into(), json!(1));
+                events.push(resume);
+            }
+            let mut second = review_submitted(
+                "second",
+                repo,
+                "peer",
+                1,
+                2,
+                "approve",
+                0,
+                0,
+                "model",
+                at(5),
+            );
+            if let Some(wait) = direct_wait {
+                second
+                    .fields
+                    .insert("review_queue_wait_ms".into(), json!(wait));
+            }
+            events.push(second);
+            ingestion
+                .ingest_events(IngestEventsRequest { events })
+                .await
+                .unwrap();
+
+            for agent in ["author", "peer"] {
+                let result = service
+                    .get_reviews_effectiveness(&TimeRangeQuery {
+                        agent: Some(agent.into()),
+                        from: Some(at(3)),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let group = &result.groups[0];
+                assert_eq!(group.review_count, 1);
+                assert_eq!(group.fixed_count, 0);
+                assert!(group.first_pass_approval_rate.abs() < 1e-9);
+                assert_eq!(
+                    group.review_queue_wait_ms.mean_ms,
+                    direct_wait.map(f64::from)
+                );
+                assert_eq!(
+                    group.review_queue_wait_ms.count,
+                    u64::from(direct_wait.is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_time_claim_matches_only_the_next_same_work_and_reviewer_by_sequence() {
+        let ts = dt("2026-12-11T10:00:00Z");
+        let repo = "octo/demo";
+        let review = |id, repo, agent, pr, model| {
+            review_submitted(id, repo, agent, 1, pr, "approve", 0, 0, model, ts)
+        };
+        let mut claim = pr_review_claim("claim", repo, "peer", 1, 2, 12_000, ts);
+        claim.fields.insert("tier".into(), json!(2));
+        let events = [
+            review("before", repo, "peer", 2, "other"),
+            claim,
+            review("agent", repo, "another", 2, "other"),
+            review("repo", "octo/other", "peer", 2, "other"),
+            review("pr", repo, "peer", 3, "other"),
+            review("next", repo, "peer", 2, "matched"),
+            review("after", repo, "peer", 2, "other"),
+        ];
+        let mut records: Vec<_> = (1..)
+            .zip(events)
+            .map(|(seq, record)| StoredTelemetryEvent { seq, record })
+            .collect();
+        records.reverse();
+        let result = compute_reviews_effectiveness(&records, None, Some(ts), Some(ts));
+        assert_eq!(result.groups.len(), 2);
+        assert_eq!(result.groups[0].reviewer_model, "matched");
+        assert_eq!(
+            result.groups[0].review_queue_wait_ms.mean_ms,
+            Some(12_000.0)
+        );
+        assert_eq!(result.groups[1].review_queue_wait_ms.count, 0);
     }
 
     #[tokio::test]
