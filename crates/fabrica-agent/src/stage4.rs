@@ -491,14 +491,7 @@ impl IssueAgentRunner {
                             .get_issue_comments(&self.ctx.repo, issue_num)
                             .await
                             .unwrap_or_default();
-                        let entries = comments
-                            .iter()
-                            .map(|c| CommentEntry {
-                                id: c.id.clone(),
-                                resolved: false,
-                                body: format!("@{}: {}", c.author, c.body),
-                            })
-                            .collect();
+                        let entries = comments.iter().map(CommentEntry::from).collect();
                         let subs = extract_subsystems_from_issue_body(&issue.body);
                         (issue.title, issue.body, entries, subs)
                     }

@@ -2594,14 +2594,7 @@ impl IssueAgentRunner {
             .github
             .get_issue_comments(&self.ctx.repo, issue.number)
             .await?;
-        let comment_entries: Vec<CommentEntry> = comments
-            .iter()
-            .map(|c| CommentEntry {
-                id: c.id.clone(),
-                resolved: false,
-                body: format!("@{}: {}", c.author, c.body),
-            })
-            .collect();
+        let comment_entries: Vec<CommentEntry> = comments.iter().map(CommentEntry::from).collect();
 
         let (agents_guide, adr_index, relevant_adrs) =
             self.load_origin_main_guides(&subsystems, &[], &stage2_corr);

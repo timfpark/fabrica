@@ -521,14 +521,7 @@ impl PlanningRuntime<'_> {
             issue_number: number,
             issue_title: issue.title.clone(),
             issue_body: issue.body.clone(),
-            issue_comments: comments
-                .iter()
-                .map(|c| CommentEntry {
-                    id: c.id.clone(),
-                    resolved: false,
-                    body: format!("@{}: {}", c.author, c.body),
-                })
-                .collect(),
+            issue_comments: comments.iter().map(CommentEntry::from).collect(),
             agents_guide,
             adr_index,
             relevant_adrs,
