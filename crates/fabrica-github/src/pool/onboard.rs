@@ -230,6 +230,8 @@ impl IdentityPlan {
                 name: None,
                 readonly_only: false,
                 skip_readonly: false,
+                webhook_url: None,
+                webhook_secret_file: None,
             },
             &pool,
             |_| true,
@@ -480,9 +482,12 @@ impl IdentityPlan {
                 "Open {} to register {}. After redirect add only {}; keep other repositories selected.",
                 session.start_url(), app.app_name, opts.repo
             )));
-            let (converted, _) = session.wait_for_conversion(redactor).await.map_err(
-                |_| "registration incomplete; check GitHub for an existing App before retrying",
-            )?;
+            let (converted, _) = session
+                .wait_for_conversion(&mut redactor.clone())
+                .await
+                .map_err(
+                    |_| "registration incomplete; check GitHub for an existing App before retrying",
+                )?;
             let (latest, _) = store_registration(opts, app, converted)?;
             // A completed conversion is durable, but no other selection was approved to change.
             if self.identities.iter().any(|other| {

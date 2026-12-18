@@ -81,6 +81,7 @@ estimated_reading_time: 1
   * Both limits round the remaining balance to the nearest nano-AIU (one billionth of a credit). A zero balance accepts a completed result but blocks another invocation. A negative balance rejects the result.
   * Dirty-worktree violations include at most 20 porcelain entries within a 2 KiB diagnostic. The summary redacts before truncation, escapes control characters and counts omissions.
 * `pool`: ADR 0006 Spanish A–Z agent roster, GitHub App manifest builders and permission previews shared by onboarding and provisioning, `pool.json` schema, `checks: write` and `statuses: read` capability reporting, POSIX shell quoting shared with onboarding, and `fabrica pool` env/dry-run formatting (including ADR 0016 `FABRICA_TRUSTED_AGENT_LOGINS` emission).
+  * [ADR 0024](../../docs/adrs/0024-github-app-webhooks.md) adds paired webhook option validation and event planning for new shared read-only Apps only. The manifest redirect, permission sets and pool file schema are unchanged.
 * `secret`: `SecretString` (redacted `Debug`, zeroized on drop) and `SecretRedactor`.
 * `routing`: Deterministic ADR 0002 human-owner fallback resolver.
 * `diagnostics`: Tool version parsing, `copilot --help` capability probing (including optional `--sandbox`, `--reasoning-effort`, and `--context` flags when configured), `settings.json` sandbox checks, read-only token/App permission validation, and Backlog Issue discovery rules.

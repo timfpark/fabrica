@@ -729,6 +729,90 @@ fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_c
 }
 
 #[test]
+fn pool_provision_webhook_preview_is_offline_and_rejects_unsafe_inputs() {
+    let tmp = tempdir().unwrap();
+    let pool = tmp.path().join("pool");
+    std::fs::create_dir(&pool).unwrap();
+    let secret = tmp.path().join("hook.key");
+    let url = "https://receiver.example/v1/webhooks/github";
+    let preview = |url: Option<&str>, file: Option<&Path>, skip: bool| {
+        let mut cmd = fabrica_bin();
+        cmd.args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--dry-run",
+            "--pool-dir",
+        ])
+        .arg(&pool);
+        if let Some(url) = url {
+            cmd.args(["--webhook-url", url]);
+        }
+        if let Some(file) = file {
+            cmd.arg("--webhook-secret-file").arg(file);
+        }
+        if skip {
+            cmd.arg("--skip-readonly");
+        }
+        cmd.output().unwrap()
+    };
+    let ok = preview(Some(url), Some(&secret), false);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("Read-only App webhook"));
+    assert!(!secret.exists());
+    assert!(pool.read_dir().unwrap().next().is_none());
+    assert!(!preview(None, Some(&secret), false).status.success());
+    assert!(!preview(Some(url), None, false).status.success());
+    assert!(!preview(Some(url), Some(&secret), true).status.success());
+    for invalid in [
+        "http://localhost/hook",
+        "https:///hook",
+        "https://user:private-value@example.org",
+        "https://example.org/?private-value",
+        "https://example.org/#private-value",
+    ] {
+        let result = preview(Some(invalid), Some(&secret), false);
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-value"));
+    }
+
+    let checkout = tmp.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::write(checkout.join(".git"), "gitdir: elsewhere").unwrap();
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        assert!(
+            !preview(Some(url), Some(&alias.join("hook.key")), false)
+                .status
+                .success()
+        );
+        let dangling = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(&secret, &dangling).unwrap();
+        assert!(!preview(Some(url), Some(&dangling), false).status.success());
+    }
+    std::fs::write(&secret, "keep").unwrap();
+    for path in [
+        Path::new("relative").to_owned(),
+        checkout.join("hook.key"),
+        pool.join("pool.json"),
+        pool.join("alejandro.pem"),
+        pool.join("readonly.pem"),
+        tmp.path().join("missing/hook.key"),
+        secret.clone(),
+    ] {
+        assert!(!preview(Some(url), Some(&path), false).status.success());
+    }
+    assert_eq!(std::fs::read_to_string(secret).unwrap(), "keep");
+}
+
+#[test]
 fn compose_example_forwards_trusted_agent_logins_from_dotenv_with_empty_default() {
     let compose_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/compose.example.yml");
