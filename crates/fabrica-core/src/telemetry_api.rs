@@ -786,13 +786,40 @@ pub struct AgentActivityResponse {
     pub next_cursor: Option<String>,
 }
 
+/// GitHub serves both kinds of thread at the same timeline endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubTimelineTarget {
+    Issue(u64),
+    Pr(u64),
+}
+
+impl GitHubTimelineTarget {
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Issue(n) | Self::Pr(n) => n,
+        }
+    }
+}
+
+/// Complete history of this thread from inception up to (excluding) `before`.
+/// Later or simultaneous transitions may have raced the first page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubTimelineCoverage {
+    pub repo: String,
+    pub target: GitHubTimelineTarget,
+    pub before: DateTime<Utc>,
+}
+
 /// One thread's observations. Only a complete, authoritative fetch can identify
 /// unambiguous former synthetic connections, keyed by the replacement event ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitHubTimelineBatch {
     pub events: Vec<StoredGitHubTimelineEvent>,
+    /// Only positive coverage permits retiring provisional webhook transitions.
+    /// Neither the presence of events nor the cache validator provides coverage.
+    pub coverage: Option<GitHubTimelineCoverage>,
     pub legacy_links: BTreeMap<String, LegacyTimelineLink>,
-    /// At least one PR's closing references were unavailable. An absent REST
+    /// At least one PR's linkage evidence was unavailable. An absent REST
     /// `ETag` alone says nothing about the completeness of this evidence.
     pub incomplete_linkage: bool,
 }
@@ -4381,12 +4408,24 @@ pub struct GitHubPrSnapshot {
 /// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
 /// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
 pub trait GitHubTimelineClient: Send + Sync {
+    /// Pass `None` for an unconditional refresh of a specific thread, including
+    /// a closed PR. Even a modified result need not supply replacement coverage.
+    fn fetch_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>;
+
     fn fetch_issue_timeline<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         etag: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>;
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
+    {
+        self.fetch_timeline(repo, GitHubTimelineTarget::Issue(issue_number), etag)
+    }
 
     fn fetch_issue_snapshot<'a>(
         &'a self,

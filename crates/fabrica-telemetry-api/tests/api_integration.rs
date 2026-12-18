@@ -8,9 +8,9 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
     FleetAgentStatus, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
-    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, HealthResponse,
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
-    IssueLifecycleSummary, StoredGitHubTimelineEvent, TelemetryStore,
+    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget,
+    HealthResponse, IngestEventsRequest, IngestMetricsRequest, IngestResponse,
+    IssueLifecycleStatus, IssueLifecycleSummary, StoredGitHubTimelineEvent, TelemetryStore,
 };
 use fabrica_telemetry::{
     ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
@@ -511,10 +511,10 @@ struct RecordingTimelineClient {
 }
 
 impl GitHubTimelineClient for RecordingTimelineClient {
-    fn fetch_issue_timeline<'a>(
+    fn fetch_timeline<'a>(
         &'a self,
         _repo: &'a str,
-        _issue_number: u64,
+        _target: GitHubTimelineTarget,
         _etag: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
     {
@@ -741,6 +741,23 @@ async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     append(7, "labeled", 2);
     append(17, "labeled", 1);
     append(17, "closed", 3);
+    let mut review = json!({
+        "id": 99, "state": "changes_requested", "user": {"login":"peer"},
+        "submitted_at": at(2), "body":"Related to #11"
+    });
+    let delivery = json!({
+        "action":"submitted", "repository":{"id":31, "full_name":repo},
+        "installation":{"id":21}, "pull_request":{"number":17}, "review":review
+    });
+    let receipt = fabrica_telemetry::webhook::normalize_webhook(
+        "pull_request_review",
+        &serde_json::to_vec(&delivery).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    review["event"] = json!("reviewed");
+    review["state"] = json!("CHANGES_REQUESTED");
+    timelines.lock().unwrap().get_mut(&17).unwrap().push(review);
     assert_eq!(poll().await.unwrap().failed_issues, 0);
     // Only the PR was blocked during the first minute of the wait.
     let first = store.get_issue_lifecycle(repo, 7).await.unwrap().unwrap();
@@ -754,6 +771,25 @@ async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     append(17, "unlabeled", 6);
     poll().await.unwrap();
     server.abort();
+    let linked = store.get_issue_github_timeline(repo, 7).await.unwrap();
+    let reviews: Vec<_> = linked
+        .iter()
+        .filter(|e| e.event_type == "reviewed")
+        .collect();
+    assert_eq!(reviews.len(), 1);
+    let row = reviews[0];
+    let fact = &receipt.facts[0];
+    let fabrica_core::webhook::TimelineChange::Reviewed { state, .. } = fact.change else {
+        panic!("expected submitted review")
+    };
+    assert_eq!(row.repo, receipt.wakeup.repo);
+    assert_eq!(row.entity_type, "pr");
+    assert_eq!(row.entity_number, receipt.wakeup.pr.unwrap().get());
+    assert_eq!(row.github_event_id, fact.change.stable_id().unwrap());
+    assert_eq!(row.occurred_at, fact.occurred_at);
+    assert_eq!(row.actor, fact.actor);
+    assert_eq!(json!(row.state_reason), json!(state));
+    assert_eq!(store.get_issue_github_timeline(repo, 17).await.unwrap(), []);
     let snapshot = query().await.unwrap();
     assert_eq!(snapshot.items.len(), 2);
     assert_eq!(
@@ -1017,10 +1053,10 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
     struct SingleIssueClient;
 
     impl GitHubTimelineClient for SingleIssueClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1223,10 +1259,10 @@ async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_proje
     struct StaticIssueClient;
 
     impl GitHubTimelineClient for StaticIssueClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1732,10 +1768,10 @@ mod process_shutdown {
 async fn graceful_shutdown_closes_active_sse_stream_and_exits_promptly() {
     struct IdleGitHubClient;
     impl GitHubTimelineClient for IdleGitHubClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,

@@ -155,14 +155,15 @@ impl MockGitHubTimelineClient {
 }
 
 impl GitHubTimelineClient for MockGitHubTimelineClient {
-    fn fetch_issue_timeline<'a>(
+    fn fetch_timeline<'a>(
         &'a self,
         repo: &'a str,
-        issue_number: u64,
+        target: GitHubTimelineTarget,
         etag: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
     {
         Box::pin(async move {
+            let issue_number = target.number();
             if let Some(gate) = &self.timeline_gate {
                 gate.wait().await;
                 gate.wait().await;
@@ -800,13 +801,13 @@ async fn reconciled_snapshots_do_not_resolve_a_recurrence_after_the_native_event
             number,
             vec![StoredGitHubTimelineEvent {
                 repo: repo.into(),
-                entity_type: "issue".into(),
+                entity_type: if pr.is_some() { "pr" } else { "issue" }.into(),
                 entity_number: number,
                 github_event_id: "native".into(),
                 event_type: action.into(),
                 actor: None,
                 label_name: None,
-                pr_number: None,
+                pr_number: pr,
                 merge_commit_sha: None,
                 state_reason: None,
                 occurred_at: at,
@@ -1849,10 +1850,10 @@ async fn run_until_shutdown_cancels_in_flight_pass_promptly() {
     }
 
     impl GitHubTimelineClient for HangingGitHubTimelineClient {
-        fn fetch_issue_timeline<'a>(
+        fn fetch_timeline<'a>(
             &'a self,
             _repo: &'a str,
-            _issue_number: u64,
+            _target: GitHubTimelineTarget,
             _etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
