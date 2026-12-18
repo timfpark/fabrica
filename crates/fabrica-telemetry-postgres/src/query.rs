@@ -197,7 +197,7 @@ pub fn build_list_fleet_agents_query<'a>(
         "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, workflow, \
          stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
          polling_interval_seconds, heartbeat_interval_seconds, max_active_backlog_items, \
-         last_error, last_seen_at, stopped_at \
+         last_error, last_seen_at, stopped_at, revision_json \
          FROM agent_fleet_state WHERE TRUE",
     );
     if let Some(r) = repo {
@@ -839,6 +839,9 @@ pub fn row_to_stored_event(row: &PgRow) -> Result<StoredTelemetryEvent, Telemetr
 }
 
 pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, TelemetryStoreError> {
+    let revision_json: Option<serde_json::Value> = row
+        .try_get("revision_json")
+        .map_err(|e| map_row_err("revision_json", &e))?;
     let host_profile_val: Value = row
         .try_get("host_profile_json")
         .map_err(|e| map_row_err("host_profile_json", &e))?;
@@ -901,6 +904,12 @@ pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, Telemetr
         runner_version: row
             .try_get("runner_version")
             .map_err(|e| map_row_err("runner_version", &e))?,
+        revision: revision_json
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("invalid revision_json payload: {e}"))
+            })?,
         host_profile,
         reported_state,
         workflow,

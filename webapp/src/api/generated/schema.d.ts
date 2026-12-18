@@ -322,8 +322,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).
-         *     Bearer tokens do not authenticate this operation. Disabled in the production binary.
+         * Receive a signed delivery for the configured shared GitHub App.
+         * @description Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).
+         *     Bearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.
          */
         post: operations["github_webhook_handler"];
         delete?: never;
@@ -580,6 +581,13 @@ export interface components {
             /** Format: int64 */
             pr_number?: number | null;
             repo: string;
+            revision?: null | components["schemas"]["RunnerRevision"];
+            revision_status?: components["schemas"]["RevisionStatus"];
+            /**
+             * Format: date-time
+             * @description Last instant the revision classification is supported by fresh evidence.
+             */
+            revision_valid_until?: string | null;
             run_id: string;
             runner_version: string;
             stage?: null | components["schemas"]["StageId"];
@@ -956,6 +964,14 @@ export interface components {
         ReviewsEffectivenessResponse: {
             groups: components["schemas"]["ReviewEffectivenessGroup"][];
         };
+        /** @enum {string} */
+        RevisionStatus: "unknown" | "current" | "mismatch" | "pending" | "stale";
+        RunnerRevision: {
+            /** @description Embedded binary revision, which may be abbreviated. */
+            build_sha?: string | null;
+            mode: components["schemas"]["UpdateMode"];
+            observation?: null | components["schemas"]["UpdateObservation"];
+        };
         /**
          * @description Orthogonal pass classification partitioning `PhaseSpan` intervals
          *     without breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.
@@ -1109,6 +1125,19 @@ export interface components {
          * @enum {string}
          */
         TopologyLoopKind: "backward" | "intra_phase";
+        /** @enum {string} */
+        UpdateMode: "auto" | "pinned";
+        UpdateObservation: {
+            default_branch_sha: string;
+            /** Format: date-time */
+            observed_at: string;
+            /**
+             * Format: date-time
+             * @description Latest earlier mismatch at least one poll apart in this run.
+             */
+            previous_mismatch_at?: string | null;
+            restart_pending: boolean;
+        };
         /** @enum {string} */
         WakeupKind: "discovery" | "ci";
         /**
@@ -2342,7 +2371,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Receiver disabled */
+            /** @description Receiver disabled or paused */
             404: {
                 headers: {
                     [name: string]: unknown;

@@ -2,8 +2,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
-    CorrelationContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
-    compute_issue_trace_id, event_fields, events, fields_from_serialize,
+    CorrelationContext, HostProfile, LogRecord, MetricRecord, RevisionStatus,
+    RunnerHeartbeatFields, RunnerState, compute_issue_trace_id, event_fields, events,
+    fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
@@ -82,6 +83,10 @@ fn spawn_api_server(
     .env_remove("FABRICA_TELEMETRY_READ_TOKEN")
     .env_remove("FABRICA_TELEMETRY_UI_ENABLED")
     .env_remove("FABRICA_TELEMETRY_REPOS")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_APP_ID")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_REPOS")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_PAUSED")
     .env_remove("FABRICA_GITHUB_READ_APP_ID")
     .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
     .env_remove("FABRICA_GITHUB_READ_TOKEN")
@@ -115,6 +120,7 @@ fn sample_heartbeat(
     let fields = fields_from_serialize(&RunnerHeartbeatFields {
         state: RunnerState::Active,
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: HostProfile {
             os: "linux".to_string(),
             arch: "aarch64".to_string(),
@@ -161,6 +167,14 @@ fn openapi_json_is_fresh_byte_for_byte() {
 
     let parsed: serde_json::Value = serde_json::from_str(&committed).expect("valid JSON");
     assert_eq!(parsed["openapi"], "3.1.0");
+    assert_eq!(
+        parsed["paths"]["/v1/webhooks/github"]["post"]["security"],
+        serde_json::json!([{"github_webhook_hmac": []}])
+    );
+    assert_eq!(
+        parsed["components"]["securitySchemes"]["github_webhook_hmac"]["name"],
+        "X-Hub-Signature-256"
+    );
     let schemas = &parsed["components"]["schemas"];
     assert_eq!(
         schemas["FleetUpdatedEvent"]["properties"]["agent"]["$ref"],
@@ -179,6 +193,82 @@ fn openapi_json_is_fresh_byte_for_byte() {
         schemas["FleetEscalationSummary"]["properties"]["checks"]["items"]["$ref"],
         "#/components/schemas/EscalationCheck"
     );
+}
+
+#[test]
+fn incomplete_webhook_configuration_fails_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    let path = secret.path().to_str().unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let check = |args: &[&str], env: &[(&str, &str)], expected: &str| {
+        let output = Command::new(bin_path())
+            .env_clear()
+            .envs(env.iter().copied())
+            .env("FABRICA_TELEMETRY_DATABASE_URL", tmp.path().join("test.db"))
+            .arg("--bind")
+            .arg(occupied.local_addr().unwrap().to_string())
+            .args(["--webhook-app-id", "7"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(!stderr.contains("listening") && !stderr.contains("synthetic-private"));
+        assert!(stderr.contains(expected), "missing {expected}");
+    };
+    let args = [
+        "--webhook-secret-file",
+        path,
+        "--webhook-repo",
+        "11:22:demo/widget",
+    ];
+    let token = [("FABRICA_GITHUB_READ_TOKEN", "ghs_synthetic-private")];
+    check(&[], &token, "--webhook-secret-file");
+    check(&args[..2], &token, "--webhook-repo");
+    check(&args, &token, "secret");
+    std::fs::write(path, "synthetic-private-hook").unwrap();
+    check(&args, &[], "read-only");
+    check(&args, &[("GH_TOKEN", "ghs_synthetic-private")], "read-only");
+    check(
+        &args,
+        &[
+            token[0],
+            ("FABRICA_TELEMETRY_READ_TOKEN", "synthetic-private-hook"),
+        ],
+        "bearer",
+    );
+    check(
+        &args,
+        &[
+            ("FABRICA_GITHUB_READ_APP_ID", "7"),
+            ("FABRICA_GITHUB_READ_APP_KEY_FILE", path),
+        ],
+        "key",
+    );
+    check(
+        &args,
+        &[
+            ("FABRICA_GITHUB_READ_APP_ID", "8"),
+            ("FABRICA_GITHUB_READ_APP_KEY_FILE", path),
+        ],
+        "App ID",
+    );
+    for extra in [
+        ["--webhook-repo", "0:22:demo/widget"],
+        ["--webhook-repo", "11:22:demo/other"],
+        ["--webhook-repo", "12:23:demo/widget"],
+        ["--webhook-repo", "12:22:demo/other"],
+        ["--webhook-repo", "11:23:other/repo"],
+        ["--webhook-repo", "12:23:demo/other"],
+        ["--webhook-repo", "11:23:demo/.."],
+        ["--repos", "demo/other"],
+        ["--database-url", ":memory:"],
+    ] {
+        check(&[args.as_slice(), &extra].concat(), &token, "webhook");
+    }
+    std::fs::remove_file(path).unwrap();
+    check(&args, &token, "secret");
 }
 
 #[test]
@@ -288,7 +378,17 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
 
     // 3. POST /v1/ingest/events across two repos -> GET /v1/fleet/agents (single-repo & all-repo)
     let now = Utc::now();
-    let ev_a = sample_heartbeat("e2e-hb-a", "octo/alpha", "agent-a[bot]", "run-a", now);
+    let mut ev_a = sample_heartbeat("e2e-hb-a", "octo/alpha", "agent-a[bot]", "run-a", now);
+    ev_a.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "mode": "auto", "build_sha": "aaaaaaaaaaaa",
+            "observation": {
+                "default_branch_sha": "b".repeat(40), "observed_at": now,
+                "previous_mismatch_at": now - ChronoDuration::seconds(30), "restart_pending": false
+            }
+        }),
+    );
     let ev_b = sample_heartbeat("e2e-hb-b", "octo/beta", "agent-b[bot]", "run-b", now);
 
     let ingest_res: IngestResponse = client
@@ -315,6 +415,13 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
         .await
         .expect("fleet json");
     assert_eq!(all_fleet.agents.len(), 2);
+    let beta = all_fleet
+        .agents
+        .iter()
+        .find(|a| a.repo == "octo/beta")
+        .unwrap();
+    assert_eq!(beta.revision_status, RevisionStatus::Unknown);
+    assert!(beta.revision.is_none());
 
     let alpha_fleet: FleetAgentsResponse = client
         .get(format!("{base_url}/v1/fleet/agents?repo=octo/alpha"))
@@ -327,6 +434,8 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
     assert_eq!(alpha_fleet.agents.len(), 1);
     assert_eq!(alpha_fleet.agents[0].repo, "octo/alpha");
     assert_eq!(alpha_fleet.agents[0].agent, "agent-a[bot]");
+    assert_eq!(alpha_fleet.agents[0].revision_status, RevisionStatus::Stale);
+    assert_eq!(alpha_fleet.agents[0].status, FleetAgentStatus::Active);
 
     // 4. POST /v1/ingest/metrics
     let mut labels = BTreeMap::new();
@@ -952,6 +1061,16 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
 
     // Ingest events for another repo, another agent, and matching target
     let now = Utc::now();
+    let mut target = sample_heartbeat("e2e-3", "octo/demo", "agent-a[bot]", "run-3", now);
+    target.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "mode": "auto", "build_sha": "aaaaaaaaaaaa",
+            "observation": {
+                "default_branch_sha": "b".repeat(40), "observed_at": now, "restart_pending": true
+            }
+        }),
+    );
     let ingest_resp = client
         .post(format!("{base_url}/v1/ingest/events"))
         .bearer_auth("sse-ingest-tok")
@@ -959,7 +1078,7 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
             events: vec![
                 sample_heartbeat("e2e-1", "octo/other", "agent-a[bot]", "run-1", now),
                 sample_heartbeat("e2e-2", "octo/demo", "agent-b[bot]", "run-2", now),
-                sample_heartbeat("e2e-3", "octo/demo", "agent-a[bot]", "run-3", now),
+                target,
             ],
         })
         .send()
@@ -994,6 +1113,17 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
                 let parsed: FleetUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
                 assert_eq!(parsed.agent.repo, "octo/demo");
                 assert_eq!(parsed.agent.agent, "agent-a[bot]");
+                assert_eq!(parsed.agent.revision_status, RevisionStatus::Pending);
+                assert_eq!(
+                    parsed
+                        .agent
+                        .revision
+                        .unwrap()
+                        .observation
+                        .unwrap()
+                        .observed_at,
+                    now
+                );
                 got_fleet = true;
             }
             Some(SSE_EVENT_STREAM_HEARTBEAT) => {

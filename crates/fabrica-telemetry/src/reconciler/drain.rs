@@ -81,10 +81,21 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     pub(super) async fn report_processing(&self, now: DateTime<Utc>) {
+        if let Some(receiver) = &self.receiver {
+            let counts = receiver.outcome_counts();
+            (self.diagnostic_sink)(serde_json::json!({
+                "event": "telemetry.webhook_outcomes",
+                "accepted": counts.accepted,
+                "duplicate": counts.duplicate,
+                "ignored": counts.ignored,
+                "rejected": counts.rejected,
+                "failed": counts.failed,
+            }));
+        }
         match self.store.oldest_pending_webhook().await {
             Ok(oldest) => {
                 let state = self.webhooks.processing.lock().unwrap();
-                if state.repos.is_empty() && oldest.is_none() {
+                if self.receiver.is_none() && state.repos.is_empty() && oldest.is_none() {
                     return;
                 }
                 (self.diagnostic_sink)(serde_json::json!({

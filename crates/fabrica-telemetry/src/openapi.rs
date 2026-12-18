@@ -15,7 +15,10 @@ use crate::stream::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
+use fabrica_core::telemetry::{
+    HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
+    UpdateObservation, WorkflowId,
+};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentActivityResponse, AgentActivityTotals, AgentIssueRole,
     AgentIssueWorkItem, AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary,
@@ -32,7 +35,7 @@ use fabrica_core::telemetry_api::{
     WorkflowTransitionItem,
 };
 use fabrica_core::webhook::GitHubWakeup;
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 struct SecurityAddon;
@@ -40,6 +43,13 @@ struct SecurityAddon;
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "github_webhook_hmac",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-Hub-Signature-256",
+                "Per-delivery sha256=<hex HMAC-SHA256 of the exact request body>. Never send the App secret.",
+            ))),
+        );
         components.add_security_scheme(
             "bearer_auth",
             SecurityScheme::Http(
@@ -108,6 +118,10 @@ impl Modify for SecurityAddon {
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
+            RevisionStatus,
+            RunnerRevision,
+            UpdateMode,
+            UpdateObservation,
             GitHubWakeup,
             HealthResponse,
             HostProfile,

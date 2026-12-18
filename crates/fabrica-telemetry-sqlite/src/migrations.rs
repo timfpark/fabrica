@@ -85,13 +85,18 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 15,
-        name: "0015_merge_ci",
-        sql: include_str!("../migrations/0015_merge_ci.sql"),
+        name: "0015_runner_revision",
+        sql: include_str!("../migrations/0015_runner_revision.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "0016_merge_ci",
+        sql: include_str!("../migrations/0016_merge_ci.sql"),
     },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 15;
+pub const LATEST_SCHEMA_VERSION: u32 = 16;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

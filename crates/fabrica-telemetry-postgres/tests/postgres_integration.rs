@@ -141,6 +141,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         fields_from_serialize(&RunnerHeartbeatFields {
             state: RunnerState::Active,
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),
@@ -170,6 +171,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         fields_from_serialize(&RunnerHeartbeatFields {
             state: RunnerState::Idle,
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),
@@ -797,6 +799,7 @@ async fn round_trips_custom_stage_and_workflow_identifiers() {
         fields_from_serialize(&RunnerHeartbeatFields {
             state: RunnerState::Active,
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

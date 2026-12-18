@@ -31,7 +31,7 @@ use fabrica_core::telemetry_api::{
     IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
     TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
+    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -51,7 +51,7 @@ const SCHEDULE_REPAIR: &str =
     "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
 
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
+const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
@@ -177,6 +177,14 @@ where
     let host_profile_json = serde_json::to_value(&state.host_profile).map_err(|e| {
         TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
     })?;
+    let revision_json = state
+        .revision
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| {
+            TelemetryStoreError::Validation(format!("failed to serialize revision: {e}"))
+        })?;
     let issue_number = state
         .issue_number
         .map(|n| u64_to_i64(n, "issue_number"))
@@ -202,16 +210,17 @@ where
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            max_active_backlog_items, last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at, revision_json
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11, $12, $13,
             $14, $15, $16,
-            $17, $18, $19, $20
+            $17, $18, $19, $20, $21
          )
          ON CONFLICT (repo, agent) DO UPDATE SET
             run_id = EXCLUDED.run_id,
             runner_version = EXCLUDED.runner_version,
+            revision_json = EXCLUDED.revision_json,
             host_profile_json = EXCLUDED.host_profile_json,
             reported_state = EXCLUDED.reported_state,
             workflow = EXCLUDED.workflow,
@@ -250,6 +259,7 @@ where
     .bind(&state.last_error)
     .bind(state.last_seen_at)
     .bind(state.stopped_at)
+    .bind(revision_json)
     .execute(executor)
     .await
     .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert agent_fleet_state: {e}")))?;
@@ -1482,12 +1492,13 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(topology::replace(&self.pool, projection, lifecycle))
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(topology::replace(&self.pool, projection, lifecycle, mode))
     }
 
     fn list_observed_workflows<'a>(
@@ -1505,12 +1516,13 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(topology::page(&self.pool, query, unit_limit))
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        Box::pin(topology::backfill(&self.pool, repo, limit))
+        Box::pin(topology::backfill(&self.pool, repos, after, limit))
     }
 
     fn get_issue_github_timeline<'a>(

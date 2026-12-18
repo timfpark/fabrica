@@ -23,7 +23,7 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
     MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
     UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
@@ -49,7 +49,7 @@ const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_ver
     base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json \
     FROM telemetry_events";
 
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
+const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
@@ -358,6 +358,7 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     let agent: String = get_col(row, "agent")?;
     let run_id: String = get_col(row, "run_id")?;
     let runner_version: String = get_col(row, "runner_version")?;
+    let revision_json: Option<String> = get_col(row, "revision_json")?;
     let host_profile_json: String = get_col(row, "host_profile_json")?;
     let reported_state_raw: String = get_col(row, "reported_state")?;
     let workflow_raw: String = get_col(row, "workflow")?;
@@ -384,6 +385,13 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
         agent,
         run_id,
         runner_version,
+        revision: revision_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("invalid revision_json in db: {err}"))
+            })?,
         host_profile,
         reported_state: str_to_runner_state(&reported_state_raw)?,
         workflow: str_to_workflow(&workflow_raw)?,
@@ -448,22 +456,31 @@ pub(crate) fn upsert_fleet_state_conn(
     )?;
     let last_seen_at = format_ts(state.last_seen_at);
     let stopped_at = state.stopped_at.map(format_ts);
+    let revision_json = state
+        .revision
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| {
+            TelemetryStoreError::Validation(format!("failed serializing revision: {err}"))
+        })?;
 
     conn.execute(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            max_active_backlog_items, last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at, revision_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?17, ?18, ?19, ?20, ?21
         )
         ON CONFLICT(repo, agent) DO UPDATE SET
             run_id = excluded.run_id,
             runner_version = excluded.runner_version,
+            revision_json = excluded.revision_json,
             host_profile_json = excluded.host_profile_json,
             reported_state = excluded.reported_state,
             workflow = excluded.workflow,
@@ -502,6 +519,7 @@ pub(crate) fn upsert_fleet_state_conn(
             state.last_error,
             last_seen_at,
             stopped_at,
+            revision_json,
         ],
     )
     .map_err(|err| {
@@ -1010,6 +1028,23 @@ fn decode_merged_issue_throughput_row(
         merged_by: get_col(row, "merged_by")?,
         effective_merged_at: parse_ts(&effective_raw, "effective_merged_at")?,
     })
+}
+
+pub(crate) fn read_lifecycle(
+    conn: &Connection,
+    repo: &str,
+    issue_number: u64,
+) -> Result<Option<IssueLifecycleSummary>, TelemetryStoreError> {
+    let base = ISSUE_LIFECYCLE_SELECT.as_str();
+    let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
+    let mut stmt = conn.prepare_cached(&sql).map_err(topology::db_error)?;
+    let mut rows = stmt
+        .query(params![repo, u64_to_i64(issue_number, "issue_number")?])
+        .map_err(topology::db_error)?;
+    rows.next()
+        .map_err(topology::db_error)?
+        .map(decode_issue_lifecycle_row)
+        .transpose()
 }
 
 pub(crate) fn upsert_lifecycle(
@@ -2072,15 +2107,18 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         let projection = projection.clone();
         let lifecycle = lifecycle.cloned();
         Box::pin(
-            self.with_conn(move |conn| topology::replace(conn, &projection, lifecycle.as_ref())),
+            self.with_conn(move |conn| {
+                topology::replace(conn, &projection, lifecycle.as_ref(), mode)
+            }),
         )
     }
 
@@ -2101,13 +2139,17 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| topology::page(conn, &query, unit_limit)))
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        let repo = repo.map(str::to_owned);
-        Box::pin(self.with_conn(move |conn| topology::backfill(conn, repo.as_deref(), limit)))
+        let repos = repos.to_vec();
+        let after = after.cloned();
+        Box::pin(
+            self.with_conn(move |conn| topology::backfill(conn, &repos, after.as_ref(), limit)),
+        )
     }
 
     fn get_issue_github_timeline<'a>(
@@ -2753,35 +2795,7 @@ impl TelemetryStore for SqliteTelemetryStore {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         let repo = repo.to_owned();
-        Box::pin(async move {
-            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
-            self.with_conn(move |conn| {
-                let base = ISSUE_LIFECYCLE_SELECT.as_str();
-                let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
-                let mut stmt = conn.prepare(&sql).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed preparing get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed querying get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                if let Some(row) = rows.next().map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed iterating get_issue_lifecycle: {err}"
-                    ))
-                })? {
-                    Ok(Some(decode_issue_lifecycle_row(row)?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await
-        })
+        Box::pin(self.with_conn(move |conn| read_lifecycle(conn, &repo, issue_number)))
     }
 
     fn get_issue_lifecycles_batch<'a>(
@@ -3062,7 +3076,7 @@ mod tests {
         // Select columns in reverse order relative to AGENT_FLEET_STATE_SELECT.
         let mut stmt = conn
             .prepare(
-                "SELECT stopped_at, last_seen_at, last_error, max_active_backlog_items,
+                "SELECT revision_json, stopped_at, last_seen_at, last_error, max_active_backlog_items,
                         heartbeat_interval_seconds, polling_interval_seconds, active_issue_count,
                         model, pr_number, issue_trace_id, issue_number, stage_started_at, stage,
                         workflow, reported_state, host_profile_json, runner_version, run_id,

@@ -414,7 +414,7 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 
 ### Default-branch CI evidence
 
-With the telemetry API's read-only GitHub reconciler enabled, migration `0015` queues existing `feature_delivery` events named `pr.merged` or `pr.merged_reconciled`. New notifications enter the same queue, once per repository and PR. The repository allowlist applies. No webhook, runner change, new permission or `fabrica onboard` write is needed. Without read credentials the queue waits.
+With the telemetry API's read-only GitHub reconciler enabled, migration `0016` queues existing `feature_delivery` events named `pr.merged` or `pr.merged_reconciled`. New notifications enter the same queue, once per repository and PR. The repository allowlist applies. No webhook, runner change, new permission or `fabrica onboard` write is needed. Without read credentials the queue waits.
 
 The worker verifies the PR's base repository, current default branch, merge actor, timestamp and SHA, unique PR association and first parent. It supports a single Actions `push` run of `.github/workflows/ci.yml` or `ci.yaml` on that branch and SHA. The applicable jobs are the complete attempt-specific job lists of that workflow, including matrix names. Other workflows, PR heads, merge groups, duration baselines and nearby commits cannot supply a pass. A custom workflow without this convention has no measured result.
 
@@ -433,19 +433,31 @@ Replace the sample key. A null `checked_at` means queued. Check `delivery.sha`, 
 
 Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
 
-**Receiver availability:** The [router library](../crates/fabrica-telemetry/README.md) supports signed deliveries. The shipped `fabrica-telemetry-api` runs receipt recovery with the read-only GitHub reconciler but leaves ingress disabled. Verify that `POST /v1/webhooks/github` returns `404` on the private listener. Do not expose the service or enable delivery to it.
+**Receiver activation:** On a fresh installation or upgrade without [webhook settings](./cli.md#telemetry-api-webhook-configuration), verify that `POST /v1/webhooks/github` returns `404` on the private listener. No new secret or public route is required. Rerunning `fabrica onboard` leaves the App subscription and receiver settings unchanged.
+
+To opt in, use one API process for ingress, [private wakeups](#private-repository-wakeups) and recovery against a persistent database. Keep the shared read-only App ID and PEM configured for REST, or use a dedicated read-only GitHub token. Confirm the App owner has granted read access to every allowed repository. The API validates local credential material without contacting GitHub at startup; verify actual access with a successful sweep. Mount the separate webhook secret read-only and supply the App, installation and repository IDs from GitHub, for example:
+
+```shell
+fabrica-telemetry-api --database-url ./fabrica-telemetry.db \
+  --webhook-app-id 123 --webhook-secret-file /run/secrets/github-hook \
+  --webhook-repo 456:789:demo/widget --webhook-repo 456:790:demo/tools
+```
 
 For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
 
 Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
 
-Receipt acceptance does not mean the dashboard has updated. Run one reconciler against the receiver's store and pass its `webhook_notify()` handle to the receiver. Restarting with the same database recovers committed receipts without repeating live hints. Failed projections retry on the next active tick (default 60 seconds). Keep read access and the REST repository allowlist in place until `github_webhook_deliveries` has no rows with `completed_at IS NULL` and `github_timeline_repairs` is empty. A partial refresh or `304` does not clear a repair, even for a closed PR.
+Receipt acceptance does not mean the dashboard has updated. The API signals the worker and publishes a live hint only after commit. Restarting with the same database recovers committed receipts without repeating live hints. Failed projections retry on the next active tick (default 60 seconds).
+
+**Drain or roll back:** Disable delivery in App settings first. Restart the API with `--webhook-paused` and the same receiver settings. Verify `404` and keep REST access and repository coverage in place until `github_webhook_deliveries` has no rows with `completed_at IS NULL` and `github_timeline_repairs` is empty. A partial refresh or `304` does not clear a repair, even for a closed PR. For rollback remove all webhook settings, including the pause flag, withdraw the proxy route and keep REST polling. For rotation replace the secret at both ends, remove the pause flag, verify delivery and backfill the gap.
 
 **REST recovery:** The telemetry reconciler checks active work and human handoffs at startup and every `--reconciler-active-interval` (60 seconds by default). For each repository with healthy processing and a newly accepted delivery within the last `--reconciler-sweep-interval` (300 seconds by default), it runs that check with the sweep instead. It still checks linked PRs when the issue is unchanged. Pending receipts and timeline repairs keep the active schedule. Failures or a full sweep interval of silence restore ordinary polling. Pings, rejections, duplicates and traffic in other repositories do not extend the interval. Runner timers are unchanged.
 
+**Historical topology:** When the reconciler is enabled, each active tick also backfills up to 100 pending issue traces and workflow runs across the configured repositories using local evidence only. After an upgrade, check `SELECT repo, COUNT(*) FROM workflow_units WHERE has_runner_telemetry IS NULL GROUP BY repo` for remaining work. A false flag means processed but untracked. Check `telemetry.reconciliation_failed` for `topology_queue` or `topology_backfill` if progress stalls. Failed units retry after the worker reaches the end of the queue.
+
 Migration `0014` stores each repository's REST boundary in `github_sweeps`. The first sweep pins a 3,600-second lookback. After an outage, restart against the same database: the next sweep follows GitHub pages from the last complete sweep's start minus 30 seconds, even across a longer gap. A failed page or issue write leaves the boundary in place. Successful writes are safe to replay. Check read permissions and quota on repeated failures; do not move the boundary to a delivery timestamp.
 
-Keep the API's stderr private. On active ticks, `telemetry.webhook_queue.oldest_pending_age_ms` includes retries across the store and `telemetry.webhook_processing.projection_lag_ms` measures receipt to last successful completion per repository. A null value means no pending receipt or no completed sample, respectively. Look for `telemetry.reconciliation_failed` with the operation and reason. Verify `telemetry.rest_sweep.last_synced_at` or `repo_sync` on the private `/v1/health` advances only after a complete sweep, not after receipt or an active check. No payload or response body is needed for diagnosis.
+Keep the API's stderr private. On active ticks, `telemetry.webhook_outcomes` reports cumulative `accepted`, `duplicate`, `ignored`, `rejected` and `failed` requests since startup. A rising failed count or `telemetry.webhook_failed` warrants checking capacity, timeouts and storage before redelivery. `telemetry.webhook_queue.oldest_pending_age_ms` includes retries across the store and `telemetry.webhook_processing.projection_lag_ms` measures receipt to last successful completion per repository. A null value means no pending receipt or no completed sample, respectively. Look for `telemetry.reconciliation_failed` with the operation and reason. Verify `telemetry.rest_sweep.last_synced_at` or `repo_sync` on the private `/v1/health` advances only after a complete sweep, not after receipt or an active check. No payload or response body is needed for diagnosis.
 
 No additional provisioning is required. To verify a human handoff, inspect `/v1/issues/{n}/timeline` for `pr.merged_reconciled` on the linked issue. Expect `issue.completed_reconciled` only after the issue itself closes. A submitted GitHub review is timeline evidence, not a runner approval.
 
@@ -548,6 +560,22 @@ curl -sf \
 Fleet's `outstanding_escalation_count` and optional `escalation` refer to work escalated by that agent in that repository, not necessarily its current task. An `unknown` state means evidence is insufficient; it does not count as outstanding. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations) for selection and live update rules.
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
+
+### Verify runner revisions in Fleet
+
+Check the **Build SHA** for each repository and agent, not just its package version or heartbeat. `GET /v1/fleet/agents` and `fleet.updated` expose `revision.build_sha` from the running binary's `fabrica version --json` metadata. A short SHA matches the corresponding prefix of the full commit. Neither the working checkout nor `--update-baseline-sha` identifies the binary.
+
+In `auto` mode (`--exit-on-main-update`), `revision.observation` records the last successful update fetch's `default_branch_sha` and `observed_at`. This is the **update repository**, which can differ from the work repository. Checks run at startup when a baseline is needed and at safe cycle boundaries, never on a heartbeat or in the middle of a stage. Failed fetches do not refresh the timestamp.
+
+In `pinned` mode, including `tools/run-agent --no-pull`, automatic updates are off. Verify the intended build and deploy manually. For automatic updates, use `revision_status`:
+
+* `unknown`: Older runners, missing build metadata or missing/expired observations cannot establish the current revision. Wait for a safe boundary, then check the deployed binary and update fetch logs.
+* `mismatch`: The build differs, but there is not yet enough evidence for a warning. Wait for another check.
+* `pending`: The runner explicitly selected an update restart. Let it drain, then verify the supervisor replaces it after exit `75`.
+* `stale`: Two fresh mismatches at least one polling interval apart, excluding planned restarts. Check the supervisor, selected branch, update baseline and build logs. Rebuild and restart at a safe boundary.
+* `current`: Fresh evidence matches the build. Verify this after rollout even if the package version did not change.
+
+Each observation expires after `max(3 × polling.interval_seconds, 300)` seconds. `revision_valid_until` bounds the reported classification. Long work alone never proves staleness. The separate `status` field reports heartbeat liveness, not revision freshness.
 
 ## 7. Observability dashboard and telemetry API
 
