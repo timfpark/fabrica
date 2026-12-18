@@ -430,7 +430,7 @@ impl IssueAgentRunner {
                 .escalate_pr_to_human(
                     s6.issue.number,
                     live_pr,
-                    Stage::ConflictResolution,
+                    StageId::merge(),
                     "pr_still_draft",
                     &format!(
                         "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
@@ -467,7 +467,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         s6.issue.number,
                         &s6.merge_detail.pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "check_run_publish_failed",
                         &format!(
                             "Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"
@@ -608,7 +608,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         live_issue.number,
                         live_pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,

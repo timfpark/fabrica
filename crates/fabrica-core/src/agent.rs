@@ -29,7 +29,7 @@ use crate::output::{
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
-use crate::stage::{ReasoningStage, Stage};
+use crate::stage::{ReasoningStage, Stage, StageId};
 use crate::telemetry::{
     CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile, RepoOwnerType,
 };
@@ -1056,18 +1056,19 @@ pub fn format_readiness_too_complex_comment(output: &ReadinessOutput) -> String 
 
 pub fn format_escalation_comment(
     reason_code: &str,
-    stage: Stage,
+    stage: impl Into<StageId>,
     detail: &str,
     local_fix_attempts: u32,
     credits_spent: f64,
     credit_limit: Option<f64>,
 ) -> String {
+    let stage = stage.into();
     let mut out = String::new();
     let _ = writeln!(
         out,
         "## Human Escalation Required (`{LABEL_NEEDS_HUMAN}`)\n"
     );
-    let _ = writeln!(out, "- **Stage:** `{}`", stage.as_str());
+    let _ = writeln!(out, "- **Stage:** `{stage}`");
     let _ = writeln!(out, "- **Reason:** `{reason_code}`");
     if local_fix_attempts > 0 {
         let _ = writeln!(out, "- **Local fix attempts:** {local_fix_attempts}");

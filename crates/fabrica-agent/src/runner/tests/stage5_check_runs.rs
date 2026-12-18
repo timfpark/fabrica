@@ -96,6 +96,10 @@ async fn assert_push_escalated(
     assert!(!diagnostic.contains("synthetic-private-value"));
     let escalation = super::escalation_telemetry::only_escalation(&telemetry);
     assert_eq!(escalation.head_sha.as_ref(), Some(&pushed));
+    if kind == AttemptType::Sync {
+        assert!(diagnostic.contains("- **Stage:** `conflict_resolution`"));
+        assert_eq!(escalation.stage, Some(Stage::ConflictResolution.into()));
+    }
     assert_eq!(
         escalation.fields["diagnostic_comment"]["comment_id"].to_string(),
         comments.last().unwrap().id
