@@ -35,6 +35,8 @@ pub const DEFAULT_BACKLOG_LABEL: &str = fabrica_core::init::BACKLOG_ISSUE_LABEL;
 
 const LIST_PAGE_SIZE: usize = 100;
 const SWEEP_OVERLAP_SECONDS: i64 = 30;
+const MAX_LINKAGE_RETRIES_PER_PASS: usize = 10;
+const MAX_LINKAGE_RETRIES_PER_ISSUE: u8 = 10;
 
 /// Configuration for [`GitHubTimelineReconciler`].
 #[derive(Debug, Clone)]
@@ -119,6 +121,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     redactor: SecretRedactor,
     event_hub: Option<TelemetryEventHub>,
     etags: RwLock<HashMap<EtagKey, String>>,
+    linkage_retries: RwLock<HashMap<String, HashMap<u64, u8>>>,
     excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
     sweep_checkpoints: RwLock<BTreeMap<String, SweepCheckpoint>>,
@@ -133,6 +136,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             redactor: SecretRedactor::new(),
             event_hub: None,
             etags: RwLock::new(HashMap::new()),
+            linkage_retries: RwLock::new(HashMap::new()),
             excluded_backlog_issues: RwLock::new(HashSet::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
             sweep_checkpoints: RwLock::new(BTreeMap::new()),
@@ -299,6 +303,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     fn mark_backlog_issue_excluded(&self, repo: &str, issue_number: u64, excluded: bool) {
+        if excluded {
+            self.set_incomplete_linkage(repo, issue_number, false);
+        }
         let mut set = self
             .excluded_backlog_issues
             .write()
@@ -318,8 +325,42 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .contains(&(repo.to_string(), issue_number))
     }
 
+    fn set_incomplete_linkage(&self, repo: &str, issue_number: u64, incomplete: bool) {
+        let mut retries = self
+            .linkage_retries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if incomplete {
+            retries
+                .entry(repo.to_owned())
+                .or_default()
+                .entry(issue_number)
+                .or_insert(MAX_LINKAGE_RETRIES_PER_ISSUE);
+        } else if let Some(pending) = retries.get_mut(repo) {
+            pending.remove(&issue_number);
+        }
+    }
+
+    fn count_linkage_retry(&self, repo: &str, issue_number: u64) {
+        let mut retries = self
+            .linkage_retries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = retries.get_mut(repo)
+            && let Some(remaining) = pending.get_mut(&issue_number)
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                pending.remove(&issue_number);
+                eprintln!(
+                    "fabrica-telemetry reconciler exhausted PR linkage retries for {repo}#{issue_number}"
+                );
+            }
+        }
+    }
+
     /// Reconciles all active, escalated, and `awaiting_human_merge` issues for `repo`
-    /// plus the original threads recorded by escalation triggers.
+    /// plus original escalation threads and bounded terminal PR linkage retries.
     pub async fn reconcile_active_issues(
         &self,
         repo: &str,
@@ -361,15 +402,28 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         // Resolve tentative targets before any writes or GitHub calls. Only keep
         // full rows for work that still needs polling, not all terminal history.
+        let pending = self
+            .linkage_retries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let mut terminal_retries = BTreeSet::new();
         for_each_issue_lifecycle(self.store.as_ref(), &query, LIST_PAGE_SIZE, |lc| {
             excluded_participant_issues.remove(&lc.issue_number);
             if lc.status == IssueLifecycleStatus::Closed
                 || (lc.status == IssueLifecycleStatus::Merged && lc.closed_at.is_some())
             {
-                target_issues.remove(&lc.issue_number);
-            } else {
-                target_issues.insert(lc.issue_number, Some(lc));
+                if terminal_retries.len() >= MAX_LINKAGE_RETRIES_PER_PASS
+                    || !pending.contains_key(&lc.issue_number)
+                {
+                    target_issues.remove(&lc.issue_number);
+                    return;
+                }
+                terminal_retries.insert(lc.issue_number);
             }
+            target_issues.insert(lc.issue_number, Some(lc));
         })
         .await?;
 
@@ -407,6 +461,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     summary.failed_issues += 1;
                     self.log_reconcile_error("active_issue", repo, Some(issue_number), &err);
                 }
+            }
+            if terminal_retries.contains(&issue_number) {
+                self.count_linkage_retry(repo, issue_number);
             }
         }
 
@@ -736,14 +793,17 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 2. Issue timeline events (labels, cross-references, close/reopen)
         let tl_key = EtagKey::IssueTimeline(repo.to_string(), issue_number);
         let tl_etag = self.get_etag(&tl_key);
+        let mut incomplete_linkage = None;
         if let ConditionalResponse::Modified { value, etag } = self
             .client
             .fetch_issue_timeline(repo, issue_number, tl_etag.as_deref())
             .await?
         {
-            pending_etags.push((tl_key, etag));
+            incomplete_linkage = Some(value.incomplete_linkage);
+            pending_etags.push((tl_key, etag.filter(|_| !value.incomplete_linkage)));
             batch.events.extend(value.events);
             batch.legacy_links = value.legacy_links;
+            batch.incomplete_linkage = value.incomplete_linkage;
         }
 
         let mut inserted_github_events = if batch.events.is_empty() {
@@ -878,6 +938,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 7. Persist materialized issue_lifecycles row before caching ETags so a transient
         // store failure cannot cause subsequent polls to short-circuit on 304 Not Modified.
         self.store.upsert_issue_lifecycle(&lifecycle).await?;
+        if let Some(incomplete) = incomplete_linkage {
+            self.set_incomplete_linkage(repo, issue_number, incomplete);
+        }
 
         if let Some(ref hub) = self.event_hub {
             hub.publish_lifecycle_updated(max_synthetic_seq, lifecycle.clone());
