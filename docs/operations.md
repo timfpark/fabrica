@@ -712,6 +712,18 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 
 ### Inspecting Stage 7 follow-ups
 
+With telemetry enabled, read `followups` on `GET /v1/issues/13/timeline?repo=example-org/example-repo`.
+`discovery_outcome` is `measured`, `skipped_or_failed` or `unknown`. Check `proposed` against `filed`, `filing_outcome` and `issue_numbers`.
+For example, two proposals and one successful create give `proposed: 2`, `filed: 1` and `filing_outcome: partial`. A `null` count means missing evidence, not zero.
+
+For a delivery cohort, read `followups` on `GET /v1/kpis/summary` with optional `repo`, `agent`, `from` and `to`.
+The inclusive bounds select completion events, not merges or subsequent triage activity. Each `feature_delivery` parent counts once per repository in the window, regardless of PR or child count.
+The runner completing the issue supplies the author. A reconciled close alone counts as unknown, never as a measurement, and needs a known lifecycle owner to appear in an agent slice.
+
+* `mean_proposed` and `zero_proposal_fraction` divide `total_proposed` and `zero_proposals` by `measured_discoveries`. Compare `skipped_or_failed` and `unknown_discoveries` with `completions` to check coverage.
+* `mean_filed` divides `total_filed` by `measured_filings`. This includes known legacy counts and counts only successful writes, even for partial or failed filing. It excludes skipped discovery.
+* A measured zero contributes to the sample. Means and fractions are `null` without samples. Two measured parents with zero and two proposals and zero and one filings give means of 1 and 0.5 and a zero-proposal fraction of 0.5.
+
 Filter the runner's stderr NDJSON for one parent and PR. The same [completion fields](./adrs/0003-stage-prompts-contracts-observability.md#stage-7-follow-up-counts) travel with optional telemetry. No collector or replay is needed.
 
 ```bash

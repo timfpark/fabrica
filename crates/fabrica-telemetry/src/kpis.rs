@@ -19,6 +19,7 @@ use std::sync::Arc;
 const LIFECYCLE_PAGE_SIZE: usize = 500;
 
 const KPI_EVENT_NAMES: &[&str] = &[
+    events::ISSUE_COMPLETED,
     events::COPILOT_COMPLETED,
     events::ESCALATION_TRIGGERED,
     events::PR_MERGED,
@@ -79,6 +80,10 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             role: agent.map(|_| AgentRoleFilter::Author),
         };
         let lifecycles = collect_all_issue_lifecycles(&*self.store, &lifecycle_query).await?;
+
+        let followups =
+            crate::followups::summary(&*self.store, &effective_query, &raw_events, &lifecycles)
+                .await?;
 
         let mut merged_keys = MergedPrs::default();
         let mut runner_merges = RunnerMergeIndex::default();
@@ -327,6 +332,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         };
 
         Ok(KpisSummaryResponse {
+            followups,
             merged_prs,
             human_merged_prs,
             lead_time_ms: compute_duration_distribution(&lead_times),

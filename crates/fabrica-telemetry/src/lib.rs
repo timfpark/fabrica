@@ -2,6 +2,7 @@ pub mod agents;
 pub mod baselines;
 pub mod escalations;
 pub mod fleet;
+mod followups;
 pub mod http;
 pub mod ingestion;
 pub mod issues;

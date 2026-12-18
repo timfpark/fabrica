@@ -5790,6 +5790,203 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     server.abort();
 }
 
+async fn followup_queries(store: Arc<dyn TelemetryStore>) {
+    let repo = "test/delivery";
+    let from = dt("2026-12-12T12:00:00Z");
+    let to = from + Duration::hours(1);
+    let query = TimeRangeQuery {
+        repo: Some(repo.into()),
+        agent: Some("author".into()),
+        from: Some(from),
+        to: Some(to),
+    };
+    let kpis = KpisQueryService::new(store.clone());
+    let summary = async |range: &TimeRangeQuery| {
+        let response = kpis.get_kpis_summary(range, to).await.unwrap();
+        serde_json::to_value(response).unwrap()["followups"].clone()
+    };
+    let empty = summary(&query).await;
+    assert_eq!(empty["completions"], 0);
+    assert!(empty["mean_proposed"].is_null());
+    assert!(empty["mean_filed"].is_null());
+    assert!(empty["zero_proposal_fraction"].is_null());
+
+    let completion = |id, number, at, fields: serde_json::Value| {
+        let mut event = make_event(
+            id,
+            events::ISSUE_COMPLETED,
+            repo,
+            "author",
+            at,
+            Some(number),
+            Some(Stage::Followup),
+        );
+        event.fields.clone_from(fields.as_object().unwrap());
+        event
+    };
+    let zero = completion(
+        "zero",
+        1,
+        from,
+        json!({
+            "outcome": "completed", "followup_proposals": 0, "followup_issues_filed": 0,
+            "followup_issue_numbers": [], "followup_filing_outcome": "not_needed"
+        }),
+    );
+    let mut partial = completion(
+        "partial",
+        2,
+        to,
+        json!({
+            "outcome": "completed", "followup_proposals": 2, "followup_issues_filed": 1,
+            "followup_issue_numbers": [21], "followup_filing_outcome": "partial"
+        }),
+    );
+    partial.pr_number = Some(12);
+    let mut duplicate = partial.clone();
+    duplicate.event_id = "repeat".into();
+    duplicate.pr_number = Some(13);
+    let skipped = completion(
+        "skip",
+        3,
+        from,
+        json!({
+            "outcome": "completed_followup_skipped", "followup_proposals": null,
+            "followup_issues_filed": 0, "followup_filing_outcome": "not_attempted"
+        }),
+    );
+    let unknown = completion("unknown", 4, to, json!({"outcome":"completed"}));
+    let reconciled = |id, number| {
+        make_event(
+            id,
+            events::ISSUE_COMPLETED_RECONCILED,
+            repo,
+            "reconciler",
+            to,
+            Some(number),
+            None,
+        )
+    };
+    let mut other_repo = completion("other-repo", 1, to, partial.fields.clone().into());
+    other_repo.repo = "test/other".into();
+    other_repo.issue_trace_id = Some(compute_issue_trace_id(&other_repo.repo, 1));
+    let mut other_author = completion("other-author", 5, to, zero.fields.clone().into());
+    other_author.agent = "other".into();
+    let mut other_workflow = completion("other-workflow", 6, to, zero.fields.clone().into());
+    other_workflow.workflow = WorkflowId::new("other").unwrap();
+    store
+        .ingest_events(&[
+            zero,
+            completion("less-evidence", 1, to, json!({"outcome":"completed"})),
+            partial,
+            duplicate,
+            skipped,
+            unknown,
+            reconciled("later", 2),
+            other_repo,
+            other_author,
+            other_workflow,
+            completion("before", 7, from - Duration::seconds(1), json!({})),
+            completion("after", 8, to + Duration::seconds(1), json!({})),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        summary(&query).await,
+        json!({
+            "completions": 4, "measured_discoveries": 2, "measured_filings": 2,
+            "total_proposed": 2, "total_filed": 1, "mean_proposed": 1.0, "mean_filed": 0.5,
+            "zero_proposals": 1, "zero_proposal_fraction": 0.5,
+            "skipped_or_failed": 1, "unknown_discoveries": 1
+        })
+    );
+    let all = TimeRangeQuery {
+        repo: None,
+        agent: None,
+        ..query.clone()
+    };
+    let combined = summary(&all).await;
+    assert_eq!(combined["completions"], 6);
+    assert_eq!(combined["total_proposed"], 4);
+
+    let legacy = completion(
+        "legacy",
+        9,
+        to,
+        json!({
+            "outcome": "completed", "followup_issues_filed": 2, "followup_issue_numbers": [31, 32]
+        }),
+    );
+    let failed = completion(
+        "failed",
+        10,
+        to,
+        json!({
+            "outcome": "completed", "followup_proposals": 1, "followup_issues_filed": 0,
+            "followup_filing_outcome": "failed"
+        }),
+    );
+    store
+        .ingest_events(&[legacy, failed, reconciled("synthetic", 11)])
+        .await
+        .unwrap();
+    let scoped = summary(&query).await;
+    assert_eq!(scoped["measured_discoveries"], 3);
+    assert_eq!(scoped["measured_filings"], 4);
+    assert_eq!(scoped["total_filed"], 3);
+    assert_eq!(scoped["mean_filed"], 0.75);
+    assert_eq!(summary(&all).await["unknown_discoveries"], 3);
+
+    let issues = IssuesQueryService::new(store.clone());
+    let timeline = async |number| {
+        let lifecycle = make_lifecycle(
+            repo,
+            number,
+            IssueLifecycleStatus::Merged,
+            Some("author"),
+            from,
+        );
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+        let response = issues
+            .get_issue_timeline(repo, number, to)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::to_value(response).unwrap()["followups"].clone()
+    };
+    assert_eq!(timeline(1).await["proposed"], 0);
+    assert_eq!(
+        timeline(2).await,
+        json!({
+            "discovery_outcome": "measured", "proposed": 2, "filed": 1,
+            "filing_outcome": "partial", "issue_numbers": [21]
+        })
+    );
+    assert_eq!(timeline(3).await["discovery_outcome"], "skipped_or_failed");
+    let old = timeline(9).await;
+    assert_eq!(old["discovery_outcome"], "unknown");
+    assert!(old["proposed"].is_null());
+    assert_eq!(old["filed"], 2);
+    assert_eq!(old["issue_numbers"], json!([31, 32]));
+    assert_eq!(timeline(10).await["filing_outcome"], "failed");
+    let synthetic = timeline(11).await;
+    assert_eq!(synthetic["discovery_outcome"], "unknown");
+    assert!(synthetic["filed"].is_null());
+    let with_owner = summary(&query).await;
+    assert_eq!(with_owner["unknown_discoveries"], 3);
+    assert_eq!(with_owner["measured_filings"], 4);
+}
+
+#[tokio::test]
+async fn followup_store_conformance() {
+    followup_queries(Arc::new(InMemoryTelemetryStore::default())).await;
+    followup_queries(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        followup_queries(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+}
+
 #[tokio::test]
 async fn escalation_store_conformance() {
     let expected = escalation_conformance(Arc::new(InMemoryTelemetryStore::default())).await;
