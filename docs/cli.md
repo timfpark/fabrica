@@ -135,10 +135,12 @@ fabrica run --log-format pretty
 
 #### Background PR observation
 
-`reconciliation.mode` accepts `off` (default, no extra polling) or `observe`.
-Write modes, including `enabled`, are rejected. `--once` never starts a worker.
-For continuous runs, [enable and verify observation](./operations.md#observe-authored-prs-during-foreground-work)
-to compare advisory decisions with foreground actions. This does not change Stage 1 selection or CI gates.
+`reconciliation.mode` accepts `off` (default, no extra polling), `observe` (read-only)
+or `enabled` (author-owned Draft to Ready only). `enabled` requires an explicit
+[external CI policy](#external-ci-before-review). Promotion requires both
+`review.draft_pr_lifecycle` and `review.wait_for_ci`. `--once` never starts a worker;
+foreground Tier 1c remains available and uses the same promotion safeguards in `enabled` mode.
+See [activation and rollback](./operations.md#observe-authored-prs-during-foreground-work).
 
 ### `fabrica onboard`
 

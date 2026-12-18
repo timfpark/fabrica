@@ -4,20 +4,24 @@ use super::IssueAgentRunner;
 use fabrica_core::agent::{
     AgentPortError, AgentPullRequest, AgentRuntimePort, ObservationPort, extract_pr_linked_issues,
 };
-use fabrica_core::config::{CiContext, LogLevel, ReconciliationConfig, ReconciliationMode};
+use fabrica_core::config::{
+    CiContext, LogLevel, MergeMode, ReconciliationConfig, ReconciliationMode,
+};
 use fabrica_core::convergence::{
-    AuthoredPrDecision, AuthoredPrHold, CheckRunInfo, CiCheckKind, CiCheckStatus, ForegroundReason,
+    AuthoredPrDecision, AuthoredPrHold, CheckRunInfo, CiCheckStatus, CiReadMode, ForegroundReason,
     evaluate_authored_pr, summarize_head_ci,
 };
 use fabrica_core::marker::TrustedActorPolicy;
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+mod promotion;
 
 const PAGE: usize = 100;
 const SWEEP: Duration = Duration::from_secs(25);
@@ -40,6 +44,9 @@ struct Candidate {
 struct Schedule {
     pending: VecDeque<Candidate>,
     busy_pr: Option<u64>,
+    draining: bool,
+    writing: Option<(u64, watch::Receiver<()>)>,
+    dispatched: BTreeMap<u64, String>,
     page: u32,
     next: Option<Instant>,
     failures: u32,
@@ -119,7 +126,7 @@ impl IssueAgentRunner {
 
     pub(super) fn foreground_poll(&self, head: &str) -> Option<Poll<'_>> {
         let observer = self.observer.as_ref()?;
-        if self.config.reconciliation.mode != ReconciliationMode::Observe {
+        if self.config.reconciliation.mode == ReconciliationMode::Off {
             return None;
         }
         observer.polling.send_modify(|polls| {
@@ -128,13 +135,19 @@ impl IssueAgentRunner {
         Some(Poll(&observer.polling))
     }
 
-    pub(super) fn reserve_published_pr(&self, number: u64) {
+    pub(super) async fn reserve_published_pr(&self, number: u64) {
         if let Some(observer) = &self.observer {
-            observer
-                .schedule
-                .lock()
-                .expect("observation schedule")
-                .busy_pr = Some(number);
+            let writer = {
+                let mut schedule = observer.schedule.lock().expect("observation schedule");
+                schedule.busy_pr = Some(number);
+                schedule.writing.clone()
+            };
+            if let Some((key, mut done)) = writer
+                && key == number
+            {
+                // The sender lives through read-back, including an ambiguous response.
+                let _ = done.changed().await;
+            }
         }
     }
 
@@ -172,7 +185,7 @@ impl IssueAgentRunner {
         let (Some(workers), Some(supervisor)) = (workers, &self.observer) else {
             return;
         };
-        if self.config.reconciliation.mode != ReconciliationMode::Observe
+        if self.config.reconciliation.mode == ReconciliationMode::Off
             || self.ports.runtime.is_shutdown()
         {
             return;
@@ -184,17 +197,28 @@ impl IssueAgentRunner {
                 &self.base_corr(),
                 self.ports.runtime.now_utc(),
                 Map::from_iter([
-                    ("mode".into(), json!("observe")),
+                    ("mode".into(), json!(self.config.reconciliation.mode)),
                     ("reason".into(), json!("policy_unavailable")),
                 ]),
             ));
             return;
         };
-        supervisor
-            .schedule
-            .lock()
-            .expect("observation schedule")
-            .busy_pr = pr.map(|p| p.number);
+        {
+            let mut state = supervisor.schedule.lock().expect("observation schedule");
+            state.busy_pr = pr.map(|p| p.number);
+            state.draining = false;
+        }
+        let worker = self.observation_worker(supervisor, revision, issue, pr);
+        workers.spawn(worker.run());
+    }
+
+    fn observation_worker(
+        &self,
+        supervisor: &Supervisor,
+        revision: String,
+        issue: Option<u64>,
+        pr: Option<&AgentPullRequest>,
+    ) -> Worker {
         let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
         let backlog = self.ctx.backlog_target.issue_number();
         let mut busy_issues = BTreeSet::from_iter(issue);
@@ -206,7 +230,7 @@ impl IssueAgentRunner {
                 &policy,
             ));
         }
-        let worker = Worker {
+        Worker {
             github: supervisor.github.clone(),
             clock: self.ports.runtime.clone(),
             telemetry: self.ports.telemetry.clone(),
@@ -223,18 +247,31 @@ impl IssueAgentRunner {
             draft: self.draft_lifecycle_enabled(),
             wait: self.config.review.wait_for_ci,
             statuses: self.config.checks.include_commit_statuses,
-        };
-        // Observation can inherit the foreground's evidence floor, never raise it.
-        let observed = self
-            .observed_ci
-            .lock()
-            .expect("CI observations poisoned")
-            .clone();
-        workers.spawn(worker.run(observed));
+            merge_mode: self.config.merge.mode,
+            redactor: self.ports.redactor.clone(),
+            observed: if self.config.reconciliation.mode == ReconciliationMode::Enabled {
+                self.observed_ci.clone()
+            } else {
+                // Advisory polls must not change foreground eligibility.
+                Arc::new(Mutex::new(
+                    self.observed_ci
+                        .lock()
+                        .expect("CI observations poisoned")
+                        .clone(),
+                ))
+            },
+        }
     }
 
     pub(super) async fn drain_observation(&self, mut workers: JoinSet<()>) {
-        workers.abort_all();
+        let settling = self.observer.as_ref().is_some_and(|observer| {
+            let mut state = observer.schedule.lock().expect("observation schedule");
+            state.draining = true;
+            state.writing.is_some()
+        });
+        if !settling {
+            workers.abort_all();
+        }
         while let Some(result) = workers.join_next().await {
             if result.is_err_and(|e| !e.is_cancelled()) {
                 self.ports.telemetry.emit(LogRecord::new(
@@ -244,7 +281,7 @@ impl IssueAgentRunner {
                     self.ports.runtime.now_utc(),
                     Map::from_iter([
                         ("reason".into(), json!("worker_failed")),
-                        ("mode".into(), json!("observe")),
+                        ("mode".into(), json!(self.config.reconciliation.mode)),
                     ]),
                 ));
             }
@@ -269,10 +306,13 @@ struct Worker {
     draft: bool,
     wait: bool,
     statuses: bool,
+    merge_mode: MergeMode,
+    redactor: Arc<RwLock<fabrica_core::secret::SecretRedactor>>,
+    observed: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
 }
 
 impl Worker {
-    async fn run(self, mut observed: BTreeMap<String, BTreeSet<CiContext>>) {
+    async fn run(self) {
         loop {
             let due = *self
                 .schedule
@@ -296,10 +336,13 @@ impl Worker {
                 start,
                 requests: 0,
                 ci: None,
-                observed: &mut observed,
+                foreground: None,
+                settling: false,
             };
             let result = sweep.run().await;
-            if self.clock.is_shutdown() {
+            if self.clock.is_shutdown()
+                || self.schedule.lock().expect("observation schedule").draining
+            {
                 return;
             }
             sweep.emit(
@@ -342,7 +385,8 @@ struct Sweep<'a> {
     start: Instant,
     requests: usize,
     ci: Option<(String, Arc<[CheckRunInfo]>)>,
-    observed: &'a mut BTreeMap<String, BTreeSet<CiContext>>,
+    foreground: Option<&'a IssueAgentRunner>,
+    settling: bool,
 }
 
 type Outcome<T> = Result<T, &'static str>;
@@ -353,14 +397,14 @@ impl Sweep<'_> {
         future: impl Future<Output = Result<T, AgentPortError>>,
     ) -> Outcome<T> {
         let w = self.worker;
-        if !w.github.retry_after().is_zero() {
+        if self.foreground.is_none() && !w.github.retry_after().is_zero() {
             return Err("rate_limit");
         }
-        if w.clock.is_shutdown() {
+        if !self.settling && w.clock.is_shutdown() {
             return Err("shutdown");
         }
         let remaining = SWEEP.checked_sub(self.start.elapsed()).ok_or("timeout")?;
-        {
+        if self.foreground.is_none() {
             let mut state = w.schedule.lock().expect("observation schedule");
             while state.calls.front().is_some_and(|t| t.elapsed() >= HOUR) {
                 state.calls.pop_front();
@@ -370,6 +414,12 @@ impl Sweep<'_> {
             }
             state.calls.push_back(Instant::now());
             self.requests += 1;
+        }
+        if self.settling {
+            return tokio::time::timeout(remaining, future)
+                .await
+                .map_err(|_| "timeout")?
+                .map_err(|_| "read_failed");
         }
         tokio::select! {
             biased;
@@ -401,6 +451,9 @@ impl Sweep<'_> {
             state.enqueue(&prs, &w.base.agent);
         }
         for _ in 0..2 {
+            if w.schedule.lock().expect("observation schedule").draining {
+                return Err("shutdown");
+            }
             let key = w
                 .schedule
                 .lock()
@@ -413,11 +466,11 @@ impl Sweep<'_> {
             let mut corr = w.base.clone();
             corr.pr_number = Some(key.number);
             let result = self.observe(&key, &mut corr, started, before).await;
+            let (action, reason) = result.unwrap_or_else(|e| ("defer", e));
+            self.emit(&corr, action, reason, key.queued, started, before);
             if w.clock.is_shutdown() {
                 return Err("shutdown");
             }
-            let (action, reason) = result.unwrap_or_else(|e| ("defer", e));
-            self.emit(&corr, action, reason, key.queued, started, before);
             result?;
         }
         Ok(())
@@ -484,10 +537,7 @@ impl Sweep<'_> {
                 if let Some((head, checks)) = &self.ci && *head == pr.head_sha {
                     return Ok(checks.clone());
                 }
-                let mut checks = self.read(w.github.checks(repo, &pr.head_sha, CiCheckKind::CheckRun)).await?;
-                if w.statuses {
-                    checks.extend(self.read(w.github.checks(repo, &pr.head_sha, CiCheckKind::CommitStatus)).await?);
-                }
+                let checks = self.checks(&pr.head_sha, CiReadMode::Poll).await?;
                 Ok::<_, &'static str>(Arc::from(checks))
             } => result?,
         };
@@ -499,7 +549,11 @@ impl Sweep<'_> {
         let ci = summarize_head_ci(
             &checks,
             &w.reconciliation,
-            self.observed.entry(pr.head_sha.clone()).or_default(),
+            w.observed
+                .lock()
+                .expect("CI observations poisoned")
+                .entry(pr.head_sha.clone())
+                .or_default(),
         );
         let decision = evaluate_authored_pr(
             &live,
@@ -511,6 +565,11 @@ impl Sweep<'_> {
             w.wait,
         );
         Ok(match decision {
+            AuthoredPrDecision::EligibleForPromotion
+                if w.reconciliation.mode == ReconciliationMode::Enabled =>
+            {
+                return self.promote(&live, corr).await;
+            }
             AuthoredPrDecision::EligibleForPromotion if ci.status == CiCheckStatus::NotRequired => {
                 ("would_promote", "ci_not_required")
             }
@@ -526,6 +585,9 @@ impl Sweep<'_> {
             AuthoredPrDecision::WaitForPeer => ("wait", "peer"),
             AuthoredPrDecision::Foreground(ForegroundReason::CiFailure) => {
                 ("foreground", "ci_failure")
+            }
+            AuthoredPrDecision::Foreground(ForegroundReason::BaseSync) => {
+                ("foreground", "base_sync")
             }
             AuthoredPrDecision::Foreground(ForegroundReason::OffReviewQueue) => {
                 ("foreground", "off_review_queue")
@@ -570,7 +632,7 @@ impl Sweep<'_> {
             corr,
             w.clock.now_utc(),
             Map::from_iter([
-                ("mode".into(), json!("observe")),
+                ("mode".into(), json!(w.reconciliation.mode)),
                 ("policy_revision".into(), json!(w.revision)),
                 (
                     "scope".into(),

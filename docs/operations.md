@@ -120,8 +120,48 @@ Check the runner's NDJSON for `reconciliation.attempt` and `reconciliation.resul
 Compare `scope: pr` results by repo, PR, issue trace and head against the next foreground decision.
 `action: would_promote` predicts discovery only, not approval or complete merge evidence.
 Use `scope: sweep` for total `requests` (including conditional requests), `duration_ms` and
-`rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish,
-start an AI session or change Draft state.
+`rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish
+code, start an AI session, repair conflicts, convert Ready to Draft or merge.
+
+#### Enable author promotion
+
+For a new repository, complete normal onboarding first. For an existing repository, upgrade
+all authors and peers before opting in. Neither case needs another `fabrica onboard` run,
+new permissions or a GitHub setting. Keep one runner per repository and author. Compare
+`observe` results first, then edit the existing trusted section, preserving any opt-outs.
+Replace `Build` with [all expected external contexts](#verify-external-ci-before-review):
+
+```yaml
+reconciliation:
+  mode: enabled
+  ci:
+    - { kind: check_run, name: Build }
+```
+
+Omitting `ci` fails validation in `enabled` mode. Use `ci: none` only for an intentionally
+CI-free repository; unexpected checks then prevent promotion and automatic merge remains gated.
+Leave `review.draft_pr_lifecycle` and `review.wait_for_ci` on to promote. With an explicit
+`--config`, restart to activate or disable the change.
+
+Test with a runner-created Draft while the same author works on another issue. Verify the
+author's queue label, trace, unique closing issue and current ownership (sole assignee or bot
+Backlog owner). A human re-draft, a removed `needs-review`, a `needs-human` or `needs-clarification`
+hold on either entity, conflicting or unknown mergeability, or incomplete history stops promotion.
+The author checks live GitHub state, policy and exact-head CI on both sides of the Ready mutation.
+Ready does not grant approval: peers independently reload the head and CI, and Stage 6 retains
+all human and merge gates.
+
+With the default 30-second cadence, at most two due PRs, sufficient quota and one-page reads
+within the sweep deadline, expect Ready within 60 seconds of the last decisive external result.
+Match `pr.draft_state_changed` (`background: true`) by `agent`, `pr_number` and `head_sha`.
+Compare `ci_completed_at`, GitHub's `ready_at` and `ci_to_ready_ms` separately from peer pickup.
+Missing timestamps or no external CI yield null latency, not zero.
+
+For `promotion_uncertain` or `promotion_race`, inspect the GitHub timeline, current head and
+holds before intervening. The runner does not blindly repeat or reverse an unpinned mutation.
+On unsupported plans, check `pr.draft_unsupported`; new PRs fall back to Ready. For quota
+pressure or unexpected decisions, return to `observe` or `off` and verify the foreground
+Tier 1c path. A rollback does not undo a Ready transition.
 
 ## 3. Decoupled identity and cross-model diversity
 

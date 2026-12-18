@@ -1187,6 +1187,7 @@ pub enum ReconciliationMode {
     #[default]
     Off,
     Observe,
+    Enabled,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1220,6 +1221,11 @@ impl ReconciliationConfig {
             message: message.into(),
         };
         let Some(policy) = &self.ci else {
+            if self.mode == ReconciliationMode::Enabled {
+                return Err(invalid(
+                    "enabled promotion requires expected contexts or 'none'",
+                ));
+            }
             return Ok(());
         };
         let mut keys = BTreeSet::new();
@@ -3045,7 +3051,7 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_accepts_only_observation_and_defaults_off() {
+    fn reconciliation_requires_explicit_ci_for_writes_and_defaults_off() {
         let load = |yaml: &str| {
             FabricaConfig::load_from_yaml_str(
                 Some(yaml),
@@ -3068,6 +3074,10 @@ mod tests {
         );
         for invalid in ["enabled", "write", "invalid"] {
             assert!(load(&format!("version: 1\nreconciliation: {{mode: {invalid}}}")).is_err());
+        }
+        for ci in ["none", "[{kind: check_run, name: build}]"] {
+            let yaml = format!("version: 1\nreconciliation: {{mode: enabled, ci: {ci}}}");
+            assert!(load(&yaml).is_ok());
         }
         let yaml = "version: 1\nreconciliation: {mode: observe, ci: none}";
         let trusted = load(yaml).unwrap().reconciliation;
