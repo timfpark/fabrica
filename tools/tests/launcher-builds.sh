@@ -87,6 +87,14 @@ rm built verified ran
 [[ ! -e built && -f verified && -f ran ]]
 rm ran
 
+echo local >> "$CHECKOUT/rust-toolchain.toml"
+cp "$cache" clean-cache
+"${agent[@]}" 2>launcher.log
+[[ -f built && -f ran ]]
+grep -q "fabrica-$SHORT_SHA-dirty-" launcher.log
+cmp clean-cache "$cache"
+rm built ran
+
 export FABRICA_TELEMETRY_INGEST_TOKEN=fixture
 api=("$CHECKOUT/tools/start-api" --no-ui --no-github-sync --bind 127.0.0.1:8090 --database-url local.db)
 "${api[@]}" --dry-run 2>launcher.log
