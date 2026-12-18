@@ -10,23 +10,32 @@ use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
 pub const SSE_EVENT_GITHUB_WAKEUP: &str = "github.wakeup";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WakeupKind {
     Discovery,
     Ci,
 }
 
-/// Advisory only. No event, action or timeline evidence crosses this boundary.
+/// Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GitHubWakeup {
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 1))]
     v: u8,
     pub repo: String,
     pub kind: WakeupKind,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
     pub issue: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
     pub pr: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = false, pattern = "^[0-9a-f]{40}$")
+    )]
     pub head_sha: Option<String>,
 }
 

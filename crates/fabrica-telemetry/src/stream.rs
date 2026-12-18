@@ -4,12 +4,13 @@ use fabrica_core::telemetry::LogRecord;
 use fabrica_core::telemetry_api::{
     FleetAgentView, IssueLifecycleSummary, StoredTelemetryEvent, TelemetryStore,
 };
+use fabrica_core::webhook::{GitHubWakeup, SSE_EVENT_GITHUB_WAKEUP};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -83,12 +84,13 @@ pub struct StreamResyncRequiredEvent {
     pub replay_window: usize,
 }
 
-/// Selected SSE topics from the `topics` query parameter (`fleet`, `lifecycle`, `events`).
+/// Dashboard topics or the standalone, live-only `wakeups` subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamTopics {
     pub fleet: bool,
     pub lifecycle: bool,
     pub events: bool,
+    pub wakeups: bool,
 }
 
 impl Default for StreamTopics {
@@ -98,11 +100,13 @@ impl Default for StreamTopics {
 }
 
 impl StreamTopics {
+    /// All dashboard topics. Private wakeups are never implicit.
     pub const fn all() -> Self {
         Self {
             fleet: true,
             lifecycle: true,
             events: true,
+            wakeups: false,
         }
     }
 
@@ -111,12 +115,19 @@ impl StreamTopics {
         self.fleet || self.lifecycle
     }
 
-    /// Parses an optional comma-separated `topics` query value (`fleet,lifecycle,events`).
-    /// When omitted or empty, defaults to all three topics.
+    /// Omitted or empty values default to all three dashboard topics.
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         let Some(raw) = raw else {
             return Ok(Self::all());
         };
+        if raw.trim() == "wakeups" {
+            return Ok(Self {
+                fleet: false,
+                lifecycle: false,
+                events: false,
+                wakeups: true,
+            });
+        }
         let mut fleet = false;
         let mut lifecycle = false;
         let mut events = false;
@@ -132,9 +143,10 @@ impl StreamTopics {
                 "fleet" => fleet = true,
                 "lifecycle" => lifecycle = true,
                 "events" => events = true,
+                "wakeups" => return Err("wakeups must be the only stream topic".into()),
                 other => {
                     return Err(format!(
-                        "unknown stream topic '{other}'; expected fleet, lifecycle, or events"
+                        "unknown stream topic '{other}'; expected fleet, lifecycle, events or standalone wakeups"
                     ));
                 }
             }
@@ -148,6 +160,7 @@ impl StreamTopics {
             fleet,
             lifecycle,
             events,
+            wakeups: false,
         })
     }
 }
@@ -203,6 +216,9 @@ pub enum StreamNotification {
 #[derive(Debug, Clone)]
 pub struct TelemetryEventHub {
     tx: broadcast::Sender<StreamNotification>,
+    // A burst of hints must not evict dashboard events or cause lag in another repository.
+    wakeups: Arc<Mutex<BTreeMap<String, broadcast::Sender<GitHubWakeup>>>>,
+    capacity: usize,
     pub(crate) fleet_publish: Arc<tokio::sync::Mutex<crate::fleet::PublishedFleet>>,
 }
 
@@ -218,9 +234,12 @@ impl TelemetryEventHub {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity.max(1));
+        let capacity = capacity.max(1);
+        let (tx, _) = broadcast::channel(capacity);
         Self {
             tx,
+            wakeups: Arc::default(),
+            capacity,
             fleet_publish: Arc::default(),
         }
     }
@@ -229,8 +248,68 @@ impl TelemetryEventHub {
         self.tx.subscribe()
     }
 
+    /// Dashboard subscribers only; private hints do not require fleet projections.
     pub fn subscriber_count(&self) -> usize {
         self.tx.receiver_count()
+    }
+
+    /// Publish only after committing a new receipt. Hints with no listeners are discarded.
+    pub fn publish_wakeup(&self, hint: GitHubWakeup) {
+        let sender = self.wakeups.lock().unwrap().get(&hint.repo).cloned();
+        if let Some(sender) = sender {
+            let _ = sender.send(hint);
+        }
+    }
+
+    pub(crate) fn spawn_wakeup_stream(
+        &self,
+        repo: String,
+        heartbeat_interval: Duration,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> MpscSseStream {
+        let mut hints = self
+            .wakeups
+            .lock()
+            .unwrap()
+            .entry(repo.clone())
+            .or_insert_with(|| broadcast::channel(self.capacity).0)
+            .subscribe();
+        let wakeups = Arc::downgrade(&self.wakeups);
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_MPSC_CAPACITY);
+        tokio::spawn(async move {
+            let mut heartbeat = heartbeat_timer(heartbeat_interval);
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown) => break,
+                    () = tx.closed() => break,
+                    _ = heartbeat.tick() => build_heartbeat_event(Utc::now(), None),
+                    recv = hints.recv() => match recv {
+                        Ok(hint) => Event::default()
+                            .event(SSE_EVENT_GITHUB_WAKEUP)
+                            .json_data(hint).expect("GitHubWakeup serialization"),
+                        Err(broadcast::error::RecvError::Lagged(_)) =>
+                            build_resync_event(RESYNC_REASON_STREAM_LAGGED, None, 0, None),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                };
+                if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
+                    break;
+                }
+            }
+            drop(hints);
+            let Some(wakeups) = wakeups.upgrade() else {
+                return;
+            };
+            let mut channels = wakeups.lock().unwrap();
+            if channels
+                .get(&repo)
+                .is_some_and(|sender| sender.receiver_count() == 0)
+            {
+                channels.remove(&repo);
+            }
+        });
+        MpscSseStream { rx }
     }
 
     pub fn publish_telemetry_event(&self, event: StoredTelemetryEvent) {
@@ -436,9 +515,7 @@ pub(crate) fn spawn_sse_stream(
             }
         }
 
-        let period = heartbeat_interval.max(Duration::from_millis(10));
-        let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut heartbeat = heartbeat_timer(heartbeat_interval);
 
         loop {
             tokio::select! {
@@ -501,6 +578,13 @@ pub(crate) fn spawn_sse_stream(
     });
 
     MpscSseStream { rx }
+}
+
+fn heartbeat_timer(interval: Duration) -> tokio::time::Interval {
+    let period = interval.max(Duration::from_millis(10));
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    heartbeat
 }
 
 async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
