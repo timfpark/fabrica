@@ -1,5 +1,6 @@
 #[cfg(feature = "embed-ui")]
 mod embedded_ui;
+mod webhook;
 
 use clap::{Args, Parser, Subcommand};
 use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -8,7 +9,7 @@ use fabrica_github::timeline::HttpGitHubTimelineClient;
 use fabrica_telemetry::{
     DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_BACKLOG_LABEL, DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_REPLAY_WINDOW, DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler,
-    NoopRepoSyncStatusProvider, ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig,
+    GitHubWebhookReceiver, NoopRepoSyncStatusProvider, ReconcilerConfig, TelemetryAuthConfig,
     TelemetryEventHub, TelemetryServerConfig, build_telemetry_router, openapi_json,
 };
 use fabrica_telemetry_postgres::{PostgresStoreConfig, PostgresTelemetryStore};
@@ -104,6 +105,13 @@ struct ServeArgs {
     /// When omitted or empty, repositories are dynamically discovered from telemetry state.
     #[arg(long, env = "FABRICA_TELEMETRY_REPOS", value_delimiter = ',')]
     repos: Vec<String>,
+
+    /// Override the read-only reconciler's GitHub API origin (HTTPS or loopback HTTP).
+    #[arg(long, value_parser = fabrica_core::pool::validate_github_api_base_url)]
+    github_api_base_url: Option<String>,
+
+    #[command(flatten)]
+    webhook: webhook::WebhookArgs,
 
     /// Active/handoff GitHub reconciliation poll interval in seconds.
     #[arg(long, default_value_t = DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS)]
@@ -291,13 +299,16 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
 
     let event_hub = TelemetryEventHub::new();
 
-    let (repo_sync_provider, reconciler_handle) = start_optional_reconciler(
-        Arc::clone(&store),
-        &args,
-        redactor.clone(),
-        event_hub.clone(),
-        shutdown_rx.clone(),
-    );
+    let reconciliation =
+        match prepare_reconciliation(Arc::clone(&store), &args, &mut redactor, event_hub.clone())
+            .await
+        {
+            Ok(service) => service,
+            Err(err) => {
+                eprintln!("error: {}", redactor.redact(err));
+                return ExitCode::FAILURE;
+            }
+        };
 
     let ui_requested = args.ui_enabled && !args.no_ui;
     #[cfg(feature = "embed-ui")]
@@ -317,7 +328,10 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
     };
     let router = build_telemetry_router(
         Arc::clone(&store),
-        repo_sync_provider,
+        match &reconciliation.worker {
+            Some(worker) => worker.clone(),
+            None => Arc::new(NoopRepoSyncStatusProvider),
+        },
         redactor.clone(),
         TelemetryServerConfig {
             auth: auth_policy,
@@ -326,7 +340,7 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
             stream_replay_window: args.stream_replay_window,
             stream_heartbeat_interval,
             event_hub: Some(event_hub),
-            github_webhook: None,
+            github_webhook: reconciliation.receiver,
             shutdown: Some(shutdown_rx.clone()),
         },
     );
@@ -349,12 +363,18 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
         store.backend_name()
     );
 
+    let reconciler_handle = reconciliation
+        .worker
+        .map(|worker| tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
         .await;
 
-    if let Some(handle) = reconciler_handle {
-        let _ = handle.await;
+    if let Some(handle) = reconciler_handle
+        && handle.await.is_err()
+    {
+        eprintln!("error: GitHub timeline reconciler task failed");
+        return ExitCode::FAILURE;
     }
 
     match serve_result {
@@ -425,51 +445,76 @@ async fn open_store(
     Ok(Arc::new(store))
 }
 
-fn start_optional_reconciler(
+#[derive(Default)]
+struct Reconciliation {
+    worker: Option<Arc<GitHubTimelineReconciler<dyn TelemetryStore, HttpGitHubTimelineClient>>>,
+    receiver: Option<Arc<GitHubWebhookReceiver>>,
+}
+
+async fn prepare_reconciliation(
     store: Arc<dyn TelemetryStore>,
     args: &ServeArgs,
-    redactor: SecretRedactor,
+    redactor: &mut SecretRedactor,
     event_hub: TelemetryEventHub,
-    shutdown_rx: watch::Receiver<bool>,
-) -> (
-    Arc<dyn RepoSyncStatusProvider>,
-    Option<tokio::task::JoinHandle<()>>,
-) {
-    match HttpGitHubTimelineClient::from_env(redactor.clone()) {
-        Ok(client) => {
-            let allowlist: Vec<String> = args
-                .repos
-                .iter()
-                .map(|r| r.trim())
-                .filter(|r| !r.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            let config = ReconcilerConfig {
-                repos: allowlist,
-                active_poll_interval: Duration::from_secs(args.reconciler_active_interval.max(1)),
-                sweep_interval: Duration::from_secs(args.reconciler_sweep_interval.max(1)),
-                backlog_label: args.backlog_label.clone(),
-                ..ReconcilerConfig::default()
-            };
-            let reconciler = Arc::new(
-                GitHubTimelineReconciler::new(store, Arc::new(client), config)
-                    .with_redactor(redactor)
-                    .with_event_hub(event_hub),
-            );
-            let provider: Arc<dyn RepoSyncStatusProvider> = reconciler.clone();
-            let handle = tokio::spawn(async move {
-                reconciler.run_until_shutdown(shutdown_rx).await;
-            });
-            (provider, Some(handle))
+) -> Result<Reconciliation, &'static str> {
+    let enabled = args.webhook.configured();
+    let mut client = match HttpGitHubTimelineClient::from_env(redactor.clone()) {
+        Ok(client) => client,
+        Err(_) if enabled => {
+            return Err("webhook recovery requires valid read-only GitHub credentials");
         }
         Err(err) => {
             eprintln!(
                 "fabrica-telemetry-api: GitHub timeline reconciler disabled ({})",
                 redactor.redact(&err.to_string())
             );
-            (Arc::new(NoopRepoSyncStatusProvider), None)
+            return Ok(Reconciliation::default());
+        }
+    };
+    if let Some(base) = &args.github_api_base_url {
+        client = client.with_api_base_url(base);
+    }
+    let config = ReconcilerConfig {
+        repos: args
+            .repos
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        active_poll_interval: Duration::from_secs(args.reconciler_active_interval.max(1)),
+        sweep_interval: Duration::from_secs(args.reconciler_sweep_interval.max(1)),
+        backlog_label: args.backlog_label.clone(),
+        ..ReconcilerConfig::default()
+    };
+    if enabled {
+        let url = args.database_url.trim();
+        let path = url.strip_prefix("sqlite://").unwrap_or(url);
+        if path == ":memory:" || path.starts_with("file:") {
+            return Err("webhook delivery requires a persistent SQLite file or PostgreSQL");
+        }
+        if args.no_migrate && !matches!(store.schema_version().await, Ok(14..)) {
+            return Err("webhook recovery requires database migrations through 0014");
         }
     }
+    let mut reconciler =
+        GitHubTimelineReconciler::new(store, Arc::new(client), config).with_event_hub(event_hub);
+    let receiver = if enabled {
+        let configured = args.webhook.receiver(
+            &reconciler.config().repos,
+            reconciler.webhook_notify(),
+            redactor,
+            [args.ingest_token.as_deref(), args.read_token.as_deref()],
+        )?;
+        reconciler = reconciler.with_webhook_receiver(configured.clone());
+        (!args.webhook.webhook_paused).then_some(configured)
+    } else {
+        None
+    };
+    Ok(Reconciliation {
+        worker: Some(Arc::new(reconciler.with_redactor(redactor.clone()))),
+        receiver,
+    })
 }
 
 fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) -> std::io::Result<()> {

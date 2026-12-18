@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - tools
@@ -147,16 +147,21 @@ The wrapper honors `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR`. Relative target 
 
 ## `tools/run-agent`
 
-`tools/run-agent` is a self-contained development-time supervisor script for running local Fabrica Issue Agents directly from `main` prior to adopting versioned releases:
+`tools/run-agent` supervises local agents from the fetched default branch (`origin/HEAD`, falling back to `main`). It never pulls into the contributor's checkout. Local commits, staged files and uncommitted edits stay in place, even on a feature branch or detached `HEAD`.
 
-1. Launches `fabrica run --exit-on-main-update` so the running agent checks `origin/main` at each safe phase or idle boundary without interrupting active work.
-2. When `origin/main` has not moved, the agent stays running continuously with zero restart overhead.
-3. When `origin/main` advances, the agent finishes its current phase, exits with code `75`, and `tools/run-agent` acquires a local atomic update lock (`<git-common-dir>/fabrica-run-agent-update.lock`), fast-forward pulls `main` (skipping safely if the checkout is dirty or on a feature branch), builds and caches an immutable per-SHA release binary (`target/fabrica-agent-bins/fabrica-<sha>`), and restarts cleanly.
-4. Multiple concurrent local agents (for example Alejandro and Beatriz) can safely share the same checkout without `git pull` races or overwriting each other's running binaries.
-5. Fails fast without retrying when `fabrica run` exits with code `78` (another local or remote runner holds the `(repo, agent)` lock).
-6. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
+1. At startup and on restart, supervisors serialize fetch and build under `<git-common-dir>/fabrica-run-agent-update.lock`. Each fetch pins the selected branch to a commit. On a cache miss, Cargo builds in a clean, temporary detached worktree using that commit's pinned toolchain.
+2. The supervisor checks `fabrica version` before publishing or reusing the immutable binary. It starts the agent in the caller's directory with the full commit as `--update-baseline-sha` and the Fabrica checkout as `--update-repo-dir`. `--once` skips update polling.
+3. The agent checks for updates only between phases or idle polls. Exit `75` requests a fresh fetch; exit `78` stops without retry because another runner holds the identity. `SIGINT` and `SIGTERM` are forwarded to the child.
 
-Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The agent runs in the caller's working directory. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths, including the per-SHA cache, from the caller's directory. If a build fails, the supervisor retries without caching or launching a stale binary.
+The automatic build directory is `<git-common-dir>/fabrica-run-agent`, or `$CARGO_TARGET_DIR/fabrica-run-agent` when set. Relative target paths resolve from the caller's directory. `CARGO_BUILD_TARGET` is honored. The supervisor keeps up to five release binaries under `fabrica-agent-bins/` there. `--no-pull` instead builds the local checkout using the original Cargo target and cache, stages dirty builds privately, and disables automatic updates.
+
+### Migrating and verifying local supervisors
+
+1. Let active work finish, stop the old supervisors with `SIGTERM` and wait for their children to exit. Run the updated script from a trusted Fabrica checkout (use a fresh clone if you have local edits). Keep the same working directory, agent identities and arguments. No reset, cache migration or lease deletion is needed. The first automatic build uses a separate cache.
+2. Match the `Verified origin/main at <full-sha>: <path>` line to `Starting agent run` and run `"<path>" version` using that exact binary. Its commit must match the first 12 characters of the logged SHA. Compare the full SHA with `git ls-remote origin refs/heads/main` in the Fabrica checkout, substituting your branch as needed. A newer remote tip is picked up at the next safe boundary. The contributor's `HEAD` is not the running revision.
+3. On fetch failure, check Git access and the selected branch with `git ls-remote`. On build failure, check the Cargo diagnostic, pinned toolchain and free disk space. The supervisor retries after `--retry-delay` without launching a fallback. Do not use `--no-pull` to recover an automatic fleet.
+
+Build worktrees are removed after successful and failed builds. After a hard kill, stop all supervisors sharing the clone and check `git worktree list --porcelain`. For a confirmed abandoned, detached `fabrica-run-agent.<suffix>` under the temporary directory, inspect `git -C "<path>" status` and use `git worktree remove "<path>"` from the Fabrica checkout. Never force removal of an unfamiliar or modified tree. Leave agent task worktrees and the interactive checkout alone. See [ADR 0033](../docs/adrs/0033-isolated-supervisor-builds.md).
 
 ### Run-agent prerequisites
 
@@ -176,7 +181,7 @@ eval "$(./tools/cli pool env --name alejandro)"
 # Forward additional flags to `fabrica run`
 ./tools/run-agent --agent beatriz -- --repo owner/name --log-format json
 
-# Run without pulling main (disables update restarts)
+# Develop from local files instead of the fetched branch (disables update restarts)
 ./tools/run-agent --agent beatriz --no-pull --log-format pretty
 ```
 

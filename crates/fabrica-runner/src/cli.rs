@@ -137,7 +137,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub once: bool,
 
-    /// Private HTTPS origin for idle wakeups (requires `FABRICA_TELEMETRY_READ_TOKEN`; ignored with `--once`).
+    /// Private HTTPS origin for idle and CI wakeups (requires `FABRICA_TELEMETRY_READ_TOKEN`; ignored with `--once`).
     #[arg(long, value_name = "ORIGIN")]
     pub wakeup_url: Option<String>,
 

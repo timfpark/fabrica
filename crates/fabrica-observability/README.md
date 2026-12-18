@@ -26,6 +26,7 @@ estimated_reading_time: 1
 * `metrics`: Pluggable `MetricsSinkPort` implementations (`none`, `jsonl`, and `otlp` HTTP via `rustls`).
 * `shipper`: Non-blocking batched HTTP telemetry exporter (`TelemetryShipper`) with bounded event/metric buffers, optional bounded per-`(repo, agent)` on-shutdown NDJSON disk spooling and startup replay, and fan-out adapters (`FanoutTelemetrySink`, `FanoutMetricsSink`) posting to `fabrica-telemetry-api`.
 * `heartbeat`: Periodic background runner liveness reporter (`HeartbeatReporter`) emitting `runner.heartbeat` events with current stage, issue, PR state, and dynamically refreshed runtime configuration (`polling_interval_seconds` and CONWIP cap `max_active_backlog_items`), including immediate `info` heartbeats when `max_active_backlog_items` changes.
+  * Heartbeats repeat the [embedded build and last update observation](../../docs/operations.md#verify-runner-revisions-in-fleet) without refreshing its timestamp or fetching Git refs.
 * `wakeup`: Outbound, live-only [ADR 0024](../../docs/adrs/0024-github-app-webhooks.md) SSE client implementing `WakeupPort` through a single bounded receiver.
 
 ## Private wakeup subscription

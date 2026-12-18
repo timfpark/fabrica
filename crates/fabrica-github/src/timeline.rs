@@ -551,6 +551,25 @@ impl HttpGitHubTimelineClient {
 
             let mut next_page =
                 Url::parse(&next).map_err(|e| GitHubTimelineClientError::Request(e.to_string()))?;
+            let mut pages = next_page.query_pairs().filter(|(name, _)| name == "page");
+            let sequential = pages
+                .next()
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                == Some(page_index + 2)
+                && pages.next().is_none();
+            if initial.path().ends_with("/issues") {
+                if !sequential {
+                    return Err(GitHubTimelineClientError::Request(
+                        "incomplete issue sweep pagination".into(),
+                    ));
+                }
+                // Only the page changes. Keep the original repository, since and sort
+                // even when GitHub spells the next link with a numeric repository ID.
+                next_page.clone_from(&initial);
+                next_page
+                    .query_pairs_mut()
+                    .append_pair("page", &(page_index + 2).to_string());
+            }
             if initial.path().ends_with("/timeline") && next_page.path() != initial.path() {
                 // GitHub may spell the repository as /repositories/{id} in Link.
                 // Keep the original slug rather than trusting an unverified ID.
@@ -587,12 +606,7 @@ impl HttpGitHubTimelineClient {
                 )));
             }
 
-            let mut pages = next_page.query_pairs().filter(|(name, _)| name == "page");
-            if pages
-                .next()
-                .and_then(|(_, value)| value.parse::<usize>().ok())
-                != Some(page_index + 2)
-                || pages.next().is_some()
+            if !sequential
                 || requested_per_page(next) != per_page
                 || next_page
                     .query_pairs()
@@ -1915,6 +1929,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second, ConditionalResponse::NotModified);
+    }
+
+    #[tokio::test]
+    async fn issue_sweep_rejects_skipped_pages_before_returning_any_results() {
+        let base_url = spawn_mock_server(|req| {
+            let link = if req.contains("page=3") {
+                ""
+            } else {
+                "Link: </repos/octo/demo/issues?per_page=100&page=3>; rel=\"next\"\r\n"
+            };
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{link}Content-Length: 2\r\n\r\n[]")
+        })
+        .await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("ghs_readonly_test_456"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        assert!(matches!(
+            client
+                .list_recently_updated_issues("octo/demo", Utc::now(), None)
+                .await,
+            Err(GitHubTimelineClientError::Request(_))
+        ));
     }
 
     #[tokio::test]

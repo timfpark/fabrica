@@ -47,6 +47,7 @@ fn make_heartbeat_event(
     let hb = RunnerHeartbeatFields {
         state: runner_state,
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         stage_started_at: active_stage.map(|_| ts - Duration::seconds(10)),
         model: Some("gemini-4-neon".to_string()),
@@ -1130,6 +1131,7 @@ async fn get_and_upsert_fleet_state_enforce_monotonic_last_seen_at() {
         agent: "agent-a[bot]".to_string(),
         run_id: "run-2".to_string(),
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         reported_state: RunnerState::Active,
         workflow: WorkflowId::feature_delivery(),
@@ -1282,6 +1284,7 @@ async fn custom_stage_and_workflow_roundtrip_across_events_and_fleet_state() {
     let hb = RunnerHeartbeatFields {
         state: RunnerState::Active,
         runner_version: "0.2.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         stage_started_at: Some(t0 - Duration::seconds(5)),
         model: Some("gemini-4-neon".to_string()),

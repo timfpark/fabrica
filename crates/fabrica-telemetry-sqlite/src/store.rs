@@ -17,13 +17,13 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
-    ExecutionBaselineRecord, GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
-    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection, derive_issue_participant,
-    normalize_issue_lifecycle_statuses,
+    ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch, GitHubTimelineTarget,
+    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
+    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -39,13 +39,16 @@ use std::sync::{Arc, LazyLock, Mutex};
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 500;
 const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
+const SCHEDULE_REPAIR: &str =
+    "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
+    VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING";
 
 const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, \
     base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json \
     FROM telemetry_events";
 
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
+const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
@@ -354,6 +357,7 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     let agent: String = get_col(row, "agent")?;
     let run_id: String = get_col(row, "run_id")?;
     let runner_version: String = get_col(row, "runner_version")?;
+    let revision_json: Option<String> = get_col(row, "revision_json")?;
     let host_profile_json: String = get_col(row, "host_profile_json")?;
     let reported_state_raw: String = get_col(row, "reported_state")?;
     let workflow_raw: String = get_col(row, "workflow")?;
@@ -380,6 +384,13 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
         agent,
         run_id,
         runner_version,
+        revision: revision_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("invalid revision_json in db: {err}"))
+            })?,
         host_profile,
         reported_state: str_to_runner_state(&reported_state_raw)?,
         workflow: str_to_workflow(&workflow_raw)?,
@@ -444,22 +455,31 @@ pub(crate) fn upsert_fleet_state_conn(
     )?;
     let last_seen_at = format_ts(state.last_seen_at);
     let stopped_at = state.stopped_at.map(format_ts);
+    let revision_json = state
+        .revision
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| {
+            TelemetryStoreError::Validation(format!("failed serializing revision: {err}"))
+        })?;
 
     conn.execute(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            max_active_backlog_items, last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at, revision_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?17, ?18, ?19, ?20, ?21
         )
         ON CONFLICT(repo, agent) DO UPDATE SET
             run_id = excluded.run_id,
             runner_version = excluded.runner_version,
+            revision_json = excluded.revision_json,
             host_profile_json = excluded.host_profile_json,
             reported_state = excluded.reported_state,
             workflow = excluded.workflow,
@@ -498,6 +518,7 @@ pub(crate) fn upsert_fleet_state_conn(
             state.last_error,
             last_seen_at,
             stopped_at,
+            revision_json,
         ],
     )
     .map_err(|err| {
@@ -1008,6 +1029,23 @@ fn decode_merged_issue_throughput_row(
     })
 }
 
+pub(crate) fn read_lifecycle(
+    conn: &Connection,
+    repo: &str,
+    issue_number: u64,
+) -> Result<Option<IssueLifecycleSummary>, TelemetryStoreError> {
+    let base = ISSUE_LIFECYCLE_SELECT.as_str();
+    let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
+    let mut stmt = conn.prepare_cached(&sql).map_err(topology::db_error)?;
+    let mut rows = stmt
+        .query(params![repo, u64_to_i64(issue_number, "issue_number")?])
+        .map_err(topology::db_error)?;
+    rows.next()
+        .map_err(topology::db_error)?
+        .map(decode_issue_lifecycle_row)
+        .transpose()
+}
+
 pub(crate) fn upsert_lifecycle(
     conn: &rusqlite::Transaction<'_>,
     s: &IssueLifecycleSummary,
@@ -1437,6 +1475,31 @@ impl TelemetryStore for SqliteTelemetryStore {
         }))
     }
 
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let (since, synced): (String, Option<String>) = conn.query_row(
+                "INSERT INTO github_sweeps (repo, since_at, last_synced_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (repo) DO UPDATE SET
+                   since_at = CASE WHEN excluded.last_synced_at > COALESCE(github_sweeps.last_synced_at, '')
+                                   THEN excluded.since_at ELSE github_sweeps.since_at END,
+                   last_synced_at = CASE WHEN excluded.last_synced_at > COALESCE(github_sweeps.last_synced_at, '')
+                                         THEN excluded.last_synced_at ELSE github_sweeps.last_synced_at END
+                 RETURNING since_at, last_synced_at",
+                params![repo, format_ts(checkpoint.since), checkpoint.last_synced_at.map(format_ts)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(|e| TelemetryStoreError::Query(format!("GitHub sweep checkpoint: {e}")))?;
+            Ok(GitHubSweepCheckpoint {
+                since: parse_ts(&since, "since_at")?,
+                last_synced_at: parse_opt_ts(synced, "last_synced_at")?,
+            })
+        }))
+    }
+
     fn oldest_pending_webhook(
         &self,
     ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
@@ -1520,6 +1583,60 @@ impl TelemetryStore for SqliteTelemetryStore {
                 targets.insert(GitHubTimelineTarget::from_entity(&kind, number)?);
             }
             Ok(targets)
+        }))
+    }
+
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let (repo, target) = after.unwrap_or((String::new(), GitHubTimelineTarget::Issue(0)));
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo, entity_type, entity_number FROM github_timeline_repairs
+                 WHERE (repo, entity_type, entity_number) > (?1, ?2, ?3)
+                 ORDER BY repo, entity_type, entity_number LIMIT ?4",
+                )
+                .map_err(webhook_error)?;
+            let mut rows = stmt
+                .query(params![
+                    repo,
+                    target.entity_type(),
+                    u64_to_i64(target.number(), "entity_number")?,
+                    limit.min(MAX_PENDING_WEBHOOKS)
+                ])
+                .map_err(webhook_error)?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next().map_err(webhook_error)? {
+                let kind: String = get_col(row, "entity_type")?;
+                let n = i64_to_u64(get_col(row, "entity_number")?, "entity_number")?;
+                keys.push((
+                    get_col(row, "repo")?,
+                    GitHubTimelineTarget::from_entity(&kind, n)?,
+                ));
+            }
+            Ok(keys)
+        }))
+    }
+
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let sql = if pending {
+                SCHEDULE_REPAIR
+            } else {
+                "DELETE FROM github_timeline_repairs WHERE repo = ?1 AND entity_type = ?2 AND entity_number = ?3"
+            };
+            conn.execute(sql, params![repo, target.entity_type(), u64_to_i64(target.number(), "entity_number")?])
+                .map_err(webhook_error)?;
+            Ok(())
         }))
     }
 
@@ -1607,6 +1724,10 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "failed upserting github_timeline_events row: {err}"
                         ))
                     })?;
+                    if ev.is_provisional() {
+                        tx.execute(SCHEDULE_REPAIR, params![ev.repo, ev.entity_type, entity_num])
+                            .map_err(webhook_error)?;
+                    }
                     affected.insert((&ev.repo, entity_num, pr_num));
                 }
                 for (repo, number, pr) in affected {
@@ -1915,15 +2036,18 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         let projection = projection.clone();
         let lifecycle = lifecycle.cloned();
         Box::pin(
-            self.with_conn(move |conn| topology::replace(conn, &projection, lifecycle.as_ref())),
+            self.with_conn(move |conn| {
+                topology::replace(conn, &projection, lifecycle.as_ref(), mode)
+            }),
         )
     }
 
@@ -1944,13 +2068,17 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| topology::page(conn, &query, unit_limit)))
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        let repo = repo.map(str::to_owned);
-        Box::pin(self.with_conn(move |conn| topology::backfill(conn, repo.as_deref(), limit)))
+        let repos = repos.to_vec();
+        let after = after.cloned();
+        Box::pin(
+            self.with_conn(move |conn| topology::backfill(conn, &repos, after.as_ref(), limit)),
+        )
     }
 
     fn get_issue_github_timeline<'a>(
@@ -2596,35 +2724,7 @@ impl TelemetryStore for SqliteTelemetryStore {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         let repo = repo.to_owned();
-        Box::pin(async move {
-            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
-            self.with_conn(move |conn| {
-                let base = ISSUE_LIFECYCLE_SELECT.as_str();
-                let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
-                let mut stmt = conn.prepare(&sql).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed preparing get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed querying get_issue_lifecycle: {err}"
-                    ))
-                })?;
-
-                if let Some(row) = rows.next().map_err(|err| {
-                    TelemetryStoreError::Query(format!(
-                        "failed iterating get_issue_lifecycle: {err}"
-                    ))
-                })? {
-                    Ok(Some(decode_issue_lifecycle_row(row)?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await
-        })
+        Box::pin(self.with_conn(move |conn| read_lifecycle(conn, &repo, issue_number)))
     }
 
     fn get_issue_lifecycles_batch<'a>(
@@ -2905,7 +3005,7 @@ mod tests {
         // Select columns in reverse order relative to AGENT_FLEET_STATE_SELECT.
         let mut stmt = conn
             .prepare(
-                "SELECT stopped_at, last_seen_at, last_error, max_active_backlog_items,
+                "SELECT revision_json, stopped_at, last_seen_at, last_error, max_active_backlog_items,
                         heartbeat_interval_seconds, polling_interval_seconds, active_issue_count,
                         model, pr_number, issue_trace_id, issue_number, stage_started_at, stage,
                         workflow, reported_state, host_profile_json, runner_version, run_id,

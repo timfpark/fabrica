@@ -5,8 +5,10 @@ use super::{
 use crate::agent_adapter::map_pr;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use fabrica_core::agent::{AgentPortError, AgentPullRequest, ObservationPort};
-use fabrica_core::convergence::{CheckRunInfo, CiCheckKind};
+use fabrica_core::agent::{
+    AgentPortError, AgentPullRequest, DraftTransitionOutcome, ObservationPort, PromotionSnapshot,
+};
+use fabrica_core::convergence::{CheckRunInfo, CiCheckKind, CiReadMode};
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::http::{RateLimitInfo, link_header_has_next_rel};
 use fabrica_core::telemetry::sha256_hex;
@@ -14,9 +16,12 @@ use serde::Deserialize;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+mod promotion;
+
 #[derive(Default)]
 pub(super) struct Quota {
-    rest_available: bool,
+    rest: Option<u32>,
+    graphql: Option<u32>,
     resume: Option<Instant>,
 }
 
@@ -28,8 +33,10 @@ impl Quota {
         throttled: bool,
         graphql: bool,
     ) {
-        if !graphql {
-            self.rest_available = limit.remaining.is_some_and(|n| n > 25);
+        if graphql {
+            self.graphql = limit.remaining;
+        } else {
+            self.rest = limit.remaining;
         }
         let mut delay = limit.retry_after_seconds.unwrap_or_default();
         if throttled || limit.remaining.is_some_and(|n| n <= 25) {
@@ -61,9 +68,16 @@ impl<E: GhExecutor> GhClient<E> {
         &self,
         endpoint: &str,
         collection_page: bool,
+        conditional: bool,
     ) -> Result<T, AgentPortError> {
         let response = self
-            .request("GET", endpoint, None, true, RequestPolicy::Observation)
+            .request(
+                "GET",
+                endpoint,
+                None,
+                conditional,
+                RequestPolicy::Observation,
+            )
             .await
             .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
         if !collection_page
@@ -82,12 +96,18 @@ impl<E: GhExecutor> GhClient<E> {
 }
 
 impl<E: GhExecutor> ObservationPort for GhClient<E> {
+    fn has_promotion_budget(&self) -> bool {
+        let quota = self.observation_quota.lock().expect("quota lock");
+        // Leave 25 units per resource for foreground and liveness after recovery.
+        quota.rest.is_some_and(|n| n >= 28) && quota.graphql.is_some_and(|n| n >= 27)
+    }
+
     fn retry_after(&self) -> Duration {
         let quota = self.observation_quota.lock().expect("quota lock");
         let delay = quota.resume.map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
         });
-        if quota.rest_available {
+        if quota.rest.is_some_and(|n| n > 25) {
             delay
         } else {
             delay.max(Duration::from_secs(30))
@@ -108,7 +128,7 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
                 "/repos/{repo}/contents/.fabrica/config.yml?ref={}",
                 url_encode_query_component(branch)
             );
-            let blob: Blob = self.observe_get(&endpoint, false).await?;
+            let blob: Blob = self.observe_get(&endpoint, false, false).await?;
             let bytes = STANDARD
                 .decode(blob.content.replace(['\r', '\n'], ""))
                 .map_err(|_| AgentPortError::GitHub("invalid configuration blob".into()))?;
@@ -128,7 +148,7 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
             if page > 1 {
                 write!(endpoint, "&page={page}").expect("write to string");
             }
-            let prs: Vec<GhPullRequest> = self.observe_get(&endpoint, true).await?;
+            let prs: Vec<GhPullRequest> = self.observe_get(&endpoint, true, true).await?;
             if prs.len() >= 100 {
                 self.evict_etag_cache("GET", &endpoint);
             }
@@ -142,7 +162,7 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
         number: u64,
     ) -> BoxFuture<'a, Result<AgentPullRequest, AgentPortError>> {
         Box::pin(async move {
-            self.observe_get(&format!("/repos/{repo}/pulls/{number}"), false)
+            self.observe_get(&format!("/repos/{repo}/pulls/{number}"), false, true)
                 .await
                 .map(map_pr)
         })
@@ -153,6 +173,7 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
         repo: &'a str,
         head: &'a str,
         kind: CiCheckKind,
+        mode: CiReadMode,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
         Box::pin(async move {
             let head = url_encode_query_component(head);
@@ -163,7 +184,9 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
             let endpoint = format!("/repos/{repo}/commits/{head}/{resource}?per_page=100");
             let (total, checks): (_, Vec<_>) = match kind {
                 CiCheckKind::CheckRun => {
-                    let page: CheckRunsEnvelope = self.observe_get(&endpoint, false).await?;
+                    let page: CheckRunsEnvelope = self
+                        .observe_get(&endpoint, false, mode == CiReadMode::Poll)
+                        .await?;
                     (
                         page.total_count,
                         page.check_runs
@@ -173,7 +196,9 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
                     )
                 }
                 CiCheckKind::CommitStatus => {
-                    let page: CombinedCommitStatus = self.observe_get(&endpoint, false).await?;
+                    let page: CombinedCommitStatus = self
+                        .observe_get(&endpoint, false, mode == CiReadMode::Poll)
+                        .await?;
                     (
                         page.total_count,
                         page.statuses
@@ -191,6 +216,26 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
                 ));
             }
             Ok(checks)
+        })
+    }
+
+    fn promotion_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        backlog: Option<u64>,
+    ) -> BoxFuture<'a, Result<PromotionSnapshot, AgentPortError>> {
+        Box::pin(promotion::snapshot(self, repo, number, backlog))
+    }
+
+    fn promote<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.transition_draft(Some(node_id), false, RequestPolicy::Observation)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 }

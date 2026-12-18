@@ -17,6 +17,11 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
+mod revision;
+pub use revision::{
+    RevisionStatus, RevisionTracker, RunnerRevision, UpdateMode, UpdateObservation,
+};
+
 /// Default workflow identifier applied when a producer omits `workflow`.
 pub const DEFAULT_WORKFLOW: &str = "feature_delivery";
 
@@ -1333,6 +1338,8 @@ impl RunnerState {
 pub struct RunnerHeartbeatFields {
     pub state: RunnerState,
     pub runner_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RunnerRevision>,
     pub host_profile: HostProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_started_at: Option<DateTime<Utc>>,
@@ -1525,6 +1532,7 @@ pub struct HeartbeatRuntimeConfig {
 /// and refreshed runtime configuration to `fabrica-observability`'s heartbeat reporter
 /// without crate coupling.
 pub trait HeartbeatStatePort: Send + Sync {
+    fn observe_update(&self, _sha: &str, _restart_pending: bool) {}
     fn update(&self, snapshot: RunnerLiveSnapshot);
     fn set_last_error(&self, error: Option<String>);
     fn update_runtime_config(&self, config: HeartbeatRuntimeConfig);
@@ -2324,6 +2332,7 @@ mod tests {
         let with_cap = RunnerHeartbeatFields {
             state: RunnerState::Active,
             runner_version: "0.3.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

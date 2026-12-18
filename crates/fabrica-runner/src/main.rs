@@ -34,7 +34,7 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
-    MetricsSinkPort, RunnerStopReason, TelemetrySink, events,
+    MetricsSinkPort, RunnerRevision, RunnerStopReason, TelemetrySink, UpdateMode, events,
 };
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
@@ -820,11 +820,17 @@ async fn run_session(session: RunSession) -> ExitCode {
         fields,
     ));
 
+    let update_mode = if args.exit_on_main_update && !args.once {
+        UpdateMode::Auto
+    } else {
+        UpdateMode::Pinned
+    };
     let heartbeat_reporter = Arc::new(HeartbeatReporter::new(
         logger.clone(),
         shared_redactor.clone(),
         corr.clone(),
         env!("CARGO_PKG_VERSION"),
+        RunnerRevision::new(env!("FABRICA_GIT_SHA"), update_mode),
         host_profile.clone(),
         config.polling.interval_seconds,
         config.observability.heartbeat_interval_seconds,
@@ -1186,6 +1192,7 @@ mod tests {
                 ..Default::default()
             },
             "0.1.0",
+            RunnerRevision::new("unknown", UpdateMode::Pinned),
             detect_host_profile(),
             30,
             60,

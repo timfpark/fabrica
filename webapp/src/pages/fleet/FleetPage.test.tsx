@@ -483,6 +483,109 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     expect(alertBanner).toHaveTextContent(/1 offline agent/);
   });
 
+  it("announces revision warnings separately from liveness and clears them on rollout and reconnect", async () => {
+    const observation = {
+      default_branch_sha: "b".repeat(40),
+      observed_at: new Date().toISOString(),
+      restart_pending: false,
+      previous_mismatch_at: new Date(Date.now() - 60_000).toISOString(),
+    };
+    const old = makeAgent({
+      revision: { mode: "auto", build_sha: "aaaaaaaaaaaa", observation },
+      revision_status: "stale",
+      revision_valid_until: new Date(Date.now() + 240_000).toISOString(),
+    });
+    let agent = old;
+    stubFetch(() => ({ agents: [agent] }));
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const card = await screen.findByRole("article");
+    const status = () =>
+      within(card).getByRole("status", { name: "Runner revision" });
+    expect(status()).toHaveTextContent("Stale build");
+    expect(status()).toHaveTextContent(/supervisor/);
+    expect(card).toHaveTextContent("aaaaaaaaaaaa");
+    expect(card).toHaveTextContent(observation.default_branch_sha);
+    expect(
+      card.querySelector(`time[datetime="${observation.observed_at}"]`),
+    ).not.toBeNull();
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+    const sse = StubEventSource.instances[0];
+    act(() => {
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: {
+          ...old,
+          revision_status: "pending",
+          revision: {
+            ...old.revision,
+            observation: { ...observation, restart_pending: true },
+          },
+        },
+      });
+    });
+    expect(status()).toHaveTextContent("Restart pending");
+    expect(status()).not.toHaveTextContent("Stale build");
+    agent = makeAgent({
+      run_id: "run-2",
+      revision: { mode: "auto", build_sha: "bbbbbbbbbbbb", observation },
+      revision_status: "current",
+      revision_valid_until: new Date(Date.now() + 300_000).toISOString(),
+    });
+    act(() => sse?.emitReconnect());
+    await waitFor(() => expect(status()).toHaveTextContent("Build matches"));
+    expect(card).not.toHaveTextContent("aaaaaaaaaaaa");
+  });
+
+  it("never presents legacy, pinned or expired revision evidence as current", () => {
+    vi.useFakeTimers();
+    const renderCard = (entry: FleetAgentView) => (
+      <MemoryRouter>
+        <FleetAgentCard
+          entry={entry}
+          showRepoBadge={false}
+          searchParams={new URLSearchParams()}
+          onSelectRepo={vi.fn<(repo: string) => void>()}
+        />
+      </MemoryRouter>
+    );
+    const { rerender } = render(renderCard(makeAgent()));
+    const status = () =>
+      screen.getByRole("status", { name: "Runner revision" });
+    expect(status()).toHaveTextContent("Revision unknown");
+    rerender(
+      renderCard(
+        makeAgent({ revision: { mode: "pinned", build_sha: "aaaaaaaaaaaa" } }),
+      ),
+    );
+    expect(status()).toHaveTextContent("Pinned");
+    rerender(
+      renderCard(
+        makeAgent({
+          revision: {
+            mode: "auto",
+            build_sha: "aaaaaaaaaaaa",
+            observation: {
+              observed_at: new Date(Date.now() - 299_000).toISOString(),
+              default_branch_sha: "a".repeat(40),
+              restart_pending: false,
+            },
+          },
+          revision_status: "current",
+          revision_valid_until: new Date(Date.now() + 1000).toISOString(),
+        }),
+      ),
+    );
+    expect(status()).toHaveTextContent("Build matches");
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(status()).toHaveTextContent("Revision unknown");
+    expect(status()).toHaveTextContent(/expired/);
+  });
+
   it("ticks the live elapsed stage timer every second and pauses while the tab is hidden", async () => {
     vi.useFakeTimers({
       shouldAdvanceTime: false,

@@ -141,7 +141,7 @@ fabrica run --log-format pretty
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                                                     |
 | `--once`                  | Execute a single poll/execution cycle and exit                                                                                                                  |
-| `--wakeup-url <origin>`   | Subscribe to private idle wakeups at an operator-supplied HTTPS origin. Ignored with `--once`                                                                   |
+| `--wakeup-url <origin>`   | Subscribe to idle and CI wakeups at an operator-supplied private HTTPS origin. Ignored with `--once`                                                            |
 | `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
@@ -149,14 +149,30 @@ fabrica run --log-format pretty
 
 Polling is the default. To opt in, inject `FABRICA_TELEMETRY_READ_TOKEN` through the runner's secret environment and run `fabrica run --wakeup-url https://telemetry.example.org`. Use a bare HTTPS origin, optionally with a port, without credentials, paths, queries or fragments. The runner never takes this destination from repository settings or `FABRICA_TELEMETRY_API_URL`. Use a dedicated telemetry read bearer, not an ingest or GitHub token. It grants API-wide read access and is redacted and removed from stage and local check environments.
 
-The outbound [private stream](./operations.md#private-repository-wakeups) needs no inbound runner port. While idle, a live `discovery` or `ci` hint for this repository or a stream refresh can trigger one staggered extra Stage 1 poll per `polling.interval_seconds` (default `60`). Even a failed attempt spends that allowance without postponing the scheduled poll. The runner rereads GitHub and applies normal selection and claim checks. Hints never interrupt work, CI waits, locks or backoff. An unavailable, incompatible or unauthorized server leaves ordinary polling active. Omit the flag to disable the subscription; no token is then required.
+The outbound [private stream](./operations.md#private-repository-wakeups) needs no inbound runner port. While idle, a live `discovery` or `ci` hint for this repository or a stream refresh can trigger one staggered extra Stage 1 poll per `polling.interval_seconds` (default `60`). Even a failed attempt spends that allowance without postponing the scheduled poll. The runner rereads GitHub and applies normal selection and claim checks. An unavailable, incompatible or unauthorized server leaves ordinary polling active. Omit the flag to disable the subscription; no token is then required.
+
+#### Watched-head CI wakeups
+
+The same subscription can wake Stage 5b before its next PR poll. Only a `ci` hint with the exact repository and watched `head_sha` qualifies. If `pr` is present it must also match. The runner rereads the live PR, then polls GitHub Check Runs and enabled Commit Statuses for that head. A push restarts convergence on the replacement head. A hint cannot pass CI, request a rerun or grant approval.
+
+Hints and stream recovery share one extra read per `polling.ci_poll_interval_seconds` (default `30`), even on failure. They do not move the regular poll or restart `polling.ci_timeout_seconds` (default `1800`). Status changes without a delivery still progress on the timer. Shutdown takes precedence. Baseline, sync, lease and backoff waits are not interruptible by hints.
 
 #### Background PR observation
 
-`reconciliation.mode` accepts `off` (default, no extra polling) or `observe`.
-Write modes, including `enabled`, are rejected. `--once` never starts a worker.
-For continuous runs, [enable and verify observation](./operations.md#observe-authored-prs-during-foreground-work)
-to compare advisory decisions with foreground actions. This does not change Stage 1 selection or CI gates.
+`reconciliation.mode` accepts `off` (default, no extra polling), `observe` (read-only sweeps)
+or `enabled` (author-owned Draft to Ready only). `enabled` requires an explicit
+[external CI policy](#external-ci-before-review). Promotion requires both
+`review.draft_pr_lifecycle` and `review.wait_for_ci`. `--once` never starts a worker;
+foreground Tier 1c remains available and uses the same promotion safeguards in `enabled` mode.
+Neither `off` nor `observe` disables foreground writes or removes the CI policy.
+
+The default-branch mode reloads at Stage 1. A changed policy digest stops the current
+sweep until reload. `--config <path>` pins **all** file settings until restart; use
+it on one stopped and replaced author for a canary, not as a partial overlay.
+Keep the shared policy at `observe` until the [rollout gates](./operations.md#observe-authored-prs-during-foreground-work)
+pass. Never run the same identity across hosts without verified runner leases.
+To roll back, restore `observe` or `off` and restart pinned runners; a shared edit
+alone cannot disable them.
 
 ### `fabrica onboard`
 
@@ -382,6 +398,21 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 |----------|-----------------------------------|
 | `--json` | Emit machine-readable JSON output |
 
+## Telemetry API webhook configuration
+
+`fabrica-telemetry-api` serves `POST /v1/webhooks/github` only when configured for one shared read-only GitHub App. Supply the first three settings together. Flags take precedence over environment variables. Neither polling nor `--migrate-only` needs these settings.
+
+| Flag                    | Environment variable                    | Value                                                                                                                                   |
+| ----------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `--webhook-app-id`      | `FABRICA_TELEMETRY_WEBHOOK_APP_ID`      | Positive numeric App ID, not the installation or client ID                                                                              |
+| `--webhook-secret-file` | `FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE` | Read-only mount of an owner-only, single-line UTF-8 secret file (one final LF or CRLF is removed)                                       |
+| `--webhook-repo`        | `FABRICA_TELEMETRY_WEBHOOK_REPOS`       | `INSTALLATION_ID:REPOSITORY_ID:OWNER/NAME` with positive IDs and exact canonical name. Repeat the flag or separate entries with commas. |
+| `--webhook-paused`      | `FABRICA_TELEMETRY_WEBHOOK_PAUSED`      | With full configuration, return `404` while continuing recovery (default `false`)                                                       |
+
+Use a persistent SQLite file or PostgreSQL with migrations through `0014`. Provide `FABRICA_GITHUB_READ_APP_ID` matching the webhook App and `FABRICA_GITHUB_READ_APP_KEY_FILE`, or a dedicated `FABRICA_GITHUB_READ_TOKEN` without the App pair. The polling-only `GH_TOKEN` fallback cannot enable delivery. For a custom REST endpoint, `--github-api-base-url` overrides the reconciler's GitHub API base URL. Use only a trusted HTTPS origin or loopback HTTP for testing; the reconciler sends GitHub credentials there.
+
+Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [activation, verification and rollback](./operations.md#optional-shared-app-webhook).
+
 ## Environment variables
 
 | Variable                           | Description                                                                                                     |
@@ -407,7 +438,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `COPILOT_GITHUB_TOKEN`             | Headless Copilot Requests PAT decoupled from `GH_TOKEN` (provisions an ephemeral per-stage `COPILOT_HOME`)      |
 | `FABRICA_TELEMETRY_API_URL`        | Base URL of `fabrica-telemetry-api` for batched HTTP event/metric shipping and live runner heartbeats           |
 | `FABRICA_TELEMETRY_INGEST_TOKEN`   | Bearer token authenticating runner telemetry ingestion requests to `FABRICA_TELEMETRY_API_URL`                  |
-| `FABRICA_TELEMETRY_READ_TOKEN`     | Separate read bearer for [idle discovery wakeups](#idle-discovery-wakeups) with `fabrica run --wakeup-url`      |
+| `FABRICA_TELEMETRY_READ_TOKEN`     | Separate read bearer for [idle and CI wakeups](#idle-discovery-wakeups) with `fabrica run --wakeup-url`         |
 | `FABRICA_TELEMETRY_SPOOL_DIR`      | Override directory for bounded per-`(repo, agent)` on-shutdown NDJSON telemetry spool files                     |
 | `FABRICA_INSTANCE_LOCK_DIR`        | Override directory for same-host `(repo, agent)` advisory instance lock files                                   |
 | `FABRICA_RUNNER_LEASE_ENABLED`     | Override `locks.runner_lease_enabled` (`true` or `false`); disable only for isolated single-host testing        |

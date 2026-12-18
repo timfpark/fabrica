@@ -7,14 +7,14 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
-    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
-    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
-    IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
-    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
-    normalize_issue_lifecycle_statuses,
+    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint,
+    GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS,
+    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
+    TopologyWrite, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -88,7 +88,9 @@ impl IndexedUnit {
 
 #[derive(Default)]
 struct StoreState {
+    sweeps: BTreeMap<String, GitHubSweepCheckpoint>,
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
+    repairs: BTreeSet<TimelineRepairKey>,
     completed_webhooks: BTreeMap<WebhookDeliveryKey, DateTime<Utc>>,
     next_seq: i64,
     event_ids: HashSet<String>,
@@ -331,6 +333,21 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let stored = state.sweeps.entry(repo.into()).or_insert(checkpoint);
+            if checkpoint.last_synced_at > stored.last_synced_at {
+                *stored = checkpoint;
+            }
+            Ok(*stored)
+        })
+    }
+
     fn oldest_pending_webhook(
         &self,
     ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
@@ -421,6 +438,43 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .repairs
+                .iter()
+                .filter(|key| after.as_ref().is_none_or(|cursor| *key > cursor))
+                .take(limit.min(MAX_PENDING_WEBHOOKS) as usize)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let key = (repo.to_owned(), target);
+            if pending {
+                state.repairs.insert(key);
+            } else {
+                state.repairs.remove(&key);
+            }
+            Ok(())
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -441,6 +495,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
             }
             let mut inserted = 0usize;
             for ev in batch.events {
+                if ev.is_provisional() {
+                    state.repairs.insert((
+                        ev.repo.clone(),
+                        GitHubTimelineTarget::from_entity(&ev.entity_type, ev.entity_number)?,
+                    ));
+                }
                 if let Some(link) = batch.legacy_links.get(&ev.github_event_id) {
                     let legacy = StoredGitHubTimelineEvent {
                         github_event_id: link.github_event_id.clone(),
@@ -675,26 +735,42 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            if let Some(summary) = lifecycle {
-                projection.validate_lifecycle(summary)?;
-                state.upsert_lifecycle(summary)?;
-            }
             let key = (
                 projection.workflow.clone(),
                 projection.repo.clone(),
                 projection.unit_key.clone(),
             );
+            if let TopologyWrite::Backfill(previous) = mode {
+                if state.topology.get(&key).is_none_or(|unit| {
+                    unit.projection.is_some() || unit.issue_number != projection.issue_number
+                }) {
+                    return Ok(false);
+                }
+                if let Some(summary) = lifecycle
+                    && state
+                        .lifecycles
+                        .get(&(summary.repo.clone(), summary.issue_number))
+                        != previous.as_deref()
+                {
+                    return Ok(false);
+                }
+            }
+            if let Some(summary) = lifecycle {
+                projection.validate_lifecycle(summary)?;
+                state.upsert_lifecycle(summary)?;
+            }
             let unit = state.topology.entry(key).or_default();
             unit.issue_number = projection.issue_number;
             unit.projection = Some(projection.clone());
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -789,9 +865,10 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
         Box::pin(async move {
@@ -799,8 +876,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
             Ok(state
                 .topology
                 .iter()
-                .filter(|((_, r, _), unit)| {
-                    unit.projection.is_none() && repo.is_none_or(|name| name == r)
+                .filter(|((workflow, r, key), unit)| {
+                    unit.projection.is_none()
+                        && (repos.is_empty() || repos.contains(r))
+                        && after.is_none_or(|a| {
+                            (workflow, r, key) > (&a.workflow, &a.repo, &a.unit_key)
+                        })
                 })
                 .take(limit)
                 .map(|((workflow, repo, key), unit)| TopologyBackfillUnit {
@@ -1429,6 +1510,7 @@ pub(crate) fn sample_heartbeat_event(
     let payload = RunnerHeartbeatFields {
         state: runner_state,
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: HostProfile {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
@@ -1595,7 +1677,7 @@ pub(crate) fn sample_ci_run_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconciler::materialize_issue_lifecycle;
+    use crate::reconciler::materialize_issue_projection;
     use fabrica_core::telemetry::WorkflowId;
     use fabrica_core::telemetry_api::{
         IssueLifecycleStatus, SpanPassKind, TopologyEdgeKind, TopologyLoopKind,
@@ -1662,7 +1744,7 @@ mod tests {
         let store = Wrapper(InMemoryTelemetryStore::new());
         let now = dt("2026-12-10T09:00:00Z");
         let original = projection(1, now);
-        let mut summary = materialize_issue_lifecycle(
+        let (mut summary, _) = materialize_issue_projection(
             &original.repo,
             1,
             &original.unit_key,
@@ -1888,13 +1970,17 @@ mod tests {
     async fn untracked_lifecycle_is_excluded_without_consuming_the_unit_cap() {
         let store = InMemoryTelemetryStore::new();
         let now = dt("2026-12-10T09:00:00Z");
-        let summary =
-            materialize_issue_lifecycle("octo/demo", 1, "trace-1", &[], &[], None, None, None, now);
-        let mut untracked = projection(1, now);
-        untracked.has_runner_telemetry = false;
-        untracked.stage_executions.clear();
-        untracked.transitions.clear();
-        untracked.loop_cycles.clear();
+        let (summary, untracked) = materialize_issue_projection(
+            "octo/demo",
+            1,
+            "trace-1",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            now,
+        );
         store
             .replace_unit_topology_projection(&untracked, Some(&summary))
             .await
@@ -2007,6 +2093,7 @@ mod tests {
             agent: "octo-agent-beatriz[bot]".to_string(),
             run_id: "run-2".to_string(),
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

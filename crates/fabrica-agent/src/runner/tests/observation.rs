@@ -1,38 +1,19 @@
 use super::*;
-use fabrica_core::agent::ObservationPort;
+use fabrica_core::agent::{DraftEvent, DraftEventKind, ObservationPort, PromotionSnapshot};
 use fabrica_core::telemetry::sha256_hex;
+use std::fmt::Write;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 const POLICY: &str = "version: 1\nreconciliation: {mode: observe}";
+const ENABLED: &str =
+    "version: 1\nreconciliation: {mode: enabled, ci: [{kind: check_run, name: build}]}";
 
-struct Clock {
-    start: Instant,
-    shutdown: watch::Receiver<bool>,
+struct StalledStage {
+    shutdown: watch::Sender<bool>,
+    calls: AtomicUsize,
+    worktrees: Arc<AtomicUsize>,
 }
-
-impl AgentRuntimePort for Clock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        DateTime::UNIX_EPOCH + self.start.elapsed()
-    }
-    fn is_shutdown(&self) -> bool {
-        *self.shutdown.borrow()
-    }
-    fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            let mut rx = self.shutdown.clone();
-            tokio::select! {
-                () = tokio::time::sleep(duration) => false,
-                _ = rx.wait_for(|done| *done) => true,
-            }
-        })
-    }
-    fn claim_jitter_duration(&self) -> Duration {
-        Duration::from_secs(1)
-    }
-}
-
-struct StalledStage(watch::Sender<bool>);
 
 impl StageRunnerPort for StalledStage {
     fn execute_stage<'a>(
@@ -43,21 +24,65 @@ impl StageRunnerPort for StalledStage {
     ) -> BoxFuture<'a, Result<StageRunResult, StageRunError>> {
         Box::pin(async move {
             assert_eq!(request.correlation.issue_number, Some(11));
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            assert_eq!(self.worktrees.load(Ordering::SeqCst), 1);
             tokio::time::sleep(Duration::from_secs(600)).await;
-            self.0.send_replace(true);
+            assert_eq!(self.worktrees.load(Ordering::SeqCst), 1);
+            self.shutdown.send_replace(true);
             Err(StageRunError::Cancelled)
         })
     }
 }
 
 #[derive(Default)]
-struct Reads {
-    calls: AtomicUsize,
+pub(super) struct Reads {
+    pub(super) calls: AtomicUsize,
     heads: Mutex<Vec<String>>,
     stale: AtomicBool,
     disabled: AtomicBool,
     race: bool,
     stall_policy: bool,
+    scenario: Option<&'static str>,
+    start: Option<Instant>,
+    writes: AtomicUsize,
+    ready: Mutex<BTreeMap<u64, DateTime<Utc>>>,
+    fences: AtomicUsize,
+    throttled_until: Mutex<Option<Instant>>,
+}
+
+impl Reads {
+    pub(super) fn stalled() -> Arc<Self> {
+        Arc::new(Self {
+            stall_policy: true,
+            ..Default::default()
+        })
+    }
+
+    fn policy(&self) -> &'static str {
+        if self.scenario.is_some() {
+            ENABLED
+        } else {
+            POLICY
+        }
+    }
+
+    fn pr(&self, number: u64) -> AgentPullRequest {
+        let mut pr = drafts().into_iter().find(|p| p.number == number).unwrap();
+        if self.scenario.is_some() {
+            let issue = number + 20;
+            let repo = if self.scenario == Some("unsupported") {
+                "example-org/unsupported-promotion"
+            } else {
+                "example-org/example-repo"
+            };
+            let trace = compute_issue_trace_id(repo, issue);
+            if self.scenario != Some("no_trace") {
+                write!(pr.body, "\n<!-- fabrica:trace v=1 issue={issue} trace_id={trace} claimed_at=2026-12-13T10:00:00Z -->").unwrap();
+            }
+            pr.is_draft = !self.ready.lock().unwrap().contains_key(&number);
+        }
+        pr
+    }
 }
 
 fn drafts() -> Vec<AgentPullRequest> {
@@ -78,8 +103,16 @@ fn drafts() -> Vec<AgentPullRequest> {
 }
 
 impl ObservationPort for Reads {
+    fn has_promotion_budget(&self) -> bool {
+        self.scenario != Some("low_quota")
+    }
     fn retry_after(&self) -> Duration {
-        Duration::ZERO
+        self.throttled_until
+            .lock()
+            .unwrap()
+            .map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now())
+            })
     }
     fn policy_revision<'a>(
         &'a self,
@@ -92,10 +125,17 @@ impl ObservationPort for Reads {
             if self.stall_policy {
                 std::future::pending::<()>().await;
             }
+            if self.scenario == Some("throttled") {
+                let mut until = self.throttled_until.lock().unwrap();
+                if until.is_none() {
+                    *until = Some(Instant::now() + Duration::from_secs(150));
+                    return Err(AgentPortError::GitHub("retry later".into()));
+                }
+            }
             Ok(sha256_hex(if self.disabled.load(Ordering::SeqCst) {
                 b"off"
             } else {
-                POLICY.as_bytes()
+                self.policy().as_bytes()
             }))
         })
     }
@@ -106,7 +146,13 @@ impl ObservationPort for Reads {
         _: u32,
     ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(drafts()) })
+        Box::pin(async {
+            Ok(if self.scenario.is_some() {
+                vec![self.pr(2)]
+            } else {
+                drafts()
+            })
+        })
     }
     fn pull_request<'a>(
         &'a self,
@@ -115,7 +161,7 @@ impl ObservationPort for Reads {
     ) -> BoxFuture<'a, Result<AgentPullRequest, AgentPortError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            let mut pr = drafts().into_iter().find(|p| p.number == number).unwrap();
+            let mut pr = self.pr(number);
             if self.race && number == 3 {
                 pr.head_sha = "2".repeat(40);
             }
@@ -130,11 +176,26 @@ impl ObservationPort for Reads {
         _: &'a str,
         head: &'a str,
         kind: CiCheckKind,
+        mode: CiReadMode,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             if kind == CiCheckKind::CommitStatus {
                 return Ok(vec![]);
+            }
+            if let Some(scenario) = self.scenario {
+                if scenario == "policy_change" && mode == CiReadMode::RequireComplete {
+                    self.disabled.store(true, Ordering::SeqCst);
+                }
+                if (scenario == "missing" && mode == CiReadMode::RequireComplete)
+                    || (scenario == "vanished" && self.writes.load(Ordering::SeqCst) > 0)
+                {
+                    return Ok(vec![]);
+                }
+                let green = self.start.unwrap().elapsed() >= Duration::from_secs(32);
+                let mut check = make_check(1, "build", "completed", Some("success"), None);
+                check.completed_at = Some(DateTime::UNIX_EPOCH + Duration::from_secs(32));
+                return Ok(if green { vec![check] } else { vec![] });
             }
             let count = {
                 let mut heads = self.heads.lock().unwrap();
@@ -157,14 +218,181 @@ impl ObservationPort for Reads {
             }
         })
     }
+
+    fn promotion_snapshot<'a>(
+        &'a self,
+        _: &'a str,
+        number: u64,
+        _: Option<u64>,
+    ) -> BoxFuture<'a, Result<PromotionSnapshot, AgentPortError>> {
+        Box::pin(async move {
+            self.fences.fetch_add(1, Ordering::SeqCst);
+            let mut pr = self.pr(number);
+            pr.closing_issues = Some(vec![number + 20]);
+            let mut history = vec![DraftEvent {
+                id: "queue".into(),
+                actor: "agent-alpha".into(),
+                kind: DraftEventKind::Queued,
+                at: DateTime::UNIX_EPOCH,
+            }];
+            if self.scenario == Some("human") {
+                history.push(DraftEvent {
+                    id: "conversion".into(),
+                    actor: "maintainer".into(),
+                    kind: DraftEventKind::Draft,
+                    at: DateTime::UNIX_EPOCH,
+                });
+            }
+            if let Some(&at) = self.ready.lock().unwrap().get(&number) {
+                history.push(DraftEvent {
+                    id: "ready".into(),
+                    actor: "agent-alpha".into(),
+                    kind: DraftEventKind::Ready,
+                    at,
+                });
+            }
+            match self.scenario.unwrap() {
+                "head" => pr.head_sha = "f".repeat(40),
+                "race" if !pr.is_draft => pr.head_sha = "f".repeat(40),
+                "hold" => pr.labels.push("needs-human".into()),
+                "author" => pr.author = Some("other".into()),
+                "base" => pr.base_ref = "other".into(),
+                "link" => pr.closing_issues = Some(vec![23]),
+                "stall" => return std::future::pending().await,
+                _ => {}
+            }
+            Ok(PromotionSnapshot {
+                detail: fabrica_core::convergence::AgentPullRequestDetail {
+                    pr,
+                    mergeable: Some(self.scenario != Some("conflict")),
+                    mergeable_state: Some("clean".into()),
+                    review_decision: matches!(
+                        self.scenario,
+                        Some("prior_head_request" | "current_head_request")
+                    )
+                    .then(|| "CHANGES_REQUESTED".into()),
+                    created_at: None,
+                },
+                default_branch: "main".into(),
+                base_sha: "a".repeat(40),
+                issue_open: true,
+                issue_labels: if self.scenario == Some("issue_hold") {
+                    vec!["needs-clarification".into()]
+                } else {
+                    vec![]
+                },
+                assignees: if self.scenario == Some("unowned") {
+                    vec![]
+                } else {
+                    vec!["agent-alpha".into()]
+                },
+                backlog_owner: None,
+                delivery_pending: self.scenario == Some("delivery"),
+                blocking_review: matches!(self.scenario, Some("blocking" | "current_head_request")),
+                history,
+            })
+        })
+    }
+
+    fn promote<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
+        Box::pin(async move {
+            let prior = self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.scenario == Some("panic") && prior == 0 {
+                assert_eq!(id, "PR_2");
+                panic!("lost worker during Ready");
+            }
+            let number = match (self.scenario, id) {
+                (Some("panic" | "slow"), "PR_3") => 3,
+                (_, "PR_2") => 2,
+                _ => panic!("unexpected Ready target {id}"),
+            };
+            if self.scenario == Some("unsupported") {
+                return Ok(DraftTransitionOutcome::UnsupportedPlan {
+                    details: "upgrade".into(),
+                });
+            }
+            if self.scenario == Some("ambiguous") {
+                return Err(AgentPortError::GitHub("dropped".into()));
+            }
+            if self.scenario == Some("slow") {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            self.ready
+                .lock()
+                .unwrap()
+                .insert(number, DateTime::UNIX_EPOCH + self.start.unwrap().elapsed());
+            if self.scenario == Some("lost_response") {
+                return Err(AgentPortError::GitHub("dropped".into()));
+            }
+            Ok(DraftTransitionOutcome::Changed)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_worker_quarantines_only_the_dispatched_intent() {
+    let (mut runner, reads, log) = enabled_fixture("panic");
+    runner.refresh_config_from_origin_main().await.unwrap();
+    for _ in 0..2 {
+        runner.seed_observation(&[reads.pr(2), reads.pr(3)]);
+        let mut workers = tokio::task::JoinSet::new();
+        runner.start_observation(Some(&mut workers), None, None);
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        runner.drain_observation(workers).await;
+    }
+    let records = log.events();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.fields.get("reason") == Some(&json!("worker_failed")))
+            .count(),
+        1
+    );
+    assert!(
+        records.iter().any(|r| r.pr_number == Some(2)
+            && r.fields.get("reason") == Some(&json!("already_dispatched")))
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.pr_number == Some(3) && r.event == events::PR_DRAFT_STATE_CHANGED)
+    );
+    assert_eq!(reads.writes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttle_defers_all_optional_requests_then_restart_reads_ready_without_replay() {
+    let (mut runner, reads, log) = enabled_fixture("throttled");
+    let (result, ()) = tokio::join!(runner.run_loop(), async {
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        assert_eq!(reads.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.writes.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(result.unwrap().last_outcome, CycleOutcome::Shutdown);
+    assert!(log.events().iter().any(
+        |r| r.fields.get("rate_delay_ms") == Some(&json!(150_000)) && r.fields["requests"] == 1
+    ));
+    assert_eq!(reads.writes.load(Ordering::SeqCst), 1);
+    let calls = reads.calls.load(Ordering::SeqCst);
+    let restarted_log = RecordingTelemetry::new();
+    let mut restarted = fixture(reads.clone(), Arc::default(), restarted_log.clone());
+    restarted.run_loop().await.unwrap();
+    assert!(reads.calls.load(Ordering::SeqCst) > calls);
+    assert_eq!(reads.writes.load(Ordering::SeqCst), 1);
+    assert!(
+        restarted_log
+            .events()
+            .iter()
+            .any(|r| r.pr_number == Some(2) && r.fields.get("reason") == Some(&json!("peer")))
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn idle_update_drains_a_hung_read_before_returning_the_update() {
-    let reads = Arc::new(Reads {
-        stall_policy: true,
-        ..Default::default()
-    });
+    let reads = Reads::stalled();
     let mut runner = fixture(
         reads.clone(),
         Arc::new(RecordingHeartbeat::default()),
@@ -204,14 +432,19 @@ fn fixture(
     log: Arc<RecordingTelemetry>,
 ) -> IssueAgentRunner {
     let mut state = FakeGitHubState {
-        open_prs: drafts(),
+        open_prs: if reads.scenario.is_some() {
+            vec![reads.pr(2)]
+        } else {
+            drafts()
+        },
         ..Default::default()
     };
     state
         .issues
         .insert(11, base_issue(11, &["agent-alpha"], &[]));
     let git = FakeGitWorkspace::new();
-    *git.refreshed_config_yaml.lock().unwrap() = Some(POLICY.into());
+    *git.refreshed_config_yaml.lock().unwrap() = Some(reads.policy().into());
+    let worktrees = git.live_worktrees.clone();
     let mut runner = make_runner(
         FabricaConfig::default(),
         FakeGitHub::new(state),
@@ -229,8 +462,247 @@ fn fixture(
         start: Instant::now(),
         shutdown,
     });
-    runner.ports.stage_runner = Arc::new(StalledStage(tx));
+    runner.ports.stage_runner = Arc::new(StalledStage {
+        shutdown: tx,
+        calls: AtomicUsize::default(),
+        worktrees,
+    });
     runner
+}
+
+fn enabled_fixture(
+    scenario: &'static str,
+) -> (IssueAgentRunner, Arc<Reads>, Arc<RecordingTelemetry>) {
+    let reads = Arc::new(Reads {
+        scenario: Some(scenario),
+        start: Some(Instant::now()),
+        ..Default::default()
+    });
+    let log = RecordingTelemetry::new();
+    let runner = fixture(
+        reads.clone(),
+        Arc::new(RecordingHeartbeat::default()),
+        log.clone(),
+    );
+    (runner, reads, log)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_within_one_minute_during_unrelated_ten_minute_stage() {
+    for scenario in ["success", "lost_response", "prior_head_request"] {
+        let (mut runner, reads, log) = enabled_fixture(scenario);
+        let summary = runner.run_loop().await.unwrap();
+        assert_eq!(summary.cycles_executed, 1);
+        assert_eq!(summary.last_outcome, CycleOutcome::Shutdown);
+        assert_eq!(reads.start.unwrap().elapsed().as_secs(), 600);
+        assert_eq!(reads.writes.load(Ordering::SeqCst), 1, "{scenario}");
+        assert_eq!(reads.fences.load(Ordering::SeqCst), 2);
+        let records = log.events();
+        let changes: Vec<_> = records
+            .iter()
+            .filter(|r| r.event == events::PR_DRAFT_STATE_CHANGED)
+            .collect();
+        assert_eq!(changes.len(), 1);
+        let change = changes[0];
+        assert_eq!(change.pr_number, Some(2));
+        assert_eq!(change.issue_number, Some(22));
+        assert_eq!(change.head_sha, Some("2".repeat(40)));
+        assert_eq!(change.agent, "agent-alpha");
+        assert!(change.stage.is_none());
+        assert!((32..=92).contains(&change.ts.timestamp()));
+        assert_eq!(
+            change.fields["ci_to_ready_ms"],
+            (change.ts.timestamp_millis() - 32000)
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.event == events::WORK_CLAIMED)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabled_promotion_fails_closed_on_live_ineligibility_and_ambiguous_writes() {
+    for scenario in [
+        "hold",
+        "issue_hold",
+        "head",
+        "base",
+        "link",
+        "author",
+        "conflict",
+        "missing",
+        "human",
+        "no_trace",
+        "low_quota",
+        "policy_change",
+        "vanished",
+        "unowned",
+        "delivery",
+        "blocking",
+        "current_head_request",
+        "race",
+        "ambiguous",
+        "unsupported",
+    ] {
+        let (mut runner, reads, log) = enabled_fixture(scenario);
+        if scenario == "unsupported" {
+            runner.ctx.repo = "example-org/unsupported-promotion".into();
+        }
+        runner.run_loop().await.unwrap();
+        let expected = usize::from(matches!(
+            scenario,
+            "race" | "ambiguous" | "unsupported" | "vanished"
+        ));
+        assert_eq!(reads.writes.load(Ordering::SeqCst), expected, "{scenario}");
+        assert!(
+            !log.events()
+                .iter()
+                .any(|r| r.event == events::PR_DRAFT_STATE_CHANGED),
+            "{scenario}"
+        );
+        if scenario == "unsupported" {
+            assert_eq!(
+                log.events()
+                    .iter()
+                    .filter(|r| r.event == events::PR_DRAFT_UNSUPPORTED)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_reservation_waits_for_readback_and_prevents_new_writes() {
+    for delay in [0, 2] {
+        let (mut runner, reads, _) = enabled_fixture("slow");
+        runner.refresh_config_from_origin_main().await.unwrap();
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        runner.seed_observation(&[reads.pr(2), reads.pr(3)]);
+        let mut workers = tokio::task::JoinSet::new();
+        runner.start_observation(Some(&mut workers), None, None);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        runner.reserve_published_pr(2).await;
+        let expected = usize::from(delay == 2);
+        assert_eq!(reads.ready.lock().unwrap().contains_key(&2), expected == 1);
+        if expected == 1 {
+            assert!(reads.fences.load(Ordering::SeqCst) >= 2);
+        }
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        runner.drain_observation(workers).await;
+        assert_eq!(reads.fences.load(Ordering::SeqCst), (expected + 1) * 2);
+        assert_eq!(reads.writes.load(Ordering::SeqCst), expected + 1);
+        assert!((32..=92).contains(&reads.ready.lock().unwrap()[&3].timestamp()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_cancels_a_pending_write_and_foreground_resumes_the_same_draft() {
+    let (mut runner, reads, log) = enabled_fixture("policy_change");
+    runner.refresh_config_from_origin_main().await.unwrap();
+    let pr = reads.pr(2);
+    runner.seed_observation(std::slice::from_ref(&pr));
+    let mut workers = tokio::task::JoinSet::new();
+    runner.start_observation(Some(&mut workers), Some(11), None);
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    runner.drain_observation(workers).await;
+    assert!(log.events().iter().any(
+        |r| r.pr_number == Some(2) && r.fields.get("reason") == Some(&json!("policy_changed"))
+    ));
+    assert_eq!(reads.writes.load(Ordering::SeqCst), 0);
+
+    let git = FakeGitWorkspace::new();
+    *git.refreshed_config_yaml.lock().unwrap() = Some(ENABLED.replace("enabled", "off"));
+    runner.ports.git = git;
+    let github = FakeGitHub::new(FakeGitHubState {
+        issues: HashMap::from([(22, base_issue(22, &["agent-alpha"], &[]))]),
+        check_runs: HashMap::from([(
+            pr.head_sha.clone(),
+            vec![make_check(1, "build", "completed", Some("success"), None)],
+        )]),
+        open_prs: vec![pr],
+        ..Default::default()
+    });
+    runner.ports.github = github.clone();
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().draft_transitions, [(2, false)]);
+    assert_eq!(reads.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabled_once_uses_the_same_live_fence_and_never_replays_ready() {
+    for scenario in [
+        "success",
+        "human",
+        "prior_head_request",
+        "current_head_request",
+    ] {
+        let (mut runner, reads, log) = enabled_fixture(scenario);
+        let pr = reads.pr(2);
+        let mut state = FakeGitHubState {
+            open_prs: vec![pr.clone()],
+            ..Default::default()
+        };
+        state
+            .issues
+            .insert(22, base_issue(22, &["agent-alpha"], &[]));
+        state.check_runs.insert(
+            pr.head_sha,
+            vec![make_check(1, "build", "completed", Some("success"), None)],
+        );
+        let github = FakeGitHub::new(state);
+        runner.ports.github = github.clone();
+        for _ in 0..2 {
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        }
+        let expected = usize::from(matches!(scenario, "success" | "prior_head_request"));
+        assert_eq!(reads.writes.load(Ordering::SeqCst), expected, "{scenario}");
+        assert_eq!(github.0.lock().unwrap().draft_transitions, []);
+        assert_eq!(
+            log.events()
+                .iter()
+                .filter(|r| r.event == events::PR_DRAFT_STATE_CHANGED)
+                .count(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabled_worker_excludes_foreground_pr_and_drains_only_admitted_writes() {
+    for scenario in ["busy", "slow", "stall", "off"] {
+        let (mut runner, reads, _) = enabled_fixture(scenario);
+        runner.refresh_config_from_origin_main().await.unwrap();
+        if scenario == "off" {
+            runner.config.reconciliation.mode = fabrica_core::config::ReconciliationMode::Off;
+        }
+        let mut pr = reads.pr(2);
+        runner.seed_observation(&[pr.clone()]);
+        pr.head_sha = "b".repeat(40);
+        let mut workers = tokio::task::JoinSet::new();
+        runner.start_observation(
+            Some(&mut workers),
+            None,
+            (scenario == "busy").then_some(&pr),
+        );
+        tokio::time::sleep(Duration::from_secs(62)).await;
+        runner.drain_observation(workers).await;
+        assert_eq!(
+            reads.writes.load(Ordering::SeqCst),
+            usize::from(scenario == "slow")
+        );
+        assert_eq!(
+            reads.ready.lock().unwrap().contains_key(&2),
+            scenario == "slow"
+        );
+        if scenario == "off" {
+            assert_eq!(reads.calls.load(Ordering::SeqCst), 0);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

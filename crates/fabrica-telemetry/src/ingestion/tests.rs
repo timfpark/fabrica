@@ -2,6 +2,9 @@ use super::*;
 use crate::test_support::{InMemoryTelemetryStore, dt, sample_log_record, sample_metric};
 use fabrica_core::secret::{REDACTED, SecretString};
 use fabrica_core::telemetry::events;
+use fabrica_core::telemetry_api::{
+    BoxFuture, IssueLifecycleSummary, TopologyQuery, UnitTopologyProjection,
+};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 
@@ -48,6 +51,232 @@ async fn ingests_events_idempotently_across_and_within_batches() {
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[0].record.event_id, "evt-1");
     assert_eq!(stored[1].record.event_id, "evt-2");
+}
+
+fn run_transition(id: &str, node: &str, second: i64) -> LogRecord {
+    let mut record = sample_log_record(id, events::STAGE_TRANSITION, dt("2026-12-11T12:00:00Z"));
+    record.ts += chrono::Duration::seconds(second);
+    record.workflow = WorkflowId::new("custom").unwrap();
+    record.issue_number = None;
+    record.issue_trace_id = None;
+    record.stage = None;
+    record
+        .fields
+        .insert("workflow_run_id".into(), json!("run-a"));
+    record.fields.insert("to".into(), json!(node));
+    record
+}
+
+async fn run_projections(
+    store: &impl TelemetryStore,
+    workflow: &str,
+) -> Vec<UnitTopologyProjection> {
+    let query = TopologyQuery {
+        workflow: WorkflowId::new(workflow).unwrap(),
+        ..Default::default()
+    };
+    store
+        .query_topology_projections(&query, 10)
+        .await
+        .unwrap()
+        .units
+}
+
+#[tokio::test]
+async fn workflow_run_late_batch_replaces_stale_visits_and_transitions() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let service = TelemetryIngestionService::new(store.clone());
+    service
+        .ingest_events(IngestEventsRequest {
+            events: vec![
+                run_transition("a", "gather", 0),
+                run_transition("c", "publish", 30),
+            ],
+        })
+        .await
+        .unwrap();
+    let first = run_projections(store.as_ref(), "custom").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].stage_executions[0].wall_clock_ms, 30_000);
+    assert_eq!(first[0].transitions[0].to_node, "publish");
+
+    let late = IngestEventsRequest {
+        events: vec![run_transition("b", "analyze", 10)],
+    };
+    service.ingest_events(late.clone()).await.unwrap();
+    let revised = run_projections(store.as_ref(), "custom").await;
+    assert_eq!(revised.len(), 1);
+    let unit = &revised[0];
+    assert_eq!(unit.unit_key, "run-a");
+    assert_eq!(unit.issue_number, None);
+    assert_eq!(unit.stage_executions.len(), 3);
+    assert_eq!(unit.stage_executions[0].wall_clock_ms, 10_000);
+    assert_eq!(unit.stage_executions[1].wall_clock_ms, 20_000);
+    assert_eq!(
+        unit.transitions
+            .iter()
+            .map(|t| (t.from_node.as_str(), t.to_node.as_str()))
+            .collect::<Vec<_>>(),
+        [("gather", "analyze"), ("analyze", "publish")]
+    );
+    assert_eq!(service.ingest_events(late).await.unwrap().duplicates, 1);
+    assert_eq!(run_projections(store.as_ref(), "custom").await, revised);
+}
+
+#[tokio::test]
+async fn workflow_run_keys_are_scoped_and_missing_ids_do_not_project() {
+    let store = Arc::new(AtomicProjectionCountingStore::new());
+    let service = TelemetryIngestionService::new(store.clone());
+    let mut other_repo = run_transition("other", "build", 1);
+    other_repo.repo = "octo/other".into();
+    let mut review = run_transition("review", "security_scan", 2);
+    review.workflow = WorkflowId::new("security_review").unwrap();
+    let mut missing = run_transition("missing", "ignored", 3);
+    missing.fields.remove("workflow_run_id");
+    let mut issue = sample_log_record("issue", events::WORK_CLAIMED, missing.ts);
+    issue
+        .fields
+        .insert("workflow_run_id".into(), json!("run-a"));
+    let result = service
+        .ingest_events(IngestEventsRequest {
+            events: vec![
+                run_transition("a", "gather", 0),
+                other_repo,
+                review,
+                missing,
+                issue,
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.accepted, 5);
+    let runs = run_projections(store.as_ref(), "custom").await;
+    assert_eq!(runs.len(), 2);
+    for (repo, node) in [("octo/demo", "gather"), ("octo/other", "build")] {
+        let unit = runs.iter().find(|u| u.repo == repo).unwrap();
+        assert_eq!(unit.unit_key, "run-a");
+        assert_eq!(unit.stage_executions.len(), 1);
+        assert_eq!(unit.stage_executions[0].node_id, node);
+    }
+    let reviews = run_projections(store.as_ref(), "security_review").await;
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].stage_executions[0].node_id, "security_scan");
+    assert_eq!(
+        run_projections(store.as_ref(), "feature_delivery").await,
+        Vec::new()
+    );
+}
+
+#[tokio::test]
+async fn workflow_run_duplicate_retry_repairs_failed_projection_once_per_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailFirstReplacement {
+        inner: AtomicProjectionCountingStore,
+        attempts: AtomicUsize,
+    }
+
+    impl TelemetryStore for FailFirstReplacement {
+        fabrica_core::delegate_telemetry_store!(
+            self => self.inner, except: [replace_unit_topology_projection]
+        );
+
+        fn replace_unit_topology_projection<'a>(
+            &'a self,
+            projection: &'a UnitTopologyProjection,
+            lifecycle: Option<&'a IssueLifecycleSummary>,
+        ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+            assert!(lifecycle.is_none());
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Box::pin(async {
+                    Err(TelemetryStoreError::Query("replace failed".into()))
+                });
+            }
+            self.inner
+                .replace_unit_topology_projection(projection, lifecycle)
+        }
+    }
+
+    let store = Arc::new(FailFirstReplacement {
+        inner: AtomicProjectionCountingStore::new(),
+        attempts: AtomicUsize::new(0),
+    });
+    let first = run_transition("a", "gather", 0);
+    let batch = IngestEventsRequest {
+        events: vec![first.clone(), first, run_transition("b", "publish", 1)],
+    };
+    let err = TelemetryIngestionService::new(store.clone())
+        .ingest_events(batch.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TelemetryStoreError::Query(msg) if msg == "replace failed"));
+    assert_eq!(
+        store
+            .list_topology_backfill_units(None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(run_projections(store.as_ref(), "custom").await, Vec::new());
+
+    let retry = TelemetryIngestionService::new(store.clone())
+        .ingest_events(batch)
+        .await
+        .unwrap();
+    assert_eq!(
+        retry,
+        IngestResponse {
+            accepted: 0,
+            duplicates: 3,
+            rejected: 0,
+        }
+    );
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 2);
+    let repaired = run_projections(store.as_ref(), "custom").await;
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(repaired[0].stage_executions.len(), 2);
+    assert_eq!(repaired[0].transitions.len(), 1);
+}
+
+#[tokio::test]
+async fn workflow_run_concurrent_batches_preserve_newer_history() {
+    struct SlowFirstRead(InMemoryTelemetryStore);
+
+    impl TelemetryStore for SlowFirstRead {
+        fabrica_core::delegate_telemetry_store!(self => self.0, except: [get_workflow_run_events]);
+
+        fn get_workflow_run_events<'a>(
+            &'a self,
+            repo: &'a str,
+            workflow: &'a WorkflowId,
+            id: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+            Box::pin(async move {
+                let history = self.0.get_workflow_run_events(repo, workflow, id).await?;
+                if history.len() == 1 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(history)
+            })
+        }
+    }
+
+    let store = Arc::new(SlowFirstRead(InMemoryTelemetryStore::new()));
+    let service = TelemetryIngestionService::new(store.clone());
+    let (first, second) = tokio::join!(
+        service.ingest_events(IngestEventsRequest {
+            events: vec![run_transition("a", "gather", 0)],
+        }),
+        service.ingest_events(IngestEventsRequest {
+            events: vec![run_transition("b", "publish", 1)],
+        }),
+    );
+    first.unwrap();
+    second.unwrap();
+    let runs = run_projections(store.as_ref(), "custom").await;
+    assert_eq!(runs[0].stage_executions.len(), 2);
+    assert!(service.projection_locks.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -824,14 +1053,14 @@ async fn agent_locks_prunes_idle_entries_after_projection_and_on_error() {
             .await
             .is_err()
     );
-    assert!(service.agent_locks.lock().unwrap().is_empty());
+    assert!(service.projection_locks.lock().unwrap().is_empty());
 
     // Second call succeeds; entry is pruned once projection finishes.
     service
         .ingest_events(IngestEventsRequest { events: vec![hb1] })
         .await
         .unwrap();
-    assert!(service.agent_locks.lock().unwrap().is_empty());
+    assert!(service.projection_locks.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1558,7 +1787,7 @@ async fn atomic_store_interleaved_same_timestamp_heartbeat_and_stop_never_resurr
     };
 
     let store = Arc::new(AtomicProjectionCountingStore::new());
-    // Separate service instances do not share process-local agent_locks (simulating
+    // Separate service instances do not share process-local projection locks (simulating
     // multi-replica PostgreSQL deployments or concurrent requests).
     let svc_a = TelemetryIngestionService::new(store.clone());
     let svc_b = TelemetryIngestionService::new(store.clone());
