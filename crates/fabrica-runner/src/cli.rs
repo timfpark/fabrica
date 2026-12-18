@@ -98,7 +98,8 @@ pub struct SharedOverrides {
     #[arg(long)]
     pub log_format: Option<LogFormat>,
 
-    /// Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`).
+    /// Repeat for every automated pool login, including `GH_TOKEN` machine users, never human reviewers.
+    /// Replaces `FABRICA_TRUSTED_AGENT_LOGINS` and `agents.trusted_logins`.
     #[arg(long = "trusted-agent-login", value_name = "LOGIN")]
     pub trusted_agent_logins: Vec<String>,
 }
