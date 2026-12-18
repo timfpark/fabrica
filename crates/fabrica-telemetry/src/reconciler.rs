@@ -104,7 +104,7 @@ enum EtagKey {
     IssueTimeline(String, u64),
     PrTimeline(String, u64),
     IssueSnapshot(String, u64),
-    PrSnapshot(String, u64),
+    PrSnapshot { repo: String, issue: u64, pr: u64 },
 }
 
 struct SweepCheckpoint {
@@ -831,8 +831,15 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 4. Fetch linked PR snapshot for authoritative merged_at / merged_by / merge_commit_sha
         let mut pr_snapshot: Option<GitHubPrSnapshot> = None;
         if let Some(pr_num) = pr_number {
-            let pr_key = EtagKey::PrSnapshot(repo.to_string(), pr_num);
-            let pr_etag = self.get_etag(&pr_key);
+            // A 304 reuses this issue's lifecycle, not another issue's view of the PR.
+            let pr_key = EtagKey::PrSnapshot {
+                repo: repo.to_string(),
+                issue: issue_number,
+                pr: pr_num,
+            };
+            let pr_etag = existing
+                .filter(|lc| lc.pr_number == Some(pr_num) && lc.pr_opened_at.is_some())
+                .and_then(|_| self.get_etag(&pr_key));
             if let ConditionalResponse::Modified { value, etag } = self
                 .client
                 .fetch_pr_snapshot(repo, pr_num, pr_etag.as_deref())
