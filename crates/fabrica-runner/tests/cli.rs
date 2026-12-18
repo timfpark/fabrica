@@ -274,15 +274,18 @@ elif [[ "$ARGS" == *"POST /repos/acme/demo/git/refs"* && -f "$HOME/held" ]]; the
 elif [[ "$ARGS" == *"DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
   hdr "204 No Content"
 elif [[ "$ARGS" == *"PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
-  if [[ -z "${{WAIT_FOR_REJECTION:-}}" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
+  if [[ "${{LEASE_POLL_WAIT_FOR:-}}" != "rejected" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
   touch "$HOME/rejected"
   hdr "422 Conflict"; echo '{{}}'; exit 1
 elif [[ "$ARGS" == *"/issues?state=open&assignee="* ]]; then
-  if [[ -n "${{WAIT_FOR_REJECTION:-}}" ]]; then
+  if [[ -n "${{LEASE_POLL_WAIT_FOR:-}}" ]]; then
     for _ in {{1..100}}; do
-      if [[ -f "$HOME/rejected" ]]; then break; fi
+      if [[ -f "$HOME/$LEASE_POLL_WAIT_FOR" ]]; then break; fi
       sleep 0.05
     done
+    if [[ ! -f "$HOME/$LEASE_POLL_WAIT_FOR" ]]; then
+      echo "Timed out waiting for $LEASE_POLL_WAIT_FOR" >&2; exit 1
+    fi
   fi
   hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* ]]; then
@@ -2059,7 +2062,7 @@ fn runner_lease_command(root: &std::path::Path) -> Command {
 fn runner_lease_loss_aborts_active_poll_without_releasing_replacement() {
     let dir = tempdir().unwrap();
     let out = runner_lease_command(dir.path())
-        .env("WAIT_FOR_REJECTION", "1")
+        .env("LEASE_POLL_WAIT_FOR", "rejected")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2078,7 +2081,9 @@ fn runner_lease_sigterm_releases_before_process_exit() {
     use std::process::Stdio;
 
     let dir = tempdir().unwrap();
+    // Keep the one-shot poll from claiming fixture work before the parent sends SIGTERM.
     let mut child = runner_lease_command(dir.path())
+        .env("LEASE_POLL_WAIT_FOR", "signalled")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2094,6 +2099,7 @@ fn runner_lease_sigterm_releases_before_process_exit() {
                     .unwrap()
                     .success()
             );
+            std::fs::write(dir.path().join("signalled"), "").unwrap();
         }
         stderr.push_str(&line);
     }
