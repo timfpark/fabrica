@@ -4,8 +4,8 @@ use super::{
 };
 use chrono::Duration;
 use fabrica_core::telemetry_api::{
-    ConditionalResponse, GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineCoverage,
-    GitHubTimelineTarget, IssueLifecycleStatus, StoredGitHubTimelineEvent,
+    ConditionalResponse, GitHubSweepCheckpoint, GitHubTimelineBatch, GitHubTimelineClient,
+    GitHubTimelineCoverage, GitHubTimelineTarget, IssueLifecycleStatus, StoredGitHubTimelineEvent,
 };
 use fabrica_core::webhook::{WebhookDelivery, WebhookDeliveryKey, WebhookInsert};
 use fabrica_telemetry::webhook::normalize_webhook;
@@ -232,6 +232,133 @@ async fn webhook_worker_restarts_after_commit_facts_and_publication() {
         .await;
         env.teardown().await;
     }
+}
+
+#[tokio::test]
+async fn missed_delivery_backfills_across_failed_middle_page_and_restart() {
+    use axum::{
+        Json, Router, extract::Query, http::StatusCode, response::IntoResponse, routing::get,
+    };
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    let repo = "sample/widget";
+    let start = dt("2026-12-11T10:00:00Z");
+    let merged = start + Duration::minutes(2);
+    let closed = merged + Duration::minutes(1);
+    let boundary = start - Duration::seconds(30);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let list = move |Query(params): Query<BTreeMap<String, String>>| {
+        let seen = seen.clone();
+        async move {
+            let page = params
+                .get("page")
+                .map_or(1, |p| p.parse::<usize>().unwrap());
+            let since = dt(&params["since"]);
+            let mut calls = seen.lock().unwrap();
+            calls.push((since, page));
+            if since != boundary {
+                return Json(json!([])).into_response();
+            }
+            if page == 2 && calls.len() == 3 {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            if page < 3 {
+                let link = format!("</repositories/31/issues?page={}>; rel=\"next\"", page + 1);
+                let pr = json!({"number":100 + page,"state":"open","created_at":start,
+                        "updated_at":closed,"pull_request":{}});
+                return ([("link", link)], Json(json!([pr]))).into_response();
+            }
+            Json(json!([{"number":5,"state":"closed","created_at":start,
+                    "closed_at":closed,"updated_at":closed}]))
+            .into_response()
+        }
+    };
+    let app = Router::new()
+        .route("/repos/sample/widget/issues", get(list))
+        .route("/repos/sample/widget/issues/5/timeline", get(|| async { Json(json!([])) }))
+        .route("/repos/sample/widget/pulls/105", get(move || async move {
+            Json(json!({"number":105,"state":"closed","created_at":start,
+                "merged_at":merged,"closed_at":merged,"updated_at":merged,"merged_by":{"login":"maintainer"}}))
+        }));
+    let (client, server) = super::serve_timeline(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backfill.db");
+    let open = || Arc::new(SqliteTelemetryStore::open(&path).unwrap());
+    let worker = |store| {
+        GitHubTimelineReconciler::new(store, client.clone(), ReconcilerConfig::for_repos([repo]))
+    };
+    let mut handoff = super::make_event(
+        "handoff",
+        super::events::PR_HANDOFF_HUMAN_MERGE,
+        repo,
+        "agent",
+        start,
+        Some(5),
+        None,
+    );
+    handoff.pr_number = Some(105);
+    let later = start + Duration::hours(3);
+    {
+        let store = open();
+        store.ingest_events(&[handoff.clone()]).await.unwrap();
+        let r = worker(store);
+        r.reconcile_sweep(repo, start - Duration::hours(1), start)
+            .await
+            .unwrap();
+        assert!(r.reconcile_sweep(repo, boundary, later).await.is_err());
+        assert_eq!(r.repo_sync_statuses()[0].last_synced_at, Some(start));
+    }
+    let store = open();
+    let r = worker(store.clone());
+    let recovered = later + Duration::minutes(5);
+    let pass = r
+        .reconcile_sweep(repo, recovered - Duration::hours(1), recovered)
+        .await
+        .unwrap();
+    assert_eq!(pass.emitted_reconciled_events, 2);
+    assert_eq!(
+        requests.lock().unwrap()[1..],
+        [
+            (boundary, 1),
+            (boundary, 2),
+            (boundary, 1),
+            (boundary, 2),
+            (boundary, 3)
+        ]
+    );
+    let continuous = Arc::new(SqliteTelemetryStore::open_in_memory().unwrap());
+    continuous.ingest_events(&[handoff]).await.unwrap();
+    worker(continuous.clone())
+        .reconcile_sweep(repo, boundary, start + Duration::minutes(5))
+        .await
+        .unwrap();
+    let expected = continuous
+        .get_issue_lifecycle(repo, 5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.merged_at, Some(merged));
+    assert_eq!(expected.closed_at, Some(closed));
+    assert_eq!(
+        store.get_issue_lifecycle(repo, 5).await.unwrap().unwrap(),
+        expected
+    );
+    let rows = store
+        .get_issue_events(repo, &expected.issue_trace_id)
+        .await
+        .unwrap();
+    for event in [
+        super::events::PR_MERGED_RECONCILED,
+        super::events::ISSUE_COMPLETED_RECONCILED,
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| row.record.event == event).count(),
+            1
+        );
+    }
+    server.abort();
 }
 
 fn merged_delivery() -> WebhookDelivery {
@@ -654,6 +781,45 @@ async fn lifecycle(store: &dyn TelemetryStore, other: &dyn TelemetryStore) {
     let attempt = at + Duration::seconds(1);
     let retry = attempt + Duration::minutes(1);
     let done = retry + Duration::seconds(1);
+    let repo = "sample/widget";
+    let initial = GitHubSweepCheckpoint {
+        since: at,
+        last_synced_at: None,
+    };
+    let later = GitHubSweepCheckpoint {
+        since: retry,
+        last_synced_at: None,
+    };
+    assert_eq!(
+        store.checkpoint_github_sweep(repo, initial).await.unwrap(),
+        initial
+    );
+    assert_eq!(
+        other.checkpoint_github_sweep(repo, later).await.unwrap(),
+        initial
+    );
+    let completed = GitHubSweepCheckpoint {
+        since: attempt,
+        last_synced_at: Some(done),
+    };
+    assert_eq!(
+        store
+            .checkpoint_github_sweep(repo, completed)
+            .await
+            .unwrap(),
+        completed
+    );
+    assert_eq!(
+        other.checkpoint_github_sweep(repo, later).await.unwrap(),
+        completed
+    );
+    assert_eq!(
+        other
+            .checkpoint_github_sweep("sample/other", later)
+            .await
+            .unwrap(),
+        later
+    );
     assert_eq!(store.oldest_pending_webhook().await.unwrap(), None);
     let (a, b) = tokio::join!(
         store.insert_webhook(original.clone()),

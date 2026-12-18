@@ -7,13 +7,13 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
-    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
-    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
-    IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
-    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
-    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
+    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint,
+    GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS,
+    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
     UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
@@ -88,6 +88,7 @@ impl IndexedUnit {
 
 #[derive(Default)]
 struct StoreState {
+    sweeps: BTreeMap<String, GitHubSweepCheckpoint>,
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
     repairs: BTreeSet<TimelineRepairKey>,
     completed_webhooks: BTreeMap<WebhookDeliveryKey, DateTime<Utc>>,
@@ -329,6 +330,21 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .take(limit.min(MAX_PENDING_WEBHOOKS) as usize)
                 .cloned()
                 .collect())
+        })
+    }
+
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let stored = state.sweeps.entry(repo.into()).or_insert(checkpoint);
+            if checkpoint.last_synced_at > stored.last_synced_at {
+                *stored = checkpoint;
+            }
+            Ok(*stored)
         })
     }
 

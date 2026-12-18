@@ -17,13 +17,13 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
-    ExecutionBaselineRecord, GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
-    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
-    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
-    derive_issue_participant, normalize_issue_lifecycle_statuses,
+    ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch, GitHubTimelineTarget,
+    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
+    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
+    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -1455,6 +1455,31 @@ impl TelemetryStore for SqliteTelemetryStore {
                 });
             }
             Ok(pending)
+        }))
+    }
+
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let (since, synced): (String, Option<String>) = conn.query_row(
+                "INSERT INTO github_sweeps (repo, since_at, last_synced_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (repo) DO UPDATE SET
+                   since_at = CASE WHEN excluded.last_synced_at > COALESCE(github_sweeps.last_synced_at, '')
+                                   THEN excluded.since_at ELSE github_sweeps.since_at END,
+                   last_synced_at = CASE WHEN excluded.last_synced_at > COALESCE(github_sweeps.last_synced_at, '')
+                                         THEN excluded.last_synced_at ELSE github_sweeps.last_synced_at END
+                 RETURNING since_at, last_synced_at",
+                params![repo, format_ts(checkpoint.since), checkpoint.last_synced_at.map(format_ts)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(|e| TelemetryStoreError::Query(format!("GitHub sweep checkpoint: {e}")))?;
+            Ok(GitHubSweepCheckpoint {
+                since: parse_ts(&since, "since_at")?,
+                last_synced_at: parse_opt_ts(synced, "last_synced_at")?,
+            })
         }))
     }
 

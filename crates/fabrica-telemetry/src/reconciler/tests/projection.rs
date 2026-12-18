@@ -348,6 +348,167 @@ async fn handoff(r: &Reconciler) {
 }
 
 #[tokio::test]
+async fn active_calls_follow_each_repos_receipts_failures_and_sweep_deadline() {
+    let other = "octo/quiet";
+    let mut r = reconciler();
+    r.config.repos = vec![REPO.into(), other.into()];
+    handoff(&r).await;
+    r.client.set_issue_snapshot(REPO, open_snapshot(5), "issue");
+    r.client.set_pr_snapshot(
+        REPO,
+        GitHubPrSnapshot {
+            state: "open".into(),
+            merged_at: None,
+            merged_by: None,
+            closed_at: None,
+            merge_commit_sha: None,
+            ..merged_pr_snapshot()
+        },
+        "open",
+    );
+    r.client
+        .set_issue_snapshot(other, open_snapshot(7), "quiet");
+    r.reconcile_issue(other, 7, None, at(68)).await.unwrap();
+    r.reconcile_issue(REPO, 5, Some(&open_snapshot(5)), at(68))
+        .await
+        .unwrap();
+    let item = delivery("issues", json!({"action":"edited","issue":{"number":8}}));
+    r.store.insert_webhook(item.clone()).await.unwrap();
+    r.drain_batch(at(70)).await.unwrap();
+    assert_eq!(r.repo_sync_statuses()[0].last_synced_at, None);
+    let calls = || {
+        (
+            r.client.issue_snapshot_calls(REPO, 5),
+            r.client.issue_snapshot_calls(other, 7),
+        )
+    };
+    r.poll_repositories(true, true, at(70)).await;
+    assert_eq!(calls(), (1, 2));
+    r.poll_repositories(true, false, at(71)).await;
+    assert_eq!(calls(), (1, 3));
+
+    let mut failed = delivery(
+        "issues",
+        json!({"action":"closed","issue":{"number":9,"closed_at":at(62)}}),
+    );
+    failed.received_at = at(72);
+    r.store.insert_webhook(failed).await.unwrap();
+    r.store.fail_next_lifecycle_upsert("interrupted");
+    r.drain_batch(at(72)).await.unwrap();
+    r.poll_repositories(true, false, at(72)).await;
+    assert_eq!(calls(), (2, 4));
+    r.drain_batch(Utc::now() + ChronoDuration::minutes(1))
+        .await
+        .unwrap();
+    assert!(!r.webhook_status(REPO).failed);
+    r.poll_repositories(true, false, at(73)).await;
+    assert_eq!(calls(), (2, 5));
+
+    r.client
+        .set_pr_snapshot(REPO, merged_pr_snapshot(), "merged");
+    r.poll_repositories(true, true, at(75)).await;
+    assert_eq!(calls(), (3, 6));
+    let lc = r.store.get_issue_lifecycle(REPO, 5).await.unwrap().unwrap();
+    assert_eq!(lc.merged_at, Some(at(60)));
+    assert_eq!(r.client.state.lock().unwrap().sweep_requests[REPO].len(), 2);
+    let mut duplicate = item;
+    duplicate.received_at = at(76);
+    r.store.insert_webhook(duplicate).await.unwrap();
+    r.drain_batch(at(76)).await.unwrap();
+    r.poll_repositories(true, false, at(76)).await;
+    assert_eq!(calls(), (3, 7));
+    r.poll_repositories(true, false, at(77)).await;
+    assert_eq!(calls(), (4, 8));
+}
+
+#[tokio::test]
+async fn private_diagnostics_report_age_lag_and_last_sweep_without_adapter_text() {
+    let mut r = reconciler();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    r.diagnostic_sink = Box::new(move |record| sink.lock().unwrap().push(record));
+    r.config.repos = vec![REPO.into(), "octo/quiet".into()];
+    let mut item = close();
+    item.received_at = at(70);
+    r.store.insert_webhook(item).await.unwrap();
+    r.store.fail_next_lifecycle_upsert("private payload");
+    let tick = Utc::now().max(at(71));
+    r.drain_batch(tick).await.unwrap();
+    r.report_processing(at(71)).await;
+    let mut recent = open_snapshot(7);
+    recent.updated_at = at(70);
+    r.client.set_recent_issues(REPO, vec![recent], "list");
+    r.client.set_timeline_error(
+        REPO,
+        7,
+        GitHubTimelineClientError::Request("unregistered secret".into()),
+    );
+    r.poll_repositories(true, true, at(71)).await;
+    assert_eq!(r.repo_sync_statuses()[0].last_synced_at, None);
+    assert_eq!(r.repo_sync_statuses()[1].last_synced_at, Some(at(71)));
+    r.drain_batch(tick + ChronoDuration::minutes(1))
+        .await
+        .unwrap();
+    r.report_processing(at(72)).await;
+    let reports = reports.lock().unwrap();
+    assert!(reports.iter().any(|v| v["oldest_pending_age_ms"] == 60_000));
+    assert!(reports.iter().any(|v| {
+        v["projection_lag_ms"]
+            .as_i64()
+            .is_some_and(|ms| ms >= 120_000)
+    }));
+    assert!(reports.iter().any(|v| v["reason"] == "store"));
+    assert!(reports.iter().any(|v| v["reason"] == "request"));
+    assert!(
+        reports
+            .iter()
+            .any(|v| v["repo"] == "octo/quiet" && v["last_synced_at"] == json!(at(71)))
+    );
+    let text = serde_json::to_string(&*reports).unwrap();
+    assert!(!text.contains("private payload") && !text.contains("unregistered secret"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_poll_timers_coalesce_deadlines_without_skipping_quiet_repos() {
+    let mut r = reconciler();
+    let quiet = "octo/quiet";
+    r.config.repos = vec![REPO.into(), quiet.into()];
+    r.config.active_poll_interval = Duration::from_secs(2);
+    r.config.sweep_interval = Duration::from_secs(3);
+    for repo in [REPO, quiet] {
+        r.client.set_issue_snapshot(repo, open_snapshot(5), "issue");
+        r.reconcile_issue(repo, 5, Some(&open_snapshot(5)), at(68))
+            .await
+            .unwrap();
+    }
+    let mut hint = delivery("issues", json!({"action":"edited","issue":{"number":8}}));
+    hint.received_at = Utc::now();
+    r.store.insert_webhook(hint).await.unwrap();
+    r.drain_batch(Utc::now()).await.unwrap();
+    let r = Arc::new(r);
+    let (tx, rx) = watch::channel(false);
+    let worker = tokio::spawn(r.clone().run_until_shutdown(rx));
+    for (seconds, busy_calls, quiet_calls, sweeps) in [
+        (0, 1, 1, 1),
+        (2, 1, 2, 1),
+        (1, 2, 2, 2),
+        (1, 2, 3, 2),
+        (2, 3, 4, 3),
+    ] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(r.client.issue_snapshot_calls(REPO, 5), busy_calls);
+        assert_eq!(r.client.issue_snapshot_calls(quiet, 5), quiet_calls);
+        let state = r.client.state.lock().unwrap();
+        for repo in [REPO, quiet] {
+            assert_eq!(state.sweep_requests[repo].len(), sweeps);
+        }
+    }
+    tx.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn handoff_replay_and_repair_match_rest_only_in_both_orders() {
     use GitHubTimelineTarget::{Issue, Pr};
     let mut deliveries = vec![merge(), close(), review()];
