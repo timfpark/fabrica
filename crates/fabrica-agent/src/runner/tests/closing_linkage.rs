@@ -305,6 +305,7 @@ async fn tier1c_rechecks_issue_link_before_offline_reviewer_escalation() {
             open_prs: vec![pr],
             issues: HashMap::from([(42, base_issue(42, &["agent-alpha"], &[]))]),
             pr_reviews: HashMap::from([(100, vec![review])]),
+            review_queue_since: HashMap::from([(100, check.completed_at.unwrap())]),
             check_runs: HashMap::from([(head.clone(), vec![check])]),
             // Change only the manual link after queue observation, during the timeout check.
             after_pr_conversation_read: Some(if replace_link {

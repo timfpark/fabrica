@@ -389,6 +389,12 @@ On the next eligible fix, compare `## Prior finding verification` in the substit
 
 For `denied_or_unsupported`, report the repository, PR, review ID and `status_code` to the operator. For `unknown`, `stale` or `already_superseded`, inspect the PR timeline and refresh the head and **all** review pages. A new push, newer request or absent review is not proof of dismissal. Do not retry the write, switch targets or resolve conversations as a substitute. Bring the original reviewer back to re-review any remaining request, or have an authorized human reconcile it. With no active claim, `polling.blocking_reviewer_timeout_seconds` still bounds the wait. Restarting the substitute does not replay an approval as dismissal authority.
 
+### Blocking reviewer timeout
+
+The author counts only the current uninterrupted review window. The timer starts no earlier than the latest `needs-review` application, return to Ready, reopening or release of `needs-human` on the PR or linked issue. For example, if you restore `needs-review` at 16:47:19 and release the issue at 16:47:22, the default one-hour timeout cannot expire before 17:47:22, even on the same commit.
+
+A later blocking review, verified author feedback, authorized PR reset or required external CI completion moves the start forward. An active review claim prevents escalation. Polls and restarts reuse GitHub timestamps; they do not restart the timer. If the runner cannot establish the window, inspect `review.blocking_timeout_deferred` and its `reason` alongside both GitHub timelines. The runner rechecks both histories before escalating.
+
 ### Recovering a paused peer verification
 
 `review_verification_unrenderable` means the substitute could not start a complete review. The runner removes `needs-review`, places `needs-human` on the PR and attempts the same hold on the linked issue. Check both labels. No approval or dismissal occurred. Restarting the runner or increasing `limits.max_review_failures` does not fix the input.
