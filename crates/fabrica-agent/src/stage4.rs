@@ -154,7 +154,7 @@ impl IssueAgentRunner {
     ///   trusted `origin/main` `scoped_guides`
     /// - Recheck queue eligibility, ownership and head before each attempt, renewal, failure and submission, plus CI before submission
     /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
-    /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
+    /// - Immediate holds for unrenderable verification; bounded retries for other review failures
     pub(crate) async fn execute_stage4_peer_review(
         &self,
         pr: AgentPullRequest,
@@ -514,14 +514,7 @@ impl IssueAgentRunner {
                 let _ = review_wt.cleanup();
                 if let AgentError::Prompt(reason) = err {
                     return self
-                        .handle_stage4_terminal_failure(
-                            pr,
-                            corr,
-                            progress,
-                            "incomplete_review_context",
-                            &reason,
-                            None,
-                        )
+                        .hold_unrenderable_verification(pr, corr, progress, &reason)
                         .await;
                 }
                 return Err(err);
@@ -616,6 +609,11 @@ impl IssueAgentRunner {
                 Ok(p) => p,
                 Err(err) => {
                     let _ = review_wt.cleanup();
+                    if !history.targets.is_empty() {
+                        return self
+                            .hold_unrenderable_verification(pr, corr, progress, &err.to_string())
+                            .await;
+                    }
                     return self
                         .handle_stage4_terminal_failure(
                             pr,
@@ -1049,6 +1047,36 @@ impl IssueAgentRunner {
         suggestions
     }
 
+    async fn hold_unrenderable_verification(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        progress: &mut ReviewProgress,
+        detail: &str,
+    ) -> Result<CycleOutcome, AgentError> {
+        if let ControlFlow::Break(stale) = self.check_review_freshness(pr, false, progress).await? {
+            return Ok(stale);
+        }
+        let reason = "review_verification_unrenderable";
+        let comment = format!(
+            "## Peer review paused (`{reason}`)\n\n\
+             No review was run on `{}`. {detail}\n\n\
+             Check the complete review history and built-in template. Split the change or \
+             adjust the indicated `prompts.budgets` limit on the trusted default branch. \
+             After correcting the input or policy, confirm CI on the latest head, restore \
+             `{LABEL_NEEDS_REVIEW}` on the Ready PR and clear `{LABEL_NEEDS_HUMAN}` on both \
+             the linked issue and PR.",
+            pr.head_sha
+        );
+        self.pause_peer_review(pr, corr, reason, &comment, progress.check.as_slice())
+            .await?;
+        Ok(CycleOutcome::PeerReviewFailed {
+            pr_number: pr.number,
+            escalated: true,
+            reason_code: reason.into(),
+        })
+    }
+
     async fn handle_stage4_terminal_failure(
         &self,
         pr: &AgentPullRequest,
@@ -1154,17 +1182,7 @@ impl IssueAgentRunner {
         self.emit_retry_checked(corr, "review_failures", next_failures, limit, exceeded);
 
         if exceeded {
-            self.ports
-                .github
-                .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
-                .await?;
-            self.ports
-                .github
-                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
-                .await?;
-            self.label_peer_review_issue(corr).await;
-
-            self.notify_peer_review_escalation(
+            self.pause_peer_review(
                 pr,
                 corr,
                 "max_review_failures_exceeded",
@@ -1179,6 +1197,27 @@ impl IssueAgentRunner {
             escalated: exceeded,
             reason_code: reason_code.to_string(),
         })
+    }
+
+    async fn pause_peer_review(
+        &self,
+        pr: &AgentPullRequest,
+        corr: &CorrelationContext,
+        reason: &str,
+        comment: &str,
+        checks: &[EscalationCheck],
+    ) -> Result<(), AgentError> {
+        self.ports
+            .github
+            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+            .await?;
+        self.label_peer_review_issue(corr).await;
+        self.ports
+            .github
+            .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+            .await?;
+        self.notify_peer_review_escalation(pr, corr, reason, comment, checks)
+            .await
     }
 
     // Pause the linked issue without changing the author's assignment or Backlog row.

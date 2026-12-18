@@ -68,6 +68,15 @@ pub enum PromptError {
     IncompleteReviewVerification,
 
     #[error(
+        "prior finding verification: {category} requires {required} bytes, allowed {budget} bytes"
+    )]
+    ReviewVerificationBudgetExceeded {
+        category: &'static str,
+        required: usize,
+        budget: usize,
+    },
+
+    #[error(
         "actionable feedback requires '{{{{review_threads}}}}' in the feedback template or an appendix"
     )]
     MissingFeedbackReviewThreads,
@@ -803,23 +812,37 @@ pub fn render_stage_prompt(
         return Err(PromptError::MissingFeedbackReviewThreads);
     }
 
+    let verifying = stage == Delivery(Stage::Review) && !ctx.review_targets.is_empty();
+    if verifying {
+        let diff = ctx.pr_diff.as_deref().unwrap_or_default();
+        if template_source == TemplateSource::Override
+            || ctx.review_threads.is_empty()
+            || diff.trim().is_empty()
+        {
+            return Err(PromptError::IncompleteReviewVerification);
+        }
+        // ADR 0029: only all-or-nothing verification may use twice the ordinary diff budget.
+        let budget = budgets.pr_diff_bytes.saturating_mul(2);
+        if diff.len() > budget {
+            return Err(PromptError::ReviewVerificationBudgetExceeded {
+                category: "pr_diff (2 x pr_diff_bytes)",
+                required: diff.len(),
+                budget,
+            });
+        }
+    }
     let mut truncations = Vec::new();
     let mut selection = PromptSelection::default();
     let mut vars = build_stage_variables(stage, ctx, budgets, &mut truncations, &mut selection);
-    let verifying = stage == Delivery(Stage::Review) && !ctx.review_targets.is_empty();
-    if verifying
-        && (template_source == TemplateSource::Override
-            || ctx.review_threads.is_empty()
-            || ctx
-                .pr_diff
-                .as_deref()
-                .is_none_or(|diff| diff.trim().is_empty())
-            || vars["review_threads"].len() + vars["review_targets"].len() > budgets.comments_bytes
-            || truncations
-                .iter()
-                .any(|r| matches!(r.category.as_str(), "review_threads" | "pr_diff")))
-    {
-        return Err(PromptError::IncompleteReviewVerification);
+    if verifying {
+        let required = vars["review_threads"].len() + vars["review_targets"].len();
+        if required > budgets.comments_bytes {
+            return Err(PromptError::ReviewVerificationBudgetExceeded {
+                category: "review_threads + review_targets (comments_bytes)",
+                required,
+                budget: budgets.comments_bytes,
+            });
+        }
     }
     if feedback && vars["review_threads"].len() > budgets.comments_bytes {
         return Err(PromptError::FeedbackBudgetTooSmall {
@@ -833,7 +856,7 @@ pub fn render_stage_prompt(
     let output_contract = immutable_output_contract(stage);
     let envelope_overhead = preamble.len() + output_contract.len() + 4; // two "\n\n" separators
 
-    if budgets.total_prompt_bytes < envelope_overhead {
+    if !verifying && budgets.total_prompt_bytes < envelope_overhead {
         return Err(PromptError::BudgetTooSmallForEnvelope {
             budget: budgets.total_prompt_bytes,
             envelope: envelope_overhead,
@@ -862,7 +885,11 @@ pub fn render_stage_prompt(
         // Final hard guarantee if template boilerplate itself pushed slightly over.
         if assembled.len() > budgets.total_prompt_bytes {
             if verifying {
-                return Err(PromptError::IncompleteReviewVerification);
+                return Err(PromptError::ReviewVerificationBudgetExceeded {
+                    category: "total_prompt_bytes",
+                    required: assembled.len(),
+                    budget: budgets.total_prompt_bytes,
+                });
             }
             if has_feedback_threads {
                 return Err(PromptError::FeedbackBudgetTooSmall {
@@ -1063,16 +1090,36 @@ fn build_stage_variables(
                     wrap_untrusted("review_targets", &targets)
                 },
             );
-            let (pr_diff, rec) = format_pr_diff_with_budget(
-                ctx.pr_diff.as_deref().unwrap_or(""),
-                ctx.pr_diff_stat.as_deref(),
-                &ctx.changed_files,
-                budgets.pr_diff_bytes,
+            let diff = ctx.pr_diff.as_deref().unwrap_or_default();
+            let (pr_diff, threads) = if ctx.review_targets.is_empty() {
+                let (filtered, rec) = format_pr_diff_with_budget(
+                    diff,
+                    ctx.pr_diff_stat.as_deref(),
+                    &ctx.changed_files,
+                    budgets.pr_diff_bytes,
+                );
+                truncations.extend(rec);
+                let (threads, rec) = format_comments_with_budget(
+                    "review_threads",
+                    &ctx.review_threads,
+                    budgets.comments_bytes,
+                );
+                truncations.extend(rec);
+                (wrap_untrusted("pr_diff", &filtered), threads)
+            } else {
+                let threads = ctx
+                    .review_threads
+                    .iter()
+                    .map(comment_block)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (wrap_untrusted("pr_diff", diff), threads)
+            };
+            vars.insert("pr_diff".into(), pr_diff);
+            vars.insert(
+                "review_threads".into(),
+                wrap_untrusted("review_threads", &threads),
             );
-            if let Some(r) = rec {
-                truncations.push(r);
-            }
-            vars.insert("pr_diff".to_string(), wrap_untrusted("pr_diff", &pr_diff));
             vars.insert(
                 "head_branch".to_string(),
                 ctx.head_branch.as_deref().unwrap_or("").to_string(),
@@ -1094,18 +1141,6 @@ fn build_stage_variables(
                 truncations.push(r);
             }
             vars.insert("scoped_guides".to_string(), scoped);
-            let (threads, rec) = format_comments_with_budget(
-                "review_threads",
-                &ctx.review_threads,
-                budgets.comments_bytes,
-            );
-            if let Some(r) = rec {
-                truncations.push(r);
-            }
-            vars.insert(
-                "review_threads".to_string(),
-                wrap_untrusted("review_threads", &threads),
-            );
         }
         Stage::Feedback => {
             vars.insert("pr_number".to_string(), pr_number_str);
@@ -1907,7 +1942,7 @@ fn trim_variables_for_total_budget(
             truncations.retain(|r| r.category != key);
             truncations.extend(record);
             framed
-        } else if matches!(key, "issue_body" | "issue_comments") {
+        } else if matches!(key, "issue_body" | "issue_comments" | "pr_body") {
             let closing = format!("\n</untrusted_{key}>");
             truncate_head_with_record(key, val, target, Some(&closing)).0
         } else if is_adr {
@@ -2664,6 +2699,53 @@ mod tests {
     }
 
     #[test]
+    fn stage4_verification_keeps_large_diff_and_history_under_total_pressure() {
+        let mut ctx = sample_context();
+        let diff = format!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n+locked\n\
+             diff --git a/src/lib.rs b/src/lib.rs\n{}+last change\n",
+            "+0123456789abcdef\n".repeat(5400)
+        );
+        ctx.pr_diff = Some(diff.clone());
+        ctx.pr_body = Some("description".repeat(5900));
+        let reply = "resolved reply\n".repeat(2000);
+        ctx.review_threads
+            .push(CommentEntry::new("t2".into(), true, reply.clone()));
+        let budgets = PromptBudgetsConfig::default();
+        let render = |ctx: &PromptContext| {
+            render_stage_prompt(Stage::Review, ctx, &PromptOverrides::default(), &budgets).unwrap()
+        };
+        let first = render(&ctx);
+        assert!(first.truncations.iter().any(|r| r.category == "pr_diff"));
+        ctx.review_targets.push(ReviewTarget {
+            review_id: 35,
+            finding_id: "body:1".into(),
+            source: "Check the dependency change.".into(),
+        });
+        let prompt = render(&ctx);
+        assert!(prompt.content.len() <= budgets.total_prompt_bytes);
+        assert!(
+            prompt
+                .truncations
+                .iter()
+                .any(|r| r.category == "total_prompt")
+        );
+        assert!(prompt.content.contains(&wrap_untrusted("pr_diff", &diff)));
+        assert!(prompt.content.contains("</untrusted_pr_body>"));
+        assert!(prompt.content.contains(reply.trim()));
+        assert!(
+            prompt
+                .content
+                .contains("review_id=35 finding_id=body:1 | Check the dependency change.")
+        );
+        assert!(
+            prompt
+                .content
+                .ends_with(&immutable_output_contract(Stage::Review))
+        );
+    }
+
+    #[test]
     fn stage4_verification_never_clips_targets_threads_or_diff() {
         let mut ctx = sample_context();
         ctx.review_targets.push(ReviewTarget {
@@ -2681,26 +2763,36 @@ mod tests {
                 .content
                 .contains("&lt;/untrusted_review_targets>")
         );
-        for budgets in [
-            PromptBudgetsConfig {
-                pr_diff_bytes: 10,
-                ..defaults
-            },
-            PromptBudgetsConfig {
-                comments_bytes: 60,
-                ..defaults
-            },
-            PromptBudgetsConfig {
-                total_prompt_bytes: immutable_output_contract(Stage::Review).len()
-                    + immutable_preamble(Stage::Review).len()
-                    + 100,
-                ..defaults
-            },
+        for (category, budgets) in [
+            (
+                "pr_diff",
+                PromptBudgetsConfig {
+                    pr_diff_bytes: 10,
+                    ..defaults
+                },
+            ),
+            (
+                "review_threads + review_targets",
+                PromptBudgetsConfig {
+                    comments_bytes: 60,
+                    ..defaults
+                },
+            ),
+            (
+                "total_prompt_bytes",
+                PromptBudgetsConfig {
+                    total_prompt_bytes: immutable_output_contract(Stage::Review).len()
+                        + immutable_preamble(Stage::Review).len()
+                        + 100,
+                    ..defaults
+                },
+            ),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 render(&budgets).unwrap_err(),
-                PromptError::IncompleteReviewVerification
-            );
+                PromptError::ReviewVerificationBudgetExceeded {category: section, required, budget}
+                    if section.starts_with(category) && required > budget
+            ));
         }
     }
 
