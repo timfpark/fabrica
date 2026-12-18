@@ -266,6 +266,37 @@ async fn stage4_transfer_after_renewal_prevents_timeout_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stage4_renews_during_backoff_and_discards_a_transferred_claim() {
+    let (github, runner, _) = long_review("alpha[bot]", false);
+    let mut runner = runner.with_transient_retry_base_delay(Duration::from_secs(80));
+    runner.config.polling.review_claim_timeout_seconds = 100;
+    let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+        Ok(stage_result(StageOutcome::TransientError, 0.0))
+    })]);
+    runner.ports.stage_runner = stages.clone();
+    let (result, ()) = tokio::join!(runner.run_once(), async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(
+            state
+                .posted_comments
+                .iter()
+                .filter(|(_, body)| body.contains("state=claimed"))
+                .count(),
+            2
+        );
+        state.pr_conversation_comments.clear();
+        state.open_prs[0].assignees = vec!["gamma".into()];
+    });
+    assert!(matches!(
+        result.unwrap(),
+        CycleOutcome::PeerReviewDiscardedStale { .. }
+    ));
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
+    assert_eq!(github.0.lock().unwrap().submitted_reviews.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stage4_rechecks_live_review_after_each_transient_backoff() {
     #[derive(Clone, Copy, Debug)]
     enum Change {

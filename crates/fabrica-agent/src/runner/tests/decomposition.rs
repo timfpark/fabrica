@@ -276,6 +276,129 @@ fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) ->
 }
 
 #[tokio::test]
+async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retries() {
+    use crate::runner::planning::{PlanningSnapshot, SplitPlanner};
+    use crate::stage_runtime::StageRuntime;
+    use fabrica_core::decomposition::DecompositionRequest;
+    use fabrica_core::telemetry::WorkflowId;
+
+    let clock = FakeRuntime::new();
+    let telemetry = RecordingTelemetry::new();
+    let git = FakeGitWorkspace::new();
+    let worktree = git.create_detached_readiness_worktree("preview").unwrap();
+    let mut config = FabricaConfig::default();
+    config.decomposition.mode = DecompositionMode::Auto;
+    config.decomposition.max_credits = Some(2.5);
+    let request = DecompositionRequest {
+        issue_number: 11,
+        trigger_source: TriggerSource::ProactiveGrooming,
+        delivery_surface: DeliverySurface::GroomingProposalBundle,
+        seed_rationale: None,
+        seed_subtasks: vec![],
+        backlog_snapshot: BTreeMap::from([(12, vec![11])]),
+        config: config.decomposition.clone(),
+    };
+    let mut snapshot = PlanningSnapshot {
+        prompt: PromptContext {
+            repo: "example/repo".into(),
+            issue_number: 11,
+            base_branch: Some("trunk".into()),
+            backlog_snapshot: json!(request.backlog_snapshot).to_string(),
+            decomposition: request.config.clone(),
+            ..Default::default()
+        },
+        request,
+        issue_hash: "issue".into(),
+        adr_hash: "adrs".into(),
+        depth: 0,
+        worktree,
+    };
+    let stages = FakeStageRunner::new(vec![
+        Box::new(|_, req, budget| {
+            budget.record_invocation(req.stage, Some(0.5));
+            Ok(stage_result(StageOutcome::TransientError, 0.5))
+        }),
+        Box::new(|cfg, req, budget| {
+            assert_eq!(
+                budget.planning_credits(req.stage, cfg.decomposition.max_credits),
+                Ok(Some(1.5))
+            );
+            assert_eq!(
+                req.correlation.workflow.as_ref().unwrap().as_str(),
+                "preview"
+            );
+            assert_eq!(req.correlation.base_sha.as_ref().unwrap(), &req.base_sha);
+            budget.record_invocation(req.stage, Some(0.5));
+            Ok(stage_result(StageOutcome::Timeout, 0.5))
+        }),
+        draft(true, false),
+        critique("approve"),
+    ]);
+    let redactor = RwLock::new(SecretRedactor::new());
+    let planner = SplitPlanner {
+        stages: StageRuntime {
+            config: &config,
+            runner: stages.as_ref(),
+            clock: clock.as_ref(),
+            telemetry: telemetry.as_ref(),
+            redactor: &redactor,
+            transient_retry_base_delay: Duration::from_secs(2),
+        },
+        correlation: CorrelationContext {
+            workflow: Some(WorkflowId::new("preview").unwrap()),
+            repo: "example/repo".into(),
+            run_id: "preview-run".into(),
+            issue_number: Some(11),
+            ..Default::default()
+        },
+        host_profile: &HostProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpu_count: 2,
+            containerized: true,
+        },
+        copilot_home: None,
+        overrides: &|_| PromptOverrides::default(),
+    };
+    let mut budget = IssueCreditBudget::new(Some(4.0), 1.0);
+    budget.record_invocation(ReasoningStage::Decomposition, Some(0.5));
+    let proposal = planner
+        .draft_split(&mut snapshot, &mut budget)
+        .await
+        .unwrap();
+    assert_eq!(proposal.base_sha, snapshot.worktree.base_sha());
+    assert_eq!(
+        budget.planning_credits(
+            ReasoningStage::Decomposition,
+            config.decomposition.max_credits
+        ),
+        Err(fabrica_core::copilot::PlanningCreditError::Exhausted)
+    );
+    assert_eq!(
+        budget.planning_credits(ReasoningStage::Decomposition, None),
+        Ok(Some(0.5))
+    );
+    assert_eq!(*clock.sleeps.lock().unwrap(), [Duration::from_secs(2)]);
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 4);
+    assert_eq!(git.live_worktree_count(), 1);
+    snapshot.worktree.cleanup().unwrap();
+    assert_eq!(git.live_worktree_count(), 0);
+    let records = telemetry.events();
+    assert!(records.iter().all(|e| e.workflow.as_str() == "preview"
+        && e.run_id == "preview-run"
+        && e.issue_number == Some(11)));
+    assert_eq!(
+        records.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+        [
+            events::DECOMPOSITION_STARTED,
+            events::PROMPT_RENDERED,
+            events::PROMPT_RENDERED,
+            events::DECOMPOSITION_CRITIQUE_COMPLETED
+        ]
+    );
+}
+
+#[tokio::test]
 async fn decomposition_planner_returns_the_same_redacted_revision_without_claiming_or_publishing() {
     let mut ids = Vec::new();
     for manual in [true, false] {

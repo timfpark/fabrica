@@ -1,17 +1,18 @@
+use crate::stage_runtime::{StageAttemptOutcome, StagePhase, StageRuntime};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
-    LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunError,
-    StageRunRequest, StageRunResult, StageRunnerPort, TIER1_EXCLUDED_LABELS,
-    count_conwip_active_items, count_extra_conwip_pr_items, extract_decision_summary,
-    extract_pr_linked_issues_with_verified_trace, extract_pr_linked_issues_without_trace,
-    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
-    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
-    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
+    LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
+    extract_decision_summary, extract_pr_linked_issues_with_verified_trace,
+    extract_pr_linked_issues_without_trace, extract_subsystems_from_issue_body,
+    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
+    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
+    is_issue_eligible_for_tier1_resume, is_issue_eligible_for_tier3_claim,
+    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
+    verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -31,7 +32,7 @@ use fabrica_core::convergence::{
     needs_pre_review_sync, offline_blocking_bot_review_wait_since, review_ci_ready,
     summarize_check_runs, summarize_head_ci,
 };
-use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
+use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent};
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::marker::{
     MarkerActor, MarkerEntityType, MarkerRejection, TraceVerificationContext, TrustedActorPolicy,
@@ -42,7 +43,7 @@ use fabrica_core::output::{
     ReadinessVerdict, ReviewVerdict, StageOutput,
 };
 use fabrica_core::prompt::{
-    AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, render_stage_prompt,
+    AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, PromptOverrides,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::{ReasoningStage, Stage};
@@ -59,7 +60,6 @@ use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use fabrica_core::worktree::issue_branch_name;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -70,8 +70,6 @@ pub mod delivery;
 mod observation;
 mod planning;
 
-const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
-const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_REASON: &str = "attempt_marker_format_failed";
@@ -168,54 +166,6 @@ pub struct RunnerPorts {
     pub redactor: Arc<RwLock<SecretRedactor>>,
 }
 
-/// Close the active phase even on early returns (including readiness bounces and errors).
-pub(crate) struct StagePhase<'a> {
-    ports: &'a RunnerPorts,
-    pub(crate) corr: CorrelationContext,
-    phase: &'static str,
-    started_at: DateTime<Utc>,
-    emitted: bool,
-}
-
-impl StagePhase<'_> {
-    pub(crate) fn finish(mut self) -> DateTime<Utc> {
-        self.emit_now()
-    }
-
-    /// Close the current segment before polling sleeps, even if the wait is cancelled.
-    pub(crate) async fn sleep_or_shutdown(&mut self, duration: Duration) -> bool {
-        self.emit_now();
-        if self.ports.runtime.sleep_or_shutdown(duration).await {
-            return true;
-        }
-        self.started_at = self.ports.runtime.now_utc();
-        self.emitted = false;
-        false
-    }
-
-    fn emit_now(&mut self) -> DateTime<Utc> {
-        let completed_at = self.ports.runtime.now_utc();
-        if !self.emitted {
-            self.emitted = true;
-            self.ports.telemetry.emit(LogRecord::stage_completed(
-                &self.corr,
-                self.phase,
-                self.started_at,
-                completed_at,
-            ));
-        }
-        completed_at
-    }
-}
-
-impl Drop for StagePhase<'_> {
-    fn drop(&mut self) {
-        if !self.emitted {
-            let _ = self.emit_now();
-        }
-    }
-}
-
 /// Outcome of a single [`IssueAgentRunner::run_once`] poll/execution cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleOutcome {
@@ -287,19 +237,6 @@ pub enum CycleOutcome {
 pub struct AgentRunSummary {
     pub cycles_executed: u64,
     pub last_outcome: CycleOutcome,
-}
-
-pub(crate) enum StageAttemptOutcome {
-    Completed(Box<StageRunResult>),
-    Cancelled,
-    BudgetExceeded { spent: f64, limit: f64 },
-    Failed { reason_code: String, detail: String },
-}
-
-#[derive(Default)]
-pub(crate) struct StageRetries {
-    transient: u32,
-    timeout: u32,
 }
 
 pub(crate) enum LocalGateOutcome {
@@ -2697,7 +2634,9 @@ impl IssueAgentRunner {
 
         drop(setup);
         let readiness_attempt = self
-            .run_stage_with_retries(&readiness_req, &mut issue_budget)
+            .stages()
+            .attempts(&readiness_req, &mut issue_budget)
+            .run()
             .await;
         let post_run = self.stage_phase(&readiness_req.correlation, "post_run");
 
@@ -2713,7 +2652,7 @@ impl IssueAgentRunner {
                         Stage::Readiness,
                         "budget_exceeded",
                         &format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
                         &issue_budget,
@@ -2938,7 +2877,9 @@ impl IssueAgentRunner {
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
         drop(setup);
         let impl_attempt = self
-            .run_stage_with_retries(&impl_req, &mut issue_budget)
+            .stages()
+            .attempts(&impl_req, &mut issue_budget)
+            .run()
             .await;
         let post_run = self.stage_phase(&impl_req.correlation, "post_run");
         let impl_output: ImplementationOutput = match impl_attempt {
@@ -2954,7 +2895,7 @@ impl IssueAgentRunner {
                         Stage::Implementation,
                         "budget_exceeded",
                         &format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
                         &issue_budget,
@@ -3450,17 +3391,20 @@ impl IssueAgentRunner {
             };
 
             drop(setup);
-            let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
+            let attempt = self
+                .stages()
+                .attempts(&ci_fix_req, issue_budget)
+                .run()
+                .await;
             let _post_run = self.stage_phase(&ci_fix_req.correlation, "post_run");
             match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                    self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
                     return Ok(LocalGateOutcome::Escalated {
                         stage: Stage::CiFix,
                         reason_code: "budget_exceeded".to_string(),
                         detail: format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                     });
                 }
@@ -3607,96 +3551,14 @@ impl IssueAgentRunner {
         }
     }
 
-    pub(crate) async fn run_stage_with_retries(
-        &self,
-        req: &StageRunRequest,
-        issue_budget: &mut IssueCreditBudget,
-    ) -> StageAttemptOutcome {
-        let mut retries = StageRetries::default();
-        loop {
-            if let Break(outcome) = self
-                .run_stage_attempt(req, issue_budget, &mut retries)
-                .await
-            {
-                return outcome;
-            }
-        }
-    }
-
-    /// Continue only when another attempt is allowed and any backoff has elapsed.
-    pub(crate) async fn run_stage_attempt(
-        &self,
-        req: &StageRunRequest,
-        issue_budget: &mut IssueCreditBudget,
-        retries: &mut StageRetries,
-    ) -> ControlFlow<StageAttemptOutcome> {
-        if self.ports.runtime.is_shutdown() {
-            return Break(StageAttemptOutcome::Cancelled);
-        }
-        if let Err(error) =
-            issue_budget.planning_credits(req.stage, self.config.decomposition.max_credits)
-        {
-            return Break(StageAttemptOutcome::Failed {
-                reason_code: "credit_exceeded".into(),
-                detail: error.to_string(),
-            });
-        }
-        let is_readonly = matches!(
-            req.stage.workspace_mode(),
-            fabrica_core::stage::WorkspaceMode::ReadOnly
-        );
-        let res = match self
-            .ports
-            .stage_runner
-            .execute_stage(&self.config, req, issue_budget)
-            .await
-        {
-            Ok(res) => res,
-            Err(StageRunError::Cancelled) => return Break(StageAttemptOutcome::Cancelled),
-            Err(StageRunError::IssueBudgetExceeded { spent, limit }) => {
-                return Break(StageAttemptOutcome::BudgetExceeded { spent, limit });
-            }
-            Err(StageRunError::Harness(msg)) => {
-                return Break(StageAttemptOutcome::Failed {
-                    reason_code: "harness_error".to_string(),
-                    detail: self.redact(&msg),
-                });
-            }
-        };
-        if res.cancelled {
-            return Break(StageAttemptOutcome::Cancelled);
-        }
-        if res.issue_budget_exceeded {
-            return Break(StageAttemptOutcome::BudgetExceeded {
-                spent: issue_budget.spent(),
-                limit: issue_budget.limit().unwrap_or(0.0),
-            });
-        }
-        match res.outcome {
-            StageOutcome::Success => Break(StageAttemptOutcome::Completed(Box::new(res))),
-            StageOutcome::TransientError if retries.transient < MAX_TRANSIENT_STAGE_RETRIES => {
-                let backoff = self
-                    .transient_retry_base_delay
-                    .saturating_mul(1u32 << retries.transient.min(4));
-                retries.transient += 1;
-                if self.ports.runtime.sleep_or_shutdown(backoff).await {
-                    Break(StageAttemptOutcome::Cancelled)
-                } else {
-                    Continue(())
-                }
-            }
-            StageOutcome::Timeout
-                if is_readonly && retries.timeout < MAX_READONLY_TIMEOUT_RETRIES =>
-            {
-                retries.timeout += 1;
-                Continue(())
-            }
-            other => Break(StageAttemptOutcome::Failed {
-                reason_code: other.as_str().to_string(),
-                detail: res
-                    .detail
-                    .unwrap_or_else(|| format!("stage exited with {}", other.as_str())),
-            }),
+    pub(crate) fn stages(&self) -> StageRuntime<'_> {
+        StageRuntime {
+            config: &self.config,
+            runner: self.ports.stage_runner.as_ref(),
+            clock: self.ports.runtime.as_ref(),
+            telemetry: self.ports.telemetry.as_ref(),
+            redactor: &self.ports.redactor,
+            transient_retry_base_delay: self.transient_retry_base_delay,
         }
     }
 
@@ -3947,50 +3809,16 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
     ) -> Result<String, AgentError> {
         let stage = stage.into();
-        let overrides = self
-            .ports
+        self.stages()
+            .render_prompt(stage, ctx, corr, &self.prompt_overrides(stage))
+            .map_err(|e| AgentError::Prompt(e.to_string()))
+    }
+
+    fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
+        self.ports
             .git
             .load_prompt_overrides(&self.config.prompts.dir, stage)
-            .unwrap_or_default();
-        let rendered = render_stage_prompt(stage, ctx, &overrides, &self.config.prompts.budgets)
-            .map_err(|e| AgentError::Prompt(e.to_string()))?;
-
-        let now = self.ports.runtime.now_utc();
-        for trunc in &rendered.truncations {
-            let mut fields = Map::new();
-            fields.insert("category".to_string(), json!(trunc.category));
-            fields.insert("original_bytes".to_string(), json!(trunc.original_bytes));
-            fields.insert("budget_bytes".to_string(), json!(trunc.budget_bytes));
-            fields.insert("omitted_bytes".to_string(), json!(trunc.omitted_bytes));
-            self.ports.telemetry.emit(LogRecord::new(
-                LogLevel::Warn,
-                events::PROMPT_TRUNCATED,
-                corr,
-                now,
-                fields,
-            ));
-        }
-
-        let mut fields = Map::new();
-        fields.insert(
-            "template_source".to_string(),
-            json!(rendered.template_source),
-        );
-        fields.insert("append_files".to_string(), json!(rendered.append_files));
-        fields.insert("rendered_bytes".to_string(), json!(rendered.rendered_bytes));
-        fields.insert(
-            "truncated".to_string(),
-            json!(!rendered.truncations.is_empty()),
-        );
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Debug,
-            events::PROMPT_RENDERED,
-            corr,
-            now,
-            fields,
-        ));
-
-        Ok(rendered.content)
+            .unwrap_or_default()
     }
 
     fn base_corr(&self) -> CorrelationContext {
@@ -4015,11 +3843,7 @@ impl IssueAgentRunner {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        self.ports
-            .redactor
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redact(text)
+        self.stages().redact(text)
     }
 
     pub(crate) fn stage_phase(
@@ -4027,13 +3851,7 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         phase: &'static str,
     ) -> StagePhase<'_> {
-        StagePhase {
-            ports: &self.ports,
-            corr: corr.clone(),
-            phase,
-            started_at: self.ports.runtime.now_utc(),
-            emitted: false,
-        }
+        self.stages().phase(corr, phase)
     }
 
     pub(crate) fn emit_stage_transition(
@@ -4230,26 +4048,6 @@ impl IssueAgentRunner {
             level,
             events::CI_RUN_COMPLETED,
             &record_corr,
-            self.ports.runtime.now_utc(),
-            fields,
-        ));
-    }
-
-    pub(crate) fn emit_budget_exceeded(
-        &self,
-        corr: &CorrelationContext,
-        scope: &str,
-        credits_used: f64,
-        credit_limit: f64,
-    ) {
-        let mut fields = Map::new();
-        fields.insert("scope".to_string(), json!(scope));
-        fields.insert("credits_used".to_string(), json!(credits_used));
-        fields.insert("credit_limit".to_string(), json!(credit_limit));
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::BUDGET_EXCEEDED,
-            corr,
             self.ports.runtime.now_utc(),
             fields,
         ));
@@ -4564,7 +4362,8 @@ mod tests {
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
         IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, LabelApplication,
-        LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
+        LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome, StageRunError,
+        StageRunResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4573,7 +4372,7 @@ mod tests {
         PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
         ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
     };
-    use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
+    use fabrica_core::copilot::{BoxFuture, LocalTimingTotals, StageOutcome};
     use fabrica_core::output::{
         CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
         DispositionAction, ExtractionSource, FeedbackDisposition, FeedbackOutput, FeedbackStatus,
@@ -6557,13 +6356,21 @@ mod tests {
 
     fn ok_stage_result(output: StageOutput, credits: f64) -> StageRunResult {
         StageRunResult {
-            session_id: "sess-1".to_string(),
-            outcome: StageOutcome::Success,
             exit_code: Some(0),
             parsed_output: Some(ParsedStageOutput {
                 output,
                 source: ExtractionSource::Sentinels,
             }),
+            ..stage_result(StageOutcome::Success, credits)
+        }
+    }
+
+    fn stage_result(outcome: StageOutcome, credits: f64) -> StageRunResult {
+        StageRunResult {
+            session_id: "sess-1".to_string(),
+            outcome,
+            exit_code: None,
+            parsed_output: None,
             repaired: false,
             duration_ms: 100,
             timing_totals: LocalTimingTotals::default(),

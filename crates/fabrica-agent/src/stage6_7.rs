@@ -1,6 +1,7 @@
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
-use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
+use crate::stage_runtime::StageAttemptOutcome;
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
@@ -1006,7 +1007,7 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let attempt = self.run_stage_with_retries(&req, issue_budget).await;
+        let attempt = self.stages().attempts(&req, issue_budget).run().await;
         let _post_run = self.stage_phase(s7_corr, "post_run");
         let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
@@ -1032,7 +1033,6 @@ impl IssueAgentRunner {
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
-                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,
