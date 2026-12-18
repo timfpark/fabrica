@@ -10,6 +10,19 @@ use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
 
 pub const SSE_EVENT_GITHUB_WAKEUP: &str = "github.wakeup";
 
+/// A live hint or a gap in delivery. Neither is evidence of GitHub state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wakeup {
+    Hint(GitHubWakeup),
+    Refresh,
+}
+
+/// Optional, single-consumer input to a runner wait. Keep the ordinary poll timer
+/// running; `None` means the source has stopped. Cancelling a wait is safe.
+pub trait WakeupPort: Send + Sync {
+    fn next(&mut self) -> crate::telemetry_api::BoxFuture<'_, Option<Wakeup>>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
