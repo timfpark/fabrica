@@ -18,7 +18,7 @@ use doctor::{
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
 use fabrica_agent::runner::{
-    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts,
+    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts, delivery,
 };
 use fabrica_agent::runner_lease::RunnerLeaseGuard;
 use fabrica_agent::runtime::SystemAgentRuntime;
@@ -861,16 +861,18 @@ async fn run_session(session: RunSession) -> ExitCode {
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
         .with_work_graph_capabilities(outcome.work_graph_capabilities);
-    let run_result = if args.once {
-        runner.run_once().await
+    let mode = if args.once {
+        delivery::Mode::Once
     } else if args.exit_on_main_update {
-        runner
-            .run_until_main_update(args.update_baseline_sha.clone())
-            .await
-            .map(|summary| summary.last_outcome)
+        delivery::Mode::UntilMainUpdate {
+            baseline_sha: args.update_baseline_sha,
+        }
     } else {
-        runner.run_loop().await.map(|summary| summary.last_outcome)
+        delivery::Mode::Continuous
     };
+    let run_result = delivery::run(&mut runner, mode)
+        .await
+        .map(|summary| summary.last_outcome);
 
     let _ = heartbeat_stop_tx.send(true);
     if let Some(handle) = heartbeat_handle {

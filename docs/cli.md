@@ -40,7 +40,7 @@ Delivery `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBA
 
 The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
 
-The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. The CLI validates these settings and previews both read-only prompts. Setting `manual` or `auto` alone does not schedule work or create issues.
+The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. In `manual` or `auto`, the proposing agent creates children only after [human approval](./operations.md#approve-a-proposed-split).
 
 ### External CI before review
 

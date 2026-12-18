@@ -53,6 +53,12 @@ New pool manifests already request Checks (Read and write) for writers and Commi
 
 If you decline an optional upgrade, `auto` can launch without publishing Check Runs. Missing status access can leave only Check Runs available for CI, and policies requiring complete evidence can still wait. `enforce` withholds all launch blocks until every writer has Checks write access. Disabled features do not require permission upgrades.
 
+### Approve a proposed split
+
+Decomposition defaults to `off`. Applying an approved split uses the existing Issues permissions and coordination labels. In `manual` or `auto`, review the proposal on the `needs-clarification` parent, including the child scopes, downstream rewrites and any new prerequisites for a retained parent. A human collaborator with write access can comment `/fabrica approve-split <proposal_id>` to accept the recommended choices, append overrides such as `d1=opt_b`, or use `/fabrica decline-split <proposal_id>`.
+
+Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows. A replaced parent closes as `not_planned`; a rescoped parent stays open. Native parent and dependency links still require separate verification.
+
 ### Activate default-branch protection before upgrading runners
 
 **Before starting or upgrading the pool**, review and merge scoped `.github/CODEOWNERS` changes in the setup PR. Cover `merge.require_human_paths` and the ownership file itself without a catch-all. If no protection or conflicting Ruleset exists, have a human repository administrator review the `fabrica onboard` JSON, including CI names, and confirm creation separately.
