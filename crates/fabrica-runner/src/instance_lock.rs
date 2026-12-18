@@ -84,6 +84,7 @@ fn format_already_running(
 #[derive(Debug)]
 pub struct InstanceLockGuard {
     file: File,
+    pub previous: Option<InstanceLockMetadata>,
     #[cfg_attr(not(test), allow(dead_code))]
     path: PathBuf,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -233,12 +234,14 @@ pub fn acquire_in_dir(
 
     match file.try_lock() {
         Ok(()) => {
+            let previous = serde_json::from_reader((&mut file).take(64 * 1024)).ok();
             write_metadata(&mut file, &metadata).map_err(|source| InstanceLockError::Io {
                 lock_path: lock_path.clone(),
                 source,
             })?;
             Ok(InstanceLockGuard {
                 file,
+                previous,
                 path: lock_path,
                 metadata,
             })
@@ -572,5 +575,9 @@ mod tests {
         )
         .expect("lock must be immediately re-acquirable after SIGKILL");
         assert_eq!(reacquired.metadata().run_id, "run-after-sigkill");
+        assert_eq!(
+            reacquired.previous.as_ref().unwrap().run_id,
+            "run-sigkill-child"
+        );
     }
 }

@@ -18,6 +18,12 @@ pub trait RunnerLease: Send + Sync {
         holder: &'a RunnerLeaseIdentity,
     ) -> BoxFuture<'a, Result<Self::Handle, RunnerLeaseError>>;
 
+    /// Uncached liveness probe. Only `acquire` may reclaim an expired lease.
+    fn current_version<'a>(
+        &'a self,
+        holder: &'a RunnerLeaseIdentity,
+    ) -> BoxFuture<'a, Result<Option<String>, RunnerLeaseError>>;
+
     fn renew<'a>(
         &'a self,
         lease: &'a mut Self::Handle,
@@ -68,6 +74,8 @@ pub enum RunnerLeaseError {
     InvalidIdentity,
     #[error("runner lease acquisition retry budget exhausted")]
     AcquireExhausted,
+    #[error("transient runner lease backend error: {0}")]
+    Transient(String),
     #[error("runner lease backend: {0}")]
     Backend(String),
 }

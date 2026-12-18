@@ -18,6 +18,7 @@ pub struct GitHubRunnerLeaseAdapter<E: GhExecutor> {
     ttl_seconds: u64,
     grace_seconds: u64,
     max_attempts: u32,
+    dead_local_holder: Option<(String, u32)>,
 }
 
 #[derive(Debug)]
@@ -35,7 +36,14 @@ impl AsRef<RunnerLeaseMetadata> for GitHubRunnerLease {
 
 impl From<GhError> for RunnerLeaseError {
     fn from(error: GhError) -> Self {
-        Self::Backend(error.to_string())
+        match error {
+            GhError::CommandFailed { .. }
+            | GhError::ApiStatus {
+                status_code: 429 | 500..=599,
+                ..
+            } => Self::Transient(error.to_string()),
+            _ => Self::Backend(error.to_string()),
+        }
     }
 }
 
@@ -56,7 +64,15 @@ impl<E: GhExecutor> GitHubRunnerLeaseAdapter<E> {
             ttl_seconds,
             grace_seconds: locks.clock_skew_grace_seconds,
             max_attempts: locks.max_acquire_attempts.max(1),
+            dead_local_holder: None,
         }
+    }
+
+    /// Only supply a dead PID proven by the previous owner of the same OS lock.
+    #[must_use]
+    pub fn with_dead_local_holder(mut self, run_id: String, pid: u32) -> Self {
+        self.dead_local_holder = Some((run_id, pid));
+        self
     }
 
     async fn delete_matching(
@@ -72,7 +88,8 @@ impl<E: GhExecutor> GitHubRunnerLeaseAdapter<E> {
         match self
             .gh
             .write_git_ref_once("DELETE", &endpoint, None)
-            .await?
+            .await
+            .map_err(|err| RunnerLeaseError::Backend(err.to_string()))?
         {
             204 => Ok(true),
             404 | 422 => Ok(false),
@@ -113,7 +130,16 @@ impl<E: GhExecutor> GitHubRunnerLeaseAdapter<E> {
             self.ttl_seconds,
             self.grace_seconds,
         );
-        if !expiry.expired {
+        let dead_local = metadata.as_ref().is_some_and(|active| {
+            let old = &active.holder;
+            old.run_id != holder.run_id
+                && old.pid != holder.pid
+                && self
+                    .dead_local_holder
+                    .as_ref()
+                    .is_some_and(|(id, pid)| *id == old.run_id && *pid == old.pid)
+        });
+        if !expiry.expired && !dead_local {
             if let Some(active) = &mut metadata {
                 active.stamp_renewal(commit.committer_date);
             }
@@ -127,7 +153,16 @@ impl<E: GhExecutor> GitHubRunnerLeaseAdapter<E> {
         }
         let jitter = compute_stale_delete_jitter_ms(rand::random());
         tokio::time::sleep(Duration::from_millis(jitter)).await;
-        self.delete_matching(repo, path, &sha).await?;
+        if self.delete_matching(repo, path, &sha).await? {
+            self.gh.report_stale_runner_lease(
+                path,
+                if expiry.expired {
+                    "expired"
+                } else {
+                    "dead_local_holder"
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -179,6 +214,21 @@ impl<E: GhExecutor> RunnerLease for GitHubRunnerLeaseAdapter<E> {
                 }
             }
             Err(RunnerLeaseError::AcquireExhausted)
+        })
+    }
+
+    fn current_version<'a>(
+        &'a self,
+        holder: &'a RunnerLeaseIdentity,
+    ) -> BoxFuture<'a, Result<Option<String>, RunnerLeaseError>> {
+        Box::pin(async move {
+            holder.validate()?;
+            let name = runner_lease_ref(&holder.agent);
+            Ok(self
+                .gh
+                .get_git_ref(&holder.repo, name.trim_start_matches("refs/"))
+                .await?
+                .sha)
         })
     }
 

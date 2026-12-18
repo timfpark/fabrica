@@ -54,6 +54,64 @@ fn adapter(client: &Arc<GhClient<MockGhExecutor>>) -> GitHubRunnerLeaseAdapter<M
 }
 
 #[tokio::test]
+async fn runner_refs_isolate_repositories_and_agent_identities() {
+    let client = Arc::new(check_client(
+        (0..3).flat_map(|_| acquisition(201)).collect(),
+    ));
+    let adapter = adapter(&client);
+    for (repo, agent) in [(REPO, AGENT), ("example/other", AGENT), (REPO, "peer[bot]")] {
+        let holder = RunnerLeaseIdentity {
+            repo: repo.into(),
+            agent: agent.into(),
+            ..identity()
+        };
+        adapter.acquire(&holder).await.unwrap();
+    }
+    let calls = client.executor.calls.lock().unwrap();
+    let keys: std::collections::HashSet<_> = calls
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|batch| {
+            (
+                batch[2].args[4].clone(),
+                check_body(&batch[2])["ref"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(keys.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_reclaim_needs_matching_dead_local_run_and_pid() {
+    for (run, pid, recover) in [
+        ("other-run", 42, true),
+        ("other-run", 41, false),
+        ("different", 42, false),
+    ] {
+        let mut replies = contention(STAMP);
+        if recover {
+            replies.extend([
+                response(200, r#"{"object":{"sha":"other"}}"#),
+                response(204, ""),
+                commit("fresh", STAMP, ""),
+                response(201, "{}"),
+            ]);
+        }
+        let client = Arc::new(check_client(replies));
+        let backend = adapter(&client).with_dead_local_holder(run.into(), pid);
+        let mut replacement = identity();
+        replacement.pid = 43;
+        let result = backend.acquire(&replacement).await;
+        if recover {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(RunnerLeaseError::Contended(_))));
+        }
+    }
+}
+
+#[tokio::test]
 async fn acquires_orphan_renews_by_fast_forward_and_releases_latest_sha() {
     let mut replies = acquisition(201);
     replies.extend([

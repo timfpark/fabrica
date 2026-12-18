@@ -231,6 +231,37 @@ elif [[ "$ARGS" == *"/git/ref/heads/trunk"* ]]; then
 elif [[ "$ARGS" == *"/git/ref/heads/fabrica/onboard"* ]]; then
   if [[ ! -f "$HOME/branch" ]]; then hdr "404 Not Found"; echo '{{}}'; exit 1; fi
   hdr "200 OK"; echo '{{"object":{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/commits/trunk"* ]]; then
+  hdr "200 OK"; echo '{{"commit":{{"tree":{{"sha":"tree"}}}}}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/ref/fabrica/locks/runner/"* ]]; then
+  hdr "200 OK"
+  if [[ ! -f "$HOME/held" ]]; then
+    echo '{{"object":{{"sha":"candidate"}}}}'
+  elif [[ ! -f "$HOME/observed" ]]; then
+    touch "$HOME/observed"; echo '{{"object":{{"sha":"initial"}}}}'
+  else
+    echo '{{"object":{{"sha":"renewed"}}}}'
+  fi
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* && -f "$HOME/held" ]]; then
+  hdr "200 OK"; cat "$HOME/${{5##*/}}"
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/commits"* && "$BODY_DATA" == *"fabrica:lease "* ]]; then
+  hdr "201 Created"; echo '{{"sha":"candidate","message":"","committer":{{"date":"2026-12-15T11:00:00Z"}}}}'
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/refs"* && -f "$HOME/held" ]]; then
+  hdr "422 Conflict"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
+  hdr "204 No Content"
+elif [[ "$ARGS" == *"PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
+  if [[ -z "${{WAIT_FOR_REJECTION:-}}" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
+  touch "$HOME/rejected"
+  hdr "422 Conflict"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"/issues?state=open&assignee="* ]]; then
+  if [[ -n "${{WAIT_FOR_REJECTION:-}}" ]]; then
+    for _ in {{1..100}}; do
+      if [[ -f "$HOME/rejected" ]]; then break; fi
+      sleep 0.05
+    done
+  fi
+  hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* ]]; then
   hdr "200 OK"
   if [[ "$ARGS" == *"/bbbbbbbb"* ]]; then
@@ -1246,6 +1277,156 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         assert!(text.contains("origin") && !text.contains("private-url-value"));
         assert!(!dir.path().join("calls").exists());
     }
+}
+
+#[cfg(unix)]
+fn runner_lease_command(root: &std::path::Path) -> Command {
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    install_fake_cli_tools(root, true, &root.join("calls"));
+    let cfg = root.join("config.yml");
+    std::fs::write(
+        &cfg,
+        "version: 1\nrepo: acme/demo\nlocks:\n  runner_lease_renew_interval_seconds: 1\n",
+    )
+    .unwrap();
+    let mut cmd = fabrica_bin();
+    cmd.current_dir(repo)
+        .args(["run", "--once", "--config"])
+        .arg(cfg)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("TMPDIR", root)
+        .env("FABRICA_INSTANCE_LOCK_DIR", root)
+        .env("GH_TOKEN", "synthetic-agent")
+        .env("COPILOT_GITHUB_TOKEN", "synthetic-copilot");
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_loss_aborts_active_poll_without_releasing_replacement() {
+    let dir = tempdir().unwrap();
+    let out = runner_lease_command(dir.path())
+        .env("WAIT_FOR_REJECTION", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("lock.ownership_lost"), "{stderr}");
+    assert!(stderr.contains("\"reason\":\"fatal_error\""), "{stderr}");
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"));
+    assert!(!calls.contains("DELETE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_sigterm_releases_before_process_exit() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    let mut child = runner_lease_command(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("runner.started") {
+            assert!(
+                Command::new("kill")
+                    .arg("-TERM")
+                    .arg(child.id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        stderr.push_str(&line);
+    }
+    assert!(child.wait().unwrap().success(), "{stderr}");
+    assert!(stderr.contains("\"reason\":\"signal\""), "{stderr}");
+    assert!(
+        stderr.contains("lock.released") && stderr.contains("\"verified\":true"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_released_even_when_worktree_setup_fails() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let out = runner_lease_command(root)
+        .arg("--workdir")
+        .arg(root.join("repo"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("lock.acquired") && stderr.contains("lock.released"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("\"verified\":true"), "{stderr}");
+    assert!(
+        std::fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .contains("DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_live_remote_holder_exits_78_before_work() {
+    use fabrica_core::runner_lease::{RunnerLeaseIdentity, RunnerLeaseMetadata};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let holder = RunnerLeaseIdentity {
+        repo: "acme/demo".into(),
+        agent: "agent-alpha".into(),
+        run_id: "remote-run".into(),
+        holder_host: "pod-2".into(),
+        pid: 42,
+    };
+    let message =
+        RunnerLeaseMetadata::new(holder, "lease".into(), chrono::DateTime::UNIX_EPOCH, 180)
+            .format_message();
+    for sha in ["initial", "renewed"] {
+        let commit = serde_json::json!({
+            "sha": sha, "message": message, "committer": {"date":"2026-12-15T11:00:00Z"}
+        });
+        std::fs::write(root.join(sha), commit.to_string()).unwrap();
+    }
+    std::fs::write(root.join("held"), "").unwrap();
+    let out = runner_lease_command(root).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(78), "{stderr}");
+    assert!(stderr.contains("run_id=remote-run"), "{stderr}");
+    assert!(
+        stderr.contains("expires_at=2026-12-15T11:03:00"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("runner.started"));
+    assert!(!root.join("fabrica-worktrees").exists());
+    assert!(
+        !std::fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .contains("DELETE")
+    );
 }
 
 #[cfg(unix)]
