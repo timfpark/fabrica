@@ -166,15 +166,40 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 
 ### Observe authored PRs during foreground work
 
-To try [ADR 0026](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
-without enabling writes, add this section to the trusted default branch's `.fabrica/config.yml`:
+Roll out [background reconciliation](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
+in four steps. No additional daemon, database, webhook, permission or credential is needed.
+
+#### 1. Establish an off baseline
+
+For a fresh installation, [onboard the repository](#1-repository-onboarding-fabrica-init).
+For an upgrade, stop older binaries and upgrade **all** authors and peers. Reconciliation
+needs no provisioning. If rerunning [`fabrica onboard`](#upgrade-an-existing-repository),
+review the preview, confirm unrelated setup changes separately and verify a completed
+rerun creates no setup PR, labels, Ruleset or Apps. It does not enable reconciliation.
+Keep existing opt-outs. Omit `reconciliation.mode` or set it to `off`: verify no
+`reconciliation.attempt` events or extra polling, and normal foreground Tier 1c progress.
+Record review counts, GitHub usage and promotion and pickup times before comparing modes.
+
+Use one runner per repository and author. **Do not allow the same identity to write
+from different hosts** without verified cross-host protection (#446, #447). A host-local
+lock, heartbeat or separate checkout cannot fence another host. Check
+`locks.runner_lease_enabled: true` on every host and [verify acquisition, renewal and
+release](#5-multi-agent-container-deployment-and-egress-sandboxing). On an isolated test
+repository a live renewing holder must exclude a second host (exit `78`); loss must stop
+the writer (exit `1`). If disabled, unverified or mixed with older binaries, restrict
+that identity to one host with a shared lock directory or keep it stopped. Even `observe`
+and `off` allow foreground writes.
+
+#### 2. Observe without background writes
+
+Edit the existing section in the trusted default branch's `.fabrica/config.yml`, retaining
+the [verified external CI policy](#verify-external-ci-before-review) across modes:
 
 ```yaml
 reconciliation:
   mode: observe
 ```
 
-No provisioning, extra credentials, webhook or database is needed. The default is `off`.
 Continuous runners load the mode at the normal Stage 1 boundary. During foreground work or an idle wait,
 the worker checks the trusted config digest before each sweep. An unreadable file defers observation;
 a change stops it until the next trusted reload. An explicit `--config` stays pinned until restart.
@@ -186,8 +211,7 @@ checks up to two per 25-second sweep and budgets 1,200 calls per rolling hour.
 It skips the foreground PR and linked issues, drops changed snapshots and defers incomplete reads.
 Failures back off independently of stage retries. Low or unknown quota, throttling or a token
 awaiting foreground renewal can suspend reads. No task crosses a selection or update boundary.
-Heartbeat and review renewal keep their own deadlines. The existing same-host lock still applies;
-observation does not provide a cross-host lease.
+Heartbeat and review renewal keep their own deadlines.
 
 Check the runner's NDJSON for `reconciliation.attempt` and `reconciliation.result`.
 Compare `scope: pr` results by repo, PR, issue trace and head against the next foreground decision.
@@ -196,13 +220,13 @@ Use `scope: sweep` for total `requests` (including conditional requests), `durat
 `rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish
 code, start an AI session, repair conflicts, convert Ready to Draft or merge.
 
-#### Enable author promotion
+#### 3. Canary one author
 
-For a new repository, complete normal onboarding first. For an existing repository, upgrade
-all authors and peers before opting in. Neither case needs another `fabrica onboard` run,
-new permissions or a GitHub setting. Keep one runner per repository and author. Compare
-`observe` results first, then edit the existing trusted section, preserving any opt-outs.
-Replace `Build` with [all expected external contexts](#verify-external-ci-before-review):
+First explain every disagreement with the live foreground decision, including any
+intervening push or hold. Leave the shared mode at `observe`. Stop one author, copy
+the **complete reviewed config** to an operator-controlled path outside worktrees,
+and change only its mode. Do not pin an old snapshot or a PR's policy. For example,
+with `Build` as the only expected context:
 
 ```yaml
 reconciliation:
@@ -213,8 +237,11 @@ reconciliation:
 
 Omitting `ci` fails validation in `enabled` mode. Use `ci: none` only for an intentionally
 CI-free repository; unexpected checks then prevent promotion and automatic merge remains gated.
-Leave `review.draft_pr_lifecycle` and `review.wait_for_ci` on to promote. With an explicit
-`--config`, restart to activate or disable the change.
+Leave `review.draft_pr_lifecycle` and `review.wait_for_ci` on to promote. Do not override
+an intentional opt-out. Run `fabrica doctor --config /path/to/canary.yml` and, if healthy,
+restart only that author with `fabrica run --config /path/to/canary.yml` and its usual
+identity and launch settings. The file is pinned until restart: stop the canary on
+trusted policy changes, recompare the whole file and repeat preflight.
 
 Test with a runner-created Draft while the same author works on another issue. Verify the
 author's queue label, trace, unique closing issue and current ownership (sole assignee or bot
@@ -224,17 +251,48 @@ The author checks live GitHub state, policy and exact-head CI on both sides of t
 Ready does not grant approval: peers independently reload the head and CI, and Stage 6 retains
 all human and merge gates.
 
-With the default 30-second cadence, at most two due PRs, sufficient quota and one-page reads
-within the sweep deadline, expect Ready within 60 seconds of the last decisive external result.
-Match `pr.draft_state_changed` (`background: true`) by `agent`, `pr_number` and `head_sha`.
-Compare `ci_completed_at`, GitHub's `ready_at` and `ci_to_ready_ms` separately from peer pickup.
-Missing timestamps or no external CI yield null latency, not zero.
+#### 4. Decide whether to expand
 
-For `promotion_uncertain` or `promotion_race`, inspect the GitHub timeline, current head and
-holds before intervening. The runner does not blindly repeat or reverse an unpinned mutation.
-On unsupported plans, check `pr.draft_unsupported`; new PRs fall back to Ready. For quota
-pressure or unexpected decisions, return to `observe` or `off` and verify the foreground
-Tier 1c path. A rollback does not undo a Ready transition.
+Run the [synthetic rehearsal](#automated-full-stages-17-verification-suite) first.
+For each cohort, compare a representative busy period with the off baseline. Group by
+`repo`, `pr_number` and `head_sha` across runners, not by session or PR number alone.
+
+* **CI to Ready:** use the latest decisive external completion and GitHub's Ready timeline
+  event. For verified background transitions `pr.draft_state_changed` has `background: true`,
+  `ci_completed_at`, `ready_at` and `ci_to_ready_ms`. Report p50, p95, misses over 60 seconds
+  and still-Draft eligible heads overdue, not just successes. Separate missing timestamps,
+  no-CI, holds, offline time and throttling; never substitute zero.
+* **Ready to claim:** subtract that Ready time from the first subsequent peer `work.claimed`
+  timestamp (`tier: 2`, `target_type: pr`) on the same head. Keep unclaimed heads separate.
+  `queue_wait_ms` can start at CI completion or PR creation, **not** Ready. Count
+  `review.submitted` per head; a conflict known before re-review should not add a review,
+  but a late conflict requires fresh CI and verification.
+* **Safety and load:** count PR results by `action` and `reason`, including `skip`, `stale_pr`,
+  `policy_changed`, `budget`, `timeout` and `rate_limit`. Compare sweep request totals with
+  GitHub quota and foreground traffic. Check attempt spacing: transient errors back off
+  from one interval to five minutes plus jitter, or longer for server cooldowns. Check
+  `runner.heartbeat`, review-claim renewals and runner lease renewals during long stages.
+
+**Go** only with no unsafe or duplicate writes, extra sessions, missed renewals or unexplained
+disagreements, no quota pressure (at most 36 calls per sweep and 1,200 per rolling hour
+per runner), and no normal-case misses. Normal means a live author, stable eligible head
+and policy, 30-second cadence, at most two due PRs, sufficient quota and one-page reads
+within 25 seconds. Otherwise stop expansion. With operator approval, add authors in small
+cohorts using the same canary procedure. Only after all cohorts pass, review a shared
+`enabled` change and retire temporary pins on restart. Preserve deliberate exclusions.
+
+#### Roll back without losing pending work
+
+On any no-go signal, stop pinned canaries and restart on the reviewed `observe` or `off`
+policy. For shared configuration, change only the mode and verify reload at the next
+cycle; use `off` for quota pressure. For immediate shutdown send `SIGTERM`, allow drain
+and check lease release before replacement. Do not kill an in-flight writer to retry it.
+For `worker_failed`, `promotion_uncertain` or `promotion_race`, inspect the timeline,
+head, CI, ownership and holds before resuming. Never blindly repeat or reverse Ready.
+Keep queue labels, claims, attempts and accepted deliveries intact. Verify Tier 1c
+rediscovers pending drafts and foreground work continues; confirm no more background
+transitions and, in `off`, no sweep traffic. Drain accepted deliveries before downgrading.
+On unsupported plans, check `pr.draft_unsupported`; new PRs fall back to Ready.
 
 ## 3. Decoupled identity and cross-model diversity
 
@@ -661,6 +719,18 @@ Compare proposals with `followup_issues_filed` and the child numbers in `followu
 ## 9. Two-agent bootstrap verification
 
 ### Automated full Stages 1–7 verification suite
+
+Rehearse reconciliation on Unix without a live pool. The paused-clock
+[busy-author test](../crates/fabrica-runner/tests/support/reconciliation.rs) compares
+actual synthetic GitHub calls with sweep totals during 1,800 seconds of foreground work.
+It checks off, observe, enabled, `--once`, missing external CI, lost Ready responses,
+heartbeat continuity and shutdown. The agent tests inject contention, stale evidence,
+holds, throttling, worker failure, restart, rollback and update exits.
+
+```bash
+cargo test --locked -p fabrica-runner --test agent_mvp --test peer_review_convergence -- busy_author_rehearsal stage5c_
+cargo test --locked -p fabrica-agent --lib -- runner::tests::observation hung_observation runner_lease
+```
 
 Fabrica includes an automated end-to-end two-agent verification suite in [peer_review_convergence.rs](../crates/fabrica-runner/tests/peer_review_convergence.rs) exercising two decoupled `IssueAgentRunner` instances (`agent-author` and `agent-peer`) over a real bare Git `origin`, isolated clones, real worktrees, deterministic `checks.local_command`, `refs/fabrica/locks/backlog`, and NDJSON redacting telemetry:
 

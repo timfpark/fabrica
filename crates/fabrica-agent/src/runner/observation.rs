@@ -274,6 +274,15 @@ impl IssueAgentRunner {
         }
         while let Some(result) = workers.join_next().await {
             if result.is_err_and(|e| !e.is_cancelled()) {
+                // The sole writer has exited. Keep its dispatched intent quarantined,
+                // but don't block unrelated PRs behind a dead worker next cycle.
+                if let Some(observer) = &self.observer {
+                    observer
+                        .schedule
+                        .lock()
+                        .expect("observation schedule")
+                        .writing = None;
+                }
                 self.ports.telemetry.emit(LogRecord::new(
                     LogLevel::Warn,
                     events::RECONCILIATION_RESULT,
