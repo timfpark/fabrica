@@ -58,10 +58,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_work_item_event_indexes",
         sql: include_str!("../migrations/0009_work_item_event_indexes.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_refresh_fleet_escalations",
+        sql: include_str!("../migrations/0010_refresh_fleet_escalations.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 10;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.
@@ -97,7 +102,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<usize, TelemetryStoreErro
             ))
         })?;
 
-        if migration.version == 8 {
+        // Applying 0008 in this run already uses the corrected replay order.
+        if migration.version == 8 || (migration.version == 10 && current >= 8) {
             crate::escalations::backfill(&tx)?;
         }
         tx.execute(
