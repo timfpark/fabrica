@@ -648,9 +648,24 @@ async fn verify_agents(
                 }
                 _ => continue,
             };
-            let detail = redactor.redact(&outcome.redactor.redact(&check.detail));
+            // The identity preview routes upgrades to the actual App owner and installation.
+            let detail = match (check.name.as_str(), &check.status) {
+                ("checks_write", _) => {
+                    format!("@{login}: checks: write missing; no Check Run publication")
+                }
+                ("statuses_read", _) => {
+                    format!("@{login}: statuses: read missing; legacy statuses may be unavailable")
+                }
+                ("read_only_github_credential", CheckStatus::Warn) => format!(
+                    "@{}[bot]: statuses: read missing for read-only context",
+                    context.app_slug
+                ),
+                _ => check.detail.clone(),
+            };
+            let detail = redactor.redact(&outcome.redactor.redact(&detail));
             eprintln!(
-                "doctor {status} for {name} ({}): {}",
+                "doctor {status} for {} ({}): {}",
+                redactor.redact(name),
                 check.name,
                 detail.escape_debug()
             );
