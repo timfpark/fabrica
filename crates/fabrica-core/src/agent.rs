@@ -3,7 +3,7 @@ use crate::attempt::{
 };
 use crate::backlog::{
     BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
-    WorkGraphCapabilities,
+    ValidBacklogRow, WorkGraphCapabilities,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -139,6 +139,12 @@ pub struct AgentIssueComment {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelApplication {
+    pub actor: Actor,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentEventType {
@@ -235,6 +241,12 @@ pub struct CreatedIssue {
 pub struct EligibleBacklogItem {
     pub issue_number: u64,
     pub subsystems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabeledBacklogItem {
+    pub row: ValidBacklogRow,
+    pub labels: Vec<String>,
 }
 
 /// A valid backlog row whose linked GitHub issue was observed as `CLOSED` (`COMPLETED` or `null`)
@@ -1397,12 +1409,12 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>>;
 
-    fn latest_label_actor<'a>(
+    fn latest_label_application<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>>;
+    ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>>;
 
     fn list_assigned_open_issues<'a>(
         &'a self,
@@ -1693,7 +1705,7 @@ pub trait BacklogPort: Send + Sync {
         repo: &'a str,
         target: &'a BacklogTarget,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>>;
+    ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>>;
 
     /// Includes blocked and owned rows, not just Stage 1 candidates.
     fn prerequisite_edges<'a>(

@@ -1168,6 +1168,11 @@ impl IssueAgentRunner {
                 .github
                 .get_issue_uncached(&self.ctx.repo, resumable.number)
                 .await?;
+            if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off
+                && let Some(outcome) = self.resume_owned_split(&live_issue).await?
+            {
+                return Ok(outcome);
+            }
             let claimed_at = self.ports.runtime.now_utc();
             let corr = self.issue_corr(live_issue.number, None);
             self.emit_work_claimed(
@@ -1593,7 +1598,9 @@ impl IssueAgentRunner {
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
         if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off {
-            self.poll_split_commands().await?;
+            if let Some(outcome) = self.poll_splits().await? {
+                return Ok(outcome);
+            }
             if self.ports.runtime.is_shutdown() {
                 return Ok(CycleOutcome::Shutdown);
             }
@@ -3795,24 +3802,7 @@ impl IssueAgentRunner {
             .add_issue_labels(&self.ctx.repo, issue_number, &[label.to_string()])
             .await?;
 
-        let human = self.resolve_human_owner(issue_number).await?;
-
-        if !self.is_bot_actor() {
-            self.ports
-                .github
-                .remove_issue_assignees(
-                    &self.ctx.repo,
-                    issue_number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await?;
-        }
-        if let Some(assignee) = &human.assignee {
-            self.ports
-                .github
-                .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
-                .await?;
-        }
+        let assignee = self.transfer_issue_assignment(issue_number, None).await?;
 
         let status = self
             .ports
@@ -3831,11 +3821,43 @@ impl IssueAgentRunner {
             corr,
             label,
             reason_code,
-            human.assignee.as_deref(),
+            assignee.as_deref(),
             diagnostic,
             &[],
         );
         Ok(status)
+    }
+
+    async fn transfer_issue_assignment(
+        &self,
+        number: u64,
+        existing: Option<&AgentIssue>,
+    ) -> Result<Option<String>, AgentPortError> {
+        let agent = &self.ctx.agent_login;
+        let github = &self.ports.github;
+        let repo = &self.ctx.repo;
+        let already_assigned = existing.is_some_and(|issue| {
+            issue
+                .assignees
+                .iter()
+                .any(|login| !login.eq_ignore_ascii_case(agent))
+        });
+        let assignee = if already_assigned {
+            None
+        } else {
+            self.resolve_human_owner(number).await?.assignee
+        };
+        if !self.is_bot_actor() && existing.is_none_or(|issue| issue.has_assignee(agent)) {
+            github
+                .remove_issue_assignees(repo, number, std::slice::from_ref(agent))
+                .await?;
+        }
+        if let Some(login) = &assignee {
+            github
+                .add_issue_assignees(repo, number, std::slice::from_ref(login))
+                .await?;
+        }
+        Ok(assignee)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4615,8 +4637,8 @@ mod tests {
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
-        IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
-        MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
+        IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, LabelApplication,
+        LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4812,6 +4834,7 @@ mod tests {
     struct FakeGitHubState {
         parents: Vec<u64>,
         label_actor: Option<Actor>,
+        label_applied_at: Option<DateTime<Utc>>,
         label_actor_error: Option<AgentPortError>,
         published: Vec<serde_json::Value>,
         publish_error: Option<u16>,
@@ -4942,18 +4965,21 @@ mod tests {
             Box::pin(async { Ok(self.0.lock().unwrap().parents.clone()) })
         }
 
-        fn latest_label_actor<'a>(
+        fn latest_label_application<'a>(
             &'a self,
             _: &'a str,
             _: u64,
             _: &'a str,
-        ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>> {
+        ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>> {
             Box::pin(async {
                 let mut state = self.0.lock().unwrap();
                 if let Some(error) = state.label_actor_error.take() {
                     return Err(error);
                 }
-                Ok(state.label_actor.clone())
+                Ok(state.label_actor.clone().map(|actor| LabelApplication {
+                    actor,
+                    created_at: state.label_applied_at,
+                }))
             })
         }
 
@@ -5889,6 +5915,7 @@ mod tests {
     }
 
     struct FakeBacklog {
+        labeled_items: Mutex<Vec<LabeledBacklogItem>>,
         scan_results: Mutex<VecDeque<BacklogScanResult>>,
         fallback_scan: Mutex<BacklogScanResult>,
         mutation_statuses: Mutex<VecDeque<BacklogMutationStatus>>,
@@ -5903,6 +5930,7 @@ mod tests {
     impl FakeBacklog {
         fn new(scan: BacklogScanSnapshot, statuses: Vec<BacklogMutationStatus>) -> Arc<Self> {
             Arc::new(Self {
+                labeled_items: Mutex::default(),
                 scan_results: Mutex::new(VecDeque::new()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
                 mutation_statuses: Mutex::new(statuses.into()),
@@ -5921,6 +5949,7 @@ mod tests {
         ) -> Arc<Self> {
             let fallback = scans.last().cloned().unwrap_or_default();
             Arc::new(Self {
+                labeled_items: Mutex::default(),
                 scan_results: Mutex::new(scans.into_iter().map(BacklogScanResult::Ready).collect()),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
                 mutation_statuses: Mutex::new(statuses.into()),
@@ -5951,19 +5980,43 @@ mod tests {
     }
 
     impl BacklogPort for FakeBacklog {
+        fn list_owned_backlog_issues<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a BacklogTarget,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .labeled_items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item.row.owner.as_deref() == Some(owner))
+                    .map(|item| EligibleBacklogItem {
+                        issue_number: item.row.issue_number,
+                        subsystems: item.row.subsystems.clone(),
+                    })
+                    .collect())
+            })
+        }
+
         fn list_labeled_backlog_items<'a>(
             &'a self,
             _: &'a str,
             _: &'a BacklogTarget,
             label: &'a str,
-        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+        ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>> {
             Box::pin(async move {
                 assert_eq!(label, LABEL_NEEDS_CLARIFICATION);
-                let scan = self.fallback_scan.lock().unwrap();
-                let BacklogScanResult::Ready(snapshot) = &*scan else {
-                    return Ok(Vec::new());
-                };
-                Ok(snapshot.eligible_items.clone())
+                Ok(self
+                    .labeled_items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| has_any_label_ci(&item.labels, &[label]))
+                    .cloned()
+                    .collect())
             })
         }
 
@@ -7970,13 +8023,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<u64>, AgentPortError>> {
             self.inner.get_parent_chain(repo, n)
         }
-        fn latest_label_actor<'a>(
+        fn latest_label_application<'a>(
             &'a self,
             repo: &'a str,
             n: u64,
             label: &'a str,
-        ) -> BoxFuture<'a, Result<Option<Actor>, AgentPortError>> {
-            self.inner.latest_label_actor(repo, n, label)
+        ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>> {
+            self.inner.latest_label_application(repo, n, label)
         }
 
         fn list_assigned_open_issues<'a>(
@@ -23553,7 +23606,7 @@ mod tests {
             _: &'a str,
             _: &'a BacklogTarget,
             _: &'a str,
-        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+        ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>> {
             unreachable!("decomposition is disabled in claim races")
         }
 
@@ -24451,6 +24504,7 @@ mod tests {
             },
         ] {
             let backlog = Arc::new(FakeBacklog {
+                labeled_items: Mutex::default(),
                 scan_results: Mutex::new(VecDeque::from([scan_result])),
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
                 mutation_statuses: Mutex::new(VecDeque::new()),

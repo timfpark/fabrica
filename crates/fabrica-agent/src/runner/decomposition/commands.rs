@@ -1,14 +1,23 @@
 use super::{
-    AgentPortError, DecompositionOutput, DecompositionVerdict, Event, IssueAgentRunner,
-    LABEL_NEEDS_CLARIFICATION, MarkerEntityType, MarkerSurface, PROPOSAL_PAYLOAD, PendingProposal,
-    comment_actor, fingerprint, issue_hash,
+    AWAITING_APPROVAL, AgentIssue, AgentPortError, CycleOutcome, DecompositionOutput,
+    DecompositionVerdict, Event, IssueAgentRunner, LABEL, LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN, MarkerEntityType, MarkerSurface, PROPOSAL_PAYLOAD, PendingProposal,
+    ReasoningStage, SplitHistory, TriggerSource, comment_actor, fingerprint, issue_hash,
+    verify_release,
 };
-use fabrica_core::agent::EligibleBacklogItem;
+use fabrica_core::agent::{LabeledBacklogItem, has_any_label_ci};
+use fabrica_core::backlog::{OUTCOME_IN_PROGRESS, ValidBacklogRow};
 use fabrica_core::decomposition::{SplitAction, parse_split_commands};
 use fabrica_core::marker::{
     MarkerRejection, MarkerRejectionReason, TrustTier, format_decomposition_declined_marker,
 };
 use std::collections::BTreeMap;
+
+enum SplitPoll {
+    Pending,
+    Approved(String),
+    Recovered(CycleOutcome),
+}
 
 impl PendingProposal<'_> {
     fn plan(&self, id: &str, current: &str) -> Option<DecompositionOutput> {
@@ -35,7 +44,47 @@ impl PendingProposal<'_> {
 }
 
 impl IssueAgentRunner {
-    pub(in crate::runner) async fn poll_split_commands(&mut self) -> Result<(), AgentPortError> {
+    // A failure between posting and labeling leaves the original Tier 1 claim intact.
+    pub(in crate::runner) async fn resume_owned_split(
+        &self,
+        issue: &AgentIssue,
+    ) -> Result<Option<CycleOutcome>, AgentPortError> {
+        if !issue.is_open()
+            || issue.is_pull_request
+            || issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN])
+            || issue
+                .assignees
+                .iter()
+                .any(|login| !login.eq_ignore_ascii_case(&self.ctx.agent_login))
+        {
+            return Ok(None);
+        }
+        let comments = self
+            .ports
+            .github
+            .get_issue_comments(&self.ctx.repo, issue.number)
+            .await?;
+        if !comments
+            .iter()
+            .any(|c| c.body.contains("fabrica:decomposition"))
+        {
+            return Ok(None);
+        }
+        let policy = self
+            .resolve_trusted_actor_policy_for_actors(
+                comments
+                    .iter()
+                    .filter(|c| c.body.contains("fabrica:decomposition"))
+                    .map(comment_actor),
+            )
+            .await;
+        let history = self.split_history(issue.number, &comments, &policy);
+        self.recover_handoff(issue, &history, true).await
+    }
+
+    pub(in crate::runner) async fn poll_splits(
+        &mut self,
+    ) -> Result<Option<CycleOutcome>, AgentPortError> {
         let items = self
             .ports
             .backlog
@@ -48,21 +97,27 @@ impl IssueAgentRunner {
         let mut pending = BTreeMap::new();
         for item in items {
             if self.ports.runtime.is_shutdown() {
-                return Ok(());
+                return Ok(Some(CycleOutcome::Shutdown));
             }
-            if let Some(approval) = self.check_split_commands(&item).await? {
-                pending.insert(item.issue_number, approval);
+            match self.poll_split(&item).await? {
+                SplitPoll::Pending => {}
+                SplitPoll::Approved(key) => {
+                    pending.insert(item.row.issue_number, key);
+                }
+                // At most one handoff per cycle, before claiming any new work.
+                SplitPoll::Recovered(outcome) => {
+                    self.observed_split_approvals.extend(pending);
+                    return Ok(Some(outcome));
+                }
             }
         }
         self.observed_split_approvals = pending;
-        Ok(())
+        Ok(None)
     }
 
-    async fn check_split_commands(
-        &self,
-        item: &EligibleBacklogItem,
-    ) -> Result<Option<String>, AgentPortError> {
-        let number = item.issue_number;
+    async fn poll_split(&self, item: &LabeledBacklogItem) -> Result<SplitPoll, AgentPortError> {
+        let row = &item.row;
+        let number = row.issue_number;
         let repo = &self.ctx.repo;
         let comments = self.ports.github.get_issue_comments(repo, number).await?;
         let commands: Vec<_> = comments
@@ -73,8 +128,15 @@ impl IssueAgentRunner {
                 (!parsed.is_empty()).then_some((c, parsed))
             })
             .collect();
-        if commands.is_empty() {
-            return Ok(None);
+        let owned = row.outcome == OUTCOME_IN_PROGRESS
+            && row
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(&self.ctx.agent_login));
+        let released = row.owner.is_none() && row.outcome == AWAITING_APPROVAL;
+        let recover = owned || (released && has_any_label_ci(&item.labels, &[LABEL]));
+        if commands.is_empty() && !recover {
+            return Ok(SplitPoll::Pending);
         }
         let policy = self
             .resolve_trusted_actor_policy_for_actors(
@@ -87,14 +149,20 @@ impl IssueAgentRunner {
             .await;
         let history = self.split_history(number, &comments, &policy);
         if history.open.is_empty() {
-            return Ok(None);
+            return Ok(SplitPoll::Pending);
         }
         let issue = self.ports.github.get_issue_uncached(repo, number).await?;
         if !issue.is_open()
             || issue.is_pull_request
             || !issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION])
         {
-            return Ok(None);
+            return Ok(SplitPoll::Pending);
+        }
+        if recover
+            && !issue.has_any_label(&[LABEL_NEEDS_HUMAN])
+            && let Some(outcome) = self.recover_handoff(&issue, &history, owned).await?
+        {
+            return Ok(SplitPoll::Recovered(outcome));
         }
         let current = issue_hash(&issue);
         for (comment, parsed) in commands {
@@ -151,9 +219,8 @@ impl IssueAgentRunner {
             };
             match command.action {
                 SplitAction::Decline { .. } => {
-                    self.record_decline(item, &current, id, &actor.login)
-                        .await?;
-                    return Ok(None);
+                    self.record_decline(row, &current, id, &actor.login).await?;
+                    return Ok(SplitPoll::Pending);
                 }
                 SplitAction::Approve { overrides } => {
                     let Some(plan) = proposal.plan(id, &current) else {
@@ -176,7 +243,7 @@ impl IssueAgentRunner {
                                     },
                                 );
                             }
-                            return Ok(Some(key));
+                            return Ok(SplitPoll::Approved(key));
                         }
                         Err(error) => {
                             reject(
@@ -199,12 +266,91 @@ impl IssueAgentRunner {
                 }
             }
         }
-        Ok(None)
+        Ok(SplitPoll::Pending)
+    }
+
+    async fn recover_handoff(
+        &self,
+        issue: &AgentIssue,
+        history: &SplitHistory<'_>,
+        owned: bool,
+    ) -> Result<Option<CycleOutcome>, AgentPortError> {
+        let repo = &self.ctx.repo;
+        let number = issue.number;
+        let github = &self.ports.github;
+        let agent = &self.ctx.agent_login;
+        let current = issue_hash(issue);
+        let Some((id, proposal, plan)) = history.open.iter().find_map(|(id, proposal)| {
+            if !proposal.comment.author.eq_ignore_ascii_case(agent)
+                || !proposal.matches_issue(&current)
+                || proposal.trigger == TriggerSource::ProactiveGrooming
+            {
+                return None;
+            }
+            let plan = proposal.plan(id, &current)?;
+            plan.parent_disposition?;
+            Some((id, proposal, plan))
+        }) else {
+            return Ok(None);
+        };
+        let start = self.ports.runtime.now_utc();
+        if owned {
+            if !issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION]) {
+                let rows = self
+                    .ports
+                    .backlog
+                    .list_owned_backlog_issues(repo, &self.ctx.backlog_target, agent)
+                    .await?;
+                if !rows.iter().any(|row| row.issue_number == number) {
+                    return Ok(None);
+                }
+                github
+                    .add_issue_labels(repo, number, &[LABEL_NEEDS_CLARIFICATION.into()])
+                    .await?;
+            }
+            self.transfer_issue_assignment(number, Some(issue)).await?;
+            let mut corr = self.issue_corr(number, None);
+            corr.stage = Some(ReasoningStage::Decomposition.into());
+            self.ports
+                .backlog
+                .apply_mutation(
+                    repo,
+                    &self.ctx.backlog_target,
+                    &self.config,
+                    &self.proposal_release(number),
+                    &corr,
+                )
+                .await
+                .and_then(|status| verify_release(&status))
+                .inspect_err(|error| self.report_backlog_error(number, proposal.trigger, error))?;
+        }
+
+        // A new request on the same issue must survive cleanup of the previous one.
+        if proposal.trigger == TriggerSource::ManualLabel
+            && issue.has_any_label(&[LABEL])
+            && github
+                .latest_label_application(repo, number, LABEL)
+                .await?
+                .and_then(|application| application.created_at)
+                .zip(proposal.comment.created_at)
+                .is_some_and(|(applied, posted)| applied <= posted)
+        {
+            github.remove_issue_label(repo, number, LABEL).await?;
+        } else if !owned {
+            return Ok(None);
+        }
+        Ok(Some(self.proposed_outcome(
+            number,
+            proposal.trigger,
+            start,
+            id.clone(),
+            &plan,
+        )))
     }
 
     async fn record_decline(
         &self,
-        item: &EligibleBacklogItem,
+        item: &ValidBacklogRow,
         issue_hash: &str,
         proposal_id: &str,
         decliner: &str,
