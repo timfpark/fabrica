@@ -36,6 +36,7 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::process::Command;
@@ -140,9 +141,7 @@ impl GhExecutor for SystemGhExecutor {
         env_removals: &[String],
     ) -> Result<GhCommandOutput, GhError> {
         let mut cmd = Command::new("gh");
-        cmd.args(args);
-        // Cancelling a conditional read must not leave a gh subprocess polling.
-        cmd.kill_on_drop(args.windows(2).any(|pair| pair == ["--method", "GET"]));
+        cmd.args(args).kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -1033,6 +1032,7 @@ fn transient_backoff(attempt: u32) -> Duration {
 /// and exposure of HTTP `Date` headers for ADR 0004 server-clock lock expiry.
 pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     executor: E,
+    lease_lost: Option<Arc<AtomicBool>>,
     auth: GhAuth,
     redactor: SecretRedactor,
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
@@ -1068,6 +1068,7 @@ impl<E: GhExecutor> GhClient<E> {
         Self {
             executor,
             auth: GhAuth::StaticToken(gh_token),
+            lease_lost: None,
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
             observation_quota: Mutex::default(),
@@ -1089,6 +1090,7 @@ impl<E: GhExecutor> GhClient<E> {
         Self {
             executor,
             auth: GhAuth::AgentApp(provider),
+            lease_lost: None,
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
             observation_quota: Mutex::default(),
@@ -1099,6 +1101,28 @@ impl<E: GhExecutor> GhClient<E> {
             max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
             telemetry: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_lease_fence(mut self, lost: Arc<AtomicBool>) -> Self {
+        self.lease_lost = Some(lost);
+        self
+    }
+
+    pub(crate) fn report_stale_runner_lease(&self, path: &str, reason: &str) {
+        if let Some((sink, corr)) = &self.telemetry {
+            sink.emit(LogRecord::new(
+                LogLevel::Info,
+                events::LOCK_STALE_DELETED,
+                corr,
+                Utc::now(),
+                serde_json::Map::from_iter([
+                    ("scope".into(), serde_json::json!("runner")),
+                    ("lock_ref".into(), serde_json::json!(format!("refs/{path}"))),
+                    ("reason".into(), serde_json::json!(reason)),
+                ]),
+            ));
         }
     }
 
@@ -1129,14 +1153,31 @@ impl<E: GhExecutor> GhClient<E> {
 
     /// Resolves the active `GH_TOKEN` (minting/refreshing when backed by an Agent GitHub App).
     pub async fn current_token(&self) -> Result<Option<SecretString>, GhError> {
-        match &self.auth {
+        let token = match &self.auth {
             GhAuth::StaticToken(tok) => Ok(tok.clone()),
             GhAuth::AgentApp(provider) => provider
                 .current_token()
                 .await
                 .map(Some)
                 .map_err(|e| GhError::SpawnFailed(self.redact(&e.to_string()))),
+        }?;
+        // Fence every request (including retries) and Git push credentials after token refresh.
+        self.ensure_lease_owned()?;
+        Ok(token)
+    }
+
+    fn ensure_lease_owned(&self) -> Result<(), GhError> {
+        if self
+            .lease_lost
+            .as_ref()
+            .is_some_and(|lost| lost.load(Ordering::Acquire))
+        {
+            return Err(GhError::CommandFailed {
+                exit_code: 1,
+                message: "runner lease ownership lost".into(),
+            });
         }
+        Ok(())
     }
 
     /// Disables backoff sleeps for deterministic testing.
@@ -1290,6 +1331,8 @@ impl<E: GhExecutor> GhClient<E> {
             }
 
             let output = if matches!(policy, RequestPolicy::Observation) {
+                // Observation uses cached credentials instead of calling current_token.
+                self.ensure_lease_owned()?;
                 self.run_observation(&args).await?
             } else {
                 self.run_raw(&args, None).await?
@@ -4451,6 +4494,20 @@ mod tests {
                 .expect("mock response queued");
             std::future::ready(Ok(next))
         }
+    }
+
+    #[tokio::test]
+    async fn observation_stops_before_dispatch_after_runner_lease_loss() {
+        use fabrica_core::agent::ObservationPort;
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let client =
+            check_client(vec![http_200_with_headers("", "[]")]).with_lease_fence(lost.clone());
+        lost.store(true, Ordering::Release);
+
+        let error = client.open_page("example/demo", 1).await.unwrap_err();
+        assert!(error.to_string().contains("runner lease ownership lost"));
+        assert!(client.executor.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
