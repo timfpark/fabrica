@@ -2021,7 +2021,7 @@ async fn check_overlapping_fleet_watch(update: InterveningUpdate, close_issue: b
     let mut resyncs = 0;
     while let Ok(notification) = rx.try_recv() {
         match notification {
-            StreamNotification::FleetUpdated { view, .. } => views.push(view),
+            StreamNotification::FleetUpdated { view, .. } => views.push(*view),
             StreamNotification::FleetResyncRequired {
                 repo: target,
                 agents,

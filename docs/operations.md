@@ -468,6 +468,22 @@ Fleet's `outstanding_escalation_count` and optional `escalation` refer to work e
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
 
+### Verify runner revisions in Fleet
+
+Check the **Build SHA** for each repository and agent, not just its package version or heartbeat. `GET /v1/fleet/agents` and `fleet.updated` expose `revision.build_sha` from the running binary's `fabrica version --json` metadata. A short SHA matches the corresponding prefix of the full commit. Neither the working checkout nor `--update-baseline-sha` identifies the binary.
+
+In `auto` mode (`--exit-on-main-update`), `revision.observation` records the last successful update fetch's `default_branch_sha` and `observed_at`. This is the **update repository**, which can differ from the work repository. Checks run at startup when a baseline is needed and at safe cycle boundaries, never on a heartbeat or in the middle of a stage. Failed fetches do not refresh the timestamp.
+
+In `pinned` mode, including `tools/run-agent --no-pull`, automatic updates are off. Verify the intended build and deploy manually. For automatic updates, use `revision_status`:
+
+* `unknown`: Older runners, missing build metadata or missing/expired observations cannot establish the current revision. Wait for a safe boundary, then check the deployed binary and update fetch logs.
+* `mismatch`: The build differs, but there is not yet enough evidence for a warning. Wait for another check.
+* `pending`: The runner explicitly selected an update restart. Let it drain, then verify the supervisor replaces it after exit `75`.
+* `stale`: Two fresh mismatches at least one polling interval apart, excluding planned restarts. Check the supervisor, selected branch, update baseline and build logs. Rebuild and restart at a safe boundary.
+* `current`: Fresh evidence matches the build. Verify this after rollout even if the package version did not change.
+
+Each observation expires after `max(3 × polling.interval_seconds, 300)` seconds. `revision_valid_until` bounds the reported classification. Long work alone never proves staleness. The separate `status` field reports heartbeat liveness, not revision freshness.
+
 ## 7. Observability dashboard and telemetry API
 
 `fabrica-telemetry-api` embeds the compiled read-only Observability Web UI (`webapp/dist/`) in a single minimal non-root container image (`deploy/Dockerfile.telemetry`) with no Node.js runtime, shell helpers, or write GitHub credentials ([ADR 0008](./adrs/0008-observability-web-ui-and-dashboard.md) and [ADR 0009](./adrs/0009-webapp-implementation-architecture.md)). Run `--no-ui` or set `FABRICA_TELEMETRY_UI_ENABLED=false` when you need a headless API-only instance.

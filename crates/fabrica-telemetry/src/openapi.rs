@@ -15,7 +15,10 @@ use crate::stream::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
+use fabrica_core::telemetry::{
+    HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
+    UpdateObservation, WorkflowId,
+};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentActivityResponse, AgentActivityTotals, AgentIssueRole,
     AgentIssueWorkItem, AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary,
@@ -108,6 +111,10 @@ impl Modify for SecurityAddon {
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
+            RevisionStatus,
+            RunnerRevision,
+            UpdateMode,
+            UpdateObservation,
             GitHubWakeup,
             HealthResponse,
             HostProfile,

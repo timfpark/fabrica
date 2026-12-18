@@ -2,8 +2,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
-    CorrelationContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
-    compute_issue_trace_id, event_fields, events, fields_from_serialize,
+    CorrelationContext, HostProfile, LogRecord, MetricRecord, RevisionStatus,
+    RunnerHeartbeatFields, RunnerState, compute_issue_trace_id, event_fields, events,
+    fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
@@ -115,6 +116,7 @@ fn sample_heartbeat(
     let fields = fields_from_serialize(&RunnerHeartbeatFields {
         state: RunnerState::Active,
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: HostProfile {
             os: "linux".to_string(),
             arch: "aarch64".to_string(),
@@ -288,7 +290,17 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
 
     // 3. POST /v1/ingest/events across two repos -> GET /v1/fleet/agents (single-repo & all-repo)
     let now = Utc::now();
-    let ev_a = sample_heartbeat("e2e-hb-a", "octo/alpha", "agent-a[bot]", "run-a", now);
+    let mut ev_a = sample_heartbeat("e2e-hb-a", "octo/alpha", "agent-a[bot]", "run-a", now);
+    ev_a.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "mode": "auto", "build_sha": "aaaaaaaaaaaa",
+            "observation": {
+                "default_branch_sha": "b".repeat(40), "observed_at": now,
+                "previous_mismatch_at": now - ChronoDuration::seconds(30), "restart_pending": false
+            }
+        }),
+    );
     let ev_b = sample_heartbeat("e2e-hb-b", "octo/beta", "agent-b[bot]", "run-b", now);
 
     let ingest_res: IngestResponse = client
@@ -315,6 +327,13 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
         .await
         .expect("fleet json");
     assert_eq!(all_fleet.agents.len(), 2);
+    let beta = all_fleet
+        .agents
+        .iter()
+        .find(|a| a.repo == "octo/beta")
+        .unwrap();
+    assert_eq!(beta.revision_status, RevisionStatus::Unknown);
+    assert!(beta.revision.is_none());
 
     let alpha_fleet: FleetAgentsResponse = client
         .get(format!("{base_url}/v1/fleet/agents?repo=octo/alpha"))
@@ -327,6 +346,8 @@ async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
     assert_eq!(alpha_fleet.agents.len(), 1);
     assert_eq!(alpha_fleet.agents[0].repo, "octo/alpha");
     assert_eq!(alpha_fleet.agents[0].agent, "agent-a[bot]");
+    assert_eq!(alpha_fleet.agents[0].revision_status, RevisionStatus::Stale);
+    assert_eq!(alpha_fleet.agents[0].status, FleetAgentStatus::Active);
 
     // 4. POST /v1/ingest/metrics
     let mut labels = BTreeMap::new();
@@ -952,6 +973,16 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
 
     // Ingest events for another repo, another agent, and matching target
     let now = Utc::now();
+    let mut target = sample_heartbeat("e2e-3", "octo/demo", "agent-a[bot]", "run-3", now);
+    target.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "mode": "auto", "build_sha": "aaaaaaaaaaaa",
+            "observation": {
+                "default_branch_sha": "b".repeat(40), "observed_at": now, "restart_pending": true
+            }
+        }),
+    );
     let ingest_resp = client
         .post(format!("{base_url}/v1/ingest/events"))
         .bearer_auth("sse-ingest-tok")
@@ -959,7 +990,7 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
             events: vec![
                 sample_heartbeat("e2e-1", "octo/other", "agent-a[bot]", "run-1", now),
                 sample_heartbeat("e2e-2", "octo/demo", "agent-b[bot]", "run-2", now),
-                sample_heartbeat("e2e-3", "octo/demo", "agent-a[bot]", "run-3", now),
+                target,
             ],
         })
         .send()
@@ -994,6 +1025,17 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
                 let parsed: FleetUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
                 assert_eq!(parsed.agent.repo, "octo/demo");
                 assert_eq!(parsed.agent.agent, "agent-a[bot]");
+                assert_eq!(parsed.agent.revision_status, RevisionStatus::Pending);
+                assert_eq!(
+                    parsed
+                        .agent
+                        .revision
+                        .unwrap()
+                        .observation
+                        .unwrap()
+                        .observed_at,
+                    now
+                );
                 got_fleet = true;
             }
             Some(SSE_EVENT_STREAM_HEARTBEAT) => {

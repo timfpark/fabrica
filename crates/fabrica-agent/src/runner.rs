@@ -4605,6 +4605,7 @@ mod tests {
     struct RecordingHeartbeat {
         snapshots: Mutex<Vec<RunnerLiveSnapshot>>,
         runtime_configs: Mutex<Vec<HeartbeatRuntimeConfig>>,
+        observations: Mutex<Vec<(String, bool)>>,
     }
 
     impl HeartbeatStatePort for RecordingHeartbeat {
@@ -4619,6 +4620,12 @@ mod tests {
         }
         fn update_runtime_config(&self, config: HeartbeatRuntimeConfig) {
             self.runtime_configs.lock().unwrap().push(config);
+        }
+        fn observe_update(&self, sha: &str, restart_pending: bool) {
+            self.observations
+                .lock()
+                .unwrap()
+                .push((sha.to_string(), restart_pending));
         }
         fn snapshot(&self) -> RunnerLiveSnapshot {
             self.snapshots
@@ -21547,10 +21554,16 @@ mod tests {
             RecordingTelemetry::new(),
         );
 
+        let heartbeat = Arc::new(RecordingHeartbeat::default());
+        runner = runner.with_heartbeat(heartbeat.clone());
         let summary = runner
             .run_until_main_update(Some(sha_v1.clone()))
             .await
             .unwrap();
+        assert_eq!(
+            *heartbeat.observations.lock().unwrap(),
+            [(sha_v1.clone(), false), (sha_v2.clone(), true)]
+        );
         assert_eq!(summary.cycles_executed, 3);
         assert_eq!(
             summary.last_outcome,

@@ -196,7 +196,7 @@ pub enum StreamNotification {
     TelemetryEvent(StoredTelemetryEvent),
     FleetUpdated {
         seq: Option<i64>,
-        view: FleetAgentView,
+        view: Box<FleetAgentView>,
     },
     FleetResyncRequired {
         seq: Option<i64>,
@@ -319,7 +319,10 @@ impl TelemetryEventHub {
     /// Returns false if the last subscriber disconnected before the broadcast.
     pub fn publish_fleet_updated(&self, seq: Option<i64>, view: FleetAgentView) -> bool {
         self.tx
-            .send(StreamNotification::FleetUpdated { seq, view })
+            .send(StreamNotification::FleetUpdated {
+                seq,
+                view: Box::new(view),
+            })
             .is_ok()
     }
 
@@ -648,7 +651,7 @@ fn handle_notification(
                 *last_emitted_seq = initial_watermark;
             }
             let frame_id = advance_seq(last_emitted_seq, seq);
-            Some(build_fleet_event(view, frame_id))
+            Some(build_fleet_event(*view, frame_id))
         }
         StreamNotification::FleetResyncRequired { seq, repo, agents } => {
             if !filter.topics.fleet

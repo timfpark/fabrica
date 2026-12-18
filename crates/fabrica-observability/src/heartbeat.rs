@@ -3,8 +3,9 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
     CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort, HostProfile, LogRecord,
-    RunnerHeartbeatFields, RunnerLiveSnapshot, RunnerState, RunnerStopReason, RunnerStoppedFields,
-    TelemetrySink, events, fields_from_serialize, truncate_error_for_heartbeat,
+    RevisionTracker, RunnerHeartbeatFields, RunnerLiveSnapshot, RunnerRevision, RunnerState,
+    RunnerStopReason, RunnerStoppedFields, TelemetrySink, events, fields_from_serialize,
+    truncate_error_for_heartbeat,
 };
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tokio::task::JoinHandle;
 struct HeartbeatInner {
     snapshot: RunnerLiveSnapshot,
     runtime_config: HeartbeatRuntimeConfig,
+    tracker: RevisionTracker,
 }
 
 /// Publishes immediate state-change `runner.heartbeat` (`info`), periodic `runner.heartbeat`
@@ -35,6 +37,7 @@ impl HeartbeatReporter {
         redactor: Arc<RwLock<SecretRedactor>>,
         base_corr: CorrelationContext,
         runner_version: impl Into<String>,
+        revision: RunnerRevision,
         host_profile: HostProfile,
         polling_interval_seconds: u64,
         heartbeat_interval_seconds: u64,
@@ -43,6 +46,7 @@ impl HeartbeatReporter {
         Self {
             inner: RwLock::new(HeartbeatInner {
                 snapshot: RunnerLiveSnapshot::default(),
+                tracker: RevisionTracker::new(revision),
                 runtime_config: HeartbeatRuntimeConfig {
                     polling_interval_seconds,
                     max_active_backlog_items,
@@ -59,14 +63,7 @@ impl HeartbeatReporter {
 
     /// Emits a periodic `runner.heartbeat` event at `debug` level.
     pub fn emit_periodic_tick(&self, now: DateTime<Utc>) {
-        let (snap, runtime_config) = {
-            let guard = self
-                .inner
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.snapshot.clone(), guard.runtime_config)
-        };
-        self.emit_heartbeat_record(LogLevel::Debug, &snap, runtime_config, now);
+        self.emit_heartbeat_record(LogLevel::Debug, now);
     }
 
     /// Emits a `runner.stopped` event on graceful exit, `--once` completion, or fatal error.
@@ -137,13 +134,18 @@ impl HeartbeatReporter {
         })
     }
 
-    fn emit_heartbeat_record(
-        &self,
-        level: LogLevel,
-        snap: &RunnerLiveSnapshot,
-        runtime_config: HeartbeatRuntimeConfig,
-        now: DateTime<Utc>,
-    ) {
+    fn emit_heartbeat_record(&self, level: LogLevel, now: DateTime<Utc>) {
+        let (snap, runtime_config, revision) = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.snapshot.clone(),
+                guard.runtime_config,
+                guard.tracker.revision.clone(),
+            )
+        };
         let mut corr = self.base_corr.clone();
         if snap.workflow.is_some() {
             corr.workflow.clone_from(&snap.workflow);
@@ -156,18 +158,19 @@ impl HeartbeatReporter {
         let payload = RunnerHeartbeatFields {
             state: snap.state,
             runner_version: self.runner_version.clone(),
+            revision: Some(revision),
             host_profile: self.host_profile.clone(),
             stage_started_at: if snap.state == RunnerState::Active {
                 snap.stage_started_at
             } else {
                 None
             },
-            model: snap.model.clone(),
+            model: snap.model,
             active_issue_count: snap.active_issue_count,
             polling_interval_seconds: runtime_config.polling_interval_seconds,
             heartbeat_interval_seconds: self.heartbeat_interval_seconds,
             max_active_backlog_items: runtime_config.max_active_backlog_items,
-            last_error: snap.last_error.clone(),
+            last_error: snap.last_error,
         };
 
         let fields = fields_from_serialize(&payload);
@@ -182,10 +185,21 @@ impl HeartbeatReporter {
 }
 
 impl HeartbeatStatePort for HeartbeatReporter {
+    fn observe_update(&self, sha: &str, restart_pending: bool) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let poll = guard.runtime_config.polling_interval_seconds;
+        guard
+            .tracker
+            .observe(sha, Utc::now(), poll, restart_pending);
+    }
+
     fn update(&self, mut snapshot: RunnerLiveSnapshot) {
         snapshot.last_error = self.redact_and_truncate_error(snapshot.last_error);
 
-        let maybe_emit = {
+        let changed = {
             let mut guard = self
                 .inner
                 .write()
@@ -195,12 +209,12 @@ impl HeartbeatStatePort for HeartbeatReporter {
                 || guard.snapshot.stage != snapshot.stage
                 || guard.snapshot.issue_number != snapshot.issue_number
                 || guard.snapshot.pr_number != snapshot.pr_number;
-            guard.snapshot = snapshot.clone();
-            changed.then_some(guard.runtime_config)
+            guard.snapshot = snapshot;
+            changed
         };
 
-        if let Some(runtime_config) = maybe_emit {
-            self.emit_heartbeat_record(LogLevel::Info, &snapshot, runtime_config, Utc::now());
+        if changed {
+            self.emit_heartbeat_record(LogLevel::Info, Utc::now());
         }
     }
 
@@ -214,7 +228,7 @@ impl HeartbeatStatePort for HeartbeatReporter {
     }
 
     fn update_runtime_config(&self, config: HeartbeatRuntimeConfig) {
-        let maybe_emit = {
+        let cap_changed = {
             let mut guard = self
                 .inner
                 .write()
@@ -222,11 +236,11 @@ impl HeartbeatStatePort for HeartbeatReporter {
             let cap_changed =
                 guard.runtime_config.max_active_backlog_items != config.max_active_backlog_items;
             guard.runtime_config = config;
-            cap_changed.then(|| guard.snapshot.clone())
+            cap_changed
         };
 
-        if let Some(snapshot) = maybe_emit {
-            self.emit_heartbeat_record(LogLevel::Info, &snapshot, config, Utc::now());
+        if cap_changed {
+            self.emit_heartbeat_record(LogLevel::Info, Utc::now());
         }
     }
 
@@ -244,7 +258,7 @@ mod tests {
     use super::*;
     use fabrica_core::secret::SecretString;
     use fabrica_core::stage::Stage;
-    use fabrica_core::telemetry::MAX_HEARTBEAT_ERROR_BYTES;
+    use fabrica_core::telemetry::{MAX_HEARTBEAT_ERROR_BYTES, UpdateMode};
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -273,6 +287,7 @@ mod tests {
                 ..Default::default()
             },
             "0.1.0",
+            RunnerRevision::new("aaaaaaaaaaaa", UpdateMode::Auto),
             HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),
@@ -298,16 +313,20 @@ mod tests {
             last_error: Some(long_err),
         });
 
+        reporter.observe_update(&"b".repeat(40), true);
         reporter.emit_periodic_tick(Utc::now());
+        reporter.emit_periodic_tick(Utc::now() + chrono::Duration::minutes(10));
         reporter.emit_stopped(RunnerStopReason::CompletedOnce, 0, 1234, Utc::now());
 
         let records = sink.0.lock().unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
 
         assert_eq!(records[0].event, events::RUNNER_HEARTBEAT);
         assert_eq!(records[0].level, LogLevel::Info);
         assert_eq!(records[0].stage, Some(Stage::Implementation.into()));
         assert_eq!(records[0].fields["max_active_backlog_items"], 5);
+        assert_eq!(records[0].fields["revision"]["build_sha"], "aaaaaaaaaaaa");
+        assert!(records[0].fields["revision"].get("observation").is_none());
         let err_str = records[0].fields["last_error"].as_str().unwrap();
         assert!(!err_str.contains("super-secret-err-token"));
         assert!(err_str.len() <= MAX_HEARTBEAT_ERROR_BYTES);
@@ -316,11 +335,19 @@ mod tests {
         assert_eq!(records[1].level, LogLevel::Debug);
         assert_eq!(records[1].fields["max_active_backlog_items"], 5);
 
-        assert_eq!(records[2].event, events::RUNNER_STOPPED);
-        assert_eq!(records[2].level, LogLevel::Info);
-        assert_eq!(records[2].fields["reason"], "completed_once");
-        assert_eq!(records[2].fields["exit_code"], 0);
-        assert_eq!(records[2].fields["uptime_ms"], 1234);
+        let revision = &records[1].fields["revision"];
+        assert_eq!(revision["observation"]["restart_pending"], true);
+        assert_eq!(
+            revision["observation"]["default_branch_sha"],
+            "b".repeat(40)
+        );
+        assert_eq!(records[2].fields["revision"], *revision);
+
+        assert_eq!(records[3].event, events::RUNNER_STOPPED);
+        assert_eq!(records[3].level, LogLevel::Info);
+        assert_eq!(records[3].fields["reason"], "completed_once");
+        assert_eq!(records[3].fields["exit_code"], 0);
+        assert_eq!(records[3].fields["uptime_ms"], 1234);
     }
 
     #[test]
@@ -338,6 +365,7 @@ mod tests {
                 ..Default::default()
             },
             "0.1.0",
+            RunnerRevision::new("unknown", UpdateMode::Pinned),
             HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

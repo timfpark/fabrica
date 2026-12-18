@@ -1473,6 +1473,7 @@ pub(crate) fn sample_heartbeat_event(
     let payload = RunnerHeartbeatFields {
         state: runner_state,
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: HostProfile {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
@@ -2055,6 +2056,7 @@ mod tests {
             agent: "octo-agent-beatriz[bot]".to_string(),
             run_id: "run-2".to_string(),
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

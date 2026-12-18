@@ -48,7 +48,7 @@ const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_ver
     base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json \
     FROM telemetry_events";
 
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
+const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
@@ -357,6 +357,7 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     let agent: String = get_col(row, "agent")?;
     let run_id: String = get_col(row, "run_id")?;
     let runner_version: String = get_col(row, "runner_version")?;
+    let revision_json: Option<String> = get_col(row, "revision_json")?;
     let host_profile_json: String = get_col(row, "host_profile_json")?;
     let reported_state_raw: String = get_col(row, "reported_state")?;
     let workflow_raw: String = get_col(row, "workflow")?;
@@ -383,6 +384,13 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
         agent,
         run_id,
         runner_version,
+        revision: revision_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("invalid revision_json in db: {err}"))
+            })?,
         host_profile,
         reported_state: str_to_runner_state(&reported_state_raw)?,
         workflow: str_to_workflow(&workflow_raw)?,
@@ -447,22 +455,31 @@ pub(crate) fn upsert_fleet_state_conn(
     )?;
     let last_seen_at = format_ts(state.last_seen_at);
     let stopped_at = state.stopped_at.map(format_ts);
+    let revision_json = state
+        .revision
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| {
+            TelemetryStoreError::Validation(format!("failed serializing revision: {err}"))
+        })?;
 
     conn.execute(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            max_active_backlog_items, last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at, revision_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?17, ?18, ?19, ?20, ?21
         )
         ON CONFLICT(repo, agent) DO UPDATE SET
             run_id = excluded.run_id,
             runner_version = excluded.runner_version,
+            revision_json = excluded.revision_json,
             host_profile_json = excluded.host_profile_json,
             reported_state = excluded.reported_state,
             workflow = excluded.workflow,
@@ -501,6 +518,7 @@ pub(crate) fn upsert_fleet_state_conn(
             state.last_error,
             last_seen_at,
             stopped_at,
+            revision_json,
         ],
     )
     .map_err(|err| {
@@ -2966,7 +2984,7 @@ mod tests {
         // Select columns in reverse order relative to AGENT_FLEET_STATE_SELECT.
         let mut stmt = conn
             .prepare(
-                "SELECT stopped_at, last_seen_at, last_error, max_active_backlog_items,
+                "SELECT revision_json, stopped_at, last_seen_at, last_error, max_active_backlog_items,
                         heartbeat_interval_seconds, polling_interval_seconds, active_issue_count,
                         model, pr_number, issue_trace_id, issue_number, stage_started_at, stage,
                         workflow, reported_state, host_profile_json, runner_version, run_id,
