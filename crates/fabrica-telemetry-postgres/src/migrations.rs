@@ -86,10 +86,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0014_github_sweeps",
         sql: include_str!("../migrations/0014_github_sweeps.sql"),
     },
+    Migration {
+        version: 15,
+        name: "0015_runner_revision",
+        sql: include_str!("../migrations/0015_runner_revision.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 14;
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.

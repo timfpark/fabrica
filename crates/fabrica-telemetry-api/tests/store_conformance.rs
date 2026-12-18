@@ -125,6 +125,7 @@ fn make_fleet_state(
         agent: agent.to_string(),
         run_id: run_id.to_string(),
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         reported_state,
         workflow: WorkflowId::default(),
@@ -2342,6 +2343,7 @@ fn make_fleet_heartbeat_record(
     let hb = RunnerHeartbeatFields {
         state: reported_state,
         runner_version: "0.2.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         stage_started_at,
         model: Some("gemini-4-neon".to_string()),
@@ -2489,7 +2491,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         "panic:\n  {}\n  stack",
         "e".repeat(MAX_HEARTBEAT_ERROR_BYTES + 32)
     );
-    let hb_active = make_fleet_heartbeat_record(
+    let mut hb_active = make_fleet_heartbeat_record(
         "fp-hb-1",
         svc_repo,
         agent_hb,
@@ -2503,6 +2505,19 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         Some(raw_err.clone()),
         base_ts,
     );
+    hb_active.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "build_sha": "aaaaaaaaaaaa",
+            "mode": "auto",
+            "observation": {
+                "default_branch_sha": "b".repeat(40),
+                "observed_at": base_ts,
+                "previous_mismatch_at": base_ts - Duration::seconds(60),
+                "restart_pending": false
+            }
+        }),
+    );
     ingest_fleet_batches(
         &store,
         &mem_store,
@@ -2514,6 +2529,10 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let active_state =
         assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(active_state.max_active_backlog_items, Some(4));
+    assert_eq!(
+        active_state.revision.as_ref().unwrap().build_sha.as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
     assert_eq!(
         active_state.issue_trace_id,
         Some(compute_issue_trace_id(svc_repo, 284))
@@ -2549,6 +2568,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let idle_state = assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(idle_state.stage_started_at, None);
     assert_eq!(idle_state.reported_state, RunnerState::Idle);
+    assert!(idle_state.revision.is_none());
 
     // Scenario B: Takeover grace window across separate batches (previously bypassed on SQLite/PG),
     // followed by takeover strictly past RUN_TAKEOVER_GRACE_SECONDS.
@@ -6261,7 +6281,7 @@ async fn ci_baseline_contexts_upgrade() {
 async fn sqlite_store_conformance() {
     let store =
         Arc::new(SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store"));
-    run_conformance_suite(store, "sqlite").await;
+    Box::pin(run_conformance_suite(store, "sqlite")).await;
 
     let conwip_store = Arc::new(
         SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for conwip suite"),
@@ -6364,7 +6384,11 @@ async fn postgres_store_conformance() {
         return;
     };
 
-    run_conformance_suite(Arc::new(env.store.clone()), "postgres").await;
+    Box::pin(run_conformance_suite(
+        Arc::new(env.store.clone()),
+        "postgres",
+    ))
+    .await;
 
     if let Some(conwip_env) = IsolatedPostgresSchema::setup().await {
         run_conwip_capacity_conformance_suite(Arc::new(conwip_env.store.clone())).await;

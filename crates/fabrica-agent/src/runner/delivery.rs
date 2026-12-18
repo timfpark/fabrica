@@ -31,8 +31,10 @@ pub async fn run(
             *baseline_sha = baseline_sha
                 .take()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| runner.ports.git.fetch_origin_main_sha().ok().flatten());
+                .filter(|s| !s.is_empty());
+            if baseline_sha.is_none() {
+                check_update(runner, baseline_sha);
+            }
         }
     }
 
@@ -90,11 +92,10 @@ fn check_update(runner: &IssueAgentRunner, baseline: &mut Option<String>) -> Opt
     if remote.is_empty() {
         return None;
     }
-    let Some(baseline) = baseline else {
-        *baseline = Some(remote.to_string());
-        return None;
-    };
-    (!shas_match(baseline, remote)).then(|| CycleOutcome::UpdateAvailable {
+    let baseline = baseline.get_or_insert_with(|| remote.to_string());
+    let restart_pending = !shas_match(baseline, remote);
+    runner.heartbeat.observe_update(remote, restart_pending);
+    restart_pending.then(|| CycleOutcome::UpdateAvailable {
         baseline_sha: baseline.clone(),
         remote_sha: remote.to_string(),
     })

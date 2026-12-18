@@ -62,6 +62,7 @@ mod tests {
         let hb_fields = RunnerHeartbeatFields {
             state: RunnerState::Active,
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

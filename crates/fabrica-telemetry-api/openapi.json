@@ -2625,6 +2625,27 @@
           "repo": {
             "type": "string"
           },
+          "revision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunnerRevision"
+              }
+            ]
+          },
+          "revision_status": {
+            "$ref": "#/components/schemas/RevisionStatus"
+          },
+          "revision_valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last instant the revision classification is supported by fresh evidence."
+          },
           "run_id": {
             "type": "string"
           },
@@ -3902,6 +3923,44 @@
           }
         }
       },
+      "RevisionStatus": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "current",
+          "mismatch",
+          "pending",
+          "stale"
+        ]
+      },
+      "RunnerRevision": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "build_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Embedded binary revision, which may be abbreviated."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/UpdateMode"
+          },
+          "observation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpdateObservation"
+              }
+            ]
+          }
+        }
+      },
       "SpanPassKind": {
         "type": "string",
         "description": "Orthogonal pass classification partitioning `PhaseSpan` intervals\nwithout breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.",
@@ -4262,6 +4321,41 @@
           "backward",
           "intra_phase"
         ]
+      },
+      "UpdateMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "pinned"
+        ]
+      },
+      "UpdateObservation": {
+        "type": "object",
+        "required": [
+          "default_branch_sha",
+          "observed_at",
+          "restart_pending"
+        ],
+        "properties": {
+          "default_branch_sha": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "previous_mismatch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Latest earlier mismatch at least one poll apart in this run."
+          },
+          "restart_pending": {
+            "type": "boolean"
+          }
+        }
       },
       "WakeupKind": {
         "type": "string",

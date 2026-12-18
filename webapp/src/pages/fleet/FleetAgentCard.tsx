@@ -24,6 +24,47 @@ export interface FleetAgentCardProps {
   readonly onSelectRepo: (repo: string) => void;
 }
 
+function RevisionNotice({ entry }: { readonly entry: FleetAgentView }) {
+  const revision = entry.revision;
+  const { elapsedMs } = useElapsedTimer(entry.revision_valid_until);
+  const fresh = elapsedMs === 0 && revision?.observation && revision.build_sha;
+  const status = fresh ? entry.revision_status : "unknown";
+  let message;
+  if (revision?.mode === "pinned") {
+    message =
+      "Pinned build. Automatic updates are off; deploy a new build manually.";
+  } else if (status === "stale") {
+    message =
+      "Stale build. Check the update supervisor and rebuild from the default branch at a safe boundary.";
+  } else if (status === "pending") {
+    message =
+      "Restart pending. Let the runner drain and verify the new build after restart.";
+  } else if (status === "mismatch") {
+    message =
+      "Build differs. Wait for another successful update check before intervening.";
+  } else if (status === "current") {
+    message = "Build matches the last observed default branch.";
+  } else if (!revision?.build_sha) {
+    message =
+      "Revision unknown. Verify the deployed binary with fabrica version --json.";
+  } else if (!revision.observation) {
+    message =
+      "Revision unknown. Waiting for a successful update check at a safe boundary.";
+  } else {
+    message =
+      "Revision unknown. Evidence expired or incomplete; check the next update fetch.";
+  }
+  return (
+    <output
+      className={styles["revisionNotice"]}
+      aria-label="Runner revision"
+      data-status={status}
+    >
+      {message}
+    </output>
+  );
+}
+
 export function FleetAgentCard({
   entry,
   showRepoBadge,
@@ -52,6 +93,7 @@ export function FleetAgentCard({
 
   const trimmedError = entry.last_error?.trim() ?? "";
   const hasError = trimmedError.length > 0;
+  const observation = entry.revision?.observation;
 
   return (
     <article
@@ -149,7 +191,40 @@ export function FleetAgentCard({
             </time>
           </dd>
         </div>
+
+        <div className={styles["item"]}>
+          <dt className={styles["label"]}>Runner / updates</dt>
+          <dd className={styles["valueMono"]}>
+            {entry.runner_version} / {entry.revision?.mode ?? "unknown"}
+          </dd>
+        </div>
+        <div className={styles["item"]}>
+          <dt className={styles["label"]}>Build SHA</dt>
+          <dd className={styles["valueMono"]}>
+            {entry.revision?.build_sha ?? "Unknown"}
+          </dd>
+        </div>
+        <div className={styles["item"]}>
+          <dt className={styles["label"]}>Default branch SHA</dt>
+          <dd className={styles["valueMono"]}>
+            {observation?.default_branch_sha ?? "Unknown"}
+          </dd>
+        </div>
+        <div className={styles["item"]}>
+          <dt className={styles["label"]}>Branch observed</dt>
+          <dd className={styles["valueMono"]}>
+            {observation ? (
+              <time dateTime={observation.observed_at}>
+                {formatCompactUtc(observation.observed_at)}
+              </time>
+            ) : (
+              "Unknown"
+            )}
+          </dd>
+        </div>
       </dl>
+
+      <RevisionNotice entry={entry} />
 
       {hasError ? (
         <div className={styles["errorCallout"]} role="note">

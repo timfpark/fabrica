@@ -5,7 +5,9 @@ use fabrica_core::agent::{
     AgentRuntimePort, StageRunError, StageRunRequest, StageRunResult, StageRunnerPort,
 };
 use fabrica_core::copilot::{BoxFuture, IssueCreditBudget};
-use fabrica_core::telemetry::{CorrelationContext, compute_issue_trace_id};
+use fabrica_core::telemetry::{
+    CorrelationContext, RunnerRevision, UpdateMode, compute_issue_trace_id,
+};
 use fabrica_observability::heartbeat::HeartbeatReporter;
 use tokio::time::Instant;
 
@@ -210,6 +212,7 @@ async fn busy_author_rehearsal() {
                         ..Default::default()
                     },
                     "test",
+                    RunnerRevision::new("unknown", UpdateMode::Pinned),
                     detect_host_profile(),
                     60,
                     30,
