@@ -147,6 +147,28 @@ struct Fixture {
     telemetry: Arc<RecordingTelemetry>,
 }
 
+impl Fixture {
+    fn show_handoff_row(&self, owned: bool) {
+        let issue = &self.github.0.lock().unwrap().issues[&11];
+        *self.backlog.labeled_items.lock().unwrap() = vec![LabeledBacklogItem {
+            row: fabrica_core::backlog::ValidBacklogRow {
+                issue_number: 11,
+                work_item: issue.title.clone(),
+                subsystems: vec!["agent".into()],
+                owner: owned.then(|| self.runner.ctx.agent_login.clone()),
+                outcome: if owned {
+                    "In progress"
+                } else {
+                    "Decomposition proposed; awaiting human approval"
+                }
+                .into(),
+                prerequisites: vec![],
+            },
+            labels: issue.labels.clone(),
+        }];
+    }
+}
+
 fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) -> Fixture {
     let mut config = FabricaConfig::default();
     config.decomposition.mode = mode;
@@ -157,6 +179,7 @@ fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) ->
     };
     let mut state = FakeGitHubState {
         label_actor: Some(Actor::human("maintainer-alice")),
+        label_applied_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 0).unwrap()),
         human_owner: Some("maintainer-alice".into()),
         ..Default::default()
     };
@@ -327,28 +350,7 @@ async fn decomposition_cleanup_failure_preserves_shutdown_and_proposal() {
 #[tokio::test]
 async fn decomposition_only_reports_backlog_failures_for_backlog_mutations() {
     for backlog_error in [true, false] {
-        let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
-        f.runner.config.decomposition.require_critique = false;
-        if backlog_error {
-            f.backlog.mutation_statuses.lock().unwrap().extend([
-                BacklogMutationStatus::Updated {
-                    verify_retries: 0,
-                    no_op: false,
-                },
-                BacklogMutationStatus::AcquireExhaustedNotedOnIssue,
-            ]);
-        } else {
-            f.github
-                .0
-                .lock()
-                .unwrap()
-                .remove_label_error
-                .insert(11, "unavailable".into());
-        }
-        assert!(matches!(
-            f.runner.run_once().await,
-            Err(AgentError::Port(_))
-        ));
+        let f = interrupted_handoff(true, false, backlog_error).await;
         if backlog_error {
             assert_reason(&f, events::DECOMPOSITION_FAILED, "backlog_error");
         } else {
@@ -360,6 +362,211 @@ async fn decomposition_only_reports_backlog_failures_for_backlog_mutations() {
             );
         }
     }
+}
+
+async fn interrupted_handoff(manual: bool, bot: bool, backlog_error: bool) -> Fixture {
+    let mut stages = vec![draft(manual, false)];
+    if !manual {
+        stages.insert(0, readiness());
+    }
+    let mode = if manual {
+        DecompositionMode::Manual
+    } else {
+        DecompositionMode::Auto
+    };
+    let mut f = fixture(mode, manual, stages);
+    f.runner.config.decomposition.require_critique = false;
+    if bot {
+        f.runner.ctx.agent_login = "agent-alpha[bot]".into();
+    }
+    if backlog_error {
+        f.backlog.mutation_statuses.lock().unwrap().extend([
+            BacklogMutationStatus::Updated {
+                verify_retries: 0,
+                no_op: false,
+            },
+            BacklogMutationStatus::AcquireExhaustedNotedOnIssue,
+        ]);
+    } else {
+        f.github
+            .0
+            .lock()
+            .unwrap()
+            .remove_label_error
+            .insert(11, "unavailable".into());
+    }
+    assert!(matches!(
+        f.runner.run_once().await,
+        Err(AgentError::Port(_))
+    ));
+    {
+        let mut state = f.github.0.lock().unwrap();
+        state.remove_label_error.clear();
+        let mut proposal = comment(state.posted_comments[0].1.clone());
+        proposal.author.clone_from(&f.runner.ctx.agent_login);
+        proposal.created_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap());
+        state.comments.insert(11, vec![proposal]);
+        assert_eq!(state.issues[&11].assignees, ["maintainer-alice"]);
+        assert!(state.issues[&11].has_any_label(&[LABEL_NEEDS_CLARIFICATION]));
+    }
+    f.show_handoff_row(backlog_error);
+    f
+}
+
+#[tokio::test]
+async fn decomposition_resumes_auto_proposal_before_readiness_if_clarification_label_failed() {
+    let mut f = fixture(
+        DecompositionMode::Auto,
+        false,
+        vec![readiness(), draft(false, false)],
+    );
+    f.runner.config.decomposition.require_critique = false;
+    f.github
+        .0
+        .lock()
+        .unwrap()
+        .add_label_error
+        .insert(11, "unavailable".into());
+    assert!(matches!(
+        f.runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::GitHub(_)))
+    ));
+    {
+        let mut state = f.github.0.lock().unwrap();
+        state.add_label_error.clear();
+        let proposal = comment(state.posted_comments[0].1.clone());
+        state.comments.insert(11, vec![proposal]);
+    }
+    f.show_handoff_row(true);
+    assert!(matches!(
+        f.runner.run_once().await.unwrap(),
+        CycleOutcome::DecompositionProposed { .. }
+    ));
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.issues[&11].assignees, ["maintainer-alice"]);
+    assert_eq!(state.issues[&11].labels, [LABEL_NEEDS_CLARIFICATION]);
+    assert_eq!(state.posted_comments.len(), 1);
+}
+
+#[tokio::test]
+async fn decomposition_resumes_only_unfinished_handoff_steps_across_polls() {
+    for (manual, bot, backlog_error) in [
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let mut f = interrupted_handoff(manual, bot, backlog_error).await;
+        let CycleOutcome::DecompositionProposed { proposal_id, .. } =
+            f.runner.run_once().await.unwrap()
+        else {
+            panic!("expected the published proposal to be recovered");
+        };
+        f.show_handoff_row(false);
+        assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = f.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments.len(), 1);
+        assert!(
+            state.posted_comments[0]
+                .1
+                .contains(&format!("id={proposal_id} "))
+        );
+        assert_eq!(state.issues[&11].assignees, ["maintainer-alice"]);
+        assert_eq!(state.issues[&11].labels, [LABEL_NEEDS_CLARIFICATION]);
+        assert_eq!(state.removed_labels.len(), usize::from(manual));
+        let mutations = f.backlog.recorded_mutations.lock().unwrap();
+        assert_eq!(mutations.len(), 2 + usize::from(backlog_error));
+        assert_eq!(
+            mutations.last(),
+            Some(&BacklogMutation::Release {
+                issue_number: 11,
+                agent: f.runner.ctx.agent_login.clone(),
+                outcome: "Decomposition proposed; awaiting human approval".into(),
+            })
+        );
+        assert_eq!(
+            f.telemetry
+                .events()
+                .iter()
+                .filter(|e| e.event == events::DECOMPOSITION_PROPOSED)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn decomposition_recovery_preserves_superseding_changes() {
+    for change in [
+        "owner",
+        "outcome",
+        "scope",
+        "author",
+        "payload",
+        "reapplied",
+    ] {
+        let mut f = interrupted_handoff(true, false, change != "reapplied").await;
+        {
+            let mut state = f.github.0.lock().unwrap();
+            let row = &mut f.backlog.labeled_items.lock().unwrap()[0].row;
+            match change {
+                "owner" => row.owner = Some("maintainer-bob".into()),
+                "outcome" => row.outcome = "Review manually".into(),
+                "scope" => state
+                    .issues
+                    .get_mut(&11)
+                    .unwrap()
+                    .body
+                    .push_str("New scope"),
+                "author" => state.comments.get_mut(&11).unwrap()[0].author = "outsider[bot]".into(),
+                "payload" => {
+                    let body = &mut state.comments.get_mut(&11).unwrap()[0].body;
+                    *body = body.replace("binary", "edited");
+                }
+                "reapplied" => {
+                    state.label_applied_at =
+                        Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap());
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = f.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments.len(), 1);
+        assert_eq!(state.removed_labels, []);
+        assert_eq!(f.backlog.recorded_mutations.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn decomposition_recovery_keeps_a_new_assignee_and_waits_for_verified_release() {
+    let mut f = interrupted_handoff(true, true, true).await;
+    f.github
+        .0
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&11)
+        .unwrap()
+        .assignees = vec!["maintainer-bob".into()];
+    f.backlog
+        .mutation_statuses
+        .lock()
+        .unwrap()
+        .push_back(BacklogMutationStatus::AcquireExhaustedNotedOnIssue);
+    assert!(matches!(
+        f.runner.run_once().await,
+        Err(AgentError::Port(AgentPortError::Backlog(_)))
+    ));
+    assert_eq!(f.github.0.lock().unwrap().removed_labels, []);
+    assert_reason(&f, events::DECOMPOSITION_FAILED, "backlog_error");
+    assert!(matches!(
+        f.runner.run_once().await.unwrap(),
+        CycleOutcome::DecompositionProposed { .. }
+    ));
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.issues[&11].assignees, ["maintainer-bob"]);
+    assert_eq!(state.issues[&11].labels, [LABEL_NEEDS_CLARIFICATION]);
+    assert_eq!(state.posted_comments.len(), 1);
 }
 
 #[tokio::test]
@@ -447,6 +654,7 @@ async fn pending_split() -> (Fixture, String) {
         state.permission_checks.clear();
     }
     f.backlog.recorded_mutations.lock().unwrap().clear();
+    f.show_handoff_row(false);
     (f, proposal_id)
 }
 
