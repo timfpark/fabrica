@@ -325,12 +325,7 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .get(event_fields::DURATION_MS)
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let ai_credits = rec
-            .fields
-            .get("ai_credits")
-            .or_else(|| rec.fields.get("credits"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0);
+        let ai_credits = fabrica_core::delivery_cost::measured_ai_credits(rec);
         let input_tokens = rec.fields.get("input_tokens").and_then(Value::as_u64);
         let output_tokens = rec.fields.get("output_tokens").and_then(Value::as_u64);
 

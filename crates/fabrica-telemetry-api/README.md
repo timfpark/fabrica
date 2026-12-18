@@ -31,6 +31,7 @@ estimated_reading_time: 1
 * Serves [scoped escalation summaries](../fabrica-telemetry/README.md#work-level-escalations) and [runner revision evidence](../../docs/operations.md#verify-runner-revisions-in-fleet) on the authenticated Fleet snapshot and `fleet.updated` stream using the same OpenAPI schema.
 * Hosts `tests/store_conformance.rs`, including ADR 0017 topology and [work-level escalation](../fabrica-telemetry/README.md#work-level-escalations) parity checks against the in-memory reference, SQLite, and PostgreSQL (when `FABRICA_TEST_POSTGRES_URL` is set), plus SQLite restart, fresh-schema and upgrade tests.
   * Topology backfill checks cover mixed issue and run pages, empty projections, repository isolation, stale writes and resuming after a SQLite restart.
+  * [Delivery cost](../fabrica-telemetry/README.md#delivery-costs) checks cover cross-window work, human merges, peer models, nested retries, replay, incomplete usage and late evidence.
   * `store_conformance/webhooks.rs` checks ADR 0024 receipt races, retries and retention across the same stores, plus SQL upgrade, rollback, stored fields and worker restart after commit, fact writes and lifecycle publication.
   * `store_conformance/webhook_api.rs` runs the binary on SQLite and opt-in PostgreSQL with signed deliveries, an unavailable REST server, concurrent duplicates, commit failures, a stalled subscriber and paused restart recovery.
   * The same suite checks repository-scoped sweep checkpoints and compares HTTP backfill after a failed page and SQLite restart with uninterrupted polling.

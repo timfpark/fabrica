@@ -9,6 +9,7 @@ pub mod convergence;
 pub mod copilot;
 pub mod decomposition;
 pub mod delivery;
+pub mod delivery_cost;
 pub mod diagnostics;
 pub mod escalations;
 pub mod governance;

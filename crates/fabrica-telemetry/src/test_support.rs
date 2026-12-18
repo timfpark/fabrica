@@ -1,4 +1,7 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::delivery_cost::{
+    CostVisit, DeliveryCostQuery, DeliveryCostSnapshot, DeliveryEvidence, MAX_COST_ROWS,
+};
 #[cfg(test)]
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, MetricKind, RunnerHeartbeatFields, RunnerState,
@@ -1094,6 +1097,114 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 issues: matched,
                 next_cursor,
             })
+        })
+    }
+
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<DeliveryCostSnapshot, TelemetryStoreError>> {
+        Box::pin(async move {
+            query.validate()?;
+            let state = self.inner.lock().unwrap();
+            let mut prs = BTreeMap::new();
+            let mut traces = BTreeMap::new();
+            let mut units = Vec::new();
+            for lc in state.lifecycles.values().filter(|lc| {
+                lc.status == IssueLifecycleStatus::Merged
+                    && lc.workflow.as_str() == DEFAULT_WORKFLOW
+            }) {
+                *prs.entry((&lc.repo, lc.pr_number)).or_insert(0) += 1;
+                *traces.entry((&lc.repo, &lc.issue_trace_id)).or_insert(0) += 1;
+                if lc
+                    .merged_at
+                    .is_some_and(|t| t >= query.from && t < query.to)
+                    && query.repo.as_ref().is_none_or(|r| r == &lc.repo)
+                    && query
+                        .author
+                        .as_ref()
+                        .is_none_or(|a| Some(a) == lc.owner_agent.as_ref())
+                {
+                    units.push(DeliveryEvidence {
+                        lifecycle: lc.clone(),
+                        ambiguous: false,
+                        backfilling: false,
+                        visits: Vec::new(),
+                        events: Vec::new(),
+                    });
+                    if units.len() > MAX_TOPOLOGY_UNITS {
+                        return Ok(DeliveryCostSnapshot::calculate(
+                            query.clone(),
+                            state.next_seq,
+                            units,
+                        ));
+                    }
+                }
+            }
+            let mut by_trace = BTreeMap::new();
+            let mut by_pr = BTreeMap::new();
+            let mut remaining = MAX_COST_ROWS + 1;
+            for (i, unit) in units.iter_mut().enumerate() {
+                let lc = &unit.lifecycle;
+                let key = (
+                    lc.workflow.clone(),
+                    lc.repo.clone(),
+                    lc.issue_trace_id.clone(),
+                );
+                let indexed = state.topology.get(&key);
+                unit.backfilling = indexed.is_some_and(|u| u.projection.is_none());
+                unit.ambiguous = prs[&(&lc.repo, lc.pr_number)] > 1
+                    || traces[&(&lc.repo, &lc.issue_trace_id)] > 1;
+                if unit.ambiguous || !lc.has_runner_telemetry {
+                    continue;
+                }
+                let Some(pr) = lc.pr_number.filter(|n| *n > 0) else {
+                    continue;
+                };
+                by_trace.insert((lc.repo.clone(), lc.issue_trace_id.clone()), i);
+                by_pr.insert((lc.repo.clone(), pr), i);
+                if let Some(p) = indexed.and_then(|u| u.projection.as_ref()) {
+                    for v in p.stage_executions.iter().take(remaining) {
+                        unit.visits.push(CostVisit {
+                            stage: v.stage.as_ref().map(ToString::to_string),
+                            local_checks: v.node_id == "local_checks",
+                            started_at: v.started_at,
+                            ended_at: v.ended_at,
+                            pass: v.pass_kind,
+                        });
+                        remaining -= 1;
+                    }
+                }
+            }
+            for stored in &state.events {
+                if remaining == 0 {
+                    break;
+                }
+                let e = &stored.record;
+                if e.workflow.as_str() != DEFAULT_WORKFLOW
+                    || !matches!(e.event.as_str(), "copilot.invoked" | "copilot.completed")
+                {
+                    continue;
+                }
+                let idx = match e.pr_number {
+                    Some(pr) => by_pr.get(&(e.repo.clone(), pr)),
+                    None => e
+                        .issue_trace_id
+                        .as_ref()
+                        .and_then(|t| by_trace.get(&(e.repo.clone(), t.clone()))),
+                };
+                if let Some(&i) = idx
+                    && Some(e.ts) <= units[i].lifecycle.merged_at
+                {
+                    units[i].events.push(e.clone());
+                    remaining -= 1;
+                }
+            }
+            Ok(DeliveryCostSnapshot::calculate(
+                query.clone(),
+                state.next_seq,
+                units,
+            ))
         })
     }
 

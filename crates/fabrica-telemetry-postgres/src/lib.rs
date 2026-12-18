@@ -1,3 +1,4 @@
+mod delivery_cost;
 mod escalations;
 pub mod migrations;
 pub mod projection;
