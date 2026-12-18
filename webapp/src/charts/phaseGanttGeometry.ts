@@ -941,6 +941,14 @@ function layoutCycles(
       if (bar.stage !== null) stages.add(bar.stage);
       for (const agent of bar.agents) agents.add(agent);
     }
+    // Nested retries return to the local_checks gate, not a runner stage.
+    if (members.length === 0 && record?.return_node === "local_checks") {
+      for (const bar of bars) {
+        if (bar.stage && bar.startMs < endMs && bar.endMs > startMs) {
+          stages.add(bar.stage);
+        }
+      }
+    }
     if (stages.size === 0 && record?.return_node) {
       stages.add(record.return_node);
     }
