@@ -347,7 +347,13 @@ fn show_policy_preview(
 }
 
 fn show_governance(report: &Governance, redactor: &SecretRedactor) -> Result<(), &'static str> {
-    for message in report.audit.errors.iter().chain(&report.audit.warnings) {
+    for message in report
+        .audit
+        .details
+        .iter()
+        .chain(&report.audit.errors)
+        .chain(&report.audit.warnings)
+    {
         let safe = redactor.redact(message);
         println!("  {}", safe.escape_debug());
     }
