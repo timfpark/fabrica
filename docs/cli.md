@@ -189,7 +189,7 @@ Redirected input requires `--stdin`, with one answer per prompt, skipping existi
 
 ### `fabrica init`
 
-Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.
+Idempotently provisions all [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels. Provisioning `needs-decomposition` does not enable [split proposals](./operations.md#approve-a-proposed-split).
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run

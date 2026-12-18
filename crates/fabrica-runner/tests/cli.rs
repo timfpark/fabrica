@@ -1091,6 +1091,58 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
+    fn decomposition_label_upgrade_requires_consent_and_preserves_existing_setup() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "decomposition: {mode: off}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let labels = dir.join("labels");
+        let existing = r#"{"name":"fabrica:backlog"}
+{"name":"Needs-Review","color":"abcdef","description":"Team review"}
+{"name":"needs-clarification"}
+{"name":"needs-human"}
+{"name":"needs-triage"}
+{"name":"require-human-merge"}
+{"name":"blocked"}
+"#;
+        fs::write(&labels, existing).unwrap();
+
+        let text = run(&mut cmd, "y\nno\n", false);
+        assert!(text.contains("create label: needs-decomposition"), "{text}");
+        assert_eq!(text.matches("create label:").count(), 1);
+        assert!(text.contains("no changes made"));
+        assert_eq!(fs::read_to_string(&labels).unwrap(), existing);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+
+        let text = run(&mut cmd, "y\nyes\nlater\n", true);
+        assert!(text.contains("no repository file changes needed"), "{text}");
+        let updated = fs::read_to_string(&labels).unwrap();
+        let created: Value = serde_json::from_str(updated.strip_prefix(existing).unwrap()).unwrap();
+        assert_eq!(
+            created,
+            json!({
+                "name": "needs-decomposition",
+                "color": "7057ff",
+                "description": "Request agent-assisted issue decomposition"
+            })
+        );
+
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("preserve label: needs-decomposition"),
+            "{text}"
+        );
+        assert!(text.contains("decomposition is off") && text.contains("already configured"));
+        assert!(!text.contains("Apply only") && !text.contains("create label:"));
+        assert_eq!(fs::read_to_string(&labels).unwrap(), updated);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let writes: Vec<_> = calls.lines().filter(|line| !preview_read(line)).collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].contains("POST /repos/acme/demo/labels "));
+    }
+
+    #[test]
     fn approved_split_links_are_runtime_only_on_upgrade_and_rerun() {
         let dir = tempdir().unwrap();
         let (mut cmd, _) = merged_with(dir.path(), "decomposition: {mode: manual}\n");
@@ -1501,6 +1553,10 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         )
         .unwrap();
         assert_eq!(cfg.checks.local_command.as_deref(), Some("cargo test"));
+        assert_eq!(
+            cfg.decomposition.mode,
+            fabrica_core::config::DecompositionMode::Off
+        );
         assert_eq!(cfg.review.required_approvals, 2);
         assert_eq!(
             cfg.merge.strategy,
@@ -1561,7 +1617,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             ("git/commits", 1),
             ("git/refs", 1),
             ("pulls", 2),
-            ("labels", 7),
+            ("labels", ADR_0002_LABELS.len()),
         ] {
             assert_eq!(
                 calls
@@ -1609,6 +1665,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             "create .github/ISSUE_TEMPLATE/work-item.yml",
             "GitHub changes",
             "create label: needs-review",
+            "create label: needs-decomposition",
             "create and pin",
             "Pending operator steps",
             "Native GitHub preview",

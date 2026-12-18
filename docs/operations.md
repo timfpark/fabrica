@@ -55,11 +55,27 @@ If you decline an optional upgrade, `auto` can launch without publishing Check R
 
 ### Approve a proposed split
 
-Decomposition defaults to `off`. Applying an approved split uses the existing Issues permissions and coordination labels. In `manual` or `auto`, review the proposal on the `needs-clarification` parent, including the child scopes, downstream rewrites and any new prerequisites for a retained parent. A human collaborator with write access can comment `/fabrica approve-split <proposal_id>` to accept the recommended choices, append overrides such as `d1=opt_b`, or use `/fabrica decline-split <proposal_id>`.
+`decomposition.mode` defaults to `off`. Both `fabrica init` and `fabrica onboard` provision `needs-decomposition` without enabling decomposition, overriding an opt-out or changing existing labels. In `manual` or `auto`, a human with write access can apply the label to an eligible Backlog issue to request a proposal without Stage 2. In `auto`, a Stage 2 `too_complex` verdict also requests a proposal.
+
+**Rollout for `timfpark/fabrica`:** After human review and merge of the protected [configuration](../.fabrica/config.yml) opting into `auto`, rerun `fabrica onboard` with the updated binary in the original checkout. Review the full preview, including `create label: needs-decomposition` (`#7057ff`, `Request agent-assisted issue decomposition`). Decline to make no changes, or confirm the repository setup to create the missing label. Verify it in GitHub under **Issues > Labels**, then rerun `fabrica onboard` and expect `preserve label: needs-decomposition`, not another creation request. No manual label creation is needed.
+
+Verify the rollout from the repository root without splitting live work:
+
+```bash
+cargo test --locked -p fabrica-core loads_repo_config_yml_cleanly
+cargo test --locked -p fabrica-agent --lib -- \
+  decomposition_triggers_handoff_a_single_injected_proposal \
+  split_commands_require_a_live_human_and_a_prior_trusted_proposal \
+  split_materializes_in_dependency_order_and_replaces_parent_atomically
+```
+
+The first test loads the tracked configuration without CLI or environment overrides. The runner tests simulate both triggers and check for one proposal on the `needs-clarification` parent, with no child creation, dependency changes or Backlog split before approval.
+
+Review the child scopes, downstream rewrites and any new prerequisites for a retained parent. Only a human collaborator with write access commenting `/fabrica approve-split <proposal_id>` on the parent can authorize the split. Append overrides such as `d1=opt_b` to change recommended choices, or use `/fabrica decline-split <proposal_id>` to reject the proposal.
 
 Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows.
 
-No extra provisioning is required for new or upgraded repositories. After approval, check the following in GitHub:
+Native links use the existing Issues permissions. After approval, check the following in GitHub:
 
 * **Sub-issues:** With `decomposition.native_sub_issues: true` (default), the parent lists each child. Unsupported hosts report `backlog.capability_unavailable` and retain `fabrica:lineage` in child bodies. Setting `false` disables attachment, not the depth check: the greater of trusted lineage depth and native ancestry counts against `max_depth`.
 * **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers first, then retain the parent as a blocker only where `keep_parent: true`. A replaced parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.

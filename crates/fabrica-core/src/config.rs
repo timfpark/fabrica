@@ -3385,6 +3385,7 @@ mod tests {
         assert_eq!(cfg.repo, None);
         assert_eq!(cfg.backlog.label, "fabrica:backlog");
         assert_eq!(cfg.backlog.issue, None);
+        assert_eq!(cfg.decomposition.mode, DecompositionMode::Auto);
         assert_eq!(cfg.resolved_model(Stage::Implementation), "gpt-6.3-astra");
         assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
         assert!(cfg.check_model_diversity().is_none());
