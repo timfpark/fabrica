@@ -635,7 +635,7 @@ where
         (Some(cfg), Some(repo), Ok(branch)) => {
             check_rulesets(&gh_client, repo, branch, cfg, agent_app_id).await
         }
-        (_, _, result) => CheckResult {
+        (_, _, result) => vec![CheckResult {
             name: "rulesets_audit".into(),
             status: CheckStatus::Fail,
             detail: result
@@ -643,9 +643,9 @@ where
                 .err()
                 .cloned()
                 .unwrap_or_else(|| "cannot audit rules without valid configuration".into()),
-        },
+        }],
     };
-    checks.push(rulesets);
+    checks.extend(rulesets);
     let resolved_default_branch = online_branch.ok();
 
     if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
@@ -832,7 +832,7 @@ async fn check_rulesets<E: GhExecutor>(
     branch: &str,
     cfg: &FabricaConfig,
     agent_app_id: Option<u64>,
-) -> CheckResult {
+) -> Vec<CheckResult> {
     let name = "rulesets_audit".to_string();
     let rules = match gh.get_branch_rules(repo, branch).await {
         Ok(rules) => rules,
@@ -844,11 +844,11 @@ async fn check_rulesets<E: GhExecutor>(
                 Some(RulesetForbidden::Permission) => "verify contents: read access",
                 None => "effective rules unavailable",
             };
-            return CheckResult {
+            return vec![CheckResult {
                 name,
                 status: CheckStatus::Fail,
                 detail: format!("{branch}: {reason}: {err}"),
-            };
+            }];
         }
     };
     let mut audit = audit_branch_rules(cfg, &rules);
@@ -868,11 +868,31 @@ async fn check_rulesets<E: GhExecutor>(
     let mut messages = audit.errors;
     messages.extend(audit.warnings);
     messages.extend(audit.details);
-    CheckResult {
+    let audit_result = CheckResult {
         name,
         status,
         detail: messages.join("; "),
-    }
+    };
+    let result = gh
+        .delivery_evidence(repo, branch, &cfg.merge, rules)
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|evidence| evidence.check(cfg, branch));
+    let (status, detail) = match result {
+        Ok(()) => (
+            CheckStatus::Pass,
+            format!("verified target, operations and actor grants on {branch}"),
+        ),
+        Err(reason) => (CheckStatus::Fail, format!("{branch}: {reason}")),
+    };
+    vec![
+        audit_result,
+        CheckResult {
+            name: "delivery_capabilities".into(),
+            status,
+            detail,
+        },
+    ]
 }
 
 async fn inspect_rulesets<E: GhExecutor>(

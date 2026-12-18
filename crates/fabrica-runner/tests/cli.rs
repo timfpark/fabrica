@@ -204,9 +204,20 @@ elif [[ "$ARGS" == *"/user"* ]]; then
   cat <<'JSON'
 {{"login":"agent-alpha","type":"User"}}
 JSON
+elif [[ "$ARGS" == *"GET /versions"* ]]; then
+  hdr "200 OK"; echo '["2022-11-28"]'
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
-  if [[ "$BODY_DATA" == *"isPinned"* ]]; then
+  if [[ "$BODY_DATA" == *"DeliveryCapabilities"* ]]; then
+    queue=null; permission=WRITE; squash=true
+    case "${{TEST_DELIVERY:-}}" in
+      queue) queue='{{"configuration":{{"mergeMethod":"SQUASH","mergingStrategy":"ALLGREEN"}}}}' ;;
+      permission) permission=READ ;;
+      method) squash=false ;;
+      unknown) echo '{{"errors":[{{"message":"unavailable"}}]}}'; exit 0 ;;
+    esac
+    echo '{{"data":{{"repository":{{"nameWithOwner":"acme/demo","defaultBranchRef":{{"name":"trunk","branchProtectionRule":null}},"isArchived":false,"isDisabled":false,"viewerPermission":"'"$permission"'","squashMergeAllowed":'"$squash"',"mergeCommitAllowed":true,"rebaseMergeAllowed":true,"autoMergeAllowed":false,"mergeQueue":'"$queue"'}}}}}}'
+  elif [[ "$BODY_DATA" == *"isPinned"* ]]; then
     pinned=true
     if [[ -f "$HOME/backlog" && ! -f "$HOME/pinned" ]]; then pinned=false; fi
     printf '{{"data":{{"repository":{{"issue":{{"isPinned":%s}}}}}}}}' "$pinned"
@@ -651,6 +662,9 @@ mod onboard {
                 requests.push((install, json!({"id":5,"permissions":read})));
                 if !read.contains_key("statuses") && !dir.join("statuses-disabled").exists() {
                     requests.push(("GET /app ", app(5)));
+                }
+                if token != "fixture-denied" {
+                    requests.push((install, json!({"id":id,"permissions":write})));
                 }
             }
         }
@@ -1952,11 +1966,39 @@ fn rulesets_audit_enforces_active_rules_but_allows_limited_visibility_and_offlin
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("[FAIL] rulesets_audit"));
 
+    for (mode, reason) in [
+        ("queue", "merge_queue"),
+        ("permission", "permission"),
+        ("method", "merge.strategy"),
+        ("unknown", "delivery"),
+    ] {
+        for command in ["doctor", "run"] {
+            let mut check = preflight(command);
+            if command == "run" {
+                check.arg("--once");
+            }
+            let out = check.env("TEST_DELIVERY", mode).output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("delivery_capabilities") && text.contains(reason),
+                "{text}"
+            );
+        }
+    }
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("PUT ") && !calls.contains("PATCH ") && !calls.contains("mutation "));
+
     std::fs::remove_file(&log).unwrap();
     let out = cmd.arg("--offline").output().unwrap();
     assert!(out.status.success());
     assert!(!log.exists());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("rulesets_audit"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("delivery_capabilities"));
 }
 
 #[cfg(unix)]

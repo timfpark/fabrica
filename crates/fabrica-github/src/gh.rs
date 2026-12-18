@@ -42,6 +42,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
+mod delivery;
 mod observation;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
@@ -4606,6 +4607,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod delivery;
     mod dismissal;
     mod runner_lease;
 

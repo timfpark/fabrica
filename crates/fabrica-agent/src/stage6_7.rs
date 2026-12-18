@@ -521,6 +521,10 @@ impl IssueAgentRunner {
         let live_pr = &s6.merge_detail.pr;
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
+        if let Err(err) = self.guard_delivery_dispatch(live_pr).await {
+            let _ = s6.feature_worktree.cleanup();
+            return Err(err);
+        }
         let merge = self.stage_phase(&merge_corr, "merge");
         let merge_result = self
             .ports

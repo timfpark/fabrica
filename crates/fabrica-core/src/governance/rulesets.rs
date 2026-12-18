@@ -112,10 +112,11 @@ pub fn build_default_branch_ruleset(
 }
 
 /// Shared projection of effective branch rules and the rules in a per-ID response.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepositoryRule {
     Deletion,
+    Update,
     NonFastForward,
     RequiredLinearHistory,
     PullRequest {
@@ -124,6 +125,10 @@ pub enum RepositoryRule {
     RequiredStatusChecks {
         parameters: StatusCheckParameters,
     },
+    MergeQueue {
+        parameters: QueueParameters,
+    },
+    Workflows,
     CommitMessagePattern,
     FilePathRestriction {
         parameters: FilePathParameters,
@@ -132,7 +137,15 @@ pub enum RepositoryRule {
     Other,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueueParameters {
+    #[serde(alias = "mergeMethod")]
+    pub merge_method: String,
+    #[serde(alias = "mergingStrategy")]
+    pub grouping_strategy: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct PullRequestParameters {
     pub required_approving_review_count: u8,
@@ -143,18 +156,19 @@ pub struct PullRequestParameters {
     pub allowed_merge_methods: Option<Vec<MergeStrategy>>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StatusCheckParameters {
     pub required_status_checks: Vec<RequiredStatusCheck>,
+    pub strict_required_status_checks_policy: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RequiredStatusCheck {
     pub context: String,
     pub integration_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FilePathParameters {
     pub restricted_file_paths: Vec<String>,
 }
@@ -307,7 +321,11 @@ pub(crate) fn audit_effective_rules(
                     .details
                     .push("Optional commit_message_pattern is active".into());
             }
-            RepositoryRule::FilePathRestriction { .. } | RepositoryRule::Other => {}
+            RepositoryRule::FilePathRestriction { .. }
+            | RepositoryRule::Update
+            | RepositoryRule::MergeQueue { .. }
+            | RepositoryRule::Workflows
+            | RepositoryRule::Other => {}
         }
     }
     for (name, present) in [

@@ -132,6 +132,87 @@ async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
 }
 
 #[tokio::test]
+async fn delivery_drift_after_cycle_preflight_stops_dispatch_and_rediscovery() {
+    type Drift = fn(&mut DeliveryEvidence);
+    for change in [
+        (|e: &mut DeliveryEvidence| e.granted.clear()) as Drift,
+        |e| e.rules.clear(),
+        |e| e.default_branch = "trunk".into(),
+        |e| e.supported.clear(),
+    ] {
+        let head = "d".repeat(40);
+        let mut state = approved_pr(&head);
+        state.check_runs.insert(
+            head,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        let evidence = runner.read_delivery_evidence().await.unwrap();
+        evidence.check(runner.config(), "main").unwrap();
+        runner.delivery = Some(evidence);
+        let pr = github.0.lock().unwrap().open_prs[0].clone();
+        github.0.lock().unwrap().delivery_change = Some(change);
+        assert!(matches!(
+            runner.guard_delivery_dispatch(&pr).await,
+            Err(AgentError::UnsupportedCapability(_))
+        ));
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::UnsupportedCapability(_))
+        ));
+        assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    }
+}
+
+#[tokio::test]
+async fn delivery_check_rejects_new_required_context_after_gate_publication() {
+    let head = "d".repeat(40);
+    let mut state = approved_pr(&head);
+    state.after_gate_publication = Some(|state| {
+        state.delivery_change = Some(|e| {
+            e.classic_checks
+                .push(fabrica_core::governance::RequiredStatusCheck {
+                    context: "new-required".into(),
+                    integration_id: None,
+                });
+        });
+    });
+    state.check_runs.insert(
+        head,
+        vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+    );
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    )
+    .with_checks_write(true);
+    assert!(
+        matches!(runner.run_once().await, Err(AgentError::UnsupportedCapability(reason)) if reason.contains("changed"))
+    );
+    assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    assert_eq!(git.live_worktree_count(), 0);
+}
+
+#[tokio::test]
 async fn stage6_rechecks_live_evidence_after_gate_publication() {
     type Race = (&'static str, fn(&mut FakeGitHubState));
     let races: &[Race] = &[

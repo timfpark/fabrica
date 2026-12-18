@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::sync::watch;
 
+#[path = "support/delivery.rs"]
+mod delivery;
+
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -197,6 +200,10 @@ impl GhExecutor for MockGitHubApiExecutor {
 
         let mut guard = self.state.lock().unwrap();
         let resp = match (method, endpoint) {
+            ("GET", "/versions") => Self::http(200, "OK", r#"["2022-11-28"]"#),
+            ("GET", ep) if ep.ends_with("/rules/branches/main?per_page=100") => {
+                Self::http(200, "OK", &delivery::rules().to_string())
+            }
             ("GET", ep) if ep.contains("/issues?state=open&assignee=") => {
                 let assignee = ep
                     .split("assignee=")
@@ -439,6 +446,13 @@ impl GhExecutor for MockGitHubApiExecutor {
                     .as_ref()
                     .and_then(|p| p["query"].as_str())
                     .unwrap_or("");
+                if query.contains("DeliveryCapabilities") {
+                    return std::future::ready(Ok(Self::http(
+                        200,
+                        "OK",
+                        &delivery::target("main").to_string(),
+                    )));
+                }
                 if query.contains("parent { number") {
                     let resp = json!({"data":{"repository":{"issue":{"parent":null}}}});
                     return std::future::ready(Ok(Self::http(200, "OK", &resp.to_string())));

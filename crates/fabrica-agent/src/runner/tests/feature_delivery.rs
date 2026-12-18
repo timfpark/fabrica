@@ -23,8 +23,7 @@ async fn run_unpublished_issue(
         telemetry,
     )
     .with_transient_retry_base_delay(Duration::from_secs(2));
-    let outcome = runner
-        .execute_claimed_issue(issue, vec![], clock.now_utc())
+    let outcome = Box::pin(runner.execute_claimed_issue(issue, vec![], clock.now_utc()))
         .await
         .unwrap();
     assert_eq!(git.live_worktree_count(), 0);

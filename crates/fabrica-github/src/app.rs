@@ -34,6 +34,10 @@ pub struct InstallationResponse {
 }
 
 impl InstallationResponse {
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended_at.is_some()
+    }
+
     pub fn administration_warning(&self) -> Option<&'static str> {
         let can_administer = self.permissions.iter().any(|(scope, level)| {
             scope.eq_ignore_ascii_case("administration")
@@ -677,6 +681,28 @@ impl AgentAppTokenProvider {
         self.redactor
             .read()
             .map_or_else(|e| e.into_inner().clone(), |r| r.clone())
+    }
+
+    /// Recheck the live installation even while the current token is still valid.
+    pub(crate) async fn verify_delivery_grants(&self, repo: &str) -> Result<(), GitHubAppError> {
+        if !self.repo.eq_ignore_ascii_case(repo) {
+            return Err(GitHubAppError::InvalidRepo(repo.into()));
+        }
+        let installation = inspect_agent_app_installation(
+            &self.api_base_url,
+            &self.app_id,
+            &self.key_file,
+            repo,
+            &self.redactor_snapshot(),
+        )
+        .await?;
+        if installation.is_suspended() {
+            return Err(GitHubAppError::Http(
+                "agent installation is suspended".into(),
+            ));
+        }
+        installation.verify_agent()?;
+        Ok(())
     }
 
     /// Resolves and caches the `<slug>[bot]` actor identity via `GET /app`.

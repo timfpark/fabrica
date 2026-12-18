@@ -1488,6 +1488,14 @@ pub trait WorktreeLease: Send + Sync {
 
 /// Outbound port for GitHub issue/PR queries and mutations (implemented by `fabrica-github`).
 pub trait GitHubAgentPort: Send + Sync {
+    /// Read uncached ADR 0023 evidence with the identity that would dispatch the write.
+    fn delivery_evidence<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        config: &'a FabricaConfig,
+    ) -> BoxFuture<'a, Result<crate::delivery::DeliveryEvidence, AgentPortError>>;
+
     fn get_parent_chain<'a>(
         &'a self,
         repo: &'a str,
