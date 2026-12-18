@@ -2209,6 +2209,24 @@ mod tests {
     }
 
     #[test]
+    fn review_prompt_requires_complete_suggestions_and_rechecks_prose_requests() {
+        let rendered = render_stage_prompt(
+            Stage::Review,
+            &sample_context(),
+            &PromptOverrides::default(),
+            &PromptBudgetsConfig::default(),
+        )
+        .unwrap();
+        let (instructions, _) = rendered.content.split_once("## Repository guides").unwrap();
+
+        assert!(instructions.contains("one `RIGHT` diff hunk alone resolves the entire finding"));
+        assert!(instructions.contains("regression tests, another hunk or another file"));
+        assert!(instructions.contains("omit `suggested_code` and describe the full fix in prose"));
+        assert!(instructions.contains("verify every requested change against the current head"));
+        assert!(instructions.contains("including prose requests and regression tests"));
+    }
+
+    #[test]
     fn scoped_guides_matches_subdir_agents_and_apply_to_globs_excluding_unmatched() {
         let ctx = sample_context();
         let rendered = render_stage_prompt(
