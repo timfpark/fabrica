@@ -9,7 +9,9 @@ async fn assert_push_escalated(
     credits: f64,
 ) {
     let pushed = "c".repeat(40);
-    state.publish_error = Some(503);
+    if state.human_gate_publish_error.is_none() {
+        state.publish_error = Some(503);
+    }
     state.human_owner = Some("maintainer-alice".into());
     state.open_prs[0].body.push_str(
         "\n\n## Validation\n\n- **Runner local gate (`runner_gate`):** passed - [fabrica/local-check](https://github.com/example/repo/runs/1)\n",
@@ -51,7 +53,9 @@ async fn assert_push_escalated(
 
     let state = github.0.lock().unwrap();
     let pr = &state.open_prs[0];
-    assert_eq!(state.published.len(), 1);
+    assert_eq!(state.published[0]["name"], "fabrica/local-check");
+    assert_eq!(state.published[0]["head_sha"], pushed);
+    assert!(!state.check_runs_calls.contains(&pushed));
     assert_eq!(pr.labels, [LABEL_NEEDS_HUMAN]);
     assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
     assert!(!pr.body.contains("[fabrica/local-check]"));
@@ -96,7 +100,17 @@ async fn assert_push_escalated(
         escalation.fields["diagnostic_comment"]["comment_id"].to_string(),
         comments.last().unwrap().id
     );
-    assert!(!escalation.fields.contains_key("checks"));
+    if state.human_gate_publish_error.is_some() {
+        assert_eq!(state.published.len(), 2);
+        assert_eq!(state.published[1]["name"], "fabrica/human-merge-gate");
+        assert_eq!(
+            escalation.fields.get("checks"),
+            Some(&json!([{"check_kind": "check_run", "check_id": 123}]))
+        );
+    } else {
+        assert_eq!(state.published.len(), 1);
+        assert!(!escalation.fields.contains_key("checks"));
+    }
     if kind == AttemptType::Feedback {
         assert_eq!(state.thread_replies.len(), 1);
         assert!(state.thread_replies[0].2.contains(&pushed));
@@ -136,8 +150,7 @@ fn rework_git() -> Arc<FakeGitWorkspace> {
     git
 }
 
-#[tokio::test]
-async fn stage5a_records_copilot_dispositions_before_escalating() {
+fn feedback_fixture() -> (FakeGitHubState, Arc<FakeStageRunner>) {
     let mut state = suggestion_state();
     state.pr_reviews.clear();
     state.pr_review_threads.get_mut(&70).unwrap()[0].comments[0].author = "maintainer".into();
@@ -164,6 +177,19 @@ async fn stage5a_records_copilot_dispositions_before_escalating() {
             0.5,
         ))
     })]);
+    (state, stages)
+}
+
+#[tokio::test]
+async fn stage5a_records_copilot_dispositions_before_escalating() {
+    let (state, stages) = feedback_fixture();
+    assert_push_escalated(state, rework_git(), stages, AttemptType::Feedback, 0.5).await;
+}
+
+#[tokio::test]
+async fn stage5a_reports_published_local_check_on_feedback_gate_failure() {
+    let (mut state, stages) = feedback_fixture();
+    state.human_gate_publish_error = Some(503);
     assert_push_escalated(state, rework_git(), stages, AttemptType::Feedback, 0.5).await;
 }
 
@@ -211,6 +237,13 @@ fn ci_fix_fixture() -> (FakeGitHubState, Arc<FakeStageRunner>) {
 #[tokio::test]
 async fn stage5b_records_ci_fix_before_escalating() {
     let (state, stages) = ci_fix_fixture();
+    assert_push_escalated(state, rework_git(), stages, AttemptType::CiFix, 0.5).await;
+}
+
+#[tokio::test]
+async fn stage5b_reports_published_local_check_on_ci_fix_gate_failure() {
+    let (mut state, stages) = ci_fix_fixture();
+    state.human_gate_publish_error = Some(503);
     assert_push_escalated(state, rework_git(), stages, AttemptType::CiFix, 0.5).await;
 }
 
@@ -451,6 +484,20 @@ async fn pre_review_sync_respects_claims_repairs_without_ci_and_shares_durable_l
 #[tokio::test]
 async fn stage5c_records_sync_before_escalating() {
     let (state, git) = sync_fixture();
+    assert_push_escalated(
+        state,
+        git,
+        FakeStageRunner::new(vec![]),
+        AttemptType::Sync,
+        0.0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stage5c_reports_published_local_check_on_sync_gate_failure() {
+    let (mut state, git) = sync_fixture();
+    state.human_gate_publish_error = Some(503);
     assert_push_escalated(
         state,
         git,

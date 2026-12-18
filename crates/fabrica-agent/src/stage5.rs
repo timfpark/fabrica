@@ -56,14 +56,17 @@ const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
 enum PushChecks {
     Complete(Option<String>),
-    Failed(String),
+    Failed {
+        detail: String,
+        published: Vec<EscalationCheck>,
+    },
 }
 
 impl PushChecks {
     fn validation(&self) -> Option<&str> {
         match self {
             Self::Complete(line) => line.as_deref(),
-            Self::Failed(_) => Some("Check Run publication failed."),
+            Self::Failed { .. } => Some("Check Run publication failed."),
         }
     }
 }
@@ -1061,18 +1064,19 @@ impl IssueAgentRunner {
                     }
                 }
 
-                if let PushChecks::Failed(detail) = checks {
+                if let PushChecks::Failed { detail, published } = checks {
                     let _ = worktree.cleanup();
                     drop(publication);
                     live_detail.pr.head_sha = new_head_sha;
                     return self
-                        .escalate_pr_to_human(
+                        .escalate_pr_with_checks(
                             issue.number,
                             &live_detail.pr,
                             Stage::Feedback,
                             "check_run_publish_failed",
                             &detail,
                             &issue_budget,
+                            &published,
                         )
                         .await;
                 }
@@ -1789,18 +1793,19 @@ impl IssueAgentRunner {
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
-                        if let PushChecks::Failed(detail) = checks {
+                        if let PushChecks::Failed { detail, published } = checks {
                             let _ = worktree.cleanup();
                             drop(push);
                             live_detail.pr.head_sha = new_head_sha;
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
                                     "check_run_publish_failed",
                                     &detail,
                                     &issue_budget,
+                                    &published,
                                 )
                                 .await;
                         }
@@ -2598,18 +2603,19 @@ impl IssueAgentRunner {
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
-            if let PushChecks::Failed(detail) = checks {
+            if let PushChecks::Failed { detail, published } = checks {
                 let _ = worktree.cleanup();
                 drop(push);
                 merge_detail.pr.head_sha = new_head_sha;
                 return self
-                    .escalate_pr_to_human(
+                    .escalate_pr_with_checks(
                         issue.number,
                         &merge_detail.pr,
                         Stage::ConflictResolution,
                         "check_run_publish_failed",
                         &detail,
                         &issue_budget,
+                        &published,
                     )
                     .await;
             }
@@ -2666,8 +2672,9 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         local: Option<&LocalGateCommandResult>,
     ) -> Result<PushChecks, AgentError> {
+        let mut published = Vec::new();
         match self
-            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut Vec::new())
+            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut published)
             .await
         {
             Ok(line) => Ok(PushChecks::Complete(line)),
@@ -2675,7 +2682,10 @@ impl IssueAgentRunner {
                 if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
             {
                 let head = corr.head_sha.as_deref().expect("pushed head");
-                Ok(PushChecks::Failed(format!("Pushed `{head}`.\n\n{detail}")))
+                Ok(PushChecks::Failed {
+                    detail: format!("Pushed `{head}`.\n\n{detail}"),
+                    published,
+                })
             }
             Err(err) => Err(err),
         }
