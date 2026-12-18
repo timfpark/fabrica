@@ -276,6 +276,45 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
     }
 
+    async fn read_timeline(
+        &self,
+        repo: &str,
+        target: GitHubTimelineTarget,
+        key: &EtagKey,
+    ) -> Result<ConditionalResponse<GitHubTimelineBatch>, ReconcilerError> {
+        let repairing = self
+            .store
+            .pending_timeline_repairs(repo)
+            .await?
+            .contains(&target);
+        let cached = if repairing { None } else { self.get_etag(key) };
+        let mut response = self
+            .client
+            .fetch_timeline(repo, target, cached.as_deref())
+            .await?;
+        if let ConditionalResponse::Modified { value, etag } = &mut response {
+            if value
+                .coverage
+                .as_ref()
+                .is_some_and(|c| c.repo != repo || c.target != target)
+            {
+                return Err(GitHubTimelineClientError::Request(
+                    "timeline coverage target mismatch".into(),
+                )
+                .into());
+            }
+            // A fallback key built from time and label cannot distinguish cycles
+            // and would survive alongside the eventual native transition.
+            value.events.retain(|event| {
+                !(event.is_transition() && event.github_event_id.starts_with("synthetic:"))
+            });
+            if repairing || value.incomplete_linkage {
+                *etag = None;
+            }
+        }
+        Ok(response)
+    }
+
     fn log_reconcile_error(
         &self,
         operation: &str,
@@ -570,19 +609,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         previous: Option<&HashMap<String, PrLifecycleFact>>,
     ) -> Result<usize, ReconcilerError> {
         let key = EtagKey::PrTimeline(repo.to_owned(), pr);
-        let cached = self.get_etag(&key);
         let ConditionalResponse::Modified { mut value, etag } = self
-            .client
-            .fetch_timeline(repo, GitHubTimelineTarget::Pr(pr), cached.as_deref())
+            .read_timeline(repo, GitHubTimelineTarget::Pr(pr), &key)
             .await?
         else {
             return Ok(0);
         };
         value.events.retain(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
-            )
+            event.is_transition() || matches!(event.event_type.as_str(), "merged" | "reviewed")
         });
         let mut inserted = 0;
         if !value.events.is_empty() || value.coverage.is_some() {
@@ -590,9 +624,16 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if self.event_hub.is_some() {
                 changes.watch(self.store.as_ref(), repo).await?;
             }
-            // Upsert counts differ by store. Compare the last value for each
-            // returned key; an omitted key is not deleted by a timeline upsert.
+            // Coverage can remove a blocker even when no native rows changed.
             let refresh = previous.is_some_and(|facts| {
+                if value.coverage.as_ref().is_some_and(|coverage| {
+                    facts.iter().any(|(id, fact)| {
+                        id.starts_with(fabrica_core::webhook::PROVISIONAL_TIMELINE_PREFIX)
+                            && matches!(fact, PrLifecycleFact::Blocker(at, ..) if *at < coverage.before)
+                    })
+                }) {
+                    return true;
+                }
                 let mut seen = HashSet::new();
                 value.events.iter().rev().any(|event| {
                     event.entity_type == "pr"
@@ -870,16 +911,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         // 2. Issue timeline events (labels, cross-references, close/reopen)
         let tl_key = EtagKey::IssueTimeline(repo.to_string(), issue_number);
-        let tl_etag = self.get_etag(&tl_key);
         let mut incomplete_linkage = None;
         if matches!(read, IssueRead::Poll(_))
             && let ConditionalResponse::Modified { value, etag } = self
-                .client
-                .fetch_issue_timeline(repo, issue_number, tl_etag.as_deref())
+                .read_timeline(repo, GitHubTimelineTarget::Issue(issue_number), &tl_key)
                 .await?
         {
             incomplete_linkage = Some(value.incomplete_linkage);
-            pending_etags.push((tl_key, etag.filter(|_| !value.incomplete_linkage)));
+            pending_etags.push((tl_key, etag));
             batch.events.extend(value.events);
             batch.coverage = value.coverage;
             batch.legacy_links = value.legacy_links;

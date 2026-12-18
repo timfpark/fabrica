@@ -17,11 +17,11 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
-    ExecutionBaselineRecord, GitHubTimelineBatch, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    ExecutionBaselineRecord, GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome,
+    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
+    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, UnitTopologyProjection, derive_issue_participant,
     normalize_issue_lifecycle_statuses,
 };
@@ -1500,6 +1500,29 @@ impl TelemetryStore for SqliteTelemetryStore {
         }))
     }
 
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT entity_type, entity_number FROM github_timeline_events
+                 WHERE repo = ?1 AND provisional = 1",
+                )
+                .map_err(webhook_error)?;
+            let mut rows = stmt.query([repo]).map_err(webhook_error)?;
+            let mut targets = BTreeSet::new();
+            while let Some(row) = rows.next().map_err(webhook_error)? {
+                let kind: String = get_col(row, "entity_type")?;
+                let number = i64_to_u64(get_col(row, "entity_number")?, "entity_number")?;
+                targets.insert(GitHubTimelineTarget::from_entity(&kind, number)?);
+            }
+            Ok(targets)
+        }))
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -1513,6 +1536,18 @@ impl TelemetryStore for SqliteTelemetryStore {
                 })?;
 
                 let mut affected = BTreeSet::new();
+                if let Some(coverage) = batch.replacement_coverage()? {
+                    let number = u64_to_i64(coverage.target.number(), "entity_number")?;
+                    let removed = tx.execute(
+                        "DELETE FROM github_timeline_events
+                         WHERE repo = ?1 AND entity_type = ?2 AND entity_number = ?3
+                           AND provisional = 1 AND occurred_at < ?4",
+                        params![coverage.repo, coverage.target.entity_type(), number, format_ts(coverage.before)],
+                    ).map_err(webhook_error)?;
+                    if removed > 0 {
+                        affected.insert((&coverage.repo, number, None));
+                    }
+                }
                 for ev in &batch.events {
                     let entity_num = u64_to_i64(ev.entity_number, "entity_number")?;
                     let pr_num = opt_u64_to_i64(ev.pr_number, "pr_number")?;
@@ -1541,8 +1576,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                     tx.execute(
                         "INSERT INTO github_timeline_events (
                             repo, entity_type, entity_number, github_event_id, event_type,
-                            actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                            actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at, provisional
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                         ON CONFLICT(repo, entity_type, entity_number, github_event_id) DO UPDATE SET
                             event_type = excluded.event_type,
                             actor = excluded.actor,
@@ -1550,7 +1585,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                             pr_number = excluded.pr_number,
                             merge_commit_sha = excluded.merge_commit_sha,
                             state_reason = excluded.state_reason,
-                            occurred_at = excluded.occurred_at",
+                            occurred_at = excluded.occurred_at,
+                            provisional = excluded.provisional",
                         params![
                             ev.repo,
                             ev.entity_type,
@@ -1563,6 +1599,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                             ev.merge_commit_sha,
                             ev.state_reason,
                             format_ts(ev.occurred_at),
+                            ev.is_provisional(),
                         ],
                     )
                     .map_err(|err| {
