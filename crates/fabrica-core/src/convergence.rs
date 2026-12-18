@@ -1,6 +1,6 @@
 use crate::agent::{
-    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN,
-    LABEL_NEEDS_REVIEW, has_any_label_ci,
+    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
     AuthorAssociation, CommentMarkerRejection, MarkerError, PrConversationComment,
@@ -8,7 +8,8 @@ use crate::attempt::{
     latest_author_feedback_marker_at,
 };
 use crate::config::{
-    BranchUpdatePolicy, FabricaConfig, GitHubCheckRunsMode, MergeMode, TestValidityMode,
+    BranchUpdatePolicy, CiContext, FabricaConfig, GitHubCheckRunsMode, MergeMode,
+    ReconciliationConfig, ReviewCiPolicy, TestValidityMode,
 };
 use crate::diagnostics::is_bot_login;
 use crate::marker::{
@@ -207,6 +208,8 @@ pub enum MergeOriginMainResult {
 pub enum CiReadMode {
     Poll,
     Uncached,
+    /// Uncached, with no permission fallback for explicitly configured CI evidence.
+    RequireComplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +218,9 @@ pub enum CiCheckStatus {
     Passed,
     Pending,
     Failed,
+    Missing,
+    NotRequired,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,24 +297,16 @@ fn is_newer_check_run(candidate: &CheckRunInfo, existing: &CheckRunInfo) -> bool
     cand_key > exist_key
 }
 
-/// Evaluates check runs on a commit SHA.
-/// Per ADR 0002, zero configured checks are treated as passing.
+/// Evaluates observed checks without inferring repository policy from an empty result.
 pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
-    let latest = latest_check_runs_by_name(checks);
-    if latest.is_empty() {
-        return CiChecksSummary {
-            status: CiCheckStatus::Passed,
-            has_any_failure: false,
-            all_terminal: true,
-            total_checks: 0,
-            failed_checks: Vec::new(),
-        };
-    }
+    summarize_latest(&latest_check_runs_by_name(checks))
+}
 
+fn summarize_latest(latest: &[&CheckRunInfo]) -> CiChecksSummary {
     let mut all_terminal = true;
     let mut failed_checks = Vec::new();
-    for check in &latest {
-        if !is_check_completed(check) {
+    for check in latest {
+        if !is_check_completed(check) || check.conclusion.is_none() {
             all_terminal = false;
         } else if is_check_failing_conclusion(check.conclusion.as_deref()) {
             failed_checks.push((*check).clone());
@@ -316,7 +314,9 @@ pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
     }
 
     let has_any_failure = !failed_checks.is_empty();
-    let status = if !all_terminal {
+    let status = if latest.is_empty() {
+        CiCheckStatus::Missing
+    } else if !all_terminal {
         CiCheckStatus::Pending
     } else if has_any_failure {
         CiCheckStatus::Failed
@@ -331,6 +331,66 @@ pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
         total_checks: latest.len(),
         failed_checks,
     }
+}
+
+fn valid_ci_result(check: &CheckRunInfo) -> bool {
+    if check.name.trim().is_empty() {
+        return false;
+    }
+    if !is_check_completed(check) {
+        return true;
+    }
+    let Some(conclusion) = check.conclusion.as_deref() else {
+        return false;
+    };
+    let conclusion = conclusion.trim().to_ascii_lowercase();
+    match check.kind {
+        CiCheckKind::CheckRun => {
+            is_check_passing_conclusion(Some(&conclusion))
+                || matches!(
+                    conclusion.as_str(),
+                    "failure"
+                        | "cancelled"
+                        | "timed_out"
+                        | "action_required"
+                        | "stale"
+                        | "startup_failure"
+                )
+        }
+        CiCheckKind::CommitStatus => matches!(conclusion.as_str(), "success" | "failure" | "error"),
+    }
+}
+
+/// Contexts can start late or vanish between discovery and submission. Only a new
+/// head resets this lower bound; a previous result can never supply a missing pass.
+pub fn summarize_head_ci(
+    checks: &[CheckRunInfo],
+    policy: &ReconciliationConfig,
+    observed: &mut BTreeSet<CiContext>,
+) -> CiChecksSummary {
+    let latest = latest_check_runs_by_name(checks);
+    let mut summary = summarize_latest(&latest);
+    let current: BTreeSet<_> = latest
+        .iter()
+        .map(|check| CiContext {
+            kind: check.kind,
+            name: check.name.trim().to_ascii_lowercase(),
+        })
+        .collect();
+    observed.extend(current.iter().cloned());
+    let no_ci = policy.ci == Some(ReviewCiPolicy::None);
+    if (no_ci && !observed.is_empty()) || latest.iter().any(|check| !valid_ci_result(check)) {
+        summary.status = CiCheckStatus::Unavailable;
+        summary.has_any_failure = false;
+        summary.failed_checks.clear();
+    } else if no_ci {
+        summary.status = CiCheckStatus::NotRequired;
+    } else if summary.status == CiCheckStatus::Passed
+        && (!observed.is_subset(&current) || !policy.satisfied_by(&current))
+    {
+        summary.status = CiCheckStatus::Missing;
+    }
+    summary
 }
 
 /// Computes non-negative check run duration in milliseconds (`completed_at - started_at`),
@@ -1286,6 +1346,7 @@ pub enum AuthoredPrHold {
     NotOpen,
     WrongBaseBranch,
     NeedsHuman,
+    NeedsClarification,
     StaleHead,
     DraftLifecycleDisabled,
 }
@@ -1317,12 +1378,18 @@ pub fn authored_pr_hold(
     if pr.base_ref != default_branch {
         return Some(AuthoredPrHold::WrongBaseBranch);
     }
+    if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_CLARIFICATION]) {
+        return Some(AuthoredPrHold::NeedsClarification);
+    }
     pr_hold(pr)
 }
 
-/// Review discovery currently accepts an empty external check set.
 pub fn review_ci_ready(ci: &CiChecksSummary, wait_for_ci: bool) -> bool {
-    !wait_for_ci || ci.status == CiCheckStatus::Passed
+    !wait_for_ci
+        || matches!(
+            ci.status,
+            CiCheckStatus::Passed | CiCheckStatus::NotRequired
+        )
 }
 
 pub fn evaluate_authored_pr(
@@ -1406,7 +1473,7 @@ pub fn should_promote_draft_pr_in_tier1c(
 ) -> bool {
     draft_pr_lifecycle
         && is_draft_promotion_candidate(pr, agent_login, default_branch)
-        && ci_summary.status == CiCheckStatus::Passed
+        && review_ci_ready(ci_summary, true)
 }
 
 /// Tier 2: Ready peer PR with `needs-review` and without `needs-human`.
@@ -2584,9 +2651,63 @@ mod tests {
     }
 
     #[test]
-    fn summarize_check_runs_treats_zero_checks_as_passing_and_deduplicates_latest() {
+    fn review_ci_requires_complete_passing_contexts_or_explicit_no_ci() {
+        let mut observed = BTreeSet::new();
+        let mut policy = ReconciliationConfig {
+            ci: Some(ReviewCiPolicy::Expected(vec![
+                CiContext {
+                    kind: CiCheckKind::CheckRun,
+                    name: " build ".into(),
+                },
+                CiContext {
+                    kind: CiCheckKind::CommitStatus,
+                    name: "Build".into(),
+                },
+            ])),
+            ..Default::default()
+        };
+        let run = check("Build", "completed", Some("skipped"), 1);
+        let classify = |checks: &[CheckRunInfo], observed: &mut BTreeSet<CiContext>| {
+            summarize_head_ci(checks, &policy, observed).status
+        };
+        assert_eq!(
+            classify(&[check("Build", "in_progress", None, 1)], &mut observed),
+            CiCheckStatus::Pending
+        );
+        assert_eq!(
+            classify(std::slice::from_ref(&run), &mut observed),
+            CiCheckStatus::Missing
+        );
+        for (conclusion, expected) in [
+            (None, CiCheckStatus::Pending),
+            (Some("failure"), CiCheckStatus::Failed),
+            (Some("success"), CiCheckStatus::Passed),
+            (Some("neutral"), CiCheckStatus::Unavailable),
+        ] {
+            assert_eq!(
+                classify(
+                    &[run.clone(), commit_status("BUILD", conclusion, 2)],
+                    &mut observed
+                ),
+                expected
+            );
+        }
+        policy.ci = Some(ReviewCiPolicy::None);
+        observed.clear();
+        assert_eq!(
+            summarize_head_ci(&[], &policy, &mut observed).status,
+            CiCheckStatus::NotRequired
+        );
+        assert_eq!(
+            summarize_head_ci(&[run], &policy, &mut observed).status,
+            CiCheckStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn summarize_check_runs_distinguishes_missing_and_deduplicates_latest() {
         let empty = summarize_check_runs(&[]);
-        assert_eq!(empty.status, CiCheckStatus::Passed);
+        assert_eq!(empty.status, CiCheckStatus::Missing);
         assert!(empty.all_terminal);
         assert!(!empty.has_any_failure);
 
@@ -5057,7 +5178,7 @@ index 1111111..2222222 100644
     #[test]
     fn authored_discovery_requires_the_resolved_default_branch() {
         let mut pr = detail_with_mergeability(None, None).pr;
-        let ci = summarize_check_runs(&[]);
+        let ci = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
         let decide = |pr: &AgentPullRequest| {
             evaluate_authored_pr(pr, "agent-alpha", "trunk", SHA_1, &ci, true, true)
         };
@@ -5087,7 +5208,7 @@ index 1111111..2222222 100644
             Foreground(ForegroundReason::OffReviewQueue)
         );
         pr.labels.push("needs-review".into());
-        assert_eq!(decide(&pr, &summarize_check_runs(&[]), true), WaitForPeer);
+        assert_eq!(decide(&pr, &summarize_check_runs(&[]), true), WaitForCi);
         assert_eq!(decide(&pr, &pending, true), WaitForCi);
         assert_eq!(decide(&pr, &pending, false), WaitForPeer);
         pr.is_draft = true;
@@ -5104,9 +5225,9 @@ index 1111111..2222222 100644
         let mut pr = detail_with_mergeability(None, None).pr;
         pr.is_draft = true;
         pr.labels.push("Needs-Review".into());
-        let empty = summarize_check_runs(&[]);
+        let green = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
         let decide = |pr: &AgentPullRequest, enabled| {
-            evaluate_authored_pr(pr, "AGENT-ALPHA", "main", SHA_1, &empty, enabled, false)
+            evaluate_authored_pr(pr, "AGENT-ALPHA", "main", SHA_1, &green, enabled, false)
         };
         assert_eq!(decide(&pr, true), EligibleForPromotion);
         assert_eq!(
@@ -5139,7 +5260,7 @@ index 1111111..2222222 100644
         assert!(current(&pr));
         assert!(!is_current_peer_pr_candidate(&pr, "agent-alpha", SHA_1));
         assert!(!is_current_peer_pr_candidate(&pr, "agent-beta", SHA_2));
-        assert!(review_ci_ready(&summarize_check_runs(&[]), true));
+        assert!(!review_ci_ready(&summarize_check_runs(&[]), true));
         let failed = summarize_check_runs(&[check("ci", "completed", Some("failure"), 1)]);
         assert!(!review_ci_ready(&failed, true));
         assert!(review_ci_ready(&failed, false));
@@ -5187,7 +5308,7 @@ index 1111111..2222222 100644
             )
         };
         let author = "agent-alpha";
-        assert!(promote(&pr, author, &[], true));
+        assert!(!promote(&pr, author, &[], true));
         assert!(!promote(&pr, "agent-beta", &[], true));
         assert!(!promote(&pr, author, &[], false));
         for ci in [

@@ -378,6 +378,7 @@ fn resumed_review_one_failure_from_limit(
         pr.assignees.push(owner.into());
     }
     let head = &pr.head_sha;
+    state.check_runs.insert(head.clone(), green_ci());
     // Resume with a 60s-old claim, one failure short of escalation.
     let prior = PrConversationComment {
         id: "1".into(),
@@ -413,6 +414,7 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
         Head,
         Draft,
         Transfer,
+        MissingCi,
         ReadError,
     }
 
@@ -421,6 +423,7 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
             Change::Head,
             Change::Draft,
             Change::Transfer,
+            Change::MissingCi,
             Change::ReadError,
         ] {
             let (github, mut runner, pr) = resumed_review_one_failure_from_limit(owner);
@@ -437,6 +440,7 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
             github.0.lock().unwrap().after_pr_conversation_read = Some(match change {
                 Change::Head => |s| s.open_prs[0].head_sha = "b".repeat(40),
                 Change::Draft => |s| s.open_prs[0].is_draft = true,
+                Change::MissingCi => |s| s.check_runs.clear(),
                 Change::Transfer if owner == "alpha" => {
                     |s| s.open_prs[0].assignees = vec!["gamma".into()]
                 }
@@ -693,6 +697,12 @@ async fn stage4_terminal_failure_rechecks_head_after_folded_submission_rejected(
 #[tokio::test]
 async fn stage4_current_failure_escalates_before_release_even_with_pending_ci() {
     let (github, mut runner, pr) = resumed_review_one_failure_from_limit("alpha[bot]");
+    github
+        .0
+        .lock()
+        .unwrap()
+        .check_runs_sequence
+        .insert(pr.head_sha.clone(), VecDeque::from([green_ci()]));
     github.0.lock().unwrap().check_runs.insert(
         pr.head_sha.clone(),
         vec![make_check(1, "CI", "in_progress", None, None)],

@@ -25,6 +25,40 @@ fn approved_pr(head: &str) -> FakeGitHubState {
 }
 
 #[tokio::test]
+async fn review_ci_none_requires_manual_merge_without_a_synthetic_pass() {
+    let mut state = approved_pr(&"d".repeat(40));
+    state.human_owner = Some("owner".into());
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut config = FabricaConfig::default();
+    config.reconciliation.ci = Some(fabrica_core::config::ReviewCiPolicy::None);
+    let mut runner = make_runner(
+        config,
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 13,
+            reason_code: "ci_not_required".into()
+        }
+    );
+    assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 0);
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::CI_RUN_COMPLETED)
+    );
+}
+
+#[tokio::test]
 async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
     let head = "d".repeat(40);
     let replacement = "e".repeat(40);

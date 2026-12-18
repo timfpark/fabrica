@@ -2,8 +2,8 @@ use crate::runner::{AgentError, IssueAgentRunner};
 use fabrica_core::agent::{AgentPullRequest, DraftTransitionOutcome};
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    AuthoredPrDecision, CheckRunInfo, CiChecksSummary, is_draft_promotion_candidate,
-    summarize_check_runs,
+    AuthoredPrDecision, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiReadMode,
+    is_draft_promotion_candidate,
 };
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, events};
 use serde_json::{Map, json};
@@ -15,6 +15,7 @@ static UNSUPPORTED_REPOS: LazyLock<Mutex<HashSet<String>>> =
 
 pub(crate) enum DraftChange {
     CiPassed,
+    CiNotRequired,
     Stage5Rework,
     Stage5PushNoCiWait,
     Stage6Entry,
@@ -32,8 +33,10 @@ impl IssueAgentRunner {
         {
             return Ok(None);
         }
-        let checks = self.get_ci_checks(&pr.head_sha).await?;
-        let summary = summarize_check_runs(&checks);
+        let checks = self
+            .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
+            .await?;
+        let summary = self.head_ci(&pr.head_sha, &checks);
         if self.authored_pr_decision(pr, &pr.head_sha, &summary)
             == AuthoredPrDecision::EligibleForPromotion
         {
@@ -50,8 +53,12 @@ impl IssueAgentRunner {
             {
                 let mut corr = self.pr_corr(issue, pr.number, None);
                 corr.head_sha = Some(live.head_sha.clone());
-                self.change_draft_state(&mut live, DraftChange::CiPassed, &corr)
-                    .await?;
+                let reason = if summary.status == CiCheckStatus::NotRequired {
+                    DraftChange::CiNotRequired
+                } else {
+                    DraftChange::CiPassed
+                };
+                self.change_draft_state(&mut live, reason, &corr).await?;
             }
         }
         Ok(Some((checks, summary)))
@@ -99,6 +106,7 @@ impl IssueAgentRunner {
     ) -> Result<(), AgentError> {
         let (draft, reason) = match change {
             DraftChange::CiPassed => (false, "ci_passed"),
+            DraftChange::CiNotRequired => (false, "ci_not_required"),
             DraftChange::Stage5Rework => (true, "stage5_rework"),
             DraftChange::Stage5PushNoCiWait if self.config.review.wait_for_ci => return Ok(()),
             DraftChange::Stage5PushNoCiWait => (false, "stage5_push_no_ci_wait"),

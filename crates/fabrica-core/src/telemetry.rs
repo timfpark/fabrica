@@ -355,7 +355,11 @@ impl From<&CiChecksSummary> for CiRunOutcome {
             {
                 Self::Cancelled
             }
-            CiCheckStatus::Failed | CiCheckStatus::Pending => Self::Failed,
+            CiCheckStatus::Failed
+            | CiCheckStatus::Pending
+            | CiCheckStatus::Missing
+            | CiCheckStatus::NotRequired
+            | CiCheckStatus::Unavailable => Self::Failed,
         }
     }
 }
@@ -1022,6 +1026,7 @@ pub mod events {
     pub const CHECK_RUN_PUBLISH_FAILED: &str = "check_run.publish_failed";
     pub const CI_FAILURE_CLASSIFIED: &str = "ci.failure.classified";
     pub const CI_RUN_COMPLETED: &str = "ci.run.completed";
+    pub const CI_REVIEW_WAIT: &str = "ci.review_wait";
     pub const CI_STATUSES_PERMISSION_MISSING: &str = "ci.statuses_permission_missing";
     pub const RETRY_CHECKED: &str = "retry.checked";
     pub const BUDGET_EXCEEDED: &str = "budget.exceeded";
