@@ -686,7 +686,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 })
                 .cloned()
                 .collect();
-            list.sort_by_key(|e| e.occurred_at);
+            list.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
             Ok(list)
         })
     }

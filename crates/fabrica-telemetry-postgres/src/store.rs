@@ -1152,7 +1152,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                          SELECT pr_number FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2 \
                      )) \
                  ) \
-                 ORDER BY occurred_at ASC, github_event_id ASC",
+                 ORDER BY occurred_at ASC, github_event_id COLLATE \"C\" ASC, \
+                          entity_type COLLATE \"C\" ASC, entity_number ASC",
             )
             .bind(repo)
             .bind(issue_num_i64)

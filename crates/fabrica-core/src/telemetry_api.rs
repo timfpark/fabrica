@@ -852,6 +852,15 @@ pub struct StoredGitHubTimelineEvent {
 }
 
 impl StoredGitHubTimelineEvent {
+    /// Replay within one repository by time, then lexical ID. IDs can repeat across threads.
+    pub fn cmp_replay_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.occurred_at
+            .cmp(&other.occurred_at)
+            .then_with(|| self.github_event_id.cmp(&other.github_event_id))
+            .then_with(|| self.entity_type.cmp(&other.entity_type))
+            .then_with(|| self.entity_number.cmp(&other.entity_number))
+    }
+
     pub fn is_issue_triage_removal(&self) -> bool {
         self.entity_type == "issue"
             && self.event_type.eq_ignore_ascii_case("unlabeled")
@@ -2399,7 +2408,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     runner_events.sort_by_key(|e| e.ts);
 
     let mut github_events = input.github_events.clone();
-    github_events.sort_by_key(|e| e.occurred_at);
+    github_events.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
     let first_claimed_ms = runner_events
         .iter()
@@ -3404,6 +3413,7 @@ pub trait TelemetryStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
     /// Read an issue timeline together with milestones on its currently linked PR.
+    /// Return events in [`StoredGitHubTimelineEvent::cmp_replay_order`] order.
     fn get_issue_github_timeline<'a>(
         &'a self,
         repo: &'a str,

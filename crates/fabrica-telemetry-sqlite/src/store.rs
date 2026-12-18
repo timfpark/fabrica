@@ -1803,7 +1803,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                                    )
                                )
                            )
-                         ORDER BY occurred_at ASC, id ASC",
+                         ORDER BY occurred_at ASC, github_event_id ASC, entity_type ASC, entity_number ASC",
                     )
                     .map_err(|err| {
                         TelemetryStoreError::Query(format!(
