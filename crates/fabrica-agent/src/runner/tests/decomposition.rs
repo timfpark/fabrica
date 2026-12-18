@@ -1707,23 +1707,31 @@ async fn decomposition_binds_declines_to_trusted_proposals_issue_and_governing_b
 }
 
 #[tokio::test]
-async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_completed_drafts() {
+async fn decomposition_credit_stops_block_new_calls_but_preserve_completed_drafts() {
     use crate::runner::planning::PlanningAttempts;
+    use StageOutcome::{Success, Timeout};
     use fabrica_core::decomposition::DecompositionRequest;
-    for outcome in [StageOutcome::Success, StageOutcome::Timeout] {
+    for (outcome, primary, repair, run_limit, issue_limit, reason) in [
+        (Success, 0.5, None, Some(5.0), None, "usage unavailable"),
+        (Timeout, 0.5, None, Some(5.0), None, "usage unavailable"),
+        (Success, 0.7, Some(0.1), Some(0.8), None, "exhausted"),
+        (Success, 0.1, Some(0.2), Some(0.3), None, "exhausted"),
+        (Success, 0.1, Some(0.2), None, Some(0.3), "exhausted"),
+        (Timeout, 0.7, Some(0.1), None, Some(0.8), "exhausted"),
+    ] {
         let mut f = fixture(
             DecompositionMode::Manual,
             true,
             vec![Box::new(move |_, req, budget| {
-                let mut result = ok_stage_result(StageOutput::Decomposition(draft(None)), 0.5);
-                budget.record_invocation(req.stage, Some(0.5));
-                budget.record_invocation(req.stage, None);
+                let mut result = ok_stage_result(StageOutput::Decomposition(draft(None)), primary);
+                budget.record_invocation(req.stage, Some(primary));
+                budget.record_invocation(req.stage, repair);
                 result.outcome = outcome;
                 result.repaired = outcome.is_success();
                 Ok(result)
             })],
         );
-        f.runner.config.decomposition.max_credits = Some(5.0);
+        f.runner.config.decomposition.max_credits = run_limit;
         let worktree = f.git.create_detached_readiness_worktree("preview").unwrap();
         let mut execution = PlanningAttempts {
             stages: f.runner.stages(),
@@ -1743,7 +1751,7 @@ async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_
             config: f.runner.config.decomposition.clone(),
         };
         let mut prompt = PromptContext::default();
-        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let mut budget = IssueCreditBudget::new(issue_limit, 0.0);
         let result = execution
             .run(PlanningCall::Draft(&request), &prompt, &mut budget)
             .await;
@@ -1761,7 +1769,7 @@ async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_
             result.unwrap_err()
         };
         assert!(
-            matches!(error, DecompositionStop::Failure(DecompositionFailure::CreditExceeded, ref detail) if detail.contains("usage unavailable")),
+            matches!(error, DecompositionStop::Failure(DecompositionFailure::CreditExceeded, ref detail) if detail.contains(reason)),
             "{error:?}"
         );
         worktree.cleanup().unwrap();

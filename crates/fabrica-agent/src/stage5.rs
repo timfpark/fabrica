@@ -213,7 +213,7 @@ impl IssueAgentRunner {
         }
 
         if let Some(limit) = issue_budget.limit()
-            && issue_budget.spent() >= limit
+            && issue_budget.is_at_or_over_limit()
         {
             self.stages()
                 .emit_issue_budget_exceeded(&base_corr, issue_budget.spent(), limit);

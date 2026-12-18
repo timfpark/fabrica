@@ -3,9 +3,9 @@ use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::secret::{SecretRedactor, SecretString};
 use crate::stage::{ReasoningStage, Stage, WorkspaceMode};
 use crate::telemetry::{
-    CacheState, CommandCategory, CommandClassifier, CopilotUsage, OtelCorrelationContext,
-    bound_command_for_log, build_otel_resource_attributes, build_traceparent,
-    compute_command_fingerprint, is_gh_command, sha256_hex,
+    CacheState, CommandCategory, CommandClassifier, CopilotUsage, NANO_AIU_PER_CREDIT,
+    OtelCorrelationContext, bound_command_for_log, build_otel_resource_attributes,
+    build_traceparent, compute_command_fingerprint, is_gh_command, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -790,6 +790,17 @@ pub enum PlanningCreditError {
     Exceeded,
 }
 
+// Round the balance, not each charge, to Copilot's smallest measured unit.
+fn remaining_credits(limit: f64, spent: f64) -> f64 {
+    let balance = limit - spent;
+    let nano_aiu = balance * NANO_AIU_PER_CREDIT;
+    if nano_aiu.is_finite() {
+        nano_aiu.round() / NANO_AIU_PER_CREDIT
+    } else {
+        balance
+    }
+}
+
 impl IssueCreditBudget {
     pub fn new(limit: Option<f64>, prior_spent: f64) -> Self {
         Self {
@@ -840,12 +851,12 @@ impl IssueCreditBudget {
         if matches!(stage, ReasoningStage::Delivery(_)) {
             return Ok(None);
         }
-        let mut remaining = self.limit.map(|limit| limit - self.spent);
+        let mut remaining = self.issue_credits_remaining();
         if let Some(limit) = run_limit {
-            let run = limit
-                - self
-                    .decomposition_spent
-                    .ok_or(PlanningCreditError::Unavailable)?;
+            let spent = self
+                .decomposition_spent
+                .ok_or(PlanningCreditError::Unavailable)?;
+            let run = remaining_credits(limit, spent);
             remaining = Some(remaining.map_or(run, |issue| issue.min(run)));
         }
         match remaining {
@@ -855,9 +866,18 @@ impl IssueCreditBudget {
         }
     }
 
+    fn issue_credits_remaining(&self) -> Option<f64> {
+        self.limit.map(|limit| remaining_credits(limit, self.spent))
+    }
+
+    pub fn is_at_or_over_limit(&self) -> bool {
+        self.issue_credits_remaining()
+            .is_some_and(|left| left <= 0.0)
+    }
+
     pub fn is_exceeded(&self) -> bool {
-        self.limit
-            .is_some_and(|cap| self.spent.is_finite() && self.spent > cap)
+        self.issue_credits_remaining()
+            .is_some_and(|left| left < 0.0)
     }
 }
 
@@ -1402,6 +1422,48 @@ mod tests {
         assert!(!budget.is_exceeded());
         budget.record_spend(4.5);
         assert!(budget.is_exceeded());
+    }
+
+    #[test]
+    fn planning_credits_distinguish_exhaustion_from_one_nano_aiu_on_either_side() {
+        let stage = ReasoningStage::Decomposition;
+        for (first, second, limit) in [(0.7, 0.1, 0.8), (0.1, 0.2, 0.3)] {
+            let mut run = IssueCreditBudget::new(None, 0.0);
+            run.record_invocation(stage, Some(first));
+            run.record_invocation(stage, Some(second));
+            assert_eq!(
+                run.planning_credits(stage, Some(limit)),
+                Err(PlanningCreditError::Exhausted)
+            );
+            assert_eq!(
+                run.planning_credits(stage, Some(limit + 1e-9)),
+                Ok(Some(1e-9))
+            );
+            assert_eq!(
+                run.planning_credits(stage, Some(limit - 1e-9)),
+                Err(PlanningCreditError::Exceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn planning_credits_respect_prior_issue_spend_at_nano_aiu_precision() {
+        let stage = ReasoningStage::Decomposition;
+        let mut budget = IssueCreditBudget::new(Some(0.3), 0.1);
+        budget.record_invocation(stage, Some(0.199_999_999));
+        assert_eq!(budget.planning_credits(stage, Some(1.0)), Ok(Some(1e-9)));
+        budget.record_invocation(stage, Some(1e-9));
+        assert!(!budget.is_exceeded());
+        assert_eq!(
+            budget.planning_credits(stage, Some(1.0)),
+            Err(PlanningCreditError::Exhausted)
+        );
+        budget.record_invocation(stage, Some(1e-9));
+        assert!(budget.is_exceeded());
+        assert_eq!(
+            budget.planning_credits(stage, Some(1.0)),
+            Err(PlanningCreditError::Exceeded)
+        );
     }
 
     #[test]
