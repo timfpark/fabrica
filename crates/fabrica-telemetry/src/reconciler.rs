@@ -875,26 +875,30 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         };
 
-        if let Some(snap) = fetched_snapshot.as_ref() {
-            if self.is_backlog_issue_snapshot(snap) {
-                self.store
-                    .delete_issue_lifecycle(repo, issue_number)
-                    .await?;
-                self.mark_backlog_issue_excluded(repo, issue_number, true);
+        let backlog = fetched_snapshot.as_ref().map_or_else(
+            || self.is_excluded_backlog_issue(repo, issue_number),
+            |snap| self.is_backlog_issue_snapshot(snap),
+        );
+        if backlog {
+            self.store
+                .delete_issue_lifecycle(repo, issue_number)
+                .await?;
+            self.mark_backlog_issue_excluded(repo, issue_number, true);
+            // A transition may have been projected before the Backlog label was known.
+            if !matches!(read, IssueRead::Repair)
+                || !self
+                    .store
+                    .pending_timeline_repairs(repo)
+                    .await?
+                    .contains(&GitHubTimelineTarget::Issue(issue_number))
+            {
                 for (key, etag) in pending_etags {
                     self.set_etag(key, etag);
                 }
                 return Ok(None);
             }
+        } else if let Some(snap) = fetched_snapshot.as_ref() {
             self.mark_backlog_issue_excluded(repo, issue_number, false);
-        } else if self.is_excluded_backlog_issue(repo, issue_number) {
-            self.store
-                .delete_issue_lifecycle(repo, issue_number)
-                .await?;
-            return Ok(None);
-        }
-
-        if let Some(snap) = fetched_snapshot.as_ref() {
             batch.events.push(StoredGitHubTimelineEvent {
                 repo: repo.to_string(),
                 entity_type: "issue".to_string(),
@@ -950,6 +954,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         } else {
             self.store.apply_github_timeline(batch).await?
         };
+        if backlog {
+            return Ok(None);
+        }
 
         // 3. Load runner events + stored GitHub timeline events to determine linked PR
         let issue_trace_id = compute_issue_trace_id(repo, issue_number);
@@ -967,9 +974,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         runner_events.sort_by(runner_replay_order);
         let (pr_number, ambiguous_link) = resolve_pr_link(&runner_events, &github_events);
-        if matches!(read, IssueRead::Repair) && ambiguous_link {
-            return Err(drain::incomplete_refresh());
-        }
         if let IssueRead::Project(target, _) = read {
             if ambiguous_link
                 || matches!(target, GitHubTimelineTarget::Pr(pr) if pr_number != Some(pr))

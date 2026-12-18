@@ -58,6 +58,57 @@ fn review() -> WebhookDelivery {
     )
 }
 
+async fn start_drain(r: Arc<Reconciler>) -> tokio::task::JoinHandle<()> {
+    let worker = tokio::spawn(async move { r.run_webhook_drain().await });
+    tokio::task::yield_now().await;
+    worker
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_receipt_stays_unhealthy_until_retry_completes() {
+    let r = Arc::new(reconciler());
+    r.store.insert_webhook(close()).await.unwrap();
+    r.store.fail_next_lifecycle_upsert("interrupted");
+    let worker = start_drain(r.clone()).await;
+    assert!(r.webhook_status(REPO).failed);
+
+    let guard = r.webhooks.lock_repo(REPO).await;
+    tokio::time::advance(r.config.active_poll_interval).await;
+    tokio::task::yield_now().await;
+    let pending = r
+        .store
+        .pending_webhooks(DateTime::<Utc>::MAX_UTC, 1)
+        .await
+        .unwrap();
+    assert_eq!(pending[0].attempts, 2);
+    assert!(r.webhook_status(REPO).failed);
+    assert!(!r.webhook_status("octo/other").failed);
+
+    drop(guard);
+    tokio::task::yield_now().await;
+    assert!(r.store.oldest_pending_webhook().await.unwrap().is_none());
+    assert!(!r.webhook_status(REPO).failed);
+    worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_tick_retries_even_when_wall_time_moves_backwards() {
+    let r = Arc::new(reconciler());
+    r.store.insert_webhook(close()).await.unwrap();
+    r.store.fail_next_lifecycle_upsert("interrupted");
+    let ahead = Utc::now() + ChronoDuration::hours(1);
+    r.drain_batch(ahead).await.unwrap();
+    assert!(r.webhook_status(REPO).failed);
+
+    let worker = start_drain(r.clone()).await;
+    assert!(r.store.oldest_pending_webhook().await.unwrap().is_some());
+    tokio::time::advance(r.config.active_poll_interval).await;
+    tokio::task::yield_now().await;
+    assert!(r.store.oldest_pending_webhook().await.unwrap().is_none());
+    assert!(!r.webhook_status(REPO).failed);
+    worker.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn receipt_bursts_do_not_retry_failures_until_the_active_tick() {
     let r = Arc::new(reconciler());
@@ -505,6 +556,57 @@ async fn unmerged_pr_reopens_and_missing_times_request_repair_without_completion
 }
 
 #[tokio::test]
+async fn backlog_repair_retires_provisional_transitions_only_with_complete_coverage() {
+    let mut r = reconciler();
+    r.config.backlog_label = "custom:backlog".into();
+    r.store.insert_webhook(close()).await.unwrap();
+    r.drain_batch(at(71)).await.unwrap();
+    let mut backlog = open_snapshot(5);
+    backlog.labels.push(r.config.backlog_label.clone());
+    r.client.set_issue_snapshot(REPO, backlog, "backlog");
+    r.client.set_timeline(REPO, 5, vec![], "timeline");
+    let target = GitHubTimelineTarget::Issue(5);
+    r.repair_batch(at(72), None).await.unwrap();
+    assert!(
+        r.store
+            .get_issue_lifecycle(REPO, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        r.store
+            .pending_timeline_repairs(REPO)
+            .await
+            .unwrap()
+            .contains(&target)
+    );
+    assert_eq!(
+        r.store.timeline_repair_batch(None, 10).await.unwrap(),
+        [(REPO.into(), target)]
+    );
+
+    r.client.state.lock().unwrap().covered_before = Some(at(73));
+    r.repair_batch(at(74), None).await.unwrap();
+    assert!(
+        r.store
+            .pending_timeline_repairs(REPO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r.store.timeline_repair_batch(None, 10).await.unwrap(), []);
+    assert!(
+        r.store
+            .get_issue_lifecycle(REPO, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!r.webhook_status(REPO).failed);
+}
+
+#[tokio::test]
 async fn backlog_edits_and_closure_are_not_work_even_before_the_first_poll() {
     for action in ["edited", "labeled", "closed"] {
         let r = reconciler();
@@ -524,9 +626,7 @@ async fn backlog_edits_and_closure_are_not_work_even_before_the_first_poll() {
     }
 }
 
-#[tokio::test]
-async fn simultaneous_conflicting_links_and_state_changes_wait_for_repair() {
-    let r = reconciler();
+async fn conflicting_handoffs(r: &Reconciler) {
     for pr in [223, 224] {
         let mut record = make_runner_event(
             events::PR_HANDOFF_HUMAN_MERGE,
@@ -540,6 +640,39 @@ async fn simultaneous_conflicting_links_and_state_changes_wait_for_repair() {
         record.event_id = format!("handoff-{pr}");
         r.store.ingest_events(&[record]).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn complete_issue_repair_uses_poll_tie_break_for_simultaneous_links() {
+    let r = reconciler();
+    conflicting_handoffs(&r).await;
+    r.store.insert_webhook(close()).await.unwrap();
+    r.drain_batch(at(71)).await.unwrap();
+    r.client.set_issue_snapshot(REPO, open_snapshot(5), "issue");
+    r.client.set_timeline(REPO, 5, vec![], "timeline");
+    r.repair_batch(at(72), None).await.unwrap();
+    assert!(r.webhook_status(REPO).failed);
+
+    r.client.state.lock().unwrap().covered_before = Some(at(73));
+    r.client.set_pr_snapshot(
+        REPO,
+        GitHubPrSnapshot {
+            number: 224,
+            ..merged_pr_snapshot()
+        },
+        "pr",
+    );
+    r.repair_batch(at(74), None).await.unwrap();
+    let lc = r.store.get_issue_lifecycle(REPO, 5).await.unwrap().unwrap();
+    assert_eq!(lc.pr_number, Some(224));
+    assert_eq!(r.store.timeline_repair_batch(None, 10).await.unwrap(), []);
+    assert!(!r.webhook_status(REPO).failed);
+}
+
+#[tokio::test]
+async fn simultaneous_conflicting_links_and_state_changes_wait_for_repair() {
+    let r = reconciler();
+    conflicting_handoffs(&r).await;
     let result = r.project_webhook(&merge(), at(70)).await.unwrap();
     assert_eq!(result.issues, []);
     assert!(result.repairs.contains(&GitHubTimelineTarget::Pr(223)));

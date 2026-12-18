@@ -1,5 +1,5 @@
 use super::{GitHubTimelineReconciler, ReconcilerError, is_pass_abort_error};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use fabrica_core::telemetry_api::{
     GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget, TelemetryStore,
     TimelineRepairKey,
@@ -20,10 +20,17 @@ pub struct WebhookProcessingStatus {
 }
 
 #[derive(Default)]
+struct ReceiptStatus {
+    last_received_at: Option<DateTime<Utc>>,
+    failed: BTreeSet<WebhookDeliveryKey>,
+}
+
+#[derive(Default)]
 struct Processing {
-    repos: HashMap<String, WebhookProcessingStatus>,
+    repos: HashMap<String, ReceiptStatus>,
     failed_repairs: BTreeSet<TimelineRepairKey>,
     unrecorded: BTreeSet<WebhookDeliveryKey>,
+    latest_attempt_at: DateTime<Utc>,
     drain_failed: bool,
     repair_scan_failed: bool,
 }
@@ -62,11 +69,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
     pub fn webhook_status(&self, repo: &str) -> WebhookProcessingStatus {
         let state = self.webhooks.processing.lock().unwrap();
-        let mut status = state.repos.get(repo).copied().unwrap_or_default();
-        status.failed |= state.drain_failed
-            || state.repair_scan_failed
-            || state.failed_repairs.iter().any(|(name, _)| name == repo);
-        status
+        let receipts = state.repos.get(repo);
+        WebhookProcessingStatus {
+            last_received_at: receipts.and_then(|r| r.last_received_at),
+            failed: state.drain_failed
+                || state.repair_scan_failed
+                || receipts.is_some_and(|r| !r.failed.is_empty())
+                || state.failed_repairs.iter().any(|(name, _)| name == repo),
+        }
     }
 
     pub(super) async fn run_webhook_drain(&self) {
@@ -79,21 +89,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             tokio::select! {
                 biased;
                 _ = interval.tick() => {
-                    tick = Utc::now();
                     let mut state = self.webhooks.processing.lock().unwrap();
+                    // The retry cutoff is exclusive, including at PostgreSQL's microsecond precision.
+                    tick = Utc::now().max(state.latest_attempt_at + Duration::microseconds(1));
                     state.unrecorded.clear();
-                    state.drain_failed = false;
-                    for status in state.repos.values_mut() {
-                        status.failed = false;
-                    }
                 }
                 () = self.webhooks.notify.notified() => {}
             }
-            match self.drain_batch(tick).await {
+            let result = self.drain_batch(tick).await;
+            self.webhooks.processing.lock().unwrap().drain_failed = result.is_err();
+            match result {
                 Ok(true) => self.webhooks.notify.notify_one(),
                 Ok(false) => {}
                 Err(err) => {
-                    self.webhooks.processing.lock().unwrap().drain_failed = true;
                     self.log_reconcile_error("webhook_queue", "*", None, &err);
                 }
             }
@@ -136,11 +144,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 }
             };
             let mut state = self.webhooks.processing.lock().unwrap();
+            state.latest_attempt_at = state.latest_attempt_at.max(at);
             let status = state.repos.entry(repo.clone()).or_default();
             status.last_received_at = status.last_received_at.max(Some(delivery.received_at));
             if let Err(err) = result {
-                status.failed = true;
+                status.failed.insert(delivery.key);
                 self.log_reconcile_error("webhook_projection", repo, None, &err);
+            } else {
+                status.failed.remove(&delivery.key);
             }
         }
         Ok(full && progressed)
