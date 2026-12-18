@@ -616,7 +616,22 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
 * **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Then release the PR hold as described below. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
 * **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
-* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution. To measure rollout, track the share of normal Backlog deliveries with zero filings and the number filed per delivery using `issue.completed` (`outcome: completed`, `followup_issues_filed`). Check `followup.failed` separately so failed filings do not count as clean results. Do not replay past sessions or file test issues.
+* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
+
+### Inspecting Stage 7 follow-ups
+
+Filter the runner's stderr NDJSON for one parent and PR. The same [completion fields](./adrs/0003-stage-prompts-contracts-observability.md#stage-7-follow-up-counts) travel with optional telemetry. No collector or replay is needed.
+
+```bash
+jq 'select(.event == "issue.completed" and .repo == "example-org/example-repo"
+    and .issue_number == 13 and .pr_number == 101)
+    | {repo, issue_number, pr_number, issue_trace_id, outcome, followup_proposals,
+       followup_filing_outcome, followup_issues_filed, followup_issue_numbers}' runner.ndjson
+```
+
+For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. A valid empty response is a measured zero, even if an internal lookup failed without signaling it to the runner. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
+
+Compare proposals with `followup_issues_filed` and the child numbers in `followup_issue_numbers`. For `followup_filing_outcome: partial` or `failed`, inspect `followup.failed` on the same `issue_trace_id`. Do not replay sessions or file test issues.
 
 ### Releasing a paired hold
 

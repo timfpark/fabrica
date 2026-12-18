@@ -4794,6 +4794,7 @@ mod tests {
         after_gate_publication: Option<fn(&mut FakeGitHubState)>,
         after_review_publication: Option<fn(&mut FakeGitHubState)>,
         created_issues: Vec<CreatedIssueRecord>,
+        create_issue_failures_remaining: usize,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
@@ -5912,6 +5913,10 @@ mod tests {
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if guard.create_issue_failures_remaining > 0 {
+                    guard.create_issue_failures_remaining -= 1;
+                    return Err(AgentPortError::GitHub("issue creation failed".into()));
+                }
                 if guard.next_issue_number == 0 {
                     guard.next_issue_number = 500;
                 }
@@ -20369,18 +20374,26 @@ mod tests {
             body_markdown: "Update AGENTS.md to require verifying the lease before writing and aborting on expiry.".into(),
             source_refs: vec!["PR #101 review:1, backlog edits".into()],
         };
-        assert_stage7_delivery(&[]).await;
-        assert_stage7_delivery(std::slice::from_ref(&stranded)).await;
-        assert_stage7_delivery(&[stranded, lock_rule]).await;
+        assert_stage7_delivery(&[], 0, "not_needed").await;
+        assert_stage7_delivery(std::slice::from_ref(&stranded), 0, "filed").await;
+        let proposals = [stranded, lock_rule];
+        assert_stage7_delivery(&proposals, 0, "filed").await;
+        assert_stage7_delivery(&proposals, 1, "partial").await;
+        assert_stage7_delivery(&proposals, 2, "failed").await;
     }
 
-    async fn assert_stage7_delivery(proposals: &[FollowupProposal]) {
+    async fn assert_stage7_delivery(
+        proposals: &[FollowupProposal],
+        failed_creates: usize,
+        filing_outcome: &str,
+    ) {
         use fabrica_core::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
 
         let sha_1 = "1".repeat(40);
         let runtime = FakeRuntime::ticking();
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
+            create_issue_failures_remaining: failed_creates,
             merge_clock: Some(runtime.clone()),
             labels_during_ci: Some((101, vec![])),
             ..Default::default()
@@ -20492,6 +20505,7 @@ mod tests {
         .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
+        let filed = &proposals[failed_creates..];
         assert_eq!(
             outcome,
             CycleOutcome::PrMergedAndCompleted {
@@ -20499,7 +20513,7 @@ mod tests {
                 pr_number: 101,
                 merge_commit_sha: "9".repeat(40),
                 backlog_updated: true,
-                followup_issues_filed: proposals.len(),
+                followup_issues_filed: filed.len(),
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
@@ -20511,11 +20525,9 @@ mod tests {
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
         assert!(g.merged_prs[0].4);
         assert_eq!(g.closed_issues, vec![13]);
-        assert_eq!(g.created_issues.len(), proposals.len());
+        assert_eq!(g.created_issues.len(), filed.len());
         assert!(!g.posted_comments.iter().any(|(number, _)| *number == 13));
-        for ((_, title, body, labels, assignees), proposal) in
-            g.created_issues.iter().zip(proposals)
-        {
+        for ((_, title, body, labels, assignees), proposal) in g.created_issues.iter().zip(filed) {
             assert_eq!(title, &proposal.title);
             assert_eq!(labels, &[LABEL_NEEDS_TRIAGE]);
             assert_eq!(assignees, &["maintainer-alice"]);
@@ -20534,22 +20546,46 @@ mod tests {
         );
 
         let evs = telemetry.events();
-        let completed = evs
-            .iter()
-            .find(|e| e.event == events::ISSUE_COMPLETED)
-            .unwrap();
-        assert_eq!(completed.fields["outcome"], "completed");
-        assert_eq!(completed.fields["followup_issues_filed"], proposals.len());
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.event == "followup.failed"
+                    && e.fields["reason_code"] == "followup_issue_create_failed")
+                .count(),
+            failed_creates
+        );
         assert_merge_timeline(&evs);
         let ingest_json =
             serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
                 events: evs,
             })
             .expect("serialize pr.merged batch");
-        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+        let batch: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
             &ingest_json,
         )
         .expect("pr.merged telemetry batch must deserialize cleanly as IngestEventsRequest");
+        let completed = single_issue_completion(&batch.events, 101);
+        assert_eq!(completed.fields["outcome"], "completed");
+        assert_eq!(completed.fields["followup_proposals"], proposals.len());
+        assert_eq!(completed.fields["followup_filing_outcome"], filing_outcome);
+        assert_eq!(completed.fields["followup_issues_filed"], filed.len());
+        assert_eq!(
+            completed.fields["followup_issue_numbers"],
+            json!(g.created_issues.iter().map(|i| i.0).collect::<Vec<_>>())
+        );
+    }
+
+    fn single_issue_completion(events: &[LogRecord], pr: u64) -> &LogRecord {
+        let mut completions = events.iter().filter(|e| e.event == events::ISSUE_COMPLETED);
+        let completed = completions.next().expect("missing issue.completed");
+        assert!(completions.next().is_none(), "duplicate issue.completed");
+        assert_eq!(completed.repo, "example-org/example-repo");
+        assert_eq!(completed.issue_number, Some(13));
+        assert_eq!(completed.pr_number, Some(pr));
+        assert_eq!(
+            completed.issue_trace_id,
+            Some(compute_issue_trace_id(&completed.repo, 13))
+        );
+        completed
     }
 
     fn assert_merge_timeline(evs: &[LogRecord]) {
@@ -23457,13 +23493,13 @@ mod tests {
                 .any(|(n, body)| *n == 13 && body.contains("Stage 7 follow-up discovery")),
             "must post brief note on closed issue"
         );
-        assert!(
-            telemetry
-                .events()
-                .iter()
-                .any(|e| e.event == events::ISSUE_COMPLETED
-                    && e.fields.get("outcome") == Some(&json!("completed_followup_skipped")))
-        );
+        let events = telemetry.events();
+        let completed = single_issue_completion(&events, 104);
+        assert_eq!(completed.fields["outcome"], "completed_followup_skipped");
+        assert_eq!(completed.fields["followup_proposals"], json!(null));
+        assert_eq!(completed.fields["followup_filing_outcome"], "not_attempted");
+        assert_eq!(completed.fields["followup_issues_filed"], 0);
+        assert_eq!(completed.fields["followup_issue_numbers"], json!([]));
     }
 
     #[tokio::test]
