@@ -74,7 +74,8 @@ pub(crate) mod paired_hold;
 mod planning;
 mod wakeup;
 
-use wakeup::{Poll, PollWait};
+pub(crate) use wakeup::Poll;
+use wakeup::{PollWait, Wakeups};
 
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
@@ -303,7 +304,7 @@ pub struct IssueAgentRunner {
     pub(crate) checks_write: AtomicBool,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     observer: Option<observation::Supervisor>,
-    wakeups: Option<Box<dyn WakeupPort>>,
+    wakeups: Option<tokio::sync::Mutex<Wakeups>>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
@@ -341,7 +342,7 @@ impl IssueAgentRunner {
 
     #[must_use]
     pub fn with_wakeups(mut self, wakeups: Box<dyn WakeupPort>) -> Self {
-        self.wakeups = Some(wakeups);
+        self.wakeups = Some(tokio::sync::Mutex::new(Wakeups::new(wakeups)));
         self
     }
 
@@ -407,7 +408,8 @@ impl IssueAgentRunner {
             .wait(
                 self.ports.runtime.as_ref(),
                 poll_delay,
-                self.wakeups.as_deref_mut(),
+                poll_delay,
+                self.wakeups.as_mut().map(|w| w.get_mut().source.as_mut()),
                 |hint| {
                     hint.repo == self.ctx.repo
                         && matches!(hint.kind, WakeupKind::Discovery | WakeupKind::Ci)
@@ -4530,6 +4532,32 @@ mod tests {
     mod wakeup;
 
     // ---------- Contract test doubles ----------
+
+    struct Clock {
+        start: tokio::time::Instant,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl AgentRuntimePort for Clock {
+        fn now_utc(&self) -> DateTime<Utc> {
+            DateTime::UNIX_EPOCH + self.start.elapsed()
+        }
+        fn is_shutdown(&self) -> bool {
+            *self.shutdown.borrow()
+        }
+        fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                let mut rx = self.shutdown.clone();
+                tokio::select! {
+                    () = tokio::time::sleep(duration) => false,
+                    _ = rx.wait_for(|done| *done) => true,
+                }
+            })
+        }
+        fn claim_jitter_duration(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
 
     struct RecordingTelemetry {
         events: Mutex<Vec<LogRecord>>,

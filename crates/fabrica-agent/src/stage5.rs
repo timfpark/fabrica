@@ -5,7 +5,7 @@ use crate::review_requests::HumanReviewRequest;
 use crate::runner::paired_hold::HoldKind;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalCheckError, LocalGateOutcome, PrReclaim,
+    LocalCheckError, LocalGateOutcome, Poll, PrReclaim,
 };
 use crate::stage_runtime::StageAttemptOutcome;
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
@@ -1173,6 +1173,7 @@ impl IssueAgentRunner {
             let ci_summary = match self
                 .watch_pr_ci_until_terminal(
                     &live_detail,
+                    issue.number,
                     &ci_corr,
                     &mut seen_completed_checks,
                     post_rerun,
@@ -1181,6 +1182,11 @@ impl IssueAgentRunner {
                 )
                 .await
             {
+                CiWatchOutcome::Replaced(replacement) => {
+                    replacement_after_watch = Some(*replacement);
+                    continue;
+                }
+                CiWatchOutcome::Ineligible => return Ok(CycleOutcome::Idle),
                 CiWatchOutcome::SyncRequired => None,
                 CiWatchOutcome::Completed(summary) => Some(summary),
                 CiWatchOutcome::Cancelled => {
@@ -3038,9 +3044,11 @@ impl IssueAgentRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn watch_pr_ci_until_terminal(
         &self,
         detail: &AgentPullRequestDetail,
+        issue_number: u64,
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun: Option<PostRerunExpectation>,
@@ -3055,8 +3063,20 @@ impl IssueAgentRunner {
             .ci_wait_start(&detail.pr)
             .unwrap_or_else(|| self.ports.runtime.now_utc());
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
-        let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
-        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let mut early = false;
+        let mut latest_attempts: BTreeMap<_, _> = targets
+            .baselines
+            .iter()
+            .map(|baseline| {
+                (
+                    (
+                        baseline.workflow_run_id,
+                        baseline.check_name.trim().to_ascii_lowercase(),
+                    ),
+                    baseline.run_attempt,
+                )
+            })
+            .collect();
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
         let mut summary = summarize_check_runs(&[]);
         let mut timeout_checks = Vec::new();
@@ -3066,19 +3086,48 @@ impl IssueAgentRunner {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let poll = match refreshed_checks.take() {
-                Some(checks) => Ok(checks),
-                None => self.get_ci_checks(head_sha).await,
+            let poll = if early {
+                match self.linked_stage5_pr(detail.pr.number, issue_number).await {
+                    Err(err) => Err(err),
+                    Ok(None) => return CiWatchOutcome::Ineligible,
+                    Ok(Some(live)) if !self.can_advance_owned_pr(&live.pr) => {
+                        return CiWatchOutcome::Ineligible;
+                    }
+                    Ok(Some(live)) if !live.pr.head_sha.eq_ignore_ascii_case(head_sha) => {
+                        return CiWatchOutcome::Replaced(Box::new(live));
+                    }
+                    Ok(Some(_)) if self.ports.runtime.is_shutdown() => {
+                        return CiWatchOutcome::Cancelled;
+                    }
+                    Ok(Some(_)) => self.get_ci_checks(head_sha).await,
+                }
+            } else if let Some(checks) = refreshed_checks.take() {
+                Ok(checks)
+            } else {
+                self.get_ci_checks(head_sha).await
             };
             let (last_poll_error, waiting_for_rerun) = match poll {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
 
+                    let mut stale_attempt = false;
                     timeout_checks.clear();
                     for &check in &latest_checks {
-                        if !is_check_completed(check) && check.kind == CiCheckKind::CheckRun {
-                            observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
+                        if check.kind == CiCheckKind::CheckRun {
+                            // A refresh can lag a newer attempt already observed in this watch.
+                            let name = check.name.trim().to_ascii_lowercase();
+                            let attempt = latest_attempts
+                                .entry((check.run_id, name.clone()))
+                                .or_default();
+                            if check.run_attempt < *attempt {
+                                stale_attempt = true;
+                                continue;
+                            }
+                            *attempt = check.run_attempt;
+                            if !is_check_completed(check) {
+                                observed_non_terminal.insert(name);
+                            }
                         }
                         if let Some(target) = targets.diagnostic_for(check) {
                             target.observe(check);
@@ -3097,11 +3146,12 @@ impl IssueAgentRunner {
                     {
                         return CiWatchOutcome::SyncRequired;
                     }
-                    let waiting_for_rerun = is_post_rerun_snapshot_stale(
-                        &targets.baselines,
-                        &checks,
-                        &observed_non_terminal,
-                    );
+                    let waiting_for_rerun = stale_attempt
+                        || is_post_rerun_snapshot_stale(
+                            &targets.baselines,
+                            &checks,
+                            &observed_non_terminal,
+                        );
                     // Hand scheduling back to the nonblocking author queue.
                     if !waiting_for_rerun
                         && (summary.status == CiCheckStatus::NotRequired
@@ -3146,9 +3196,12 @@ impl IssueAgentRunner {
             };
 
             let now = self.ports.runtime.now_utc();
-            let elapsed_ms = now.signed_duration_since(watch_start).num_milliseconds();
-            if elapsed_ms >= timeout_ms {
-                if elapsed_ms > 0 {
+            let elapsed = now
+                .signed_duration_since(watch_start)
+                .to_std()
+                .unwrap_or_default();
+            if elapsed >= timeout {
+                if !elapsed.is_zero() {
                     self.emit_ci_run_completed(
                         corr,
                         CiBranchContext::Pr,
@@ -3158,7 +3211,6 @@ impl IssueAgentRunner {
                         Some(true),
                     );
                 }
-                let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
                 timeout_checks.extend(
                     targets
                         .diagnostics
@@ -3166,7 +3218,7 @@ impl IssueAgentRunner {
                         .filter_map(|target| target.outstanding.then_some(target.check)),
                 );
                 return CiWatchOutcome::TimedOut {
-                    elapsed_secs,
+                    elapsed_secs: elapsed.as_secs(),
                     last_poll_error,
                     waiting_for_rerun,
                     status: summary.status,
@@ -3174,9 +3226,13 @@ impl IssueAgentRunner {
                 };
             }
 
-            if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
+            let Some(next) = self
+                .wait_for_ci_poll(&detail.pr, timeout.saturating_sub(elapsed), early)
+                .await
+            else {
                 return CiWatchOutcome::Cancelled;
-            }
+            };
+            early = next == Poll::Early;
         }
     }
 
@@ -3682,6 +3738,8 @@ impl RerunDiagnostic {
 }
 
 enum CiWatchOutcome {
+    Replaced(Box<AgentPullRequestDetail>),
+    Ineligible,
     SyncRequired,
     Completed(fabrica_core::convergence::CiChecksSummary),
     Cancelled,
