@@ -121,7 +121,7 @@ fn seed_repo_with_local_check() -> (tempfile::TempDir, PathBuf, PathBuf) {
     write_exec_script(
         &seed,
         "check.sh",
-        "#!/bin/sh\ngrep -q 'MARKER_FIXED' feature.txt || { echo 'missing MARKER_FIXED in feature.txt' >&2; exit 1; }\necho 'check.sh passed'\n",
+        "#!/bin/sh\ntest -z \"${FABRICA_TELEMETRY_READ_TOKEN+x}\" || exit 2\ngrep -q 'MARKER_FIXED' feature.txt || { echo 'missing MARKER_FIXED in feature.txt' >&2; exit 1; }\necho 'check.sh passed'\n",
     );
 
     run_git(&seed, &["add", "."]);
@@ -688,6 +688,16 @@ cat "$dir/reply-$index"
 #[cfg(unix)]
 #[tokio::test]
 async fn end_to_end_stage1_to_stage3_with_real_git_worktree_local_check_retry_and_backlog_lock() {
+    // Seed only this test process; never mutate the parallel test harness environment.
+    if std::env::var("FABRICA_TELEMETRY_READ_TOKEN").as_deref() != Ok("synthetic-read-only") {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "end_to_end_stage1_to_stage3_with_real_git_worktree_local_check_retry_and_backlog_lock"])
+            .env("FABRICA_TELEMETRY_READ_TOKEN", "synthetic-read-only")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let (_repo_tmp, origin, clone) = seed_repo_with_local_check();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -697,6 +707,7 @@ async fn end_to_end_stage1_to_stage3_with_real_git_worktree_local_check_retry_an
         bin_tmp.path(),
         "fake-copilot",
         r#"#!/bin/sh
+test -z "${FABRICA_TELEMETRY_READ_TOKEN+x}" || exit 2
 WORKDIR=""
 USAGE_FILE=""
 EPHEMERAL_DIR=""

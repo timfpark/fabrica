@@ -410,13 +410,15 @@ In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the
 
 ### Private repository wakeups
 
-Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress or change runner behavior. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
+Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
 
 To verify access, request `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` over a trusted HTTPS connection with the explicitly configured `FABRICA_TELEMETRY_READ_TOKEN` in the `Authorization: Bearer` header. Use a separate secret from the ingest token. **The read credential covers the entire API's read surface**; the repository filter is not authorization. Only grant it to clients trusted for all repositories.
 
 Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by default. Missing or incorrect credentials, an ingest-only configuration and anonymous loopback access return `401`, even with `--allow-insecure-no-auth`. Use exactly one `owner/name`, no `agent` and no other topics; invalid filters return `400`. Omitted or empty `topics` still select only the dashboard topics.
 
 A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
+
+For new or existing runners, enable [idle discovery wakeups](./cli.md#idle-discovery-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval and that polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
 
 ### SQLite persistence, backup, and retention
 

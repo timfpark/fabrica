@@ -136,6 +136,8 @@ async fn burst_lag_coalesces_to_one_refresh_without_replaying_the_tail() {
         tx.send(Wakeup::Hint(hint.clone())).unwrap();
     }
     assert_eq!(receiver.next().await, Some(Wakeup::Refresh));
+    tx.send(Wakeup::Hint(hint)).unwrap();
+    receiver.discard_pending();
     drop(tx);
     assert_eq!(receiver.next().await, None);
 }

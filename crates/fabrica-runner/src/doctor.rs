@@ -11,7 +11,7 @@ use fabrica_core::diagnostics::{
     parse_tool_version, probe_copilot_help, validate_read_only_token,
 };
 use fabrica_core::governance::{RulesetAudit, audit_branch_rules};
-use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::secret::{SecretRedactor, SecretString, TELEMETRY_READ_TOKEN_ENV};
 use fabrica_git::worktree::{
     DEFAULT_BRANCH_NAME, GitTokenProvider, resolve_local_default_branch, resolve_repo_root,
 };
@@ -1178,7 +1178,12 @@ async fn check_cli_version(
     min_required: Version,
 ) -> CheckResult {
     let name = format!("{binary}_version");
-    let output = match Command::new(binary).args(args).output().await {
+    let output = match Command::new(binary)
+        .args(args)
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
+        .output()
+        .await
+    {
         Ok(o) => o,
         Err(e) => {
             return CheckResult {
@@ -1225,7 +1230,12 @@ async fn check_cli_version(
 
 async fn check_copilot_help_flags(options: CopilotProbeOptions) -> CheckResult {
     let name = "copilot_flags".to_string();
-    let output = match Command::new("copilot").arg("--help").output().await {
+    let output = match Command::new("copilot")
+        .arg("--help")
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
+        .output()
+        .await
+    {
         Ok(o) => o,
         Err(e) => {
             return CheckResult {
@@ -1561,6 +1571,7 @@ async fn resolve_target_repo<E: GhExecutor>(
 
 pub(crate) async fn parse_origin_remote_repo(repo_dir: &Path) -> Option<String> {
     let out = Command::new("git")
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
         .arg("-C")
         .arg(repo_dir)
         .args(["remote", "get-url", "origin"])

@@ -1,5 +1,6 @@
 //! Feature delivery owns the transitions between foreground cycles (ADR 0028).
 
+use super::wakeup::{Poll, PollWait};
 use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
 use fabrica_core::telemetry::RunnerState;
 
@@ -22,7 +23,7 @@ pub async fn run(
         Mode::Once => {
             return Ok(AgentRunSummary {
                 cycles_executed: 1,
-                last_outcome: runner.run_cycle(false).await?,
+                last_outcome: runner.run_cycle(Poll::Once).await?,
             });
         }
         Mode::Continuous => {}
@@ -36,11 +37,13 @@ pub async fn run(
     }
 
     let mut cycles_executed = 0u64;
+    let mut wait = PollWait::default();
+    let mut poll = Poll::Scheduled;
     let last_outcome = loop {
         if runner.ports.runtime.is_shutdown() {
             break CycleOutcome::Shutdown;
         }
-        let outcome = runner.run_cycle(true).await?;
+        let outcome = runner.run_cycle(poll).await?;
         cycles_executed = cycles_executed.saturating_add(1);
 
         // Waiting on one PR, retrying later or handing off does not idle the whole agent.
@@ -64,9 +67,14 @@ pub async fn run(
         {
             break update;
         }
-        if idle && runner.wait_for_poll_or_shutdown().await {
-            break CycleOutcome::Shutdown;
-        }
+        poll = if idle {
+            let Some(next) = runner.wait_for_poll_or_shutdown(&mut wait).await else {
+                break CycleOutcome::Shutdown;
+            };
+            next
+        } else {
+            wait.reselect()
+        };
     };
     runner.set_heartbeat_state(RunnerState::Draining);
     Ok(AgentRunSummary {

@@ -41,6 +41,10 @@ fn notifications() -> (broadcast::Sender<Wakeup>, WakeupReceiver) {
 }
 
 impl WakeupPort for WakeupReceiver {
+    fn discard_pending(&mut self) {
+        self.0 = self.0.resubscribe();
+    }
+
     fn next(&mut self) -> BoxFuture<'_, Option<Wakeup>> {
         Box::pin(async {
             match self.0.recv().await {

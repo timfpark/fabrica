@@ -156,7 +156,9 @@ impl GhExecutor for SystemGhExecutor {
         env_removals: &[String],
     ) -> Result<GhCommandOutput, GhError> {
         let mut cmd = Command::new("gh");
-        cmd.args(args).kill_on_drop(true);
+        cmd.args(args)
+            .env_remove(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV)
+            .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }

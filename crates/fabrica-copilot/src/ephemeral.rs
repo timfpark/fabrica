@@ -133,6 +133,7 @@ impl EphemeralStageDir {
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV)
             .env_remove("COPILOT_GITHUB_TOKEN");
 
         for (k, _) in std::env::vars() {
