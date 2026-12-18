@@ -500,7 +500,7 @@ pub fn compute_reviews_effectiveness(
 
     let mut matched_reviews: Vec<MatchedReview> = Vec::new();
     let mut all_reviews_by_item: HashMap<WorkItemKey, Vec<ItemReviewRef>> = HashMap::new();
-    let mut pending_waits: HashMap<(WorkItemKey, &str), Vec<u64>> = HashMap::new();
+    let mut pending_waits: HashMap<(WorkItemKey, &str), u64> = HashMap::new();
 
     for stored in &ordered {
         let rec = &stored.record;
@@ -511,10 +511,8 @@ pub fn compute_reviews_effectiveness(
             && is_pr_review_claim(rec)
             && let Some(wait_ms) = peer_review_claim_wait_ms(rec)
         {
-            pending_waits
-                .entry((work_item_key(rec), rec.agent.as_str()))
-                .or_default()
-                .push(wait_ms);
+            // A retry supersedes the wait from an attempt abandoned before submission.
+            pending_waits.insert((work_item_key(rec), rec.agent.as_str()), wait_ms);
         }
         if rec.event != events::REVIEW_SUBMITTED {
             continue;
@@ -527,9 +525,7 @@ pub fn compute_reviews_effectiveness(
 
         // In (timestamp, seq) order, every submission consumes the newest eligible claim
         // for this work item and reviewer, even when the report excludes the submission.
-        let claimed_wait = pending_waits
-            .get_mut(&(item_key.clone(), rec.agent.as_str()))
-            .and_then(Vec::pop);
+        let claimed_wait = pending_waits.remove(&(item_key.clone(), rec.agent.as_str()));
 
         let in_window = from.is_none_or(|start| rec.ts >= start);
         let matches_agent = match agent_filter {
@@ -1054,6 +1050,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn superseded_claim_cannot_supply_a_later_review_round() {
+        let repo = "octo/demo";
+        let at = |minute| dt("2026-12-11T10:00:00Z") + chrono::Duration::minutes(minute);
+        let claim = |id, wait, minute| {
+            let mut record = pr_review_claim(id, repo, "peer", 1, 2, wait, at(minute));
+            record.fields.insert("tier".into(), json!(2));
+            record
+        };
+        let events = [
+            claim("aborted", 30_000, 0),
+            claim("retry", 12_000, 1),
+            review_submitted(
+                "first",
+                repo,
+                "peer",
+                1,
+                2,
+                "request_changes",
+                1,
+                0,
+                "model",
+                at(2),
+            ),
+            review_submitted(
+                "second",
+                repo,
+                "peer",
+                1,
+                2,
+                "approve",
+                0,
+                0,
+                "model",
+                at(3),
+            ),
+        ];
+        let mut records: Vec<_> = (1..)
+            .zip(events)
+            .map(|(seq, record)| StoredTelemetryEvent { seq, record })
+            .collect();
+        let first = compute_reviews_effectiveness(&records, None, None, Some(at(2)));
+        assert_eq!(first.groups[0].review_queue_wait_ms.mean_ms, Some(12_000.0));
+
+        let second = compute_reviews_effectiveness(&records, None, Some(at(3)), None);
+        assert_eq!(second.groups[0].review_queue_wait_ms.count, 0);
+        records[3]
+            .record
+            .fields
+            .insert("review_queue_wait_ms".into(), json!(7_000));
+        let direct = compute_reviews_effectiveness(&records, None, Some(at(3)), None);
+        assert_eq!(direct.groups[0].review_queue_wait_ms.mean_ms, Some(7_000.0));
     }
 
     #[test]
