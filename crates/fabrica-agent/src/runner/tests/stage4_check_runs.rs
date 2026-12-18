@@ -306,6 +306,86 @@ async fn stage4_human_pause_after_422_prevents_folded_submission() {
 }
 
 #[tokio::test]
+async fn stage4_approval_quorum_preserves_new_head_queue() {
+    assert_new_head_queue_preserved(ReviewVerdict::Approve).await;
+}
+
+#[tokio::test]
+async fn stage4_change_request_preserves_new_head_queue() {
+    assert_new_head_queue_preserved(ReviewVerdict::RequestChanges).await;
+}
+
+async fn assert_new_head_queue_preserved(verdict: ReviewVerdict) {
+    let mut state = stage4_final_check_state();
+    state.after_review_publication = Some(|state| state.open_prs[0].head_sha = "b".repeat(40));
+    let github = assert_submitted_without_removal(state, verdict).await;
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].head_sha, "b".repeat(40));
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+}
+
+#[tokio::test]
+async fn stage4_successful_submission_preserves_same_head_human_pause() {
+    let mut state = stage4_final_check_state();
+    state.labels_during_review_submit =
+        Some(vec![LABEL_NEEDS_REVIEW.into(), LABEL_NEEDS_HUMAN.into()]);
+    let github = assert_submitted_without_removal(state, ReviewVerdict::Approve).await;
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].head_sha, "a".repeat(40));
+    assert_eq!(
+        state.open_prs[0].labels,
+        [LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN]
+    );
+}
+
+async fn assert_submitted_without_removal(
+    mut state: FakeGitHubState,
+    verdict: ReviewVerdict,
+) -> Arc<FakeGitHub> {
+    state.final_publish_error = None;
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = stage4_check_runner(&github, &telemetry, verdict, 1);
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 60,
+            verdict,
+            needs_review_removed: false,
+        }
+    );
+    let (conclusion, approvals) = match verdict {
+        ReviewVerdict::Approve => ("success", 1),
+        ReviewVerdict::RequestChanges => ("failure", 0),
+    };
+    let state = github.0.lock().unwrap();
+    assert_single_release(&state);
+    assert_eq!(state.removed_labels.len(), 0);
+    assert_eq!(state.submitted_reviews.len(), 1);
+    assert_eq!(state.submitted_reviews[0].1.commit_id, "a".repeat(40));
+    assert_eq!(state.published.len(), 2);
+    assert_eq!(state.published[1]["head_sha"], "a".repeat(40));
+    assert_eq!(state.published[1]["conclusion"], conclusion);
+    assert!(
+        !state
+            .posted_comments
+            .iter()
+            .any(|(_, body)| body.contains("type=review_failure"))
+    );
+    drop(state);
+    let events = telemetry.events();
+    let mut submissions = events
+        .iter()
+        .filter(|e| e.event == events::REVIEW_SUBMITTED);
+    assert_eq!(
+        submissions.next().unwrap().fields["approvals_count"],
+        approvals
+    );
+    assert!(submissions.next().is_none());
+    github
+}
+
+#[tokio::test]
 async fn stage4_folded_submission_error_releases_claim_and_preserves_error() {
     let mut state = stage4_final_check_state();
     state
