@@ -551,8 +551,13 @@ pub fn build_telemetry_router(
     config: TelemetryServerConfig,
 ) -> Router {
     build_router_with_warning_sink(store, repo_sync, redactor, config, |warning| {
-        eprintln!("{warning}");
+        write_rejection_warning(std::io::stderr().lock(), &warning);
     })
+}
+
+fn write_rejection_warning(mut writer: impl std::io::Write, warning: &serde_json::Value) {
+    // The batch may already be persisted; a diagnostic failure must not trigger a retry.
+    let _ = writeln!(writer, "{warning}");
 }
 
 fn build_router_with_warning_sink(
@@ -2975,6 +2980,56 @@ mod tests {
         assert_eq!(
             window.record(boundary + Duration::from_secs(60), oversized.clone()),
             Some(oversized)
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_preserves_partial_success_when_warning_write_fails() {
+        use crate::test_support::sample_log_record;
+        use serde_json::json;
+        use std::io;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BrokenPipe<'a>(&'a AtomicBool);
+
+        impl io::Write for BrokenPipe<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let write_attempted = attempted.clone();
+        let app = build_router_with_warning_sink(
+            Arc::new(InMemoryTelemetryStore::new()),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig::default(),
+            move |warning| write_rejection_warning(BrokenPipe(&write_attempted), &warning),
+        );
+        let valid = sample_log_record("valid", "runner.test", Utc::now());
+        let batch = json!({"events": [valid, valid, null]});
+        let response = app
+            .oneshot(
+                Request::post("/v1/ingest/events")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(attempted.load(Ordering::Relaxed));
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"accepted": 1, "duplicates": 1, "rejected": 1})
         );
     }
 
