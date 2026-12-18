@@ -173,7 +173,7 @@ pub struct FilePathParameters {
     pub restricted_file_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RulesetSummary {
     pub id: u64,
     pub name: String,
@@ -190,6 +190,53 @@ pub struct RepoRuleset {
     pub rules: Vec<RepositoryRule>,
     /// GitHub withholds this field from callers without ruleset write access.
     pub bypass_actors: Option<Vec<BypassActor>>,
+}
+
+impl RepoRuleset {
+    /// Identify which layer owns a restriction without serializing an incomplete Ruleset.
+    pub fn control_summary(&self) -> String {
+        self.rules
+            .iter()
+            .filter_map(|rule| match rule {
+                RepositoryRule::Deletion => Some("deletion".into()),
+                RepositoryRule::NonFastForward => Some("non_fast_forward".into()),
+                RepositoryRule::RequiredLinearHistory => Some("required_linear_history".into()),
+                RepositoryRule::PullRequest { parameters } => {
+                    let methods = parameters
+                        .allowed_merge_methods
+                        .as_ref()
+                        .filter(|methods| !methods.is_empty())
+                        .map_or_default(|methods| {
+                            format!(", allowed_merge_methods={}", json!(methods))
+                        });
+                    Some(format!(
+                        "pull_request (approvals={}{methods})",
+                        parameters.required_approving_review_count
+                    ))
+                }
+                RepositoryRule::RequiredStatusChecks { parameters } => Some(format!(
+                    "required_status_checks: {}",
+                    parameters
+                        .required_status_checks
+                        .iter()
+                        .map(RequiredStatusCheck::description)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl RequiredStatusCheck {
+    fn description(&self) -> String {
+        let source = self
+            .integration_id
+            .map_or_else(|| "Any source".into(), |id| format!("integration_id={id}"));
+        format!("{:?} ({source})", self.context)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,7 +289,7 @@ pub(crate) fn audit_effective_rules(
     onboard_checks: Option<&[String]>,
 ) -> RulesetAudit {
     let mut audit = RulesetAudit::default();
-    if rules.is_empty() {
+    if rules.is_empty() && onboard_checks.is_none() {
         audit.errors.push("No active default-branch rules. Migrate classic Branch Protection to Repository Rulesets with fabrica init --provision-ruleset or --print-ruleset.".into());
         return audit;
     }
@@ -261,17 +308,7 @@ pub(crate) fn audit_effective_rules(
             RepositoryRule::RequiredStatusChecks { parameters } => {
                 for check in &parameters.required_status_checks {
                     missing.remove(&check.context);
-                    if check.context.starts_with("fabrica/") && check.integration_id.is_some() {
-                        let message = format!(
-                            "{} pins integration_id; use null to allow any agent App",
-                            check.context
-                        );
-                        if onboard_checks.is_some() {
-                            audit.errors.push(message);
-                        } else {
-                            audit.warnings.push(message);
-                        }
-                    }
+                    audit.check_source(check, onboard_checks);
                 }
             }
             RepositoryRule::CommitMessagePattern if strategy == MergeStrategy::Merge => {
@@ -297,27 +334,60 @@ pub(crate) fn audit_effective_rules(
         ("pull_request", !reviews.is_empty()),
     ] {
         if !present {
-            audit.errors.push(format!("Missing active {name} rule"));
+            audit
+                .errors
+                .push(format!("Missing active {name} rule: add {name}"));
         }
     }
-    if linear != (strategy != MergeStrategy::Merge) {
+    if strategy == MergeStrategy::Merge && linear {
+        audit.errors.push(
+            "required_linear_history=true conflicts with merge.strategy: merge; keep linear history and review a compatible strategy in the setup PR".into(),
+        );
+    } else if strategy != MergeStrategy::Merge && !linear {
         audit.errors.push(format!(
-            "required_linear_history={linear} conflicts with merge.strategy: {}",
+            "required_linear_history=false -> true: add required_linear_history for merge.strategy: {}",
             json!(strategy)
         ));
     }
-    if !reviews.is_empty() {
+    if !reviews.is_empty() || onboard_checks.is_some() {
         audit.check_reviews(config, &reviews);
     }
     for context in missing {
-        audit
-            .errors
-            .push(format!("Missing required CI context {context:?}"));
+        audit.errors.push(format!(
+            "Missing required CI context {context:?}: confirm its producer, then append it to required_status_checks"
+        ));
     }
     audit
 }
 
 impl RulesetAudit {
+    fn check_source(&mut self, check: &RequiredStatusCheck, onboard_checks: Option<&[String]>) {
+        if check.context.starts_with("fabrica/")
+            && let Some(id) = check.integration_id
+        {
+            let message = format!(
+                "{} pins integration_id={id}; multi-App checks require Any source (null)",
+                check.context
+            );
+            if onboard_checks.is_some() {
+                self.errors.push(format!(
+                    "{message}; refer this source conflict to the policy owner for manual review"
+                ));
+            } else {
+                self.warnings.push(message);
+            }
+        } else if let Some(required) = onboard_checks {
+            let extra = !required.contains(&check.context);
+            if extra || check.integration_id.is_some() {
+                let kind = if extra { "additional" } else { "required" };
+                self.details.push(format!(
+                    "Compatible: preserve {kind} CI context {}",
+                    check.description()
+                ));
+            }
+        }
+    }
+
     fn check_reviews(&mut self, config: &FabricaConfig, reviews: &[&PullRequestParameters]) {
         // Layered rules combine requirements, but every policy must permit the merge method.
         for (field, enforced) in [
@@ -340,7 +410,7 @@ impl RulesetAudit {
         ] {
             if !enforced {
                 self.errors
-                    .push(format!("pull_request.{field} must be true"));
+                    .push(format!("pull_request.{field}=false -> true"));
             }
         }
         let count = reviews
@@ -351,24 +421,33 @@ impl RulesetAudit {
         let required = config.review.required_approvals;
         if count != required {
             let message = format!(
-                "pull_request.required_approving_review_count={count} differs from review.required_approvals={required}"
+                "pull_request.required_approving_review_count={count} (review.required_approvals={required})"
             );
             if count < required {
-                self.errors.push(message);
+                self.errors.push(format!("{message}: raise to {required}"));
             } else {
-                self.warnings.push(message);
+                self.warnings.push(format!(
+                    "{message}: compatible, preserve stricter approvals"
+                ));
             }
         }
         let strategy = config.merge.strategy;
-        if reviews.iter().any(|p| {
-            p.allowed_merge_methods
-                .as_deref()
-                .is_some_and(|methods| !methods.is_empty() && !methods.contains(&strategy))
-        }) {
+        if reviews.is_empty() {
             self.errors.push(format!(
-                "pull_request.allowed_merge_methods must include merge.strategy: {}",
+                "Set pull_request.allowed_merge_methods to [{}] for the new rule",
                 json!(strategy)
             ));
+        }
+        for methods in reviews
+            .iter()
+            .filter_map(|p| p.allowed_merge_methods.as_ref())
+        {
+            if !methods.is_empty() && !methods.contains(&strategy) {
+                self.errors.push(format!(
+                    "pull_request.allowed_merge_methods={} excludes merge.strategy: {}; review a strategy permitted by every policy in the setup PR",
+                    json!(methods), json!(strategy)
+                ));
+            }
         }
     }
 

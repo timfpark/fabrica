@@ -408,9 +408,12 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
         .unwrap()
         .register_str("synthetic-private-value");
 
-    assert_eq!(runner.run_once().await.unwrap(), expected);
+    assert_eq!(Box::pin(runner.run_once()).await.unwrap(), expected);
     assert_eq!(git.live_worktree_count(), 0);
-    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        Box::pin(runner.run_once()).await.unwrap(),
+        CycleOutcome::Idle
+    );
     {
         let state = github.0.lock().unwrap();
         assert_eq!(state.merged_prs.len(), 0);

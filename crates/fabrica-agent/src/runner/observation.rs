@@ -524,14 +524,14 @@ impl Sweep<'_> {
             }
             AuthoredPrDecision::WaitForCi => ("wait", "ci"),
             AuthoredPrDecision::WaitForPeer => ("wait", "peer"),
+            AuthoredPrDecision::Foreground(ForegroundReason::BaseSync) => {
+                ("foreground", "base_sync")
+            }
             AuthoredPrDecision::Foreground(ForegroundReason::CiFailure) => {
                 ("foreground", "ci_failure")
             }
             AuthoredPrDecision::Foreground(ForegroundReason::OffReviewQueue) => {
                 ("foreground", "off_review_queue")
-            }
-            AuthoredPrDecision::Foreground(ForegroundReason::BaseSync) => {
-                ("foreground", "base_sync")
             }
             AuthoredPrDecision::Hold(reason) => (
                 "skip",

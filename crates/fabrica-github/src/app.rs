@@ -102,6 +102,12 @@ pub enum GitHubAppError {
     #[error("GitHub App API request failed: {0}")]
     InstallationNotFound(String),
 
+    #[error("GitHub App installation is suspended; ask an administrator to restore it")]
+    Suspended,
+
+    #[error("incomplete GitHub App installation response; retry before changing grants")]
+    IncompleteInstallation,
+
     #[error("invalid repository identifier '{0}' (expected <owner>/<name>)")]
     InvalidRepo(String),
 
@@ -119,9 +125,40 @@ pub struct AgentAppInfo {
     pub slug: String,
     #[serde(default)]
     pub name: String,
+    pub(crate) permissions: Option<BTreeMap<String, String>>,
+    owner: Option<AppOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct AppOwner {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    login: String,
 }
 
 impl AgentAppInfo {
+    pub(crate) fn permissions_settings(&self) -> Option<String> {
+        let owner = self.owner.as_ref()?;
+        let path = match owner.kind.as_str() {
+            "User" => String::new(),
+            "Organization"
+                if !owner.login.is_empty()
+                    && owner
+                        .login
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+            {
+                format!("/organizations/{}", owner.login)
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "https://github.com{path}/settings/apps/{}/permissions",
+            self.slug
+        ))
+    }
+
     /// Returns the canonical GitHub bot actor login (`<slug>[bot]`).
     pub fn bot_login(&self) -> String {
         format!("{}[bot]", self.slug.trim())
@@ -503,7 +540,15 @@ pub async fn inspect_agent_app_installation(
         });
     }
 
-    serde_json::from_str(&text).map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))
+    let installation: InstallationResponse = serde_json::from_str(&text)
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+    if installation.suspended_at.is_some() {
+        return Err(GitHubAppError::Suspended);
+    }
+    if installation.id == 0 || installation.permissions.is_empty() {
+        return Err(GitHubAppError::IncompleteInstallation);
+    }
+    Ok(installation)
 }
 
 /// Mints a repository-scoped installation access token for a per-agent GitHub App (ADR 0006).

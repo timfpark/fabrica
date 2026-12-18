@@ -1687,6 +1687,29 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    /// Close a replaced parent as `not_planned`, never as a satisfied prerequisite.
+    fn close_superseded_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    /// Uncached issues (including closed issues) updated since the proposal was posted.
+    fn list_decomposition_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        posted: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>>;
+
+    /// Do not replay an ambiguous POST. The next attempt reconciles by marker first.
+    fn create_decomposition_child<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
+
     fn create_issue<'a>(
         &'a self,
         repo: &'a str,
