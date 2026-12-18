@@ -446,6 +446,7 @@ impl GhCheckRun {
 
 #[derive(Debug, Deserialize)]
 struct CheckRunsEnvelope<T = GhCheckRun> {
+    total_count: Option<usize>,
     check_runs: Vec<T>,
 }
 
@@ -464,6 +465,7 @@ struct CheckRunIdentity {
 
 #[derive(Debug, Deserialize)]
 struct CombinedCommitStatus {
+    total_count: Option<usize>,
     statuses: Vec<GhCommitStatus>,
 }
 
@@ -2743,13 +2745,20 @@ impl<E: GhExecutor> GhClient<E> {
         mode: CiReadMode,
     ) -> Result<Vec<GhCheckRun>, GhError> {
         let endpoint = format!("/repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
+        let mut expected = 0;
         let (check_runs, _) = self
             .get_paginated::<CheckRunsEnvelope, GhCheckRun>(
                 &endpoint,
                 mode == CiReadMode::Poll,
-                |env| env.check_runs,
+                |env| {
+                    expected = expected.max(env.total_count.unwrap_or_default());
+                    env.check_runs
+                },
             )
             .await?;
+        if check_runs.len() < expected {
+            return Err(GhError::Pagination("Incomplete Check Runs response".into()));
+        }
         Ok(check_runs)
     }
 
@@ -3866,13 +3875,20 @@ mutation($threadId: ID!) {
         }
 
         let endpoint = format!("/repos/{repo}/commits/{encoded}/status?per_page=100");
+        let mut expected = 0;
         match self
             .get_paginated::<CombinedCommitStatus, _>(&endpoint, mode == CiReadMode::Poll, |env| {
+                expected = expected.max(env.total_count.unwrap_or_default());
                 env.statuses
             })
             .await
         {
             Ok((statuses, _)) => {
+                if statuses.len() < expected {
+                    return Err(GhError::Pagination(
+                        "Incomplete Commit Status response".into(),
+                    ));
+                }
                 *denied_generation = None;
                 checks.extend(
                     statuses
@@ -3887,6 +3903,12 @@ mutation($threadId: ID!) {
                 // Never attribute an in-flight denial to a later token renewal.
                 *denied_generation = Some(generation);
                 self.warn_statuses_permission_missing(repo);
+                if mode == CiReadMode::RequireComplete {
+                    return Err(GhError::ApiStatus {
+                        status_code: 403,
+                        message,
+                    });
+                }
             }
             Err(err) => return Err(err),
         }
@@ -4508,6 +4530,19 @@ mod tests {
         let error = client.open_page("example/demo", 1).await.unwrap_err();
         assert!(error.to_string().contains("runner lease ownership lost"));
         assert!(client.executor.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observation_rejects_truncated_ci_without_a_next_link() {
+        use fabrica_core::agent::ObservationPort;
+
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"total_count":1,"check_runs":[]}"#),
+            http_200_with_headers("", r#"{"total_count":1,"statuses":[]}"#),
+        ]);
+        for kind in [CiCheckKind::CheckRun, CiCheckKind::CommitStatus] {
+            assert!(client.checks("example/demo", "abc", kind).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -6883,6 +6918,38 @@ X-RateLimit-Remaining: 4990\r\n\
                 .iter()
                 .any(|arg| arg.starts_with("If-None-Match:"))
         }));
+    }
+
+    #[tokio::test]
+    async fn review_ci_rejects_truncated_pages_and_denied_required_statuses() {
+        let empty = http_200_with_headers("", r#"{"check_runs":[]}"#);
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"total_count":1,"check_runs":[]}"#),
+            empty.clone(),
+            http_200_with_headers("", r#"{"total_count":1,"statuses":[]}"#),
+            empty,
+            forbidden_response(
+                "",
+                r#"{"message":"Resource not accessible by integration"}"#,
+            ),
+        ]);
+        let read = || {
+            client.get_check_runs_info_with_mode(
+                "octo/demo",
+                "abc",
+                true,
+                CiReadMode::RequireComplete,
+            )
+        };
+        assert!(matches!(read().await, Err(GhError::Pagination(_))));
+        assert!(matches!(read().await, Err(GhError::Pagination(_))));
+        assert!(matches!(
+            read().await,
+            Err(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

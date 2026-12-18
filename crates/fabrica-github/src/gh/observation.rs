@@ -161,27 +161,33 @@ impl<E: GhExecutor> ObservationPort for GhClient<E> {
                 CiCheckKind::CommitStatus => "status",
             };
             let endpoint = format!("/repos/{repo}/commits/{head}/{resource}?per_page=100");
-            let checks: Vec<_> = match kind {
+            let (total, checks): (_, Vec<_>) = match kind {
                 CiCheckKind::CheckRun => {
                     let page: CheckRunsEnvelope = self.observe_get(&endpoint, false).await?;
-                    page.check_runs
-                        .into_iter()
-                        .map(super::GhCheckRun::into_check_run_info)
-                        .collect()
+                    (
+                        page.total_count,
+                        page.check_runs
+                            .into_iter()
+                            .map(super::GhCheckRun::into_check_run_info)
+                            .collect(),
+                    )
                 }
                 CiCheckKind::CommitStatus => {
                     let page: CombinedCommitStatus = self.observe_get(&endpoint, false).await?;
-                    page.statuses
-                        .into_iter()
-                        .map(super::GhCommitStatus::into_check_run_info)
-                        .collect()
+                    (
+                        page.total_count,
+                        page.statuses
+                            .into_iter()
+                            .map(super::GhCommitStatus::into_check_run_info)
+                            .collect(),
+                    )
                 }
             };
             // A 304 without a Link header cannot rule out a newly appended page.
-            if checks.len() >= 100 {
+            if checks.len() >= 100 || total.is_some_and(|count| checks.len() < count) {
                 self.evict_etag_cache("GET", &endpoint);
                 return Err(AgentPortError::GitHub(
-                    "full CI page requires foreground pagination".into(),
+                    "full or incomplete CI page requires foreground pagination".into(),
                 ));
             }
             Ok(checks)

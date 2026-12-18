@@ -42,6 +42,23 @@ The built-in and generated configurations set `models.default` to `gpt-6.3-astra
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. The CLI validates these settings and previews both read-only prompts. Setting `manual` or `auto` alone does not schedule work or create issues.
 
+### External CI before review
+
+With `review.wait_for_ci: true` (default), Draft promotion and peer review require external evidence on the exact PR head. Omitting `reconciliation.ci` requires at least one external result, all external names in the reviewed `# Fabrica required CI contexts:` onboarding note and all contexts already seen on this head by the runner. It cannot detect a job that has never appeared and was not declared. To cover staggered jobs, list every expected context in the trusted version 1 configuration:
+
+```yaml
+reconciliation:
+  ci:
+    - { kind: check_run, name: Build }
+    - { kind: commit_status, name: integration }
+```
+
+The list is a minimum, not an allowlist. Names are trimmed and compared case-insensitively within each kind. Empty lists, blank or duplicate keys, `fabrica/` Check Runs, omissions of known external requirements and Commit Status requirements with `checks.include_commit_statuses: false` are invalid. Only Check Runs with the `fabrica/` prefix are excluded, not similarly named statuses.
+
+Set `reconciliation.ci: none` only for a repository deliberately without external CI. Complete empty reads permit review as **not required**, not passed. Unexpected external results block review. After approval, `ci_not_required` requests manual merge. Separately, `review.wait_for_ci: false` allows opening Ready and reviewing without waiting for CI. `review.draft_pr_lifecycle: false` disables Draft transitions only. Neither setting waives Stage 6's nonempty, nonshrinking passing evidence or approvals.
+
+See [verification and recovery](./operations.md#verify-external-ci-before-review) before upgrading.
+
 ### Merge delivery, commit strategy and branch updates
 
 Existing installations need no config change or new GitHub feature. These version 1 defaults are independent:

@@ -4,15 +4,15 @@ use super::IssueAgentRunner;
 use fabrica_core::agent::{
     AgentPortError, AgentPullRequest, AgentRuntimePort, ObservationPort, extract_pr_linked_issues,
 };
-use fabrica_core::config::{LogLevel, ReconciliationMode};
+use fabrica_core::config::{CiContext, LogLevel, ReconciliationConfig, ReconciliationMode};
 use fabrica_core::convergence::{
-    AuthoredPrDecision, AuthoredPrHold, CiCheckKind, CiChecksSummary, ForegroundReason,
-    evaluate_authored_pr, summarize_check_runs,
+    AuthoredPrDecision, AuthoredPrHold, CheckRunInfo, CiCheckKind, CiCheckStatus, ForegroundReason,
+    evaluate_authored_pr, summarize_head_ci,
 };
 use fabrica_core::marker::TrustedActorPolicy;
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
 use serde_json::{Map, json};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -73,21 +73,21 @@ impl Schedule {
 struct Polls {
     recent: VecDeque<(String, Instant)>,
     current: Option<String>,
-    latest: Option<(String, CiChecksSummary)>,
+    latest: Option<(String, Arc<[CheckRunInfo]>)>,
 }
 
 pub(super) struct Poll<'a>(&'a watch::Sender<Polls>);
 
 impl Poll<'_> {
-    pub(super) fn complete(&self, checks: &[fabrica_core::convergence::CheckRunInfo]) {
-        let summary = summarize_check_runs(checks);
+    pub(super) fn complete(&self, checks: &[CheckRunInfo]) {
+        let checks = Arc::from(checks);
         self.0.send_modify(|polls| {
             if let Some(head) = polls.current.take() {
                 if polls.recent.len() == PAGE {
                     polls.recent.pop_front();
                 }
                 polls.recent.push_back((head.clone(), Instant::now()));
-                polls.latest = Some((head, summary));
+                polls.latest = Some((head, checks));
             }
         });
     }
@@ -217,13 +217,20 @@ impl IssueAgentRunner {
             busy_issues,
             backlog,
             policy,
+            reconciliation: self.config.reconciliation.clone(),
             revision,
             interval: Duration::from_secs(self.config.polling.ci_poll_interval_seconds.max(30)),
             draft: self.draft_lifecycle_enabled(),
             wait: self.config.review.wait_for_ci,
             statuses: self.config.checks.include_commit_statuses,
         };
-        workers.spawn(worker.run());
+        // Observation can inherit the foreground's evidence floor, never raise it.
+        let observed = self
+            .observed_ci
+            .lock()
+            .expect("CI observations poisoned")
+            .clone();
+        workers.spawn(worker.run(observed));
     }
 
     pub(super) async fn drain_observation(&self, mut workers: JoinSet<()>) {
@@ -256,6 +263,7 @@ struct Worker {
     busy_issues: BTreeSet<u64>,
     backlog: Option<u64>,
     policy: TrustedActorPolicy,
+    reconciliation: ReconciliationConfig,
     revision: String,
     interval: Duration,
     draft: bool,
@@ -264,7 +272,7 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(self) {
+    async fn run(self, mut observed: BTreeMap<String, BTreeSet<CiContext>>) {
         loop {
             let due = *self
                 .schedule
@@ -288,6 +296,7 @@ impl Worker {
                 start,
                 requests: 0,
                 ci: None,
+                observed: &mut observed,
             };
             let result = sweep.run().await;
             if self.clock.is_shutdown() {
@@ -332,7 +341,8 @@ struct Sweep<'a> {
     worker: &'a Worker,
     start: Instant,
     requests: usize,
-    ci: Option<(String, CiChecksSummary)>,
+    ci: Option<(String, Arc<[CheckRunInfo]>)>,
+    observed: &'a mut BTreeMap<String, BTreeSet<CiContext>>,
 }
 
 type Outcome<T> = Result<T, &'static str>;
@@ -460,32 +470,37 @@ impl Sweep<'_> {
                     head.eq_ignore_ascii_case(&pr.head_sha) && at.elapsed() < w.interval
                 })
         };
-        let ci = tokio::select! {
+        let checks = tokio::select! {
             biased;
             result = polling.wait_for(same_head) => {
                 let polls = result.map_err(|_| "shutdown")?;
-                let Some((head, ci)) = &polls.latest else { return Ok(("skip", "foreground_poll")); };
+                let Some((head, checks)) = &polls.latest else { return Ok(("skip", "foreground_poll")); };
                 if !head.eq_ignore_ascii_case(&pr.head_sha) || polls.current.is_some() {
                     return Ok(("skip", "foreground_poll"));
                 }
-                ci.clone()
+                checks.clone()
             },
             result = async {
-                if let Some((head, summary)) = &self.ci && *head == pr.head_sha {
-                    return Ok(summary.clone());
+                if let Some((head, checks)) = &self.ci && *head == pr.head_sha {
+                    return Ok(checks.clone());
                 }
                 let mut checks = self.read(w.github.checks(repo, &pr.head_sha, CiCheckKind::CheckRun)).await?;
                 if w.statuses {
                     checks.extend(self.read(w.github.checks(repo, &pr.head_sha, CiCheckKind::CommitStatus)).await?);
                 }
-                Ok::<_, &'static str>(summarize_check_runs(&checks))
+                Ok::<_, &'static str>(Arc::from(checks))
             } => result?,
         };
-        self.ci = Some((pr.head_sha.clone(), ci.clone()));
+        self.ci = Some((pr.head_sha.clone(), checks.clone()));
         let live = self.read(w.github.pull_request(repo, number)).await?;
         if live != pr || Some(number) == w.schedule.lock().expect("observation schedule").busy_pr {
             return Ok(("skip", "stale_pr"));
         }
+        let ci = summarize_head_ci(
+            &checks,
+            &w.reconciliation,
+            self.observed.entry(pr.head_sha.clone()).or_default(),
+        );
         let decision = evaluate_authored_pr(
             &live,
             &w.base.agent,
@@ -496,10 +511,17 @@ impl Sweep<'_> {
             w.wait,
         );
         Ok(match decision {
-            AuthoredPrDecision::EligibleForPromotion if ci.total_checks == 0 => {
-                ("defer", "missing_ci_policy")
+            AuthoredPrDecision::EligibleForPromotion if ci.status == CiCheckStatus::NotRequired => {
+                ("would_promote", "ci_not_required")
             }
             AuthoredPrDecision::EligibleForPromotion => ("would_promote", "ci_passed"),
+            AuthoredPrDecision::WaitForCi
+                if ci.total_checks == 0
+                    && w.reconciliation.ci.is_none()
+                    && w.reconciliation.required_names.is_empty() =>
+            {
+                ("defer", "missing_ci_policy")
+            }
             AuthoredPrDecision::WaitForCi => ("wait", "ci"),
             AuthoredPrDecision::WaitForPeer => ("wait", "peer"),
             AuthoredPrDecision::Foreground(ForegroundReason::CiFailure) => {
@@ -514,6 +536,7 @@ impl Sweep<'_> {
                     AuthoredPrHold::NotAuthor => "not_author",
                     AuthoredPrHold::NotOpen => "not_open",
                     AuthoredPrHold::WrongBaseBranch => "wrong_base",
+                    AuthoredPrHold::NeedsClarification => "needs_clarification",
                     AuthoredPrHold::NeedsHuman => "needs_human",
                     AuthoredPrHold::StaleHead => "stale_head",
                     AuthoredPrHold::DraftLifecycleDisabled => "draft_lifecycle_disabled",

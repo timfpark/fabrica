@@ -307,6 +307,34 @@ async fn once_skips_observation_and_changed_policy_suspends_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn observation_respects_required_contexts_without_changing_foreground_history() {
+    let log = RecordingTelemetry::new();
+    let mut runner = fixture(
+        Arc::new(Reads {
+            race: true,
+            ..Default::default()
+        }),
+        Arc::new(RecordingHeartbeat::default()),
+        log.clone(),
+    );
+    runner.refresh_config_from_origin_main().await.unwrap();
+    runner
+        .config
+        .reconciliation
+        .required_names
+        .insert("integration".into());
+    runner.seed_observation(&drafts());
+    let mut workers = tokio::task::JoinSet::new();
+    runner.start_observation(Some(&mut workers), None, None);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    runner.drain_observation(workers).await;
+    assert!(log.events().iter().any(|r| r.pr_number == Some(2)
+        && r.fields.get("action") == Some(&json!("wait"))
+        && r.fields["reason"] == "ci"));
+    assert!(runner.observed_ci.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn reservation_is_by_pr_and_issue_not_head_and_rechecks_after_ci() {
     let reads = Arc::new(Reads {
         race: true,

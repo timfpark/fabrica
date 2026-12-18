@@ -1,6 +1,7 @@
 use crate::SUPPORTED_CONFIG_VERSION;
 pub use crate::backlog::DependencySource;
 use crate::backlog::is_valid_github_login;
+use crate::convergence::CiCheckKind;
 use crate::marker::TrustedActorPolicy;
 use crate::stage::{ReasoningStage, Stage};
 use globset::Glob;
@@ -713,20 +714,6 @@ const fn default_blocking_reviewer_timeout_seconds() -> u64 {
     3600
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReconciliationMode {
-    #[default]
-    Off,
-    Observe,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReconciliationConfig {
-    pub mode: ReconciliationMode,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollingConfig {
     pub interval_seconds: u64,
@@ -1179,6 +1166,99 @@ impl Default for ObservabilityConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiContext {
+    pub kind: CiCheckKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCiPolicy {
+    None,
+    #[serde(untagged)]
+    Expected(Vec<CiContext>),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReconciliationMode {
+    #[default]
+    Off,
+    Observe,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReconciliationConfig {
+    pub mode: ReconciliationMode,
+    pub ci: Option<ReviewCiPolicy>,
+    // Onboarding records required names without the source kind.
+    #[serde(skip)]
+    pub required_names: BTreeSet<String>,
+}
+
+impl ReconciliationConfig {
+    pub(crate) fn satisfied_by(&self, current: &BTreeSet<CiContext>) -> bool {
+        if let Some(ReviewCiPolicy::Expected(expected)) = &self.ci {
+            return expected.iter().all(|key| {
+                current.contains(&CiContext {
+                    kind: key.kind,
+                    name: key.name.trim().to_ascii_lowercase(),
+                })
+            });
+        }
+        self.required_names
+            .iter()
+            .all(|name| current.iter().any(|key| &key.name == name))
+    }
+
+    fn validate(&self, include_statuses: bool) -> Result<(), ConfigError> {
+        let invalid = |message: &str| ConfigError::InvalidValue {
+            field: "reconciliation.ci".into(),
+            message: message.into(),
+        };
+        let Some(policy) = &self.ci else {
+            return Ok(());
+        };
+        let mut keys = BTreeSet::new();
+        if let ReviewCiPolicy::Expected(contexts) = policy {
+            if contexts.is_empty() {
+                return Err(invalid("expected a nonempty context list or 'none'"));
+            }
+            for context in contexts {
+                let name = context.name.trim().to_ascii_lowercase();
+                if name.is_empty() || !keys.insert((context.kind, name.clone())) {
+                    return Err(invalid(
+                        "context names must be nonblank and unique per kind",
+                    ));
+                }
+                if context.kind == CiCheckKind::CheckRun && name.starts_with("fabrica/") {
+                    return Err(invalid(
+                        "runner-owned Check Runs cannot satisfy external CI",
+                    ));
+                }
+                if context.kind == CiCheckKind::CommitStatus && !include_statuses {
+                    return Err(invalid(
+                        "commit_status requires checks.include_commit_statuses",
+                    ));
+                }
+            }
+        }
+        if self
+            .required_names
+            .iter()
+            .any(|required| !keys.iter().any(|(_, name)| name == required))
+        {
+            return Err(invalid(
+                "policy omits a required external CI context recorded by onboard",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Complete resolved Fabrica Issue Agent configuration (`version: 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FabricaConfig {
@@ -1194,9 +1274,9 @@ pub struct FabricaConfig {
     pub reasoning_effort: ReasoningEffortConfig,
     pub context_tier: ContextTierConfig,
     pub polling: PollingConfig,
+    pub checks: ChecksConfig,
     #[serde(default)]
     pub reconciliation: ReconciliationConfig,
-    pub checks: ChecksConfig,
     pub review: ReviewConfig,
     pub limits: LimitsConfig,
     pub locks: LocksConfig,
@@ -1220,8 +1300,8 @@ impl Default for FabricaConfig {
             reasoning_effort: ReasoningEffortConfig::default(),
             context_tier: ContextTierConfig::default(),
             polling: PollingConfig::default(),
-            reconciliation: ReconciliationConfig::default(),
             checks: ChecksConfig::default(),
+            reconciliation: ReconciliationConfig::default(),
             review: ReviewConfig::default(),
             limits: LimitsConfig::default(),
             locks: LocksConfig::default(),
@@ -1248,8 +1328,8 @@ struct RawFabricaConfig {
     reasoning_effort: Option<RawReasoningEffortConfig>,
     context_tier: Option<RawContextTierConfig>,
     polling: Option<RawPollingConfig>,
-    reconciliation: Option<ReconciliationConfig>,
     checks: Option<RawChecksConfig>,
+    reconciliation: Option<ReconciliationConfig>,
     review: Option<RawReviewConfig>,
     limits: Option<RawLimitsConfig>,
     locks: Option<RawLocksConfig>,
@@ -1733,12 +1813,26 @@ impl FabricaConfig {
         let mut config = Self::default();
 
         if let Some(raw_yaml) = yaml {
-            let raw: RawFabricaConfig = serde_yaml_ng::from_str(raw_yaml)?;
+            let mut raw: RawFabricaConfig = serde_yaml_ng::from_str(raw_yaml)?;
             let version = raw.version.ok_or(ConfigError::MissingVersion)?;
             if version != SUPPORTED_CONFIG_VERSION {
                 return Err(ConfigError::UnsupportedVersion { found: version });
             }
             config.version = version;
+            if trust_source == ConfigTrustSource::TrustedYaml {
+                config.reconciliation = raw.reconciliation.take().unwrap_or_default();
+                config.reconciliation.required_names =
+                    crate::init::onboard::required_contexts(raw_yaml)
+                        .map_err(|message| ConfigError::InvalidValue {
+                            field: "reconciliation.ci".into(),
+                            message: message.into(),
+                        })?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|name| name.trim().to_ascii_lowercase())
+                        .filter(|name| !name.starts_with("fabrica/"))
+                        .collect();
+            }
             config.apply_raw(raw, trust_source)?;
         }
 
@@ -1913,9 +2007,6 @@ impl FabricaConfig {
             ct.followup.apply_to(&mut self.context_tier.followup);
         }
 
-        if let Some(reconciliation) = raw.reconciliation {
-            self.reconciliation = reconciliation;
-        }
         if let Some(polling) = raw.polling {
             if let Some(v) = polling.interval_seconds {
                 self.polling.interval_seconds = v;
@@ -2444,6 +2535,8 @@ impl FabricaConfig {
             self.checks.local_timeout_seconds,
         )?;
         self.checks.github_check_runs.validate()?;
+        self.reconciliation
+            .validate(self.checks.include_commit_statuses)?;
         if self.checks.test_validity.mode != TestValidityMode::Off {
             return Err(ConfigError::InvalidValue {
                 field: "checks.test_validity.mode".into(),
@@ -2975,6 +3068,54 @@ mod tests {
         );
         for invalid in ["enabled", "write", "invalid"] {
             assert!(load(&format!("version: 1\nreconciliation: {{mode: {invalid}}}")).is_err());
+        }
+        let yaml = "version: 1\nreconciliation: {mode: observe, ci: none}";
+        let trusted = load(yaml).unwrap().reconciliation;
+        assert_eq!(trusted.mode, ReconciliationMode::Observe);
+        assert_eq!(trusted.ci, Some(ReviewCiPolicy::None));
+        let fallback = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback.reconciliation, ReconciliationConfig::default());
+    }
+
+    #[test]
+    fn review_ci_policy_checks_sources_names_and_onboarding_requirements() {
+        let load = |ci: &str, extra: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\nreconciliation:\n  ci: {ci}\n{extra}")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let required = "# Fabrica required CI contexts: [\"Build\", \"fabrica/local-check\"]";
+        let build = "{kind: check_run, name: build}";
+        let status = "{kind: commit_status, name: Build}";
+        assert!(load(&format!("[{build}, {status}]"), required).is_ok());
+        assert_eq!(
+            load("none", "").unwrap().reconciliation.ci,
+            Some(ReviewCiPolicy::None)
+        );
+        assert!(load("none", required).is_err());
+        assert!(
+            load(
+                &format!("[{status}]"),
+                "checks: {include_commit_statuses: false}"
+            )
+            .is_err()
+        );
+        for invalid in [
+            "[]",
+            "off",
+            "[{kind: check_run, name: '  '}]",
+            "[{kind: check_run, name: fabrica/local-check}]",
+            "[{kind: check_run, name: Build}, {kind: check_run, name: ' BUILD '}]",
+        ] {
+            assert!(load(invalid, "").is_err(), "{invalid}");
         }
     }
 
