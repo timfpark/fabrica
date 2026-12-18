@@ -8,6 +8,7 @@ readonly BACKLOG_TITLE="Backlog"
 # Keep aligned with ADR_0002_LABELS in crates/fabrica-core/src/init.rs.
 readonly -a LIFECYCLE_LABELS=(
   "fabrica:backlog|1d76db|Identifies the open central Backlog Issue"
+  "fabrica:pending|0e8a16|Indexes pull requests awaiting delivery reconciliation"
   "needs-review|fbca04|Pull request awaits Stage 4 peer review"
   "needs-clarification|d93f0b|Specification needs human answers or decomposition before claiming"
   "needs-decomposition|7057ff|Request agent-assisted issue decomposition"
@@ -26,7 +27,7 @@ usage() {
 Usage: tools/setup [options]
 
 Provision a GitHub repository for Fabrica:
-  1. Ensure all ADR 0002 coordination labels exist (fabrica:backlog,
+  1. Ensure all coordination labels exist (fabrica:backlog, fabrica:pending,
      needs-review, needs-clarification, needs-decomposition, needs-human,
      needs-triage, require-human-merge, and blocked).
   2. Ensure the central Backlog Issue exists with an empty work-item table,

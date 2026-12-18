@@ -1321,6 +1321,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
         let labels = dir.join("labels");
         let existing = r#"{"name":"fabrica:backlog"}
+{"name":"fabrica:pending"}
 {"name":"Needs-Review","color":"abcdef","description":"Team review"}
 {"name":"needs-clarification"}
 {"name":"needs-human"}
@@ -1769,6 +1770,11 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         assert!(content(".github/CODEOWNERS").contains("/tools/check @acme/team"));
         let yaml = content(".fabrica/config.yml");
         assert!(yaml.contains("unit tests"));
+        assert!(
+            !yaml.contains("server_first")
+                && !yaml.contains("auto_merge")
+                && !yaml.contains("merge_queue")
+        );
         let cfg = fabrica_core::config::FabricaConfig::load_from_yaml_str(
             Some(yaml),
             &fabrica_core::config::EnvOverrides::default(),
@@ -1872,6 +1878,45 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
+    fn pending_index_upgrade_is_confirmed_create_only_and_repeatable() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let labels = dir.join("labels");
+        let old = fs::read_to_string(&labels)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.contains("fabrica:pending"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&labels, format!("{old}\n")).unwrap();
+        let preview = run(&mut cmd, "yes\nno\n", false);
+        assert!(
+            preview.contains("create label: fabrica:pending"),
+            "{preview}"
+        );
+        assert_eq!(fs::read_to_string(&labels).unwrap(), format!("{old}\n"));
+        run(&mut cmd, "yes\nyes\nlater\n", true);
+        assert!(
+            fs::read_to_string(&labels)
+                .unwrap()
+                .contains("fabrica:pending")
+        );
+        let custom = format!(
+            "{old}\n{}\n",
+            json!({"name":"Fabrica:Pending","color":"abcdef","description":"custom"})
+        );
+        fs::write(&labels, &custom).unwrap();
+        let text = run(&mut cmd, "yes\nlater\n", true);
+        assert!(text.contains("already configured"), "{text}");
+        assert_eq!(fs::read_to_string(labels).unwrap(), custom);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("POST /repos/").count(), 1);
+        assert!(!calls.contains("PATCH ") && !calls.contains("PUT "));
+    }
+
+    #[test]
     fn fresh_preview_is_repeatable_and_does_not_touch_checkout_or_github() {
         let dir = tempdir().unwrap();
         let mut cmd = checkout(dir.path());
@@ -1893,6 +1938,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             "create .github/ISSUE_TEMPLATE/work-item.yml",
             "GitHub changes",
             "create label: needs-review",
+            "create label: fabrica:pending",
             "create label: needs-decomposition",
             "create and pin",
             "Pending operator steps",

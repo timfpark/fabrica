@@ -511,10 +511,11 @@ mod tests {
         let mock = QueueGhExecutor::new(vec![
             // verify_repo_issues_enabled
             http_ok(r#"{"default_branch":"main","has_issues":true}"#),
-            // list_labels (missing `needs-decomposition` and `blocked`)
+            // list_labels (missing `fabrica:pending`, `needs-decomposition` and `blocked`)
             http_ok(
                 r#"[{"name":"fabrica:backlog"},{"name":"needs-review"},{"name":"needs-clarification"},{"name":"needs-human"},{"name":"needs-triage"},{"name":"require-human-merge"}]"#,
             ),
+            http_ok(r#"{"name":"fabrica:pending"}"#),
             http_ok(r#"{"name":"needs-decomposition"}"#),
             // create_label("blocked")
             http_ok(r#"{"name":"blocked"}"#),
@@ -534,14 +535,11 @@ mod tests {
         let (ok, items) =
             provision_github_repository(&gh, "acme/demo", false, &BacklogConfig::default()).await;
         assert!(ok);
-        assert!(items.iter().any(|i| {
-            i.category == "label"
-                && i.target == "needs-decomposition"
-                && i.status == InitActionStatus::Created
-        }));
-        assert!(items.iter().any(|i| {
-            i.category == "label" && i.target == "blocked" && i.status == InitActionStatus::Created
-        }));
+        for name in ["fabrica:pending", "needs-decomposition", "blocked"] {
+            assert!(items.iter().any(|i| {
+                i.category == "label" && i.target == name && i.status == InitActionStatus::Created
+            }));
+        }
         assert!(items.iter().any(|i| {
             i.category == "backlog_issue"
                 && i.target == "#1"

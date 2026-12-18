@@ -4,6 +4,9 @@ use super::wakeup::{Poll, PollWait};
 use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
 use fabrica_core::telemetry::RunnerState;
 
+mod checkpoint;
+pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
+
 /// Read-side metadata only; the workflow never dispatches by telemetry ID.
 pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;
 

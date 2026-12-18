@@ -35,6 +35,12 @@ fabrica init --repo <owner>/<repo>
 
 Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on the default branch alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
 
+### Pending PR index
+
+New installations include `fabrica:pending`. To upgrade an existing repository, rerun `fabrica onboard` in its checkout. Review the preview and confirm the missing label before applying. Existing labels keep their spelling, color and description. Rerun to verify that the label no longer appears in the creation plan. The `init` commands above and the [shell fallback](../tools/README.md#toolssetup) use the same label definition. Provisioning does not enable server-side branch updates, auto-merge or Merge Queue. The runner still syncs locally and merges directly.
+
+The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md) checkpoints live in standalone `fabrica:idempotency` comments from the PR author. A label alone cannot authorize work. If a write or read-back fails, inspect the PR conversation and GitHub's actual operation state before intervening. Never resubmit because a response or label is missing. Trusted intent can restore the index; remove it only after durable retirement or `done`. Check `marker.rejected` for the reason a checkpoint was ignored, without logging comment bodies.
+
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.

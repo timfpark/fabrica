@@ -3865,10 +3865,11 @@ mutation($threadId: ID!) {
         pr_number: u64,
     ) -> Result<Vec<PrConversationComment>, GhError> {
         let raw = self.conversation_comments(repo, pr_number, false).await?;
-        Ok(raw
-            .into_iter()
-            .filter_map(|c| {
-                let created_at = c.created_at?;
+        raw.into_iter()
+            .map(|c| {
+                let created_at = c.created_at.ok_or_else(|| {
+                    GhError::Json("missing PR conversation comment creation time".into())
+                })?;
                 let (author_login, author_user_type) = match c.user {
                     Some(u) => (
                         u.login,
@@ -3876,7 +3877,7 @@ mutation($threadId: ID!) {
                     ),
                     None => ("unknown".to_string(), None),
                 };
-                Some(PrConversationComment {
+                Ok(PrConversationComment {
                     id: c.id.to_string(),
                     author_login,
                     author_user_type,
@@ -3885,7 +3886,7 @@ mutation($threadId: ID!) {
                     body: c.body.unwrap_or_default(),
                 })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn needs_human_history(
@@ -7386,6 +7387,21 @@ X-RateLimit-Remaining: 4990\r\n\
                 .args
                 .contains(&"/repositories/42/issues/77/timeline?per_page=100&page=2".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_history_cannot_silently_omit_an_undated_comment() {
+        let mock = MockGhExecutor::new(vec![http_200_with_headers(
+            "",
+            r#"[{"id":1,"user":{"login":"agent-a"},"body":"<!-- fabrica:idempotency v=1 key=delivery:23:17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:merge_queue:intent -->"}]"#,
+        )]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        assert!(matches!(
+            client
+                .get_pr_conversation_comments("example-org/example-repo", 23)
+                .await,
+            Err(GhError::Json(_))
+        ));
     }
 
     #[tokio::test]

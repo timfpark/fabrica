@@ -4556,6 +4556,7 @@ mod tests {
     mod ci_run_intervals;
     mod closing_linkage;
     mod decomposition;
+    mod delivery;
     mod escalation_telemetry;
     mod feature_delivery;
     mod human_owner;
