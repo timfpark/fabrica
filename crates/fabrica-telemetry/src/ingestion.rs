@@ -5,15 +5,17 @@ use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::escalations::affects_escalations;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
-    LogRecord, MetricRecord, events, redact_log_record, redact_metric_record,
+    DEFAULT_WORKFLOW, LogRecord, MetricRecord, WorkflowId, events, redact_log_record,
+    redact_metric_record,
 };
 use fabrica_core::telemetry_api::{
     AgentIssueRole, ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest,
     IngestResponse, IssueParticipantRecord, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, derive_issue_participant,
+    TelemetryStoreError, TopologyEventUnit, WorkflowUnitAttributionInput, attribute_workflow_unit,
+    derive_issue_participant,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -71,18 +73,21 @@ impl RejectionCounts {
     }
 }
 
-type AgentKey = (String, String);
-type AgentLockMap = StdMutex<HashMap<AgentKey, Arc<AsyncMutex<()>>>>;
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ProjectionKey {
+    Agent(String, String),
+    WorkflowRun(String, WorkflowId, String),
+}
+type ProjectionLockMap = StdMutex<HashMap<ProjectionKey, Arc<AsyncMutex<()>>>>;
 
-/// RAII handle to a per-`(repo, agent)` projection lock entry that prunes the entry from
-/// [`AgentLockMap`] on drop when no other task holds a reference.
-struct AgentLockEntryGuard<'a> {
-    locks: &'a AgentLockMap,
-    key: AgentKey,
+/// Prunes the projection lock on drop when no other task holds a reference.
+struct ProjectionLockEntryGuard<'a> {
+    locks: &'a ProjectionLockMap,
+    key: ProjectionKey,
     lock: Arc<AsyncMutex<()>>,
 }
 
-impl Drop for AgentLockEntryGuard<'_> {
+impl Drop for ProjectionLockEntryGuard<'_> {
     fn drop(&mut self) {
         let mut locks = self
             .locks
@@ -180,7 +185,7 @@ pub struct TelemetryIngestionService<S: TelemetryStore + ?Sized> {
     redactor: SecretRedactor,
     max_event_bytes: usize,
     pending_projection_ids: Arc<StdMutex<BoundedPendingIds>>,
-    agent_locks: Arc<AgentLockMap>,
+    projection_locks: Arc<ProjectionLockMap>,
     event_hub: Option<TelemetryEventHub>,
 }
 
@@ -193,7 +198,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             pending_projection_ids: Arc::new(StdMutex::new(BoundedPendingIds::new(
                 MAX_PENDING_PROJECTION_IDS,
             ))),
-            agent_locks: Arc::new(StdMutex::new(HashMap::new())),
+            projection_locks: Arc::new(StdMutex::new(HashMap::new())),
             event_hub: None,
         }
     }
@@ -232,12 +237,14 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     /// baseline projections for newly accepted events.
     ///
     /// When the underlying [`TelemetryStore`] sets `projections_applied = true` (as atomic
-    /// transactional adapters such as SQLite and PostgreSQL do), post-ingest re-projection
-    /// is skipped and `updated_fleet_states` identifies which committed snapshots to publish.
+    /// transactional adapters such as SQLite and PostgreSQL do), those three projections
+    /// are skipped and `updated_fleet_states` identifies which committed snapshots to publish.
     /// Fleet notification failures after successful projection do not change the ingest result.
+    /// Workflow-run topology is always rebuilt from persisted history, including on duplicate
+    /// retries after a failed read or replacement.
     ///
-    /// For non-transactional stores (`projections_applied = false`), if projection fails
-    /// after raw events are persisted, the affected `event_id`s are retained in a bounded
+    /// For non-transactional stores (`projections_applied = false`), if fleet, participant
+    /// or baseline projection fails, the affected `event_id`s are retained in a bounded
     /// process-local FIFO set (capped at [`MAX_PENDING_PROJECTION_IDS`]) so retrying
     /// `ingest_events` against the same instance re-runs projection even when the store
     /// reports them as duplicates. For recovery across process restarts or multi-replica
@@ -344,6 +351,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         if let Some(hub) = &self.event_hub {
             changes.publish(self.store.as_ref(), hub).await;
         }
+        self.project_workflow_runs(&valid).await?;
         Ok(IngestResponse {
             accepted: stored.response.accepted,
             duplicates: stored
@@ -354,7 +362,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         })
     }
 
-    /// Re-runs fleet-state, `issue_participants`, and execution-baseline projections for
+    /// Re-runs fleet, participant, execution-baseline and workflow-run projections for
     /// already-stored events (for example, to recover after a crash between
     /// [`TelemetryStore::ingest_events`] and projection).
     pub async fn reproject_events(&self, records: &[LogRecord]) -> Result<(), TelemetryStoreError> {
@@ -369,6 +377,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         if let Some(hub) = &self.event_hub {
             changes.publish(self.store.as_ref(), hub).await;
         }
+        self.project_workflow_runs(records).await?;
         let mut pending = self
             .pending_projection_ids
             .lock()
@@ -405,17 +414,11 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         pending.extend(ids);
     }
 
-    /// Acquires a per-`(repo, agent)` lock handle to serialize read-modify-write fleet
-    /// projection within this service instance.
-    ///
-    /// Note that this lock is process-local only; across multiple API replicas (for example,
-    /// multi-host PostgreSQL deployments), [`TelemetryStore::upsert_fleet_state`]'s monotonic
-    /// `last_seen_at` rule is what prevents an older snapshot from overwriting a newer one.
-    /// Idle entries are removed automatically when the returned guard is dropped.
-    fn acquire_agent_lock_entry(&self, repo: &str, agent: &str) -> AgentLockEntryGuard<'_> {
-        let key = (repo.to_string(), agent.to_string());
+    /// Serialize each read-modify-write projection within this service instance.
+    /// Across replicas fleet updates rely on the store's monotonic `last_seen_at` rule.
+    fn acquire_projection_lock(&self, key: ProjectionKey) -> ProjectionLockEntryGuard<'_> {
         let mut locks = self
-            .agent_locks
+            .projection_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lock = Arc::clone(
@@ -423,11 +426,57 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         );
-        AgentLockEntryGuard {
-            locks: &self.agent_locks,
+        ProjectionLockEntryGuard {
+            locks: &self.projection_locks,
             key,
             lock,
         }
+    }
+
+    async fn project_workflow_runs(
+        &self,
+        records: &[LogRecord],
+    ) -> Result<(), TelemetryStoreError> {
+        let runs: BTreeSet<_> = records
+            .iter()
+            .filter(|record| record.workflow.as_str() != DEFAULT_WORKFLOW)
+            .filter_map(|record| {
+                let id = TopologyEventUnit::from_record(record)?.workflow_run_id()?;
+                Some((record.repo.as_str(), &record.workflow, id))
+            })
+            .collect();
+
+        for (repo, workflow, id) in runs {
+            let entry = self.acquire_projection_lock(ProjectionKey::WorkflowRun(
+                repo.to_owned(),
+                workflow.clone(),
+                id.to_owned(),
+            ));
+            let _guard = entry.lock.lock().await;
+            let history = self
+                .store
+                .get_workflow_run_events(repo, workflow, id)
+                .await?;
+            // A duplicate event ID can be resubmitted with a different, unpersisted key.
+            if history.is_empty() {
+                continue;
+            }
+            let projection = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+                repo: repo.to_owned(),
+                workflow: workflow.clone(),
+                unit_key: id.to_owned(),
+                issue_number: None,
+                merged_at: None,
+                closed_at: None,
+                as_of: None,
+                runner_events: history.into_iter().map(|event| event.record).collect(),
+                github_events: Vec::new(),
+            });
+            self.store
+                .replace_unit_topology_projection(&projection, None)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn project_accepted_events(
@@ -491,7 +540,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 .iter()
                 .filter_map(|r| seq_by_id.get(r.event_id.as_str()).copied())
                 .max();
-            let lock_entry = self.acquire_agent_lock_entry(repo, agent);
+            let lock_entry = self
+                .acquire_projection_lock(ProjectionKey::Agent(repo.to_owned(), agent.to_owned()));
             let _guard = lock_entry.lock.lock().await;
             let existing = self.store.get_fleet_state(repo, agent).await?;
             if let Some(updated) = project_fleet_events(existing.as_ref(), &mut records) {
