@@ -2,6 +2,7 @@ mod dismissal;
 
 use self::dismissal::SubstituteApproval;
 use crate::review_requests::HumanReviewRequest;
+use crate::runner::paired_hold::HoldKind;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
 };
@@ -971,11 +972,7 @@ impl IssueAgentRunner {
             other => return Err(other),
         };
         let reason = "check_run_publish_failed";
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.label_peer_review_issue(corr).await;
+        self.apply_pr_hold(pr, corr, HoldKind::Peer).await?;
         let comment = format_escalation_comment(
             reason,
             Stage::Review,
@@ -1064,8 +1061,9 @@ impl IssueAgentRunner {
              Check the complete review history and built-in template. Split the change or \
              adjust the indicated `prompts.budgets` limit on the trusted default branch. \
              After correcting the input or policy, confirm CI on the latest head, restore \
-             `{LABEL_NEEDS_REVIEW}` on the Ready PR and clear `{LABEL_NEEDS_HUMAN}` on both \
-             the linked issue and PR.",
+             `{LABEL_NEEDS_REVIEW}` on the Ready PR and have an authorized human clear \
+             `{LABEL_NEEDS_HUMAN}` on the PR. If the issue stays paused, verify its hold \
+             independently before clearing it.",
             pr.head_sha
         );
         self.pause_peer_review(pr, corr, reason, &comment, progress.check.as_slice())
@@ -1121,16 +1119,12 @@ impl IssueAgentRunner {
         let marker_line = match self.format_attempt_marker_or_log(&marker, corr) {
             Ok(line) => line,
             Err(marker_err_detail) => {
-                self.ports
-                    .github
-                    .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
-                    .await?;
+                self.apply_pr_hold(pr, corr, HoldKind::Peer).await?;
                 let _ = self
                     .ports
                     .github
                     .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
                     .await;
-                self.label_peer_review_issue(corr).await;
 
                 let esc_detail = if detail.trim().is_empty() {
                     format!("{marker_err_detail}\n\nOriginal Stage 4 failure: `{reason_code}`.")
@@ -1207,45 +1201,13 @@ impl IssueAgentRunner {
         comment: &str,
         checks: &[EscalationCheck],
     ) -> Result<(), AgentError> {
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.label_peer_review_issue(corr).await;
+        self.apply_pr_hold(pr, corr, HoldKind::Peer).await?;
         self.ports
             .github
             .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
             .await?;
         self.notify_peer_review_escalation(pr, corr, reason, comment, checks)
             .await
-    }
-
-    // Pause the linked issue without changing the author's assignment or Backlog row.
-    async fn label_peer_review_issue(&self, corr: &CorrelationContext) {
-        let Some(issue_number) = corr.issue_number else {
-            return;
-        };
-        if let Err(err) = self
-            .ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await
-        {
-            let mut fields = Map::new();
-            fields.insert("label".into(), json!(LABEL_NEEDS_HUMAN));
-            fields.insert("error".into(), json!(self.redact(&err.to_string())));
-            self.ports.telemetry.emit(LogRecord::new(
-                LogLevel::Warn,
-                "review.issue_label_failed",
-                corr,
-                self.ports.runtime.now_utc(),
-                fields,
-            ));
-        }
     }
 
     async fn notify_peer_review_escalation(

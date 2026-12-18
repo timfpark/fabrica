@@ -2,7 +2,7 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    LabelApplication, MergePullRequestResult, ReviewRequestOutcome,
+    LabelApplication, MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -944,6 +944,8 @@ struct GraphqlWorkGraphProbeResponse {
 
 #[derive(Debug, Deserialize)]
 struct RawTimelineEvent {
+    #[serde(default)]
+    id: serde_json::Value,
     #[serde(default)]
     event: Option<String>,
     #[serde(default)]
@@ -3337,6 +3339,25 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<(), GhError> {
         let encoded = url_encode_query_component(label);
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/labels/{encoded}");
+        // A retry after a lost response could remove a newly applied human pause.
+        if label.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+            return match self
+                .request(
+                    "DELETE",
+                    &endpoint,
+                    None,
+                    false,
+                    RequestPolicy::SingleAttempt,
+                )
+                .await
+            {
+                Ok(_)
+                | Err(GhError::ApiStatus {
+                    status_code: 404, ..
+                }) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
         let _ = self
             .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404])
             .await?;
@@ -3753,6 +3774,55 @@ mutation($threadId: ID!) {
                 })
             })
             .collect())
+    }
+
+    pub async fn needs_human_history(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<NeedsHumanEvent>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{number}/timeline?per_page=100");
+        let (events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
+        let invalid = || GhError::Json(format!("ambiguous needs-human timeline on #{number}"));
+        let mut history = Vec::new();
+        let mut ids = HashSet::new();
+        for event in events {
+            let applied = match event.event.as_deref() {
+                Some("labeled") => true,
+                Some("unlabeled") => false,
+                Some(_) => continue,
+                None => return Err(invalid()),
+            };
+            let label = event.label.ok_or_else(invalid)?;
+            if !label.name.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+                continue;
+            }
+            let id = event
+                .id
+                .as_u64()
+                .filter(|id| *id != 0)
+                .ok_or_else(invalid)?;
+            let actor = event.actor.ok_or_else(invalid)?;
+            let created_at = event.created_at.ok_or_else(invalid)?;
+            if !ids.insert(id)
+                || actor.login.trim().is_empty()
+                || !matches!(actor.user_type.as_deref(), Some("User" | "Bot"))
+                || history.last().is_some_and(|last: &NeedsHumanEvent| {
+                    last.applied == applied || last.created_at > created_at
+                })
+            {
+                return Err(invalid());
+            }
+            history.push(NeedsHumanEvent {
+                id,
+                applied,
+                actor: actor.to_actor(),
+                created_at,
+            });
+        }
+        Ok(history)
     }
 
     /// Fetches all `needs-human` `unlabeled` timeline events on a PR across all pages and
@@ -6792,6 +6862,58 @@ X-RateLimit-Remaining: 4990\r\n\
                 .unwrap_err();
             assert_eq!(err.ruleset_forbidden(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn paired_hold_history_paginates_and_refuses_incomplete_newer_evidence() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/demo/issues/42/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"event":"commented"},{"event":"labeled","id":501,"label":{"name":"needs-human"},"actor":{"login":"agent[bot]","type":"Bot"},"created_at":"2026-12-13T16:32:29Z"}]"#,
+        );
+        let last = http_200_with_headers(
+            "",
+            r#"[{"event":"unlabeled","id":502,"label":{"name":"needs-human"},"actor":{"login":"maintainer","type":"User"},"created_at":"2026-12-13T16:32:30Z"}]"#,
+        );
+        let incomplete = http_200_with_headers(
+            "",
+            r#"[{"event":"unlabeled","label":{"name":"needs-human"},"actor":null}]"#,
+        );
+        let mock = MockGhExecutor::new(vec![first.clone(), last, first, incomplete]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let history = client
+            .needs_human_history("example/demo", 42)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0].applied && history[0].actor.is_bot);
+        assert_eq!(history[1].id, 502);
+        assert!(!history[1].applied);
+        assert!(
+            client
+                .needs_human_history("example/demo", 42)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_hold_delete_does_not_retry_an_ambiguous_write() {
+        let mock = MockGhExecutor::new(vec![
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 503 Unavailable\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+            http_200_with_headers("", "[]"),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        assert!(
+            client
+                .remove_label_optional("example/demo", 42, "needs-human")
+                .await
+                .is_err()
+        );
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

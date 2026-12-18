@@ -2,6 +2,7 @@ mod suggestions;
 
 use crate::draft::{DraftChange, MAX_MERGEABILITY_RETRIES};
 use crate::review_requests::HumanReviewRequest;
+use crate::runner::paired_hold::HoldKind;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     LocalCheckError, LocalGateOutcome, PrReclaim,
@@ -3499,18 +3500,7 @@ impl IssueAgentRunner {
             .github
             .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
             .await;
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await?;
+        self.apply_pr_hold(pr, &corr, HoldKind::Author).await?;
 
         let human = self.resolve_human_owner(issue_number).await?;
 

@@ -154,6 +154,7 @@ async fn failed_early_review_queue_reads_wait_for_the_original_deadline() {
             {
                 let mut state = github.0.lock().unwrap();
                 let head = "a".repeat(40);
+                state.issues.insert(12, base_issue(12, &[], &[]));
                 state
                     .open_prs
                     .push(make_pr(95, 12, author, &head, &[LABEL_NEEDS_REVIEW], &[]));

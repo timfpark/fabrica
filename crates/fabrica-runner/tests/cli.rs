@@ -1313,6 +1313,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     fn decomposition_label_upgrade_requires_consent_and_preserves_existing_setup() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
+        fs::write(dir.join("backlog-issue"), backlog_issue("")).unwrap();
         let (mut cmd, plan) = merged_with(dir, "decomposition: {mode: off}\n");
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
         let labels = dir.join("labels");

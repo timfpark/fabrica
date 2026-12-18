@@ -25,6 +25,66 @@ fn approved_pr(head: &str) -> FakeGitHubState {
 }
 
 #[tokio::test]
+async fn paired_hold_release_cannot_substitute_for_exact_head_human_approval() {
+    let head = "d".repeat(40);
+    let mut state = approved_pr(&head);
+    state.hold_history = HashMap::from([(13, vec![]), (110, vec![])]);
+    state
+        .issues
+        .get_mut(&13)
+        .unwrap()
+        .labels
+        .push(LABEL_REQUIRE_HUMAN_MERGE.into());
+    state.check_runs.insert(head, green_ci());
+    state.write_permission_users.insert("operator".into());
+    state.human_owner = Some("operator".into());
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::HandedOffForHumanMerge { .. }
+    ));
+    {
+        let mut state = github.0.lock().unwrap();
+        state.open_prs[0].labels.clear();
+        state
+            .hold_history
+            .get_mut(&110)
+            .unwrap()
+            .push(NeedsHumanEvent {
+                id: 11001,
+                applied: false,
+                actor: Actor::human("operator"),
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 2, 0).unwrap(),
+            });
+    }
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::HandedOffForHumanMerge { .. }
+    ));
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == "issue.paired_hold" && e.fields["action"] == "released")
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.merge_pr_attempts, 0);
+    assert!(state.issues[&13].has_any_label(&[LABEL_REQUIRE_HUMAN_MERGE]));
+    assert!(state.issues[&13].has_any_label(&[LABEL_NEEDS_HUMAN]));
+}
+
+#[tokio::test]
 async fn review_ci_none_requires_manual_merge_without_a_synthetic_pass() {
     let mut state = approved_pr(&"d".repeat(40));
     state.human_owner = Some("owner".into());

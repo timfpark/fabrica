@@ -70,6 +70,7 @@ use std::time::Duration;
 mod decomposition;
 pub mod delivery;
 mod observation;
+pub(crate) mod paired_hold;
 mod planning;
 mod wakeup;
 
@@ -1166,6 +1167,11 @@ impl IssueAgentRunner {
             let Some(issue) = self.resolve_pr_issue_number(pr, None).await else {
                 continue;
             };
+            if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+                && discovery_read!(self.reconcile_linked_hold(pr, issue, &open_prs)).is_none()
+            {
+                continue;
+            }
             if !authored_candidates.contains(&issue) {
                 authored_candidates.push(issue);
             }
@@ -1237,14 +1243,11 @@ impl IssueAgentRunner {
                     | AuthoredPrDecision::EligibleForPromotion => break,
                 }
 
-                let live_issue = discovery_read!(
-                    self.ports
-                        .github
-                        .get_issue_uncached(&self.ctx.repo, issue_number)
-                );
-                if !Self::can_advance_linked_issue(&live_issue, issue_number) {
+                let Some(live_issue) =
+                    discovery_read!(self.reconcile_linked_hold(linked_pr, issue_number, &open_prs))
+                else {
                     break;
-                }
+                };
                 let live_detail = discovery_read!(
                     self.ports
                         .github
@@ -4470,6 +4473,7 @@ impl IssueAgentRunner {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use fabrica_core::agent::NeedsHumanEvent;
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
@@ -4708,6 +4712,7 @@ mod tests {
         after_pr_conversation_read: Option<fn(&mut FakeGitHubState)>,
         comment_clock: Option<Arc<dyn AgentRuntimePort>>,
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
+        hold_history: HashMap<u64, Vec<NeedsHumanEvent>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
         check_runs_sequence: HashMap<String, VecDeque<Vec<CheckRunInfo>>>,
         check_runs_results: HashMap<String, VecDeque<Result<Vec<CheckRunInfo>, String>>>,
@@ -5031,6 +5036,21 @@ mod tests {
                 guard.added_labels.push((issue_number, labels.to_vec()));
                 if let Some(err) = guard.add_label_error.get(&issue_number) {
                     return Err(AgentPortError::GitHub(err.clone()));
+                }
+                let actor = guard
+                    .comment_author
+                    .clone()
+                    .unwrap_or_else(|| "agent-alpha".into());
+                if has_any_label_ci(labels, &[LABEL_NEEDS_HUMAN])
+                    && let Some(events) = guard.hold_history.get_mut(&issue_number)
+                    && events.last().is_none_or(|event| !event.applied)
+                {
+                    events.push(NeedsHumanEvent {
+                        id: issue_number * 100 + events.len() as u64,
+                        applied: true,
+                        actor: Actor::human(actor),
+                        created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(),
+                    });
                 }
                 if let Some(issue) = guard.issues.get_mut(&issue_number) {
                     for l in labels {
@@ -5538,6 +5558,23 @@ mod tests {
                 Ok(guard
                     .needs_human_unlabels
                     .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn needs_human_history<'a>(
+            &'a self,
+            _repo: &'a str,
+            number: u64,
+        ) -> BoxFuture<'a, Result<Vec<NeedsHumanEvent>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .hold_history
+                    .get(&number)
                     .cloned()
                     .unwrap_or_default())
             })
@@ -8213,6 +8250,13 @@ mod tests {
             n: u64,
         ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
             self.inner.get_needs_human_unlabel_events(r, n)
+        }
+        fn needs_human_history<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<NeedsHumanEvent>, AgentPortError>> {
+            self.inner.needs_human_history(r, n)
         }
         fn get_check_runs<'a>(
             &'a self,
