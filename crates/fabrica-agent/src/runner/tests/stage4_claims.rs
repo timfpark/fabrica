@@ -328,6 +328,48 @@ fn long_review(owner: &str, repair: bool) -> (Arc<FakeGitHub>, IssueAgentRunner,
 }
 
 #[tokio::test(start_paused = true)]
+async fn hung_observation_does_not_delay_review_renewals_or_the_update_boundary() {
+    let (github, runner, review) = long_review("alpha", true);
+    let git = FakeGitWorkspace::new();
+    *git.refreshed_config_yaml.lock().unwrap() =
+        Some("version: 1\nreview: {wait_for_ci: false}\nreconciliation: {mode: observe}".into());
+    let baseline = "a".repeat(40);
+    let remote = "b".repeat(40);
+    git.origin_main_shas
+        .lock()
+        .unwrap()
+        .push_back(Ok(Some(remote.clone())));
+    let reads = observation::Reads::stalled();
+    let mut runner = runner.with_observation(reads.clone());
+    runner.ports.git = git.clone();
+    let start = runner.ports.runtime.now_utc();
+    let summary = runner
+        .run_until_main_update(Some(baseline.clone()))
+        .await
+        .unwrap();
+    assert_eq!(summary.cycles_executed, 1);
+    assert_eq!(
+        summary.last_outcome,
+        CycleOutcome::UpdateAvailable {
+            baseline_sha: baseline,
+            remote_sha: remote
+        }
+    );
+    assert_eq!(review.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(git.live_worktree_count(), 0);
+    assert!(reads.calls.load(Ordering::SeqCst) > 1);
+    assert_eq!(Arc::strong_count(&reads), 2);
+    let state = github.0.lock().unwrap();
+    let renewals: Vec<_> = state.pr_conversation_comments[&60]
+        .iter()
+        .filter(|c| c.body.contains("state=claimed"))
+        .map(|c| (c.created_at - start).num_seconds())
+        .collect();
+    assert_eq!(renewals, [1050, 2100]);
+    assert_eq!(state.submitted_reviews.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stage4_claim_stays_exclusive_through_timeout_retry_and_internal_repair() {
     for (owner, peer, repair) in [
         ("alpha[bot]", "gamma[bot]", false),

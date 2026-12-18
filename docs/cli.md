@@ -159,12 +159,20 @@ Hints and stream recovery share one extra read per `polling.ci_poll_interval_sec
 
 #### Background PR observation
 
-`reconciliation.mode` accepts `off` (default, no extra polling), `observe` (read-only)
+`reconciliation.mode` accepts `off` (default, no extra polling), `observe` (read-only sweeps)
 or `enabled` (author-owned Draft to Ready only). `enabled` requires an explicit
 [external CI policy](#external-ci-before-review). Promotion requires both
 `review.draft_pr_lifecycle` and `review.wait_for_ci`. `--once` never starts a worker;
 foreground Tier 1c remains available and uses the same promotion safeguards in `enabled` mode.
-See [activation and rollback](./operations.md#observe-authored-prs-during-foreground-work).
+Neither `off` nor `observe` disables foreground writes or removes the CI policy.
+
+The default-branch mode reloads at Stage 1. A changed policy digest stops the current
+sweep until reload. `--config <path>` pins **all** file settings until restart; use
+it on one stopped and replaced author for a canary, not as a partial overlay.
+Keep the shared policy at `observe` until the [rollout gates](./operations.md#observe-authored-prs-during-foreground-work)
+pass. Never run the same identity across hosts without verified runner leases.
+To roll back, restore `observe` or `off` and restart pinned runners; a shared edit
+alone cannot disable them.
 
 ### `fabrica onboard`
 
