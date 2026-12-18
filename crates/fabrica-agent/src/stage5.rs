@@ -40,7 +40,7 @@ use fabrica_core::output::{
     OutputValidationContext, StageOutput,
 };
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CiBranchContext, CiRunOutcome, CorrelationContext, DiagnosticTarget, EscalationCheck,
     LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT,
@@ -56,14 +56,17 @@ const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
 enum PushChecks {
     Complete(Option<String>),
-    Failed(String),
+    Failed {
+        detail: String,
+        published: Vec<EscalationCheck>,
+    },
 }
 
 impl PushChecks {
     fn validation(&self) -> Option<&str> {
         match self {
             Self::Complete(line) => line.as_deref(),
-            Self::Failed(_) => Some("Check Run publication failed."),
+            Self::Failed { .. } => Some("Check Run publication failed."),
         }
     }
 }
@@ -213,7 +216,7 @@ impl IssueAgentRunner {
         }
 
         if let Some(limit) = issue_budget.limit()
-            && issue_budget.spent() >= limit
+            && issue_budget.is_at_or_over_limit()
         {
             self.stages()
                 .emit_issue_budget_exceeded(&base_corr, issue_budget.spent(), limit);
@@ -1061,18 +1064,19 @@ impl IssueAgentRunner {
                     }
                 }
 
-                if let PushChecks::Failed(detail) = checks {
+                if let PushChecks::Failed { detail, published } = checks {
                     let _ = worktree.cleanup();
                     drop(publication);
                     live_detail.pr.head_sha = new_head_sha;
                     return self
-                        .escalate_pr_to_human(
+                        .escalate_pr_with_checks(
                             issue.number,
                             &live_detail.pr,
                             Stage::Feedback,
                             "check_run_publish_failed",
                             &detail,
                             &issue_budget,
+                            &published,
                         )
                         .await;
                 }
@@ -1789,18 +1793,19 @@ impl IssueAgentRunner {
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
-                        if let PushChecks::Failed(detail) = checks {
+                        if let PushChecks::Failed { detail, published } = checks {
                             let _ = worktree.cleanup();
                             drop(push);
                             live_detail.pr.head_sha = new_head_sha;
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
                                     "check_run_publish_failed",
                                     &detail,
                                     &issue_budget,
+                                    &published,
                                 )
                                 .await;
                         }
@@ -2598,18 +2603,19 @@ impl IssueAgentRunner {
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
-            if let PushChecks::Failed(detail) = checks {
+            if let PushChecks::Failed { detail, published } = checks {
                 let _ = worktree.cleanup();
                 drop(push);
                 merge_detail.pr.head_sha = new_head_sha;
                 return self
-                    .escalate_pr_to_human(
+                    .escalate_pr_with_checks(
                         issue.number,
                         &merge_detail.pr,
                         Stage::ConflictResolution,
                         "check_run_publish_failed",
                         &detail,
                         &issue_budget,
+                        &published,
                     )
                     .await;
             }
@@ -2666,8 +2672,9 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         local: Option<&LocalGateCommandResult>,
     ) -> Result<PushChecks, AgentError> {
+        let mut published = Vec::new();
         match self
-            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut Vec::new())
+            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut published)
             .await
         {
             Ok(line) => Ok(PushChecks::Complete(line)),
@@ -2675,7 +2682,10 @@ impl IssueAgentRunner {
                 if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
             {
                 let head = corr.head_sha.as_deref().expect("pushed head");
-                Ok(PushChecks::Failed(format!("Pushed `{head}`.\n\n{detail}")))
+                Ok(PushChecks::Failed {
+                    detail: format!("Pushed `{head}`.\n\n{detail}"),
+                    published,
+                })
             }
             Err(err) => Err(err),
         }
@@ -2785,7 +2795,7 @@ impl IssueAgentRunner {
 
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
-        let mut baselines = Vec::new();
+        let mut targets_to_watch = RerunTargets::default();
         let mut refreshed_checks = None;
         let mut runs: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for check in failed {
@@ -2822,7 +2832,13 @@ impl IssueAgentRunner {
                         let retry_observed = running(run_id)
                             || !is_post_rerun_snapshot_stale(&before, &checks, &BTreeSet::new());
                         if retry_observed {
-                            baselines.extend(before);
+                            targets_to_watch.track(before);
+                            // Keep refresh evidence for diagnostics, not as a fresh watch poll.
+                            for check in &latest {
+                                if let Some(target) = targets_to_watch.diagnostic_for(check) {
+                                    target.observe(check);
+                                }
+                            }
                         }
                         if has_new_failure(&snapshot.failed_checks, &summary) {
                             // Start the watch with this evidence, not a potentially stale poll.
@@ -2851,11 +2867,11 @@ impl IssueAgentRunner {
             if let Some(next) = next_rerun.take() {
                 infra_reruns_by_head.insert(pr.head_sha.clone(), next);
             }
-            baselines.extend(before);
+            targets_to_watch.track(before);
         }
         Ok(CiRerunOutcome::Watch(PostRerunExpectation {
             head_sha: pr.head_sha.clone(),
-            baselines,
+            targets: targets_to_watch,
             refreshed_checks,
         }))
     }
@@ -3037,8 +3053,8 @@ impl IssueAgentRunner {
         awaiting_review: bool,
     ) -> CiWatchOutcome {
         let head_sha = detail.pr.head_sha.as_str();
-        let (post_rerun_baselines, mut refreshed_checks) =
-            post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
+        let (mut targets, mut refreshed_checks) =
+            post_rerun.map_or_default(|exp| (exp.targets, exp.refreshed_checks));
         let previously_seen = seen_completed.len();
         let watch_start = self
             .ci_wait_start(&detail.pr)
@@ -3049,17 +3065,6 @@ impl IssueAgentRunner {
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
         let mut summary = summarize_check_runs(&[]);
         let mut timeout_checks = Vec::new();
-        // Only diagnostics survive missing snapshots. Gating still uses the original baselines.
-        let mut rerun_checks: BTreeMap<_, _> = post_rerun_baselines
-            .iter()
-            .map(|baseline| {
-                let key = (
-                    baseline.check_kind,
-                    baseline.check_name.trim().to_ascii_lowercase(),
-                );
-                (key, RerunDiagnostic::from(baseline))
-            })
-            .collect();
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -3077,18 +3082,12 @@ impl IssueAgentRunner {
 
                     timeout_checks.clear();
                     for &check in &latest_checks {
-                        let pending = !is_check_completed(check);
-                        if pending && check.kind == CiCheckKind::CheckRun {
+                        if !is_check_completed(check) && check.kind == CiCheckKind::CheckRun {
                             observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
                         }
-                        let outstanding =
-                            pending || is_check_failing_conclusion(check.conclusion.as_deref());
-                        if !rerun_checks.is_empty()
-                            && let Some(target) = rerun_checks
-                                .get_mut(&(check.kind, check.name.trim().to_ascii_lowercase()))
-                        {
-                            target.observe(check, outstanding);
-                        } else if outstanding {
+                        if let Some(target) = targets.diagnostic_for(check) {
+                            target.observe(check);
+                        } else if is_outstanding(check) {
                             timeout_checks.push(EscalationCheck::from(check));
                         }
                     }
@@ -3104,7 +3103,7 @@ impl IssueAgentRunner {
                         return CiWatchOutcome::SyncRequired;
                     }
                     let waiting_for_rerun = is_post_rerun_snapshot_stale(
-                        &post_rerun_baselines,
+                        &targets.baselines,
                         &checks,
                         &observed_non_terminal,
                     );
@@ -3131,7 +3130,7 @@ impl IssueAgentRunner {
                         }
                         if let Some(interval) = compute_pr_ci_run_interval(
                             &latest_checks,
-                            &post_rerun_baselines,
+                            &targets.baselines,
                             watch_start,
                             now,
                         ) {
@@ -3166,7 +3165,8 @@ impl IssueAgentRunner {
                 }
                 let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
                 timeout_checks.extend(
-                    rerun_checks
+                    targets
+                        .diagnostics
                         .into_values()
                         .filter_map(|target| target.outstanding.then_some(target.check)),
                 );
@@ -3440,7 +3440,7 @@ impl IssueAgentRunner {
         }
     }
 
-    /// Executes full Stage 5 Human Escalation per ADR 0002:
+    /// Executes full Stage 5 or 6 Human Escalation per ADR 0002:
     /// posts diagnostic summary on both PR and issue, removes `needs-review`, applies `needs-human`
     /// on both PR and issue, unassigns `@me`, assigns resolved human owner on the issue, clears
     /// Backlog `Owner` (`Needs human`), and emits `escalation.triggered`.
@@ -3448,7 +3448,7 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
@@ -3470,14 +3470,16 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
         checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = pr.number;
-        let mut corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        let stage = stage.into();
+        let mut corr = self.pr_corr(Some(issue_number), pr_number, None);
+        corr.stage = Some(stage.clone());
         corr.head_sha = Some(self.redact(&pr.head_sha));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(
@@ -3626,8 +3628,41 @@ fn remaining_failed_checks(prior: &[CheckRunInfo], current: &CiChecksSummary) ->
 
 struct PostRerunExpectation {
     head_sha: String,
-    baselines: Vec<RerunCheckBaseline>,
+    targets: RerunTargets,
     refreshed_checks: Option<Vec<CheckRunInfo>>,
+}
+
+#[derive(Default)]
+struct RerunTargets {
+    // Gating uses the original failures even as diagnostics advance across snapshots.
+    baselines: Vec<RerunCheckBaseline>,
+    diagnostics: BTreeMap<(CiCheckKind, String), RerunDiagnostic>,
+}
+
+impl RerunTargets {
+    fn track(&mut self, baselines: Vec<RerunCheckBaseline>) {
+        for baseline in baselines {
+            let key = (
+                baseline.check_kind,
+                baseline.check_name.trim().to_ascii_lowercase(),
+            );
+            self.diagnostics
+                .insert(key, RerunDiagnostic::from(&baseline));
+            self.baselines.push(baseline);
+        }
+    }
+
+    fn diagnostic_for(&mut self, check: &CheckRunInfo) -> Option<&mut RerunDiagnostic> {
+        if self.diagnostics.is_empty() {
+            return None;
+        }
+        self.diagnostics
+            .get_mut(&(check.kind, check.name.trim().to_ascii_lowercase()))
+    }
+}
+
+fn is_outstanding(check: &CheckRunInfo) -> bool {
+    !is_check_completed(check) || is_check_failing_conclusion(check.conclusion.as_deref())
 }
 
 struct RerunDiagnostic {
@@ -3651,14 +3686,14 @@ impl From<&RerunCheckBaseline> for RerunDiagnostic {
 }
 
 impl RerunDiagnostic {
-    fn observe(&mut self, check: &CheckRunInfo, outstanding: bool) {
+    fn observe(&mut self, check: &CheckRunInfo) {
         if (check.run_attempt, check.id) < (self.attempt, self.check.check_id) {
             return;
         }
         self.attempt = check.run_attempt;
         self.check.check_id = check.id;
         self.check.workflow_run_id = check.run_id.or(self.check.workflow_run_id);
-        self.outstanding = outstanding;
+        self.outstanding = is_outstanding(check);
     }
 }
 

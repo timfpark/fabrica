@@ -13,6 +13,7 @@ pub mod reconciler;
 pub mod reviews;
 pub mod stream;
 pub mod ui;
+pub mod webhook;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support;

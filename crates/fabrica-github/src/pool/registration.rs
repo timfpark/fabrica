@@ -1,8 +1,8 @@
 //! Durable handoff from the one-shot manifest conversion to a shared pool.
 
 use super::{
-    ManifestConversionResult, ProvisionOptions, ensure_pool_dir_secure, lock_pool, save_pool_json,
-    write_file_atomically_with,
+    ManifestConversionResult, PoolServiceError, ProvisionOptions, SecretString,
+    ensure_pool_dir_secure, lock_pool, save_pool_json, write_file_atomically_with,
 };
 use fabrica_core::pool::{
     POOL_FILE_VERSION, PoolAppRecord, PoolFile, ProvisionAppPlan, READ_ONLY_APP_SLUG_KEY,
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const INVALID: &str = "check pool.json version, repository binding and App records";
 pub(super) const RECOVER: &str =
@@ -104,6 +104,107 @@ pub(super) fn check_available(
     check_recovery(&opts.pool_dir, [plan.slug_key.as_str()])?;
     let pool = parse_pool(opts, &snapshot(opts)?)?;
     ensure_empty(&pool, plan)
+}
+
+const INVALID_OUTPUT: &str = "--webhook-secret-file must be a new absolute file in an existing, secure directory outside Git checkouts";
+const CONFLICT: &str =
+    "--webhook-secret-file conflicts with a pool directory, manifest or credential";
+
+fn webhook_directory(parent: &Path) -> Result<PathBuf, &'static str> {
+    let dir = parent.canonicalize().map_err(|_| INVALID_OUTPUT)?;
+    let metadata = dir.metadata().map_err(|_| INVALID_OUTPUT)?;
+    if !metadata.is_dir() || metadata.permissions().readonly() {
+        return Err(INVALID_OUTPUT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(INVALID_OUTPUT);
+        }
+    }
+    for ancestor in dir.ancestors() {
+        if !matches!(ancestor.join(".git").symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            return Err(INVALID_OUTPUT);
+        }
+    }
+    Ok(dir)
+}
+
+pub(super) struct WebhookOutput<'a> {
+    parent: &'a Path,
+    dir: PathBuf,
+    name: &'a str,
+}
+
+impl<'a> WebhookOutput<'a> {
+    pub(super) fn prepare(
+        path: &'a Path,
+        opts: &ProvisionOptions,
+        pool: &PoolFile,
+    ) -> Result<Self, &'static str> {
+        if !cfg!(unix) {
+            return Err("webhook secret output requires Unix file permissions");
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(INVALID_OUTPUT)?;
+        let parent = path.parent().ok_or(INVALID_OUTPUT)?;
+        if !path.is_absolute()
+            || parent.join(name).as_os_str() != path.as_os_str()
+            || name.eq_ignore_ascii_case(".git")
+            || !matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            return Err(INVALID_OUTPUT);
+        }
+        let dir = webhook_directory(parent)?;
+
+        let pool_dir = std::path::absolute(&opts.pool_dir).map_err(|_| CONFLICT)?;
+        let conflicts = |other: &Path| {
+            other
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && other.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&dir)
+        };
+        let lower = name.to_ascii_lowercase();
+        if pool_dir.ancestors().any(conflicts)
+            || (pool_dir.canonicalize().as_ref().ok() == Some(&dir)
+                && (lower == "pool.json"
+                    || path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+                    || lower.starts_with("recovery-")))
+            || pool
+                .agents
+                .values()
+                .any(|app| std::path::absolute(&app.key_file).is_ok_and(|key| conflicts(&key)))
+        {
+            return Err(CONFLICT);
+        }
+        if !opts.dry_run {
+            tempfile::tempfile_in(&dir)
+                .map_err(|_| "cannot write to --webhook-secret-file directory")?;
+        }
+        Ok(Self { parent, dir, name })
+    }
+
+    pub(super) fn save(self, secret: Option<&SecretString>) -> Result<(), PoolServiceError> {
+        let secret = secret.ok_or(PoolServiceError::Registration(
+            "missing webhook_secret in manifest conversion response",
+        ))?;
+        // The browser interaction may have taken minutes. Recheck before publishing without replacement.
+        if webhook_directory(self.parent).map_err(PoolServiceError::Registration)? != self.dir {
+            return Err(PoolServiceError::Registration(
+                "webhook output directory changed during registration",
+            ));
+        }
+        write_file_atomically_with(&self.dir, self.name, 0o600, false, |file| {
+            file.write_all(secret.expose().as_bytes())
+        })?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]

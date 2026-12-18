@@ -64,7 +64,24 @@ pub async fn query_escalations<S: TelemetryStore + ?Sized>(
             None,
         )
         .await?;
-    let github = store.list_github_work_events(repo, &numbers).await?;
+    let mut github = store.list_github_work_events(repo, &numbers).await?;
+    // An issue-only trigger can acquire a merge snapshot without ever naming the PR.
+    let linked_prs: BTreeSet<_> = github
+        .iter()
+        .filter(|e| e.entity_type == "issue" && e.event_type == "merged")
+        .filter_map(|e| e.pr_number)
+        .filter(|n| numbers.binary_search(n).is_err())
+        .collect();
+    if !linked_prs.is_empty() {
+        let linked_prs: Vec<_> = linked_prs.into_iter().collect();
+        github.extend(
+            store
+                .list_github_work_events(repo, &linked_prs)
+                .await?
+                .into_iter()
+                .filter(|e| e.entity_type == "pr" && e.event_type == "merged"),
+        );
+    }
     let lifecycles = store.get_issue_lifecycles_batch(&keys).await?;
     let mut snapshot = derive_escalations(repo, &triggers, &completions, &github, &lifecycles);
     // Filtering earlier could resurrect a previous agent's superseded escalation.
