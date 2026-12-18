@@ -5,8 +5,8 @@ set -euo pipefail
 #
 # Watches `origin/main` at safe phase/idle boundaries via `fabrica run --exit-on-main-update`:
 # when `main` advances, `fabrica` finishes its current phase, exits with code 75, and this
-# wrapper acquires a local update lock, fast-forward pulls `main` (when the checkout is clean
-# and on the target branch), builds an immutable per-SHA release binary, and restarts cleanly.
+# wrapper acquires a local update lock, builds the fetched commit in a detached worktree,
+# and restarts from an immutable per-SHA release binary.
 #
 # Designed to be self-contained and removable once deployments switch to versioned releases.
 
@@ -33,6 +33,7 @@ STOP_REQUESTED=0
 CHILD_PID=""
 LOCK_DIR=""
 LOCK_HELD=0
+BUILD_WORKTREE=""
 TEMP_DIRTY_BIN=""
 
 usage() {
@@ -42,15 +43,15 @@ Usage: tools/run-agent [options] [-- <fabrica run args...>]
 Run a local Fabrica Issue Agent with automatic `main` updates between phases.
 
 Each time `origin/main` advances, the agent finishes its current phase (or idle poll),
-exits with code 75, and this wrapper safely pulls `main`, rebuilds an immutable per-SHA
+exits with code 75, and this wrapper fetches `main`, builds an isolated per-SHA
 release binary, and restarts the agent without interrupting in-flight work. Multiple
 concurrent agents may run from the same checkout safely.
 
 Wrapper options:
   --agent <name>         Load pooled agent env via the staged fabrica binary (`pool env`)
-  --remote <name>        Git remote to pull from (default: origin)
-  --branch <name>        Git branch to pull (default: default branch, usually `main`)
-  --no-pull              Skip `git pull` and disable automatic restart on `main` updates
+  --remote <name>        Git remote to fetch from (default: origin)
+  --branch <name>        Git branch to fetch (default: default branch, usually `main`)
+  --no-pull              Build the local checkout instead; disable automatic updates
   --retry-delay <secs>   Delay before retrying after a non-zero exit (default: 10)
   --max-runs <n>         Stop after <n> agent runs (0 = unlimited, default: 0)
   -h, --help             Show this help text
@@ -102,6 +103,12 @@ resolve_default_branch() {
 }
 
 release_update_lock() {
+  if [[ -n "$BUILD_WORKTREE" ]]; then
+    if ! git -C "$REPO_ROOT" worktree remove --force "$BUILD_WORKTREE"; then
+      err "Could not remove build worktree ${BUILD_WORKTREE}; inspect with 'git worktree list' before manual cleanup."
+    fi
+    BUILD_WORKTREE=""
+  fi
   if [[ "$LOCK_HELD" -eq 1 && -n "$LOCK_DIR" ]]; then
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     LOCK_HELD=0
@@ -157,14 +164,17 @@ acquire_update_lock() {
     fi
 
     if [[ "$logged_wait" -eq 0 ]]; then
-      log "Waiting for another local agent's pull/build lock..."
+      log "Waiting for another local agent's fetch/build lock..."
       logged_wait=1
     fi
     sleep 1
   done
 
-  printf '%s\n' "$$" > "${LOCK_DIR}/pid"
   LOCK_HELD=1
+  if ! printf '%s\n' "$$" > "${LOCK_DIR}/pid"; then
+    release_update_lock
+    return 1
+  fi
   return 0
 }
 
@@ -213,40 +223,43 @@ prepare_binary() {
     return 1
   fi
 
-  local pull_succeeded=0
-  if [[ "$NO_PULL" == "false" ]]; then
-    if git -C "$REPO_ROOT" fetch "$REMOTE" "$BRANCH" --prune >/dev/null 2>&1; then
-      local current_branch=""
-      current_branch="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-      local dirty_status=""
-      dirty_status="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
+  local status=0
+  prepare_locked || status=$?
+  release_update_lock
+  return "$status"
+}
 
-      if [[ "$current_branch" != "$BRANCH" ]]; then
-        log "Skipping git pull: checkout is on '${current_branch:-detached HEAD}' instead of '${BRANCH}'."
-      elif [[ -n "$dirty_status" ]]; then
-        log "Skipping git pull: working tree has uncommitted changes."
-      else
-        if git -C "$REPO_ROOT" pull --ff-only "$REMOTE" "$BRANCH" >&2; then
-          pull_succeeded=1
-        else
-          log "Warning: 'git pull --ff-only ${REMOTE} ${BRANCH}' failed; continuing with current HEAD."
-        fi
-      fi
-    else
-      log "Warning: 'git fetch ${REMOTE} ${BRANCH}' failed; continuing with current HEAD."
-    fi
-  fi
-
+prepare_locked() {
   local head_sha="" short_sha="" dirty_after=""
-  if ! head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" || [[ -z "$head_sha" ]]; then
-    err "Failed to resolve HEAD commit SHA in ${REPO_ROOT}."
-    release_update_lock
-    return 1
+  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  if [[ "$NO_PULL" == "true" ]]; then
+    if ! head_sha="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{commit}')" ||
+       ! dirty_after="$(git -C "$REPO_ROOT" status --porcelain)"; then
+      err "Cannot verify local checkout for --no-pull; check HEAD and working tree."
+      return 1
+    fi
+  else
+    # Neither another fetch's FETCH_HEAD nor a stale tracking ref identifies our build.
+    local fetched_ref="refs/fabrica/run-agent/source"
+    if ! git check-ref-format "refs/heads/${BRANCH}" ||
+       ! GIT_TERMINAL_PROMPT=0 git -C "$REPO_ROOT" fetch --no-write-fetch-head --no-tags \
+         --no-prune --no-recurse-submodules --refmap= -- "$REMOTE" \
+         "+refs/heads/${BRANCH}:${fetched_ref}" >/dev/null 2>&1; then
+      err "git fetch ${REMOTE} ${BRANCH} failed; check the remote, branch, connectivity and Git credentials. Not starting a local fallback."
+      return 1
+    fi
+    if ! head_sha="$(git -C "$REPO_ROOT" rev-parse --verify "${fetched_ref}^{commit}")"; then
+      err "Cannot verify fetched ${REMOTE}/${BRANCH} as a commit; check the remote branch."
+      return 1
+    fi
+    # Never consume Cargo outputs or cached binaries from interactive or --no-pull builds.
+    target_dir="${CARGO_TARGET_DIR:-${LOCK_DIR%/*}}/fabrica-run-agent"
   fi
   short_sha="${head_sha:0:12}"
-  dirty_after="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
+  if [[ "$target_dir" != /* ]]; then
+    target_dir="${PWD}/${target_dir}"
+  fi
 
-  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
   local release_bin
   if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
     release_bin="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica"
@@ -257,7 +270,6 @@ prepare_binary() {
   local cache_dir="${target_dir}/fabrica-agent-bins"
   if ! mkdir -p "$cache_dir"; then
     err "Failed to create binary cache directory: ${cache_dir}"
-    release_update_lock
     return 1
   fi
 
@@ -278,72 +290,87 @@ prepare_binary() {
     STAGED_BIN="$cached_bin"
     log "Using cached release binary for ${short_sha}."
   else
+    local build_root="$REPO_ROOT"
+    if [[ "$NO_PULL" == "false" ]]; then
+      if ! build_root="$(mktemp -d "${TMPDIR:-/tmp}/fabrica-run-agent.XXXXXX")"; then
+        err "Cannot allocate a temporary build directory; check temporary storage."
+        return 1
+      fi
+      if ! git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --quiet --detach "$build_root" "$head_sha"; then
+        rmdir "$build_root" 2>/dev/null || true
+        err "Cannot create detached worktree for ${head_sha}; check disk space and 'git worktree list'."
+        return 1
+      fi
+      BUILD_WORKTREE="$build_root"
+      local checked_out="" changes=""
+      if ! checked_out="$(git -C "$build_root" rev-parse --verify HEAD)" || [[ "$checked_out" != "$head_sha" ]] ||
+         ! changes="$(git -C "$build_root" status --porcelain)" || [[ -n "$changes" ]]; then
+        err "Expected a clean worktree at ${head_sha}; inspect Git checkout filters."
+        return 1
+      fi
+    fi
     log "Building fabrica release binary for ${short_sha}${dirty_after:+ (dirty)}..."
     if ! (
-      if [[ "$target_dir" != /* ]]; then
-        export CARGO_TARGET_DIR="${PWD}/${target_dir}"
-      fi
       # Rustup selects the toolchain from the working directory, not --manifest-path.
-      cd "$REPO_ROOT" || exit 1
-      FABRICA_GIT_SHA="$short_sha" cargo build \
+      cd "$build_root" || exit 1
+      CARGO_TARGET_DIR="$target_dir" FABRICA_GIT_SHA="$short_sha" cargo build \
         --release \
-        --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        --manifest-path "${build_root}/Cargo.toml" \
         --package fabrica-runner \
         --bin fabrica
     ) >&2; then
-      err "cargo build failed for ${short_sha}; not caching stale binary."
-      release_update_lock
+      err "cargo build failed for ${head_sha}; check the toolchain and Cargo diagnostics above. Not launching a stale binary."
       return 1
     fi
 
     if [[ "$STOP_REQUESTED" -eq 1 ]]; then
-      release_update_lock
       return 1
     fi
 
     if [[ ! -x "$release_bin" ]]; then
       err "Built CLI binary not found or not executable: ${release_bin}"
-      release_update_lock
       return 1
     fi
 
-    if ! binary_matches_sha "$release_bin" "$short_sha"; then
+    local tmp="${cached_bin}.tmp.$$"
+    if ! cp "$release_bin" "$tmp" || ! chmod 0755 "$tmp"; then
+      rm -f "$tmp"
+      err "Failed to stage release binary: ${tmp}"
+      return 1
+    fi
+    if ! binary_matches_sha "$tmp" "$short_sha"; then
+      rm -f "$tmp"
       err "Built binary ${release_bin} did not report expected commit ${short_sha}; refusing to cache."
-      release_update_lock
       return 1
     fi
 
     if [[ -z "$dirty_after" ]]; then
-      local tmp="${cached_bin}.tmp.$$"
-      if ! cp "$release_bin" "$tmp" || ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$cached_bin"; then
+      if ! mv -f "$tmp" "$cached_bin"; then
         rm -f "$tmp" 2>/dev/null || true
         err "Failed to stage cached release binary: ${cached_bin}"
-        release_update_lock
         return 1
       fi
       prune_cached_bins "$cache_dir" "$cached_bin"
       STAGED_BIN="$cached_bin"
     else
       TEMP_DIRTY_BIN="${cache_dir}/fabrica-${short_sha}-dirty-$$"
-      if ! cp "$release_bin" "$TEMP_DIRTY_BIN" || ! chmod 0755 "$TEMP_DIRTY_BIN"; then
+      if ! mv -f "$tmp" "$TEMP_DIRTY_BIN"; then
+        rm -f "$tmp"
         cleanup_temp_dirty_bin
         err "Failed to stage dirty release binary."
-        release_update_lock
         return 1
       fi
       STAGED_BIN="$TEMP_DIRTY_BIN"
     fi
   fi
 
-  if [[ "$NO_PULL" == "false" && "$USER_PASSED_ONCE" == "false" ]]; then
-    if [[ "$pull_succeeded" -eq 1 && -z "$dirty_after" ]]; then
+  if [[ "$NO_PULL" == "false" ]]; then
+    log "Verified ${REMOTE}/${BRANCH} at ${head_sha}: ${STAGED_BIN}"
+    if [[ "$USER_PASSED_ONCE" == "false" ]]; then
       BASELINE_SHA="$head_sha"
-    else
-      BASELINE_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/remotes/${REMOTE}/${BRANCH}" 2>/dev/null || printf '%s' "$head_sha")"
     fi
   fi
 
-  release_update_lock
   return 0
 }
 
@@ -507,6 +534,9 @@ main() {
       sleep_interruptible "$RETRY_DELAY"
       continue
     fi
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      break
+    fi
 
     local agent_exports=""
     if [[ -n "$AGENT_NAME" ]]; then
@@ -574,7 +604,7 @@ main() {
     fi
 
     if [[ "$exit_code" -eq "$UPDATE_AVAILABLE_EXIT_CODE" ]]; then
-      log "Detected update on ${REMOTE}/${BRANCH}; pulling, rebuilding if needed, and restarting..."
+      log "Update requested; fetching ${REMOTE}/${BRANCH} and verifying the release before restart..."
       continue
     fi
 
