@@ -1080,7 +1080,7 @@ pub fn format_escalation_comment(
         );
     }
     if reason_code == StageOutcome::ContractViolation.as_str()
-        && detail.starts_with(&dirty_worktree_prefix(stage.into()))
+        && detail.starts_with(&dirty_worktree_prefix(stage.as_str()))
     {
         let fence = "`".repeat(backtick_fence_len(detail));
         let _ = writeln!(out, "\n### Diagnostics\n\n{fence}\n{detail}\n{fence}");
