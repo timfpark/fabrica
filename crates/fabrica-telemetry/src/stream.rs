@@ -6,6 +6,7 @@ use fabrica_core::telemetry_api::{
 };
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub const RESYNC_REASON_REPLAY_WINDOW_EXCEEDED: &str = "replay_window_exceeded";
 pub const RESYNC_REASON_REPLAY_STORE_ERROR: &str = "replay_store_error";
 pub const RESYNC_REASON_STREAM_LAGGED: &str = "stream_lagged";
 pub const RESYNC_REASON_PROJECTION_TOPIC_RECONNECT: &str = "projection_topic_reconnect";
+pub const RESYNC_REASON_FLEET_PUBLISH_FAILED: &str = "fleet_publish_failed";
 
 /// SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -69,14 +71,12 @@ pub struct StreamHeartbeatEvent {
     pub last_seq: Option<i64>,
 }
 
-/// SSE `stream.resync_required` payload signaling that the client must execute a full REST
-/// snapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an
-/// invalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live
-/// projection topics (`fleet` or `lifecycle`).
+/// SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or
+/// live delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StreamResyncRequiredEvent {
     /// Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,
-    /// `replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`).
+    /// `replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`).
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<i64>,
@@ -185,6 +185,12 @@ pub enum StreamNotification {
         seq: Option<i64>,
         view: FleetAgentView,
     },
+    FleetResyncRequired {
+        seq: Option<i64>,
+        repo: String,
+        /// None when a failed escalation read prevents identifying the affected agents.
+        agents: Option<Arc<BTreeSet<String>>>,
+    },
     LifecycleUpdated {
         seq: Option<i64>,
         lifecycle: IssueLifecycleSummary,
@@ -236,6 +242,19 @@ impl TelemetryEventHub {
         self.tx
             .send(StreamNotification::FleetUpdated { seq, view })
             .is_ok()
+    }
+
+    pub(crate) fn publish_fleet_resync(
+        &self,
+        seq: Option<i64>,
+        repo: String,
+        agents: Option<BTreeSet<String>>,
+    ) {
+        let _ = self.tx.send(StreamNotification::FleetResyncRequired {
+            seq,
+            repo,
+            agents: agents.map(Arc::new),
+        });
     }
 
     pub fn publish_lifecycle_updated(&self, seq: Option<i64>, lifecycle: IssueLifecycleSummary) {
@@ -441,6 +460,7 @@ pub(crate) fn spawn_sse_stream(
                             if let Some(frame) = handle_notification(
                                 &filter,
                                 notification,
+                                replay_window,
                                 replay_cutoff_seq,
                                 initial_watermark,
                                 &mut last_emitted_seq,
@@ -513,6 +533,7 @@ async fn send_frame_or_shutdown(
 fn handle_notification(
     filter: &StreamFilter,
     notification: StreamNotification,
+    replay_window: usize,
     replay_cutoff_seq: Option<i64>,
     initial_watermark: Option<i64>,
     last_emitted_seq: &mut Option<i64>,
@@ -544,6 +565,26 @@ fn handle_notification(
             }
             let frame_id = advance_seq(last_emitted_seq, seq);
             Some(build_fleet_event(view, frame_id))
+        }
+        StreamNotification::FleetResyncRequired { seq, repo, agents } => {
+            if !filter.topics.fleet
+                || !filter.matches_repo(&repo)
+                || filter.agent.as_ref().is_some_and(|agent| {
+                    agents
+                        .as_ref()
+                        .is_some_and(|affected| !affected.contains(agent))
+                })
+            {
+                return None;
+            }
+            let previous = last_emitted_seq.or(initial_watermark);
+            let frame_id = advance_seq(last_emitted_seq, previous.max(seq));
+            Some(build_resync_event(
+                RESYNC_REASON_FLEET_PUBLISH_FAILED,
+                previous,
+                replay_window,
+                frame_id,
+            ))
         }
         StreamNotification::LifecycleUpdated { seq, lifecycle } => {
             if !filter.topics.lifecycle
@@ -824,6 +865,100 @@ mod tests {
             total_input_tokens: 0,
             total_output_tokens: 0,
             updated_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_fleet_read_failure_resyncs_only_affected_subscribers() {
+        use crate::TelemetryIngestionService;
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::response::{IntoResponse, Sse};
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let service = TelemetryIngestionService::new(store.clone()).with_event_hub(hub.clone());
+        let subscribe = |topics, repo: Option<&str>, agent: Option<&str>, last| {
+            let stream = spawn_sse_stream(
+                store.clone(),
+                &hub,
+                StreamFilter {
+                    topics: StreamTopics::parse(Some(topics)).unwrap(),
+                    repo: repo.map(str::to_owned),
+                    agent: agent.map(str::to_owned),
+                },
+                last,
+                17,
+                Duration::from_secs(60),
+                None,
+            );
+            SseFrameReader::new(Sse::new(stream).into_response().into_body())
+        };
+        let mut fleet = subscribe("fleet", None, None, ParsedLastEventId::Valid(2));
+        let reconnect = fleet.next_frame().await.unwrap();
+        assert_eq!(
+            reconnect.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        let initial = ParsedLastEventId::None;
+        let mut affected = subscribe("fleet,events", Some("octo/demo"), Some("a"), initial);
+        let mut other_agent = subscribe("fleet", Some("octo/demo"), Some("b"), initial);
+        let mut other_repo = subscribe("fleet", Some("octo/other"), None, initial);
+        let mut events = subscribe("events,lifecycle", Some("octo/demo"), None, initial);
+        let heartbeat = |repo| {
+            sample_heartbeat_event(
+                repo,
+                repo,
+                "a",
+                "run",
+                RunnerState::Idle,
+                None,
+                None,
+                30,
+                Utc::now(),
+            )
+        };
+        store.fail_fleet_agent_reads(2);
+        let result = service
+            .ingest_events(IngestEventsRequest {
+                events: vec![heartbeat("octo/demo"), heartbeat("octo/other")],
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.accepted, 2);
+        drop(service);
+        drop(hub);
+
+        for reader in [&mut events, &mut affected] {
+            let frame = reader.next_frame().await.unwrap();
+            assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        }
+        for (reader, previous) in [(&mut affected, 1), (&mut fleet, 2)] {
+            let frame = reader.next_frame().await.unwrap();
+            assert_eq!(
+                frame.event.as_deref(),
+                Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+            );
+            let resync: StreamResyncRequiredEvent = serde_json::from_str(&frame.data).unwrap();
+            assert_eq!(resync.reason, "fleet_publish_failed");
+            assert_eq!(resync.replay_window, 17);
+            assert_eq!(resync.last_event_id, Some(previous));
+            assert_eq!(frame.id, Some(previous.to_string()));
+        }
+        for reader in [&mut fleet, &mut other_repo] {
+            let frame = reader.next_frame().await.unwrap();
+            assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+            assert_eq!(frame.id.as_deref(), Some("2"));
+        }
+        for reader in [
+            &mut fleet,
+            &mut affected,
+            &mut other_agent,
+            &mut other_repo,
+            &mut events,
+        ] {
+            assert!(reader.next_frame().await.is_none());
         }
     }
 
@@ -2719,6 +2854,7 @@ mod tests {
             handle_notification(
                 &filter,
                 StreamNotification::TelemetryEvent(ev4),
+                DEFAULT_REPLAY_WINDOW,
                 None,
                 Some(5),
                 &mut last_emitted,
@@ -2737,6 +2873,7 @@ mod tests {
                     seq: None,
                     lifecycle: sample_lifecycle("octo/demo", 99, Some("agent-a[bot]")),
                 },
+                DEFAULT_REPLAY_WINDOW,
                 None,
                 Some(5),
                 &mut proj_last_emitted,

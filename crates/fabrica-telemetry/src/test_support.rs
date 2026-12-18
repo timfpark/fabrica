@@ -101,7 +101,7 @@ struct StoreState {
     fail_next_lifecycle_upsert: Option<String>,
     fail_next_lifecycle_delete: Option<String>,
     fail_next_latest_event_seq: Option<String>,
-    fail_next_fleet_agents: Option<String>,
+    fleet_agent_read_failures: usize,
 }
 
 impl StoreState {
@@ -200,8 +200,8 @@ impl InMemoryTelemetryStore {
         self.inner.lock().unwrap().fail_next_latest_event_seq = Some(msg.into());
     }
 
-    pub(crate) fn fail_next_fleet_agents(&self, msg: impl Into<String>) {
-        self.inner.lock().unwrap().fail_next_fleet_agents = Some(msg.into());
+    pub(crate) fn fail_fleet_agent_reads(&self, count: usize) {
+        self.inner.lock().unwrap().fleet_agent_read_failures = count;
     }
 }
 
@@ -398,8 +398,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            if let Some(msg) = state.fail_next_fleet_agents.take() {
-                return Err(TelemetryStoreError::Query(msg));
+            if state.fleet_agent_read_failures > 0 {
+                state.fleet_agent_read_failures -= 1;
+                return Err(TelemetryStoreError::Query("snapshot unavailable".into()));
             }
             let list = state
                 .fleet_state

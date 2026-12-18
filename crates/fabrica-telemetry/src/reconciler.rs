@@ -471,7 +471,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
             inserted = self.store.upsert_github_timeline_events(&value).await?;
             if let Some(hub) = &self.event_hub {
-                changes.publish(self.store.as_ref(), hub).await?;
+                changes.publish(self.store.as_ref(), hub).await;
             }
         }
         self.set_etag(key, etag);
@@ -647,7 +647,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .await;
         // Timeline writes can commit even if a subsequent GitHub fetch fails.
         if let Some(hub) = &self.event_hub {
-            changes.publish(self.store.as_ref(), hub).await?;
+            changes.publish(self.store.as_ref(), hub).await;
         }
         result
     }
@@ -2823,7 +2823,13 @@ mod tests {
 
     enum InterveningUpdate {
         NewerTrigger,
+        Resync,
         CountOnlyHeartbeat,
+    }
+
+    #[tokio::test]
+    async fn overlapping_fleet_reconciliation_corrects_a_resynced_snapshot() {
+        check_overlapping_fleet_watch(InterveningUpdate::Resync, true).await;
     }
 
     #[tokio::test]
@@ -2929,6 +2935,10 @@ mod tests {
             gate.wait().await;
             let event = match update {
                 InterveningUpdate::NewerTrigger => trigger(2, 2),
+                InterveningUpdate::Resync => {
+                    store.fail_fleet_agent_reads(2);
+                    trigger(2, 2)
+                }
                 InterveningUpdate::CountOnlyHeartbeat => {
                     // The trigger committed, but only a heartbeat has published its count.
                     store.ingest_events(&[trigger(2, 4)]).await.unwrap();
@@ -2941,6 +2951,13 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            if matches!(update, InterveningUpdate::Resync) {
+                let snapshot = store
+                    .list_fleet_escalations(Some(repo), Some(agent))
+                    .await
+                    .unwrap();
+                assert_eq!(snapshot.values().next().unwrap().1, 2);
+            }
             gate.wait().await;
         };
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2954,20 +2971,36 @@ mod tests {
         .expect("ingestion must publish while the GitHub request is pending");
 
         let mut views = Vec::new();
+        let mut resyncs = 0;
         while let Ok(notification) = rx.try_recv() {
-            if let StreamNotification::FleetUpdated { view, .. } = notification {
-                views.push(view);
+            match notification {
+                StreamNotification::FleetUpdated { view, .. } => views.push(view),
+                StreamNotification::FleetResyncRequired {
+                    repo: target,
+                    agents,
+                    ..
+                } => {
+                    assert_eq!(target, repo);
+                    assert_eq!(
+                        agents.unwrap().as_ref(),
+                        &BTreeSet::from([agent.to_owned()])
+                    );
+                    resyncs += 1;
+                }
+                _ => {}
             }
         }
-        let selected = match update {
-            InterveningUpdate::NewerTrigger => 2,
-            InterveningUpdate::CountOnlyHeartbeat => 1,
-        };
-        let mut expected = vec![
-            (repo, Some(1), 1),
-            (repo, Some(selected), 2),
-            ("octo/other", None, 0),
-        ];
+        assert_eq!(
+            resyncs,
+            usize::from(matches!(update, InterveningUpdate::Resync))
+        );
+        let mut expected = vec![(repo, Some(1), 1)];
+        match update {
+            InterveningUpdate::NewerTrigger => expected.push((repo, Some(2), 2)),
+            InterveningUpdate::CountOnlyHeartbeat => expected.push((repo, Some(1), 2)),
+            InterveningUpdate::Resync => {}
+        }
+        expected.push(("octo/other", None, 0));
         if close_issue {
             expected.push((repo, Some(1), 1));
         }
