@@ -824,6 +824,22 @@ function cycleKey(loopId: string, cycle: number): string {
   return `cycle-${loopId}-${cycle}`;
 }
 
+function recordedCycleTiming(record: LoopCycle | undefined) {
+  if (
+    record &&
+    Date.parse(record.started_at) <= Date.parse(record.ended_at) &&
+    Number.isFinite(record.wall_clock_ms) &&
+    record.wall_clock_ms >= 0
+  ) {
+    return {
+      startAt: record.started_at,
+      endAt: record.ended_at,
+      durationMs: record.wall_clock_ms,
+    };
+  }
+  return null;
+}
+
 function fitCycleTrack(
   track: PhaseGanttCycle[],
   viewBoxWidth: number,
@@ -964,9 +980,12 @@ function layoutCycles(
       passKind,
       loopId,
       loopCycle,
-      startAt,
-      endAt,
-      durationMs: endMs - startMs,
+      // Visible members position the control but may omit gaps at either end.
+      ...(recordedCycleTiming(record) ?? {
+        startAt,
+        endAt,
+        durationMs: endMs - startMs,
+      }),
       x,
       width: right - x,
       stages: [...stages],
