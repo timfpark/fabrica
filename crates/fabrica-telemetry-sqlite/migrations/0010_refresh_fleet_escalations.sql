@@ -1,0 +1,2 @@
+-- Data only: the migration runner replays durable evidence with the Rust
+-- projector before recording this version in the same transaction.

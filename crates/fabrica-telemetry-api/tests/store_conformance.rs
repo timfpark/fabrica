@@ -5875,6 +5875,98 @@ async fn fleet_escalation_upgrade() {
 }
 
 #[tokio::test]
+async fn fleet_escalation_replay_upgrade() {
+    // Issue 1 completed after its trigger. Issue 2's native close precedes the
+    // recurrence; its snapshot must not resolve the same work a second time.
+    const STALE: &str = r#"
+        INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent,
+            repo, run_id, workflow, issue_number, fields_json)
+        VALUES ('b',1,'2026-12-14T12:01:00.000000000Z','info','escalation.triggered',
+                'one','test/replay','run','feature_delivery',1,'{}'),
+               ('c',1,'2026-12-14T12:01:00.000000000Z','info','issue.completed',
+                'closer','test/replay','run','feature_delivery',1,'{}'),
+               ('first',1,'2026-12-14T12:00:00.000000000Z','info','escalation.triggered',
+                'two','test/replay','run','feature_delivery',2,'{}'),
+               ('m',1,'2026-12-14T12:01:00.000000000Z','info','escalation.triggered',
+                'two','test/replay','run','feature_delivery',2,'{}');
+        INSERT INTO github_timeline_events (repo, entity_type, entity_number, github_event_id,
+            event_type, label_name, occurred_at)
+        VALUES ('test/replay','issue',1,'block','labeled','needs-human','2026-12-14T12:00:00.000000000Z'),
+               ('test/replay','issue',2,'a','closed',NULL,'2026-12-14T12:01:00.000000000Z'),
+               ('test/replay','issue',2,'k','labeled','needs-human','2026-12-14T12:01:00.000000000Z'),
+               ('test/replay','issue',2,'snapshot:issue:2:closed','closed',NULL,'2026-12-14T12:01:00.000000000Z');
+        INSERT INTO agent_fleet_state (repo, agent, run_id, runner_version, host_profile_json,
+            reported_state, active_issue_count, polling_interval_seconds, heartbeat_interval_seconds, last_seen_at)
+        VALUES ('test/replay','one','run','1','{}','idle',0,60,30,'2026-12-14T12:02:00.000000000Z'),
+               ('test/replay','two','run','1','{}','idle',0,60,30,'2026-12-14T12:02:00.000000000Z');
+        INSERT INTO fleet_escalations (repo, work_key, issue_number, agent, occurred_at, event_id, outstanding, summary)
+        VALUES ('test/replay',1,1,'one','2026-12-14T12:01:00.000000000Z','b',TRUE,
+                '{"event_id":"b","occurred_at":"2026-12-14T12:01:00Z","issue_number":1,"state":"outstanding"}'),
+               ('test/replay',2,2,'two','2026-12-14T12:01:00.000000000Z','m',FALSE,
+                '{"event_id":"m","occurred_at":"2026-12-14T12:01:00Z","issue_number":2,"state":"resolved","resolved_at":"2026-12-14T12:01:00Z"}');
+    "#;
+
+    async fn check(store: &dyn TelemetryStore) {
+        use DiagnosticTarget::Issue;
+        use EscalationStatus::{Outstanding, Resolved};
+
+        let repo = "test/replay";
+        let fleet = store
+            .list_fleet_escalations(Some(repo), None)
+            .await
+            .unwrap();
+        let history = query_escalations(store, repo, None).await.unwrap();
+        let resolved = Resolved {
+            at: dt("2026-12-14T12:01:00Z"),
+        };
+        assert_eq!(history.items[&Issue(1)].latest.status, resolved);
+        assert_eq!(history.items[&Issue(2)].previous[0].status, resolved);
+        assert_eq!(history.items[&Issue(2)].latest.status, Outstanding);
+        for (issue, agent, count) in [(1, "one", 0), (2, "two", 1)] {
+            assert_eq!(
+                fleet[&(repo.into(), agent.into())],
+                (history.items[&Issue(issue)].latest.clone().into(), count)
+            );
+        }
+    }
+
+    for version in [8, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            init_sqlite_schema(&conn, version);
+            conn.execute_batch(STALE).unwrap();
+        }
+        check(&SqliteTelemetryStore::open(&path).unwrap()).await;
+        // Identical results alone would not catch an unnecessary second rebuild.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_rebuild BEFORE UPDATE ON fleet_escalations
+                 BEGIN SELECT RAISE(ABORT, 'unexpected projection rebuild'); END;",
+            )
+            .unwrap();
+        let reopened = SqliteTelemetryStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.schema_version().await.unwrap(),
+            fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+        );
+        check(&reopened).await;
+
+        if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+            init_postgres_schema(env.store.pool(), version).await;
+            env.store.pool().execute(STALE).await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+                check(&env.store).await;
+            }
+            env.teardown().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn topology_upgrade_conformance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade.db");
