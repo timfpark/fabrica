@@ -236,6 +236,9 @@ pub enum GhError {
     #[error("GitHub API pagination error: {0}")]
     Pagination(String),
 
+    #[error("incomplete native dependency graph: {0}")]
+    DependencyGraph(String),
+
     #[error("cannot publish Check Run: {0}")]
     CheckRun(String),
 

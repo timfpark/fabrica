@@ -407,14 +407,8 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             self.corr_for(Some(mutation.issue_number())),
         )
         .with_dependency_source(self.dependency_source);
-        // Unlike an eligibility scan, cycle validation includes prerequisites of owned rows.
-        let mut issues = Vec::new();
-        for (_, row) in doc.valid_rows() {
-            issues.push(row.issue_number);
-            issues.extend_from_slice(&row.prerequisites);
-        }
-        resolver.prefetch_issue_states(&issues).await?;
-        Ok(doc.verify_acyclic(&resolver.same_repo_native_edges()).err())
+        let native_edges = resolver.hydrate_cycle_edges(&doc).await?;
+        Ok(doc.verify_acyclic(&native_edges).err())
     }
 
     async fn acquire_with_stage_recovery(
@@ -2070,6 +2064,27 @@ mod tests {
         http_resp(200, "OK", EDIT_DATE, &graph.to_string())
     }
 
+    fn blocker_graph(issue: u64, blockers: &[u64]) -> GhCommandOutput {
+        let nodes: Vec<_> = blockers
+            .iter()
+            .map(|number| {
+                json!({
+                    "number": number, "state": "OPEN",
+                    "repository": {"nameWithOwner": "Example-Org/Example-Repo"}
+                })
+            })
+            .collect();
+        let graph = json!({"data": {"repository": {
+            format!("i{issue}"): {
+                "__typename": "Issue", "state": "OPEN",
+                "blockedBy": {
+                    "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes
+                }
+            }
+        }}});
+        http_resp(200, "OK", EDIT_DATE, &graph.to_string())
+    }
+
     async fn run_structural_edit(
         source: DependencySource,
         mutation: &BacklogMutation,
@@ -2158,7 +2173,11 @@ mod tests {
             ),
         ] {
             let mut responses = acquire_sequence("lock-1");
-            responses.extend([issue_resp(1, &body), edit_graph("Example-Org/Example-Repo")]);
+            responses.extend([
+                issue_resp(1, &body),
+                edit_graph("Example-Org/Example-Repo"),
+                blocker_graph(12, &[]),
+            ]);
             responses.extend(release_sequence("lock-1"));
             let (result, calls) =
                 run_structural_edit(DependencySource::Merged, &mutation, responses).await;
@@ -2175,6 +2194,48 @@ mod tests {
             let query = calls.iter().find(|c| c.endpoint == "/graphql").unwrap();
             let body = query.body.as_deref().unwrap();
             assert!(body.contains("i10:") && body.contains("i11:") && !body.contains("i9:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_edit_rejects_off_table_cycle_before_initial_or_retry_patch() {
+        for retry in [false, true] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([
+                issue_resp(1, EDIT_BODY),
+                edit_graph("other-org/example-repo"),
+            ]);
+            if retry {
+                responses.extend([
+                    blocker_graph(12, &[]),
+                    http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#),
+                    http_resp(200, "OK", EDIT_DATE, "{}"),
+                    issue_resp(1, EDIT_BODY),
+                    edit_graph("other-org/example-repo"),
+                ]);
+            }
+            // Only the second native hop closes the candidate's #10 -> #11 table edge.
+            responses.push(blocker_graph(12, &[10]));
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses)
+                    .await;
+            let details = match (retry, result) {
+                (
+                    false,
+                    Err(BacklogCoordinatorError::Patch(BacklogPatchError::InvariantViolation(
+                        details,
+                    ))),
+                )
+                | (
+                    true,
+                    Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded { details, .. }),
+                ) => details,
+                (_, other) => panic!("unexpected cycle result: {other:?}"),
+            };
+            assert!(details.contains("[10, 11, 12, 10]"), "{details}");
+            assert_eq!(patched_bodies(&calls).len(), usize::from(retry));
+            assert_eq!(calls.last().unwrap().method, "DELETE");
         }
     }
 
@@ -2198,11 +2259,15 @@ mod tests {
             responses.extend([
                 issue_resp(1, EDIT_BODY),
                 edit_graph("other-org/example-repo"),
+                blocker_graph(12, &[]),
                 http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#),
                 http_resp(200, "OK", EDIT_DATE, "{}"),
                 issue_resp(1, &fresh),
                 graph,
             ]);
+            if !fresh.contains("#12") {
+                responses.push(blocker_graph(12, &[]));
+            }
             responses.extend(release_sequence("lock-1"));
             let (result, calls) =
                 run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses)
@@ -2216,9 +2281,9 @@ mod tests {
                 "{result:?}"
             );
             let queries: Vec<_> = calls.iter().filter(|c| c.endpoint == "/graphql").collect();
-            assert_eq!(queries.len(), 2);
+            assert_eq!(queries.len(), if fresh.contains("#12") { 3 } else { 4 });
             assert_eq!(
-                queries[1].body.as_deref().unwrap().contains("i12:"),
+                queries[2].body.as_deref().unwrap().contains("i12:"),
                 fresh.contains("#12")
             );
             assert_eq!(calls.iter().filter(|c| c.method == "PATCH").count(), 1);
@@ -2237,6 +2302,7 @@ mod tests {
             responses.push(issue_resp(1, EDIT_BODY));
             if source == DependencySource::Merged {
                 responses.push(edit_graph("other-org/example-repo"));
+                responses.push(blocker_graph(12, &[]));
             }
             responses.extend([
                 http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lock-1"}}"#),
@@ -2255,9 +2321,60 @@ mod tests {
             );
             assert_eq!(
                 calls.iter().filter(|c| c.endpoint == "/graphql").count(),
-                usize::from(source == DependencySource::Merged)
+                2 * usize::from(source == DependencySource::Merged)
             );
+            if source == DependencySource::Merged {
+                let patch = calls.iter().position(|c| c.method == "PATCH").unwrap();
+                let query = calls[patch - 2].body.as_deref().unwrap();
+                assert!(
+                    query.contains("i12:") && !query.contains("i10:") && !query.contains("i11:")
+                );
+                assert!(
+                    calls[patch - 1]
+                        .endpoint
+                        .ends_with("/git/ref/fabrica/locks/backlog")
+                );
+            }
             assert_eq!(calls.iter().filter(|c| c.method == "PATCH").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_edit_aborts_on_incomplete_off_table_graph() {
+        let missing = http_resp(
+            200,
+            "OK",
+            EDIT_DATE,
+            r#"{"data":{"repository":{"i12":null}}}"#,
+        );
+        let wide = blocker_graph(12, &(13..=1013).collect::<Vec<_>>());
+        let deep = (12..43).map(|n| blocker_graph(n, &[n + 1])).collect();
+        for (extra_reads, reason) in [
+            (vec![missing], "unreadable local blocker #12"),
+            (vec![wide], "distinct issues"),
+            (deep, "hydration rounds"),
+        ] {
+            let mut responses = acquire_sequence("lock-1");
+            responses.extend([
+                issue_resp(1, EDIT_BODY),
+                edit_graph("other-org/example-repo"),
+            ]);
+            let expected_reads = 1 + extra_reads.len();
+            responses.extend(extra_reads);
+            responses.extend(release_sequence("lock-1"));
+            let (result, calls) =
+                run_structural_edit(DependencySource::Merged, &rewrite_prerequisite(), responses)
+                    .await;
+            assert!(
+                matches!(&result, Err(BacklogCoordinatorError::Gh(error)) if error.to_string().contains(reason)),
+                "{result:?}"
+            );
+            assert_eq!(
+                calls.iter().filter(|c| c.endpoint == "/graphql").count(),
+                expected_reads
+            );
+            assert!(!calls.iter().any(|c| c.method == "PATCH"));
+            assert_eq!(calls.last().unwrap().method, "DELETE");
         }
     }
 
@@ -2266,6 +2383,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-1");
         responses.extend([
             issue_resp(1, EDIT_BODY),
+            edit_graph("other-org/example-repo"),
             http_resp(
                 200,
                 "OK",
@@ -2291,6 +2409,7 @@ mod tests {
         responses.extend([
             issue_resp(1, EDIT_BODY),
             edit_graph("other-org/example-repo"),
+            blocker_graph(12, &[]),
             lost(),
             lost(),
         ]);
@@ -2300,7 +2419,7 @@ mod tests {
             result.unwrap(),
             BacklogMutationOutcome::AcquireExhaustedProceeded
         );
-        assert_eq!(calls[4].endpoint, "/graphql");
+        assert_eq!(calls[5].endpoint, "/graphql");
         assert!(
             !calls
                 .iter()
@@ -5477,7 +5596,7 @@ mod tests {
 ";
         // Concurrent human edit reverted our claim and added Markdown prerequisite #11,
         // where #11 is already CLOSED (COMPLETED) (and not in the table) but carries a native
-        // blockedBy edge back to #10, forming a hybrid cycle (#10 -> #11 table, #11 -> #10 native).
+        // blockedBy chain back to #10 through off-table #12.
         let human_added_hybrid_cycle = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
@@ -5500,7 +5619,7 @@ mod tests {
                             "totalCount": 1,
                             "pageInfo": { "hasNextPage": false, "endCursor": null },
                             "nodes": [
-                                { "number": 10, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                                { "number": 12, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
                             ]
                         }
                     }
@@ -5521,13 +5640,14 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification GET #1 -> sees human edit adding #11
         responses.push(issue_resp(1, human_added_hybrid_cycle));
-        // Retry precondition hydrates #10 and #11 with native blockedBy -> hybrid cycle detected!
+        // Retry precondition hydrates #10 and #11, then discovers the cycle through #12.
         responses.push(http_resp(
             200,
             "OK",
             "Thu, 10 Dec 2026 18:30:11 GMT",
             &hybrid_cycle_graphql.to_string(),
         ));
+        responses.push(blocker_graph(12, &[10]));
         // Rollback non-bot assignee DELETE /repos/.../issues/10/assignees
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
         responses.extend(release_sequence("lock-sha-1"));

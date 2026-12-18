@@ -1403,6 +1403,10 @@ mod tests {
                     "i100": {
                         "__typename": "Issue", "state": "OPEN", "stateReason": null,
                         "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    },
+                    "i101": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
                     }
                 }
             }
