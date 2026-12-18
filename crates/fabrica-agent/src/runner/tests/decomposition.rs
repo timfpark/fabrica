@@ -533,6 +533,8 @@ async fn decomposition_triggers_handoff_a_single_injected_proposal() {
         let issue = &state.issues[&11];
         assert_eq!(issue.assignees, ["maintainer-alice"]);
         assert_eq!(issue.labels, [LABEL_NEEDS_CLARIFICATION]);
+        assert_eq!(state.created_issues, []);
+        assert_eq!(state.links, []);
         assert_eq!(state.posted_comments.len(), 1);
         let comment = &state.posted_comments[0].1;
         for text in [
@@ -546,8 +548,14 @@ async fn decomposition_triggers_handoff_a_single_injected_proposal() {
         ] {
             assert!(comment.contains(text), "{comment}");
         }
+        let mutations = f.backlog.recorded_mutations.lock().unwrap();
+        assert!(
+            !mutations
+                .iter()
+                .any(|m| matches!(m, BacklogMutation::Decompose { .. }))
+        );
         assert_eq!(
-            f.backlog.recorded_mutations.lock().unwrap().last(),
+            mutations.last(),
             Some(&BacklogMutation::Release {
                 issue_number: 11,
                 agent: "agent-alpha".into(),
