@@ -1,6 +1,6 @@
 mod suggestions;
 
-use crate::draft::DraftChange;
+use crate::draft::{DraftChange, MAX_MERGEABILITY_RETRIES};
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
@@ -30,8 +30,8 @@ use fabrica_core::convergence::{
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
     is_check_failing_conclusion, is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted,
-    is_pr_mergeability_unknown, latest_check_runs_by_name, plan_stage5c_sync,
-    select_aggregate_ci_failure_class, summarize_check_runs,
+    is_pr_mergeability_unknown, latest_check_runs_by_name, needs_pre_review_sync,
+    plan_stage5c_sync, select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -51,7 +51,6 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
-const MAX_MERGEABILITY_RETRIES: u32 = 3;
 const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
 enum PushChecks {
@@ -122,17 +121,40 @@ impl IssueAgentRunner {
             .await)
     }
 
-    async fn requeue_after_feedback(
+    async fn queue_for_review(
         &self,
         pr: &mut AgentPullRequest,
         corr: &CorrelationContext,
     ) -> Result<(), AgentError> {
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
-            .await?;
+        if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
+            self.ports
+                .github
+                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+                .await?;
+        }
         self.change_draft_state(pr, DraftChange::Stage5PushNoCiWait, corr)
             .await
+    }
+
+    async fn live_rework_head(
+        &self,
+        pr: &AgentPullRequest,
+        issue: u64,
+    ) -> Result<Option<AgentPullRequestDetail>, AgentError> {
+        let Some(live) = self
+            .review_head(pr.number, &pr.head_sha, &pr.head_ref, issue, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if (has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+            && !has_any_label_ci(&live.pr.labels, &[LABEL_NEEDS_REVIEW]))
+            || !self.issue_allows_work(issue).await?
+            || self.review_in_progress(&live.pr).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(live))
     }
 
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
@@ -232,6 +254,7 @@ impl IssueAgentRunner {
         let mut pending_rerun: Option<PendingCiRerun> = None;
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut replacement_after_watch = None;
+        let mut completed_feedback: Option<(String, Vec<u64>)> = None;
         let mut prev_stage: Option<Stage> = None;
         let mut retained: Option<(String, Box<dyn WorktreeLease>)> = None;
 
@@ -335,6 +358,9 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
+            if !self.can_advance_owned_pr(&live_detail.pr) || live_detail.pr.head_ref != pr_branch {
+                return Ok(CycleOutcome::Idle);
+            }
             let review_rounds = effective_feedback_review_round(
                 &pr_author,
                 &reviews,
@@ -343,6 +369,19 @@ impl IssueAgentRunner {
             );
 
             let has_needs_review = has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
+            let claim_timeout =
+                Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+            if self
+                .has_live_review_claim(
+                    &live_detail.pr,
+                    &pr_comments,
+                    self.ports.runtime.now_utc(),
+                    claim_timeout,
+                )
+                .await?
+            {
+                return Ok(CycleOutcome::Idle);
+            }
             let unresolved_threads = actionable_unresolved_review_threads(&pr_author, &threads);
             let active_changes_requested = active_changes_requested_reviews(&pr_author, &reviews);
             let changes_requested = !active_changes_requested.is_empty();
@@ -352,7 +391,30 @@ impl IssueAgentRunner {
                 .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha));
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
-            if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
+            let addressed = unresolved_threads.is_empty()
+                && changes_requested
+                && are_changes_requested_already_addressed(
+                    &pr_author,
+                    &active_changes_requested,
+                    &pr_comments,
+                    counts.reset_at,
+                    &comment_policy,
+                );
+            let early_sync = needs_pre_review_sync(&live_detail, self.config.merge.mode);
+            // GitHub timestamps can tie within one second. Match the exact
+            // just-addressed reviews while the durable marker becomes visible.
+            let just_addressed = completed_feedback.as_ref().is_some_and(|(sha, ids)| {
+                sha == &current_head_sha
+                    && unresolved_threads.is_empty()
+                    && active_changes_requested
+                        .iter()
+                        .all(|review| ids.contains(&review.id))
+            });
+            let feedback_done = just_addressed || (early_sync && addressed);
+            if !has_needs_review
+                && !feedback_done
+                && (!unresolved_threads.is_empty() || changes_requested)
+            {
                 setup.corr.stage = Some(Stage::Feedback.into());
                 // An interrupted feedback round can leave its marker but no queue label.
                 // The author can restore the queue, never dismiss another review.
@@ -366,25 +428,21 @@ impl IssueAgentRunner {
                     count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                if unresolved_threads.is_empty()
-                    && changes_requested
-                    && (has_active_bot_cr || peer_approvals_on_head_met)
-                    && are_changes_requested_already_addressed(
-                        &pr_author,
-                        &active_changes_requested,
-                        &pr_comments,
-                        counts.reset_at,
-                        &comment_policy,
-                    )
-                {
+                if addressed && (has_active_bot_cr || peer_approvals_on_head_met) {
                     if has_active_bot_cr {
-                        self.requeue_after_feedback(&mut live_detail.pr, &iter_corr)
-                            .await?;
-                        return Ok(CycleOutcome::PrAwaitingReview {
-                            issue_number: issue.number,
-                            pr_number,
-                            head_sha: current_head_sha,
-                        });
+                        if let Some(outcome) = self
+                            .after_rework(
+                                issue.number,
+                                &live_detail.pr,
+                                &current_head_sha,
+                                &iter_corr,
+                                true,
+                            )
+                            .await?
+                        {
+                            return Ok(outcome);
+                        }
+                        continue;
                     }
                     let reviewers = active_changes_requested
                         .iter()
@@ -824,6 +882,12 @@ impl IssueAgentRunner {
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
                 let checks = if actual_commits_created {
+                    let Some(current) =
+                        self.live_rework_head(&live_detail.pr, issue.number).await?
+                    else {
+                        return Ok(CycleOutcome::Idle);
+                    };
+                    live_detail = current;
                     let push_token = self.resolve_git_push_token().await?;
                     self.change_draft_state(
                         &mut live_detail.pr,
@@ -1061,14 +1125,21 @@ impl IssueAgentRunner {
                         &reviews,
                     );
                 if needs_reapproval {
-                    self.requeue_after_feedback(&mut live_detail.pr, &fb_corr)
-                        .await?;
                     let _ = worktree.cleanup();
-                    return Ok(CycleOutcome::PrAwaitingReview {
-                        issue_number: issue.number,
-                        pr_number,
-                        head_sha: new_head_sha,
-                    });
+                    if let Some(outcome) = self
+                        .after_rework(issue.number, &live_detail.pr, &new_head_sha, &fb_corr, true)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    completed_feedback = Some((
+                        new_head_sha,
+                        active_changes_requested
+                            .iter()
+                            .map(|review| review.id)
+                            .collect(),
+                    ));
+                    continue;
                 }
                 drop(publication);
             } else {
@@ -1108,7 +1179,8 @@ impl IssueAgentRunner {
                 )
                 .await
             {
-                CiWatchOutcome::Completed(summary) => summary,
+                CiWatchOutcome::SyncRequired => None,
+                CiWatchOutcome::Completed(summary) => Some(summary),
                 CiWatchOutcome::Cancelled => {
                     return Ok(CycleOutcome::Shutdown);
                 }
@@ -1125,9 +1197,8 @@ impl IssueAgentRunner {
                     };
                     if head_changed(&refreshed)
                         || (last_poll_error.is_none()
-                            && !waiting_for_rerun
-                            && status == CiCheckStatus::Missing
-                            && is_pr_github_behind_or_conflicted(&refreshed))
+                            && status != CiCheckStatus::Unavailable
+                            && needs_pre_review_sync(&refreshed, self.config.merge.mode))
                     {
                         replacement_after_watch = Some(refreshed);
                         continue;
@@ -1171,17 +1242,18 @@ impl IssueAgentRunner {
                 }
             };
 
+            let ci_status = ci_summary.as_ref().map(|summary| summary.status);
             let failed_checks: Vec<_> = ci_summary
-                .failed_checks
                 .iter()
+                .flat_map(|summary| &summary.failed_checks)
                 .map(EscalationCheck::from)
                 .collect();
-            if let Some(prior) = rerun_request
-                && !has_new_failure(&prior.checks, &ci_summary)
+            if let (Some(prior), Some(ci_summary)) = (rerun_request, ci_summary.as_ref())
+                && !has_new_failure(&prior.checks, ci_summary)
             {
                 let remaining = match &prior.reason {
                     CiRerunReason::Inherited { targets } => {
-                        remaining_failed_checks(targets, &ci_summary)
+                        remaining_failed_checks(targets, ci_summary)
                     }
                     CiRerunReason::Flake { .. } => ci_summary.failed_checks.clone(),
                 };
@@ -1192,7 +1264,7 @@ impl IssueAgentRunner {
                             issue.number,
                             &live_detail.pr,
                             remaining,
-                            &ci_summary,
+                            ci_summary,
                             prior.reason,
                             &ci_corr,
                             &mut infra_reruns_by_head,
@@ -1234,7 +1306,9 @@ impl IssueAgentRunner {
                 }
             }
 
-            if ci_summary.status == CiCheckStatus::Failed {
+            if let Some(ci_summary) = ci_summary
+                && ci_summary.status == CiCheckStatus::Failed
+            {
                 let logs = self.stage_phase(&ci_corr, "logs");
                 // Fetch failed run logs (deduplicated per workflow run_id) for attribution & ci_fix context.
                 let mut logs_by_run_id: BTreeMap<u64, String> = BTreeMap::new();
@@ -1276,7 +1350,9 @@ impl IssueAgentRunner {
                 let Some(refreshed) = refresh_after_ci().await? else {
                     return Ok(CycleOutcome::Idle);
                 };
-                if head_changed(&refreshed) {
+                if head_changed(&refreshed)
+                    || needs_pre_review_sync(&refreshed, self.config.merge.mode)
+                {
                     replacement_after_watch = Some(refreshed);
                     continue;
                 }
@@ -1653,6 +1729,12 @@ impl IssueAgentRunner {
                         };
 
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+                        let Some(current) =
+                            self.live_rework_head(&live_detail.pr, issue.number).await?
+                        else {
+                            return Ok(CycleOutcome::Idle);
+                        };
+                        live_detail = current;
                         let push_token = self.resolve_git_push_token().await?;
                         self.change_draft_state(
                             &mut live_detail.pr,
@@ -1718,21 +1800,15 @@ impl IssueAgentRunner {
                                 )
                                 .await;
                         }
-                        self.change_draft_state(
-                            &mut live_detail.pr,
-                            DraftChange::Stage5PushNoCiWait,
-                            &ci_corr,
-                        )
-                        .await?;
-
                         drop(push);
                         let _convergence = self.stage_phase(&ci_corr, "convergence");
                         if let Some(outcome) = self
-                            .return_to_stage1_if_review_needed_after_push(
+                            .after_rework(
                                 issue.number,
-                                pr_number,
-                                &pr_author,
+                                &live_detail.pr,
                                 &new_head_sha,
+                                &ci_corr,
+                                false,
                             )
                             .await?
                         {
@@ -1912,7 +1988,7 @@ impl IssueAgentRunner {
             // Refresh before Stage 5 itself can requeue or sync after a green watch.
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
             if awaiting_review
-                || ci_summary.status == CiCheckStatus::NotRequired
+                || ci_status == Some(CiCheckStatus::NotRequired)
                 || is_pr_github_behind_or_conflicted(&live_detail)
                 || stage6_base_sync_required
             {
@@ -1925,43 +2001,6 @@ impl IssueAgentRunner {
                 }
                 live_detail = refreshed;
             }
-            // Ensure required approvals are satisfied before advancing to Stage 6.
-            let sync_missing = ci_summary.status == CiCheckStatus::Missing
-                && is_pr_github_behind_or_conflicted(&live_detail);
-            if awaiting_review && !sync_missing {
-                if !has_needs_review
-                    && !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
-                {
-                    self.ports
-                        .github
-                        .add_issue_labels(
-                            &self.ctx.repo,
-                            pr_number,
-                            &[LABEL_NEEDS_REVIEW.to_string()],
-                        )
-                        .await?;
-                }
-                return Ok(CycleOutcome::PrAwaitingReview {
-                    issue_number: issue.number,
-                    pr_number,
-                    head_sha: current_head_sha,
-                });
-            }
-            if ci_summary.status == CiCheckStatus::NotRequired {
-                drop(convergence);
-                return self.escalate_pr_to_human(
-                    issue.number,
-                    &live_detail.pr,
-                    Stage::CiFix,
-                    "ci_not_required",
-                    "reconciliation.ci is 'none'. Review does not require CI, but automated merge requires external checks. Verify and merge manually.",
-                    &issue_budget,
-                ).await;
-            }
-            if ci_summary.status != CiCheckStatus::Passed && !sync_missing {
-                return Ok(CycleOutcome::Idle);
-            }
-
             // Re-fetch mergeability if GitHub is still computing it asynchronously.
             let mut merge_detail = live_detail;
             for _ in 0..MAX_MERGEABILITY_RETRIES {
@@ -2007,9 +2046,40 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            if !self.can_advance_owned_pr(&merge_detail.pr) || merge_detail.pr.head_ref != pr_branch
+            if !self.can_advance_owned_pr(&merge_detail.pr)
+                || merge_detail.pr.head_ref != pr_branch
+                || (has_needs_review
+                    && !has_any_label_ci(&merge_detail.pr.labels, &[LABEL_NEEDS_REVIEW]))
             {
                 return Ok(CycleOutcome::Idle);
+            }
+            if !needs_pre_review_sync(&merge_detail, self.config.merge.mode) {
+                if early_sync {
+                    continue;
+                }
+                if awaiting_review && !stage6_base_sync_required {
+                    if !self.issue_allows_work(issue.number).await? {
+                        return Ok(CycleOutcome::Idle);
+                    }
+                    self.queue_for_review(&mut merge_detail.pr, &conv_corr)
+                        .await?;
+                    return Ok(CycleOutcome::PrAwaitingReview {
+                        issue_number: issue.number,
+                        pr_number,
+                        head_sha: current_head_sha,
+                    });
+                }
+                if ci_status == Some(CiCheckStatus::NotRequired) && !stage6_base_sync_required {
+                    drop(convergence);
+                    return self.escalate_pr_to_human(
+                        issue.number,
+                        &merge_detail.pr,
+                        Stage::CiFix,
+                        "ci_not_required",
+                        "reconciliation.ci is 'none'. Review does not require CI, but automated merge requires external checks. Verify and merge manually.",
+                        &issue_budget,
+                    ).await;
+                }
             }
             let target = self
                 .ports
@@ -2027,6 +2097,12 @@ impl IssueAgentRunner {
                 &self.config,
                 counts.sync_attempts,
             );
+            if plan == Stage5cSync::Skip && awaiting_review {
+                // A direct merge race can outlive approval. There is no update
+                // to make, but the replacement review evidence is still required.
+                base_sync_required_heads.remove(&current_head_sha);
+                continue;
+            }
             let mut sync_corr = self.pr_corr(
                 Some(issue.number),
                 pr_number,
@@ -2036,6 +2112,11 @@ impl IssueAgentRunner {
             sync_corr.base_sha = Some(target.sha.clone());
             let max_syncs = self.config.limits.max_sync_attempts;
             if plan != Stage5cSync::Skip {
+                if !self.issue_allows_work(issue.number).await?
+                    || self.review_in_progress(&merge_detail.pr).await?
+                {
+                    return Ok(CycleOutcome::Idle);
+                }
                 self.emit_retry_checked(
                     &sync_corr,
                     "sync_attempts",
@@ -2045,7 +2126,9 @@ impl IssueAgentRunner {
                 );
             }
             match plan {
-                Stage5cSync::Skip if sync_missing => return Ok(CycleOutcome::Idle),
+                Stage5cSync::Skip if ci_status != Some(CiCheckStatus::Passed) => {
+                    return Ok(CycleOutcome::Idle);
+                }
                 Stage5cSync::Exhausted => {
                     drop(convergence);
                     return self
@@ -2441,6 +2524,24 @@ impl IssueAgentRunner {
             };
 
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+            let Some(current) = self
+                .live_rework_head(&merge_detail.pr, issue.number)
+                .await?
+            else {
+                return Ok(CycleOutcome::Idle);
+            };
+            if (early_sync && !needs_pre_review_sync(&current, self.config.merge.mode))
+                || plan_stage5c_sync(
+                    &current,
+                    &target,
+                    requirement,
+                    &self.config,
+                    counts.sync_attempts,
+                ) != Stage5cSync::Local
+            {
+                return Ok(CycleOutcome::Idle);
+            }
+            merge_detail = current;
             let push_token = self.resolve_git_push_token().await?;
             self.change_draft_state(&mut merge_detail.pr, DraftChange::Stage5Rework, &sync_corr)
                 .await?;
@@ -2507,21 +2608,15 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
-            self.change_draft_state(
-                &mut merge_detail.pr,
-                DraftChange::Stage5PushNoCiWait,
-                &sync_corr,
-            )
-            .await?;
-
             drop(push);
             let _convergence = self.stage_phase(&sync_corr, "convergence");
             if let Some(outcome) = self
-                .return_to_stage1_if_review_needed_after_push(
+                .after_rework(
                     issue.number,
-                    pr_number,
-                    &pr_author,
+                    &merge_detail.pr,
                     &new_head_sha,
+                    &sync_corr,
+                    false,
                 )
                 .await?
             {
@@ -2833,38 +2928,44 @@ impl IssueAgentRunner {
         Ok(current_reruns.saturating_add(1))
     }
 
-    async fn return_to_stage1_if_review_needed_after_push(
+    async fn after_rework(
         &self,
         issue_number: u64,
-        pr_number: u64,
-        pr_author: &str,
+        pr: &AgentPullRequest,
         new_head_sha: &str,
+        corr: &CorrelationContext,
+        needs_reapproval: bool,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        let Some(detail) = self.linked_stage5_pr(pr_number, issue_number).await? else {
+        let pr_number = pr.number;
+        let Some(mut detail) = self
+            .review_head(pr_number, new_head_sha, &pr.head_ref, issue_number, true)
+            .await?
+        else {
             return Ok(Some(CycleOutcome::Idle));
         };
-        let reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr_number)
-            .await?;
-        if !has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]) {
-            if detail.pr.head_sha.eq_ignore_ascii_case(new_head_sha)
-                && are_required_approvals_met(
-                    pr_author,
-                    new_head_sha,
-                    self.config.review.required_approvals,
-                    detail.review_decision.as_deref(),
-                    &reviews,
-                )
-            {
+        if !self.issue_allows_work(issue_number).await? {
+            return Ok(Some(CycleOutcome::Idle));
+        }
+        if needs_pre_review_sync(&detail, self.config.merge.mode) {
+            return Ok(None);
+        }
+        if !needs_reapproval && !has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]) {
+            let reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr_number)
+                .await?;
+            if are_required_approvals_met(
+                &self.ctx.agent_login,
+                new_head_sha,
+                self.config.review.required_approvals,
+                detail.review_decision.as_deref(),
+                &reviews,
+            ) {
                 return Ok(None);
             }
-            self.ports
-                .github
-                .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_REVIEW.to_string()])
-                .await?;
         }
+        self.queue_for_review(&mut detail.pr, corr).await?;
         Ok(Some(CycleOutcome::PrAwaitingReview {
             issue_number,
             pr_number,
@@ -2896,6 +2997,28 @@ impl IssueAgentRunner {
         FailedJobLog {
             job_name: self.redact(&check.name),
             log,
+        }
+    }
+
+    fn record_completed_checks(
+        &self,
+        corr: &CorrelationContext,
+        head_sha: &str,
+        checks: &[CheckRunInfo],
+        seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
+    ) {
+        // Keep every attempt, not just the latest one used for gating.
+        for check in filter_external_ci_checks(checks) {
+            if is_check_completed(check)
+                && seen_completed.insert((
+                    check.kind,
+                    head_sha.to_string(),
+                    check.id,
+                    check.run_attempt,
+                ))
+            {
+                self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
+            }
         }
     }
 
@@ -2965,35 +3088,27 @@ impl IssueAgentRunner {
                         }
                     }
 
-                    // Keep every attempt, not just the latest one used for gating.
-                    for check in filter_external_ci_checks(&checks) {
-                        if !is_check_completed(check) {
-                            continue;
-                        }
-                        let key = (
-                            check.kind,
-                            head_sha.to_string(),
-                            check.id,
-                            check.run_attempt,
-                        );
-                        if seen_completed.insert(key) {
-                            self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
-                        }
-                    }
+                    self.record_completed_checks(corr, head_sha, &checks, seen_completed);
 
                     summary = self.head_ci(head_sha, &checks);
+                    // GitHub may never start CI on a conflicting head. Only
+                    // Stage 5c can use this result; a cleared conflict restarts CI checks.
+                    if summary.status != CiCheckStatus::Unavailable
+                        && needs_pre_review_sync(detail, self.config.merge.mode)
+                    {
+                        return CiWatchOutcome::SyncRequired;
+                    }
                     let waiting_for_rerun = is_post_rerun_snapshot_stale(
                         &post_rerun_baselines,
                         &checks,
                         &observed_non_terminal,
                     );
-                    // Hand scheduling back to the nonblocking author queue, or sync a
-                    // conflicting head. Neither path represents a successful CI run.
+                    // Hand scheduling back to the nonblocking author queue.
                     if !waiting_for_rerun
                         && (summary.status == CiCheckStatus::NotRequired
                             || (summary.status == CiCheckStatus::Missing
-                                && (is_pr_github_behind_or_conflicted(detail)
-                                    || (awaiting_review && !self.ci_expired(watch_start, now)))))
+                                && awaiting_review
+                                && !self.ci_expired(watch_start, now)))
                     {
                         return CiWatchOutcome::Completed(summary);
                     }
@@ -3543,6 +3658,7 @@ impl RerunDiagnostic {
 }
 
 enum CiWatchOutcome {
+    SyncRequired,
     Completed(fabrica_core::convergence::CiChecksSummary),
     Cancelled,
     TimedOut {

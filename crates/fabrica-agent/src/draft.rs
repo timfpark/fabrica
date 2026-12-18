@@ -1,14 +1,25 @@
 use crate::runner::{AgentError, IssueAgentRunner};
-use fabrica_core::agent::{AgentPullRequest, DraftTransitionOutcome};
+use fabrica_core::agent::{
+    AgentPullRequest, DraftTransitionOutcome, LABEL_NEEDS_REVIEW, has_any_label_ci,
+};
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    AuthoredPrDecision, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiReadMode,
-    is_draft_promotion_candidate,
+    AgentPullRequestDetail, AuthoredPrDecision, CheckRunInfo, CiCheckStatus, CiChecksSummary,
+    CiReadMode, ForegroundReason, is_pr_mergeability_unknown, needs_pre_review_sync,
 };
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, events};
 use serde_json::{Map, json};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+pub(crate) const MAX_MERGEABILITY_RETRIES: u32 = 3;
+
+pub(crate) struct QueueObservation {
+    pub checks: Vec<CheckRunInfo>,
+    pub summary: CiChecksSummary,
+    pub decision: AuthoredPrDecision,
+}
 
 static UNSUPPORTED_REPOS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -22,46 +33,101 @@ pub(crate) enum DraftChange {
 }
 
 impl IssueAgentRunner {
-    /// Return the checks for foreground selection even if the Draft stays queued.
-    pub(crate) async fn reconcile_draft(
+    /// GitHub computes mergeability asynchronously after a push. Never follow
+    /// that computation onto a replacement head or a retargeted PR.
+    pub(crate) async fn review_head(
+        &self,
+        number: u64,
+        head: &str,
+        branch: &str,
+        issue: u64,
+        poll_unknown: bool,
+    ) -> Result<Option<AgentPullRequestDetail>, AgentError> {
+        let mut retries = 0;
+        loop {
+            let detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, number)
+                .await?;
+            let pr = &detail.pr;
+            if !self.can_advance_owned_pr(pr)
+                || pr.head_ref != branch
+                || !pr.head_sha.eq_ignore_ascii_case(head)
+                || !self.pr_links_issue_verified(pr, issue, None).await
+            {
+                return Ok(None);
+            }
+            if !poll_unknown
+                || !is_pr_mergeability_unknown(&detail)
+                || retries == MAX_MERGEABILITY_RETRIES
+            {
+                return Ok(Some(detail));
+            }
+            if self
+                .ports
+                .runtime
+                .sleep_or_shutdown(Duration::from_secs(2))
+                .await
+            {
+                return Ok(None);
+            }
+            retries += 1;
+        }
+    }
+
+    /// Observation may promote a Draft but never performs a repair.
+    pub(crate) async fn reconcile_review_queue(
         &self,
         pr: &AgentPullRequest,
-        issue: Option<u64>,
-    ) -> Result<Option<(Vec<CheckRunInfo>, CiChecksSummary)>, AgentError> {
-        if !is_draft_promotion_candidate(pr, &self.ctx.agent_login, &self.ctx.default_branch)
-            || !self.draft_lifecycle_enabled()
-        {
+        issue: u64,
+    ) -> Result<Option<QueueObservation>, AgentError> {
+        if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
             return Ok(None);
         }
         let checks = self
             .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
             .await?;
         let summary = self.head_ci(&pr.head_sha, &checks);
-        if self.authored_pr_decision(pr, &pr.head_sha, &summary)
-            == AuthoredPrDecision::EligibleForPromotion
+        let mut decision = self.authored_pr_decision(pr, &pr.head_sha, &summary);
+        if summary.status != CiCheckStatus::Unavailable
+            && !matches!(
+                decision,
+                AuthoredPrDecision::Hold(_) | AuthoredPrDecision::Foreground(_)
+            )
         {
-            // GitHub's Ready mutation accepts only a node ID. Recheck the live PR
-            // against the checked head and resolved default branch before promotion.
-            let mut live = self
-                .ports
-                .github
-                .get_pr_uncached(&self.ctx.repo, pr.number)
+            let promote = decision == AuthoredPrDecision::EligibleForPromotion;
+            let Some(mut live) = self
+                .review_head(pr.number, &pr.head_sha, &pr.head_ref, issue, promote)
                 .await?
-                .pr;
-            if self.authored_pr_decision(&live, &pr.head_sha, &summary)
-                == AuthoredPrDecision::EligibleForPromotion
-            {
-                let mut corr = self.pr_corr(issue, pr.number, None);
-                corr.head_sha = Some(live.head_sha.clone());
+            else {
+                return Ok(None);
+            };
+            decision = self.authored_pr_decision(&live.pr, &pr.head_sha, &summary);
+            if matches!(decision, AuthoredPrDecision::Hold(_)) {
+                return Ok(None);
+            }
+            if needs_pre_review_sync(&live, self.config.merge.mode) {
+                decision = AuthoredPrDecision::Foreground(ForegroundReason::BaseSync);
+            } else if promote && decision == AuthoredPrDecision::EligibleForPromotion {
+                if !self.issue_allows_work(issue).await? {
+                    return Ok(None);
+                }
+                let mut corr = self.pr_corr(Some(issue), pr.number, None);
+                corr.head_sha = Some(live.pr.head_sha.clone());
                 let reason = if summary.status == CiCheckStatus::NotRequired {
                     DraftChange::CiNotRequired
                 } else {
                     DraftChange::CiPassed
                 };
-                self.change_draft_state(&mut live, reason, &corr).await?;
+                self.change_draft_state(&mut live.pr, reason, &corr).await?;
             }
         }
-        Ok(Some((checks, summary)))
+        Ok(Some(QueueObservation {
+            checks,
+            summary,
+            decision,
+        }))
     }
 
     pub(crate) fn draft_lifecycle_enabled(&self) -> bool {

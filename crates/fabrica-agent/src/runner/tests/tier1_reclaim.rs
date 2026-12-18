@@ -224,6 +224,7 @@ async fn review_ci_syncs_a_conflicting_revision_between_two_green_heads() {
     ]);
     let telemetry = RecordingTelemetry::new();
     let mut runner = author_runner(&github, &telemetry);
+    *git.remote.lock().unwrap() = Some(github.clone());
     runner.ports.git = git.clone();
     runner.ports.local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
     assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
@@ -246,7 +247,7 @@ async fn review_ci_syncs_a_conflicting_revision_between_two_green_heads() {
     );
     assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
     {
-        let mut state = github.0.lock().unwrap();
+        let state = github.0.lock().unwrap();
         assert_eq!(state.draft_transitions, [(95, false)]);
         assert!(
             state
@@ -260,10 +261,7 @@ async fn review_ci_syncs_a_conflicting_revision_between_two_green_heads() {
                 .iter()
                 .any(|(_, body)| body.contains("type=ci_fix"))
         );
-        state.open_prs[0].head_sha = synced;
-        state
-            .pr_mergeable
-            .insert(95, (Some(true), Some("clean".into()), None));
+        assert_eq!(state.open_prs[0].head_sha, synced);
     }
     assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
     assert_eq!(

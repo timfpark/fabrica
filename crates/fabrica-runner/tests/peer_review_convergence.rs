@@ -217,9 +217,14 @@ impl MockPrRecord {
         json!({"totalCount": nodes.len(), "pageInfo": {"hasNextPage":false}, "nodes":nodes})
     }
 
-    fn mergeable_state_for(&self, head_sha: &str) -> &str {
+    fn mergeable_state_for(&self, origin: &Path, head_sha: &str) -> &str {
         if self.behind_head.as_deref() == Some(head_sha) {
             "behind"
+        } else if self.mergeable_state == "dirty"
+            && run_git_bare(origin, &["merge-base", head_sha, &self.base_ref])
+                == run_git_bare(origin, &["rev-parse", &self.base_ref])
+        {
+            "clean"
         } else {
             &self.mergeable_state
         }
@@ -510,7 +515,7 @@ impl GhExecutor for MultiAgentMockGh {
                         "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                         "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                         "mergeable": pr.mergeable,
-                        "mergeable_state": pr.mergeable_state_for(&head_sha),
+                        "mergeable_state": pr.mergeable_state_for(&st.origin_dir, &head_sha),
                         "created_at": "2026-12-10T20:00:00Z"
                     })
                 })
@@ -757,7 +762,7 @@ impl GhExecutor for MultiAgentMockGh {
                 "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                 "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                 "mergeable": pr.mergeable,
-                "mergeable_state": pr.mergeable_state_for(&head_sha),
+                "mergeable_state": pr.mergeable_state_for(&st.origin_dir, &head_sha),
                 "created_at": "2026-12-10T20:00:00Z"
             })));
         }
@@ -1211,12 +1216,24 @@ fn build_agent_runner_with_branch(
 
 #[tokio::test]
 async fn two_decoupled_agents_author_peer_review_address_feedback_sync_main_and_converge() {
-    converge_after_main_advances(true).await;
+    converge_after_main_advances(BaseAdvance::RequiredAfterApproval).await;
 }
 
 #[tokio::test]
 async fn stage5c_merges_clean_peer_approved_head_without_sync_when_main_advances() {
-    converge_after_main_advances(false).await;
+    converge_after_main_advances(BaseAdvance::Clean).await;
+}
+
+#[tokio::test]
+async fn stage5c_known_conflict_and_one_finding_need_only_two_reviews() {
+    converge_after_main_advances(BaseAdvance::ConflictBeforeFeedback).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum BaseAdvance {
+    Clean,
+    ConflictBeforeFeedback,
+    RequiredAfterApproval,
 }
 
 async fn review_synced_head(
@@ -1254,7 +1271,7 @@ async fn review_synced_head(
     );
 }
 
-async fn converge_after_main_advances(require_up_to_date: bool) {
+async fn converge_after_main_advances(advance: BaseAdvance) {
     let (repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -1323,6 +1340,14 @@ elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
   git -C "$WORKDIR" commit -q -m "fix: return 42 per peer review"
   cat <<'EOF'
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated return value to 42\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated feature() to return 42.\",\"commit_sha\":\"fixed\"},{\"thread_id\":\"review:1\",\"action\":\"deferred\",\"rationale\":\"Out-of-diff note deferred for Stage 7 follow-up.\",\"commit_sha\":null}],\"commits_created\":true,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`conflict_resolution`)' "$PROMPT_FILE"; then
+  grep -q '^<<<<<<<' "$WORKDIR/src/lib.rs"
+  printf 'pub fn base() -> i32 { 1 }\npub fn other() {}\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "fix: keep both changes"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"conflict_resolution\",\"summary\":\"Kept both functions\",\"status\":\"resolved\",\"resolved_files\":[{\"path\":\"src/lib.rs\",\"resolution_summary\":\"Preserved both functions\"}],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
   cat <<'EOF'
@@ -1495,7 +1520,19 @@ fi
         assert_eq!(st.prs[0].assignees.len(), 0);
     }
 
-    // 4. Author resumes actionable PR #100 in Tier 1c -> Stage 5a implements fix, passes ./check.sh, pushes sha_v2, replies on thread, re-applies needs-review
+    // #969: the base conflict is already known when the author addresses the finding.
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        std::fs::write(
+            clone_peer.join("src/lib.rs"),
+            "pub fn base() -> i32 { 1 }\npub fn other() {}\n",
+        )
+        .unwrap();
+        run_git(&clone_peer, &["commit", "-am", "feat: add other function"]);
+        run_git(&clone_peer, &["push", "origin", "main"]);
+        gh_state.lock().unwrap().prs[0].mergeable_state = "dirty".into();
+    }
+
+    // 4. Only release the corrected head after any known conflict is resolved.
     let awaited = author.run_once().await.unwrap();
     let sha_v2 = match awaited {
         CycleOutcome::PrAwaitingReview {
@@ -1506,6 +1543,12 @@ fi
         other => panic!("expected PrAwaitingReview after Stage 5a, got {other:?}"),
     };
     assert_ne!(sha_v2, sha_v1);
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        let source = run_git_bare(&origin, &["show", &format!("{sha_v2}:src/lib.rs")]);
+        assert!(source.contains("pub fn other()"));
+        assert!(source.contains("pub fn feature() -> i32 { 42 }"));
+        gh_state.lock().unwrap().prs[0].mergeable_state = "clean".into();
+    }
     assert_eq!(
         gh_state.lock().unwrap().thread_replies.len(),
         1,
@@ -1571,7 +1614,7 @@ fi
     run_git(&advancer, &["add", "CHANGELOG.md"]);
     run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
     run_git(&advancer, &["push", "origin", "main"]);
-    if require_up_to_date {
+    if advance == BaseAdvance::RequiredAfterApproval {
         gh_state.lock().unwrap().prs[0].behind_head = Some(sha_v2.clone());
         review_synced_head(&mut author, &mut peer, &gh_state).await;
     }
@@ -1599,21 +1642,22 @@ fi
         assert_eq!(approval["commit_id"], merge_commit_sha);
         assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
-        if require_up_to_date {
-            assert_ne!(merge_commit_sha, sha_v2);
+        let late = advance == BaseAdvance::RequiredAfterApproval;
+        assert_eq!(st.submitted_review_payloads.len(), if late { 3 } else { 2 });
+        assert_eq!(merge_commit_sha != sha_v2, late);
+        if advance == BaseAdvance::Clean {
+            assert!(
+                !pr_comments
+                    .iter()
+                    .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync"))
+            );
+        } else {
             assert!(pr_comments.iter().any(|c| {
                 c["body"]
                     .as_str()
                     .unwrap_or("")
                     .contains(&format!("type=sync count=1 head={merge_commit_sha}"))
             }));
-        } else {
-            assert_eq!(merge_commit_sha, sha_v2);
-            assert!(
-                !pr_comments
-                    .iter()
-                    .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync"))
-            );
         }
         assert_eq!(st.merged_prs.len(), 1);
         assert_eq!(st.merged_prs[0].0, 100);
@@ -1666,7 +1710,7 @@ fi
     assert!(author_log_str.contains("\"event\":\"pr.merged\""));
     assert!(author_log_str.contains("\"event\":\"backlog.updated\""));
     assert!(author_log_str.contains("\"event\":\"issue.completed\""));
-    if !require_up_to_date {
+    if advance == BaseAdvance::Clean {
         assert!(author_log_str.lines().any(|line| {
             line.contains("\"event\":\"issue.completed\"") && line.contains("\"sync_attempts\":0")
         }));

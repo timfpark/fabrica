@@ -8,7 +8,8 @@ use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
-    IssueAssignmentEvent, MergePullRequestResult, ReviewRequestOutcome,
+    IssueAssignmentEvent, LabelApplication, LabeledBacklogItem, MergePullRequestResult,
+    ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -29,7 +30,7 @@ use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
 use serde_json::{Map, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -208,15 +209,15 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
-    fn latest_label_actor<'a>(
+    fn latest_label_application<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Option<fabrica_core::routing::Actor>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .latest_label_actor(repo, issue_number, label)
+                .latest_label_application(repo, issue_number, label)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
@@ -880,7 +881,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         repo: &'a str,
         target: &'a BacklogTarget,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>> {
         Box::pin(async move {
             let backlog = require_issue_target(target)?;
             let (issues, _) = self
@@ -891,7 +892,10 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             if issues.is_empty() {
                 return Ok(Vec::new());
             }
-            let numbers: BTreeSet<_> = issues.into_iter().map(|issue| issue.number).collect();
+            let mut labeled: BTreeMap<_, _> = issues
+                .into_iter()
+                .map(|issue| (issue.number, issue.labels))
+                .collect();
             let issue = self
                 .gh
                 .get_issue(repo, backlog)
@@ -904,12 +908,13 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             };
             Ok(doc
                 .valid_rows()
-                .filter(|(_, row)| {
-                    row.issue_number != backlog && numbers.contains(&row.issue_number)
-                })
-                .map(|(_, row)| EligibleBacklogItem {
-                    issue_number: row.issue_number,
-                    subsystems: row.subsystems.clone(),
+                .filter(|(_, row)| row.issue_number != backlog)
+                .filter_map(|(_, row)| {
+                    let labels = labeled.remove(&row.issue_number)?;
+                    Some(LabeledBacklogItem {
+                        row: row.clone(),
+                        labels: labels.into_iter().map(|label| label.name).collect(),
+                    })
                 })
                 .collect())
         })
@@ -1315,13 +1320,11 @@ mod tests {
             .list_labeled_backlog_items("example-org/example-repo", &target, "needs-clarification")
             .await
             .unwrap();
-        assert_eq!(
-            labeled,
-            [EligibleBacklogItem {
-                issue_number: 14,
-                subsystems: vec!["core".into()]
-            }]
-        );
+        assert_eq!(labeled.len(), 1);
+        assert_eq!(labeled[0].row.issue_number, 14);
+        assert_eq!(labeled[0].row.subsystems, ["core"]);
+        assert_eq!(labeled[0].row.outcome, "Blocked");
+        assert_eq!(labeled[0].labels, ["needs-clarification"]);
     }
 
     #[tokio::test]

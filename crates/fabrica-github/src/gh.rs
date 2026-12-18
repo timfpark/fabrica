@@ -2,7 +2,7 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    MergePullRequestResult, ReviewRequestOutcome,
+    LabelApplication, MergePullRequestResult, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -2667,12 +2667,12 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
-    pub async fn latest_label_actor(
+    pub async fn latest_label_application(
         &self,
         repo: &str,
         issue_number: u64,
         label: &str,
-    ) -> Result<Option<Actor>, GhError> {
+    ) -> Result<Option<LabelApplication>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
         let (events, _) = self
             .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
@@ -2688,14 +2688,17 @@ impl<E: GhExecutor> GhClient<E> {
                         .is_some_and(|l| l.name.eq_ignore_ascii_case(label))
             })
             .filter(|event| event.event.as_deref() == Some("labeled"))
-            .and_then(|event| event.actor)
-            .filter(|actor| {
+            .and_then(|event| {
+                let actor = event.actor?;
                 actor
                     .user_type
                     .as_deref()
                     .is_none_or(|kind| kind == "User" || kind == "Bot")
-            })
-            .map(|actor| actor.to_actor()))
+                    .then(|| LabelApplication {
+                        actor: actor.to_actor(),
+                        created_at: event.created_at,
+                    })
+            }))
     }
 
     /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
@@ -6627,7 +6630,7 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"[
             {"event":"unlabeled","label":{"name":"needs-decomposition"}},
-            {"event":"labeled","label":{"name":"Needs-Decomposition"},"actor":{"login":"peer","type":"Bot"}},
+            {"event":"labeled","label":{"name":"Needs-Decomposition"},"actor":{"login":"peer","type":"Bot"},"created_at":"2026-12-10T15:00:00Z"},
             {"event":"labeled","label":{"name":"other"},"actor":{"login":"alice","type":"User"}}
         ]"#,
         );
@@ -6639,10 +6642,16 @@ X-RateLimit-Remaining: 4990\r\n\
         ]"#,
         );
         let client = check_client(vec![first, second, removed]);
-        for expected in [Some(Actor::bot("peer")), None] {
+        for expected in [
+            Some(LabelApplication {
+                actor: Actor::bot("peer"),
+                created_at: Some("2026-12-10T15:00:00Z".parse().unwrap()),
+            }),
+            None,
+        ] {
             assert_eq!(
                 client
-                    .latest_label_actor("example-org/example-repo", 77, "needs-decomposition")
+                    .latest_label_application("example-org/example-repo", 77, "needs-decomposition")
                     .await
                     .unwrap(),
                 expected

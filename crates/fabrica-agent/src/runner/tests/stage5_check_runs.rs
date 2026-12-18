@@ -33,7 +33,7 @@ async fn assert_push_escalated(
         .register_str("synthetic-private-value");
 
     assert_eq!(
-        runner.run_once().await.unwrap(),
+        Box::pin(runner.run_once()).await.unwrap(),
         CycleOutcome::Escalated {
             issue_number: 12,
             reason_code: "check_run_publish_failed".into(),
@@ -43,7 +43,10 @@ async fn assert_push_escalated(
     github.0.lock().unwrap().open_prs[0]
         .head_sha
         .clone_from(&pushed);
-    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        Box::pin(runner.run_once()).await.unwrap(),
+        CycleOutcome::Idle
+    );
     assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
 
     let state = github.0.lock().unwrap();
@@ -172,8 +175,7 @@ fn rework_state() -> FakeGitHubState {
     }
 }
 
-#[tokio::test]
-async fn stage5b_records_ci_fix_before_escalating() {
+fn ci_fix_fixture() -> (FakeGitHubState, Arc<FakeStageRunner>) {
     let mut state = rework_state();
     state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
     state.check_runs.insert(
@@ -203,7 +205,80 @@ async fn stage5b_records_ci_fix_before_escalating() {
             0.5,
         ))
     })]);
+    (state, stages)
+}
+
+#[tokio::test]
+async fn stage5b_records_ci_fix_before_escalating() {
+    let (state, stages) = ci_fix_fixture();
     assert_push_escalated(state, rework_git(), stages, AttemptType::CiFix, 0.5).await;
+}
+
+#[tokio::test]
+async fn pre_review_ci_fix_rechecks_the_pushed_head_before_returning_to_ready() {
+    let (mut state, stages) = ci_fix_fixture();
+    state
+        .mergeability_after_push
+        .push_back((Some(true), Some("behind".into()), None));
+    let github = FakeGitHub::new(state);
+    let git = rework_git();
+    let synced = "d".repeat(40);
+    git.origin_main_ancestors.lock().unwrap().push_back(false);
+    git.head_shas
+        .lock()
+        .unwrap()
+        .extend(std::iter::repeat_n(synced.clone(), 3));
+    *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::MergedCleanly {
+        new_head_sha: synced.clone(),
+    }]);
+    let checks = FakeLocalChecks::new(vec![gate_result(true, 0, ""), gate_result(true, 0, "")]);
+    let mut runner = suggestion_runner(
+        github.clone(),
+        git.clone(),
+        stages,
+        checks.clone(),
+        RecordingTelemetry::new(),
+    );
+    runner.config.review.wait_for_ci = false;
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 12,
+            pr_number: 70,
+            head_sha: synced,
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.draft_transitions, [(70, true), (70, false)]);
+    assert_eq!(git.pushed_branches.lock().unwrap().len(), 2);
+    assert_eq!(checks.calls.lock().unwrap().len(), 2);
+    assert_eq!(state.merge_pr_attempts, 0);
+}
+
+#[tokio::test]
+async fn pre_review_discards_sync_if_the_head_moves_during_local_work() {
+    let (mut state, git) = sync_fixture();
+    state.pr_reviews.clear();
+    let old = state.open_prs[0].head_sha.clone();
+    state.pr_head_sha_on_get.insert(
+        70,
+        VecDeque::from([old.clone(), old.clone(), old, "e".repeat(40)]),
+    );
+    let github = FakeGitHub::new(state);
+    let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+    let mut runner = suggestion_runner(
+        github.clone(),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        checks.clone(),
+        RecordingTelemetry::new(),
+    );
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(checks.calls.lock().unwrap().len(), 1);
+    assert!(git.pushed_branches.lock().unwrap().is_empty());
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.added_labels, []);
+    assert_eq!(state.posted_comments, []);
 }
 
 fn sync_fixture() -> (FakeGitHubState, Arc<FakeGitWorkspace>) {
@@ -237,6 +312,140 @@ fn sync_fixture() -> (FakeGitHubState, Arc<FakeGitWorkspace>) {
             new_head_sha: "c".repeat(40),
         });
     (state, git)
+}
+
+#[tokio::test]
+async fn pre_review_stage3_withholds_queue_on_a_conflict_after_unknown_mergeability() {
+    let mut state = FakeGitHubState::default();
+    state
+        .issues
+        .insert(12, base_issue(12, &["agent-alpha"], &[]));
+    state.pr_mergeable_on_get.insert(
+        100,
+        VecDeque::from([
+            (None, None, None),
+            (Some(false), Some("dirty".into()), None),
+        ]),
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        ready_and_impl_stage_runner(),
+        FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+    runner.config.review.wait_for_ci = false;
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrOpened { .. }
+    ));
+    let state = github.0.lock().unwrap();
+    assert!(state.pr_mergeable_on_get[&100].is_empty());
+    assert!(
+        !state
+            .added_labels
+            .iter()
+            .any(|(number, labels)| *number == 100 && labels.contains(&LABEL_NEEDS_REVIEW.into()))
+    );
+}
+
+#[tokio::test]
+async fn pre_review_sync_respects_claims_repairs_without_ci_and_shares_durable_limit() {
+    for draft in [false, true] {
+        let (mut state, git) = sync_fixture();
+        state.pr_reviews.clear();
+        state
+            .pr_mergeable
+            .insert(70, (Some(false), Some("dirty".into()), None));
+        state.check_runs.clear();
+        let pr = &mut state.open_prs[0];
+        pr.labels.push(LABEL_NEEDS_REVIEW.into());
+        pr.is_draft = draft;
+        if !draft {
+            pr.assignees.push("agent-beta".into());
+            state.check_runs.insert(
+                pr.head_sha.clone(),
+                vec![make_check(1, "CI", "queued", None, None)],
+            );
+        }
+        let github = FakeGitHub::new(state);
+        let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+        let author = || {
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_sync_attempts = 1;
+            make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                checks.clone(),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            )
+        };
+        if !draft {
+            assert_eq!(author().run_once().await.unwrap(), CycleOutcome::Idle);
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            let mut state = github.0.lock().unwrap();
+            assert_eq!(state.open_prs[0].assignees, ["agent-beta"]);
+            state.open_prs[0].assignees.clear();
+        }
+        let synced = "c".repeat(40);
+        assert_eq!(
+            author().run_once().await.unwrap(),
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 70,
+                head_sha: synced.clone()
+            }
+        );
+        assert_eq!(checks.calls.lock().unwrap().len(), 1);
+        {
+            let mut state = github.0.lock().unwrap();
+            assert!(state.open_prs[0].is_draft);
+            assert!(!state.draft_transitions.contains(&(70, false)));
+            assert_eq!(state.open_prs[0].head_sha, synced);
+            state.open_prs[0].labels.clear();
+            state.open_prs[0].is_draft = false;
+            state
+                .pr_mergeable
+                .insert(70, (Some(true), Some("behind".into()), None));
+            state.pr_reviews.insert(
+                70,
+                vec![PrReview {
+                    id: 2,
+                    author: "agent-beta".into(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".into(),
+                    commit_id: Some(synced.clone()),
+                    body: "Approved".into(),
+                    submitted_at: None,
+                }],
+            );
+            state.check_runs.insert(
+                synced,
+                vec![make_check(2, "CI", "completed", Some("success"), None)],
+            );
+        }
+        assert_eq!(
+            author().run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "max_sync_attempts_exceeded".into()
+            }
+        );
+        assert_eq!(git.pushed_branches.lock().unwrap().len(), 1);
+        assert!(
+            github.0.lock().unwrap().open_prs[0]
+                .labels
+                .contains(&LABEL_NEEDS_HUMAN.into())
+        );
+    }
 }
 
 #[tokio::test]

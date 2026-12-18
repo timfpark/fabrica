@@ -554,11 +554,14 @@ impl CopilotUsage {
         let finite_f64 = |val: Option<&Value>| -> Option<f64> {
             val.and_then(Value::as_f64).filter(|v| v.is_finite())
         };
-        let is_credits_unavailable = |obj: &Value| -> bool {
-            obj.get("aiCreditsStatus")
-                .and_then(Value::as_str)
-                .is_some_and(|status| status.eq_ignore_ascii_case("unavailable"))
+        let credits_complete = |obj: &Value| -> bool {
+            obj.get("aiCreditsStatus").is_none_or(|status| {
+                status
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("complete"))
+            })
         };
+        let nano_aiu = |obj: &Value| finite_f64(obj.get("totalNanoAiu")).filter(|v| *v >= 0.0);
         let u64_in = |obj: &Value, keys: &[&str]| -> Option<u64> {
             for &k in keys {
                 if let Some(v) = obj.get(k).and_then(Value::as_u64) {
@@ -612,6 +615,8 @@ impl CopilotUsage {
             .or_else(|| root.get("modelMetrics"))
             .and_then(Value::as_object)
         {
+            // A missing measurement invalidates the entire sum, not the other metrics.
+            mm_nano_aiu = (!models.is_empty()).then_some(0.0);
             for model in models.values() {
                 if let Some(usage) = model.get("usage") {
                     add_token_count(
@@ -635,26 +640,24 @@ impl CopilotUsage {
                         u64_in(usage, &["reasoningTokens", "reasoning_tokens"]),
                     );
                 }
-                if !is_credits_unavailable(model) {
-                    add_float_metric(&mut mm_nano_aiu, finite_f64(model.get("totalNanoAiu")));
-                }
+                mm_nano_aiu = mm_nano_aiu
+                    .zip(nano_aiu(model).filter(|_| credits_complete(model)))
+                    .map(|(sum, cost)| sum + cost)
+                    .filter(|sum| sum.is_finite());
                 if let Some(requests) = model.get("requests") {
                     add_float_metric(&mut mm_premium_cost, finite_f64(requests.get("cost")));
                 }
             }
         }
 
-        let ai_credits = if is_credits_unavailable(value) || is_credits_unavailable(root) {
-            None
+        let ai_credits = if credits_complete(value) && credits_complete(root) {
+            nano_aiu(value)
+                .or_else(|| nano_aiu(root))
+                .or(mm_nano_aiu)
+                .map(|nano| nano / NANO_AIU_PER_CREDIT)
+                .or_else(|| f64_of(&["ai_credits", "aiCredits", "credits"]).filter(|v| *v >= 0.0))
         } else {
-            finite_f64(
-                value
-                    .get("totalNanoAiu")
-                    .or_else(|| root.get("totalNanoAiu")),
-            )
-            .or(mm_nano_aiu)
-            .map(|nano| nano / NANO_AIU_PER_CREDIT)
-            .or_else(|| f64_of(&["ai_credits", "aiCredits", "credits"]))
+            None
         };
 
         let premium_requests = finite_f64(
@@ -2110,6 +2113,57 @@ mod tests {
         let empty = CopilotUsage::parse_json_str(r#"{"unexpected":true}"#).unwrap();
         assert!(empty.is_empty());
         assert!(CopilotUsage::parse_json_str("not-json").is_err());
+    }
+
+    #[test]
+    fn incomplete_model_credits_do_not_hide_other_usage() {
+        use serde_json::json;
+
+        for mut model in [
+            json!({"totalNanoAiu": 0, "aiCreditsStatus": "unavailable"}),
+            json!({"totalNanoAiu": 1, "aiCreditsStatus": "partial"}),
+            json!({}),
+            json!({"totalNanoAiu": "invalid"}),
+            json!({"totalNanoAiu": -1}),
+        ] {
+            model["usage"] = json!({"inputTokens": 7});
+            model["requests"] = json!({"cost": 0.5});
+            let mut payload = json!({"modelMetrics": {
+                "first": {"totalNanoAiu": 4_000_000_000_u64, "usage": {"inputTokens": 3}},
+                "second": model
+            }});
+            let parsed = CopilotUsage::from_json_value(&payload);
+            assert_eq!(parsed.ai_credits, None, "{payload}");
+            assert_eq!(parsed.input_tokens, Some(10));
+            assert_eq!(parsed.premium_requests, Some(0.5));
+
+            payload["aiCreditsStatus"] = json!("complete");
+            payload["totalNanoAiu"] = json!(5_000_000_000_u64);
+            assert_eq!(
+                CopilotUsage::from_json_value(&payload).ai_credits,
+                Some(5.0)
+            );
+        }
+    }
+
+    #[test]
+    fn model_credits_distinguish_measured_zero_from_unknown() {
+        use serde_json::json;
+
+        let mut payload = json!({"usage": {"modelMetrics": {}}});
+        assert_eq!(CopilotUsage::from_json_value(&payload).ai_credits, None);
+        payload["usage"]["modelMetrics"]["second"] = json!({"totalNanoAiu": 0});
+        assert_eq!(
+            CopilotUsage::from_json_value(&payload).ai_credits,
+            Some(0.0)
+        );
+        payload["usage"]["modelMetrics"]["first"] = json!({});
+        assert_eq!(CopilotUsage::from_json_value(&payload).ai_credits, None);
+        payload["usage"]["aiCredits"] = json!(0);
+        assert_eq!(
+            CopilotUsage::from_json_value(&payload).ai_credits,
+            Some(0.0)
+        );
     }
 
     fn log_record_timestamp() -> DateTime<Utc> {

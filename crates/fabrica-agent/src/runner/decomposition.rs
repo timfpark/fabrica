@@ -33,6 +33,7 @@ const PROPOSAL_PAYLOAD: &str = "<details><summary>Full proposal</summary>";
 struct PendingProposal<'a> {
     comment: &'a AgentIssueComment,
     hash: String,
+    trigger: TriggerSource,
 }
 
 impl PendingProposal<'_> {
@@ -127,6 +128,19 @@ impl IssueAgentRunner {
         self.ports.telemetry.emit(record);
     }
 
+    fn report_backlog_error(&self, number: u64, trigger: TriggerSource, error: &AgentPortError) {
+        if matches!(error, AgentPortError::Backlog(_)) {
+            self.emit_decomposition(
+                number,
+                &Event::Failed {
+                    trigger_source: trigger,
+                    reason_code: Failure::BacklogError,
+                    details: &error.to_string(),
+                },
+            );
+        }
+    }
+
     pub(super) async fn decompose_issue(
         &self,
         issue: &AgentIssue,
@@ -147,15 +161,8 @@ impl IssueAgentRunner {
         self.finish_decomposition(issue.number, trigger, start, result)
             .await
             .inspect_err(|error| {
-                if matches!(error, AgentError::Port(AgentPortError::Backlog(_))) {
-                    self.emit_decomposition(
-                        issue.number,
-                        &Event::Failed {
-                            trigger_source: trigger,
-                            reason_code: Failure::BacklogError,
-                            details: &error.to_string(),
-                        },
-                    );
+                if let AgentError::Port(error) = error {
+                    self.report_backlog_error(issue.number, trigger, error);
                 }
             })
     }
@@ -254,27 +261,35 @@ impl IssueAgentRunner {
                 reason_code: "decomposition".into(),
             });
         };
+        Ok(self.proposed_outcome(number, trigger, start, proposal.id, &proposal.plan))
+    }
+
+    fn proposed_outcome(
+        &self,
+        number: u64,
+        trigger: TriggerSource,
+        start: chrono::DateTime<chrono::Utc>,
+        id: String,
+        plan: &DecompositionOutput,
+    ) -> CycleOutcome {
         self.emit_decomposition(
             number,
             &Event::Proposed {
-                proposal_id: &proposal.id,
+                proposal_id: &id,
                 trigger_source: trigger,
                 delivery_surface: DeliverySurface::ParentIssueComment,
-                child_count: proposal.plan.children.len(),
-                open_decision_count: proposal.plan.open_design_decisions.len(),
-                parent_disposition: proposal
-                    .plan
-                    .parent_disposition
-                    .expect("validated disposition"),
+                child_count: plan.children.len(),
+                open_decision_count: plan.open_design_decisions.len(),
+                parent_disposition: plan.parent_disposition.expect("validated disposition"),
                 duration_ms: (self.ports.runtime.now_utc() - start)
                     .num_milliseconds()
                     .unsigned_abs(),
             },
         );
-        Ok(CycleOutcome::DecompositionProposed {
+        CycleOutcome::DecompositionProposed {
             issue_number: number,
-            proposal_id: proposal.id,
-        })
+            proposal_id: id,
+        }
     }
 
     async fn release_closed_parent(
@@ -329,8 +344,9 @@ impl IssueAgentRunner {
             let actor = self
                 .ports
                 .github
-                .latest_label_actor(repo, number, LABEL)
-                .await?;
+                .latest_label_application(repo, number, LABEL)
+                .await?
+                .map(|application| application.actor);
             let authorized = if let Some(actor) = actor.filter(|a| !a.is_bot) {
                 let actor = MarkerActor::new(actor.login).with_user_type(ActorUserType::User);
                 self.resolve_trusted_actor_policy_for_actors([actor.clone()])
@@ -554,6 +570,12 @@ impl IssueAgentRunner {
                             PendingProposal {
                                 comment,
                                 hash: marker.field("hash").expect("verified hash").to_owned(),
+                                trigger: match marker.field("trigger") {
+                                    Some("manual_label") => TriggerSource::ManualLabel,
+                                    Some("stage2_too_complex") => TriggerSource::Stage2TooComplex,
+                                    Some("proactive_grooming") => TriggerSource::ProactiveGrooming,
+                                    _ => unreachable!("verified trigger"),
+                                },
                             },
                         );
                     }
