@@ -104,7 +104,11 @@ enum EtagKey {
     PrTimeline(String, u64),
     IssueSnapshot(String, u64),
     PrSnapshot(String, u64),
-    RecentIssues(String),
+}
+
+struct SweepCheckpoint {
+    since: DateTime<Utc>,
+    etag: Option<String>,
 }
 
 /// Read-only background GitHub timeline reconciler programmed against `fabrica-core`'s
@@ -118,7 +122,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     etags: RwLock<HashMap<EtagKey, String>>,
     excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
-    last_sweep_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
+    sweep_checkpoints: RwLock<BTreeMap<String, SweepCheckpoint>>,
 }
 
 impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelineReconciler<S, C> {
@@ -132,7 +136,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             etags: RwLock::new(HashMap::new()),
             excluded_backlog_issues: RwLock::new(HashSet::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
-            last_sweep_at: RwLock::new(BTreeMap::new()),
+            sweep_checkpoints: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -534,8 +538,15 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         since: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
-        let etag_key = EtagKey::RecentIssues(repo.to_string());
-        let cached_etag = self.get_etag(&etag_key);
+        // Pin the initial lookback before any fallible work so it cannot slide past a failed issue.
+        let cached_etag = self
+            .sweep_checkpoints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(repo.to_owned())
+            .or_insert(SweepCheckpoint { since, etag: None })
+            .etag
+            .clone();
 
         let response = self
             .client
@@ -547,9 +558,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             ..ReconcilePassSummary::default()
         };
 
-        match response {
+        let etag = match response {
             ConditionalResponse::NotModified => {
                 summary.not_modified = true;
+                cached_etag
             }
             ConditionalResponse::Modified { value, etag } => {
                 let lifecycles = self.list_all_lifecycles_for_repo(repo).await?;
@@ -611,17 +623,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     }
                 }
 
-                if summary.failed_issues == 0 {
-                    self.set_etag(etag_key, etag);
-                }
+                etag.filter(|tag| !tag.trim().is_empty())
             }
+        };
+
+        if summary.failed_issues == 0 {
+            let checkpoint = SweepCheckpoint {
+                since: now - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS),
+                etag,
+            };
+            self.sweep_checkpoints
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(repo.to_owned(), checkpoint);
         }
 
         self.record_repo_sync(repo, now);
-        self.last_sweep_at
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(repo.to_string(), now);
         Ok(summary)
     }
 
@@ -1003,14 +1020,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     fn compute_sweep_since(&self, repo: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-        let last = self
-            .last_sweep_at
+        if let Some(checkpoint) = self
+            .sweep_checkpoints
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(repo)
-            .copied();
-        if let Some(prev) = last {
-            prev - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS)
+        {
+            checkpoint.since
         } else {
             let lookback = ChronoDuration::from_std(self.config.sweep_lookback)
                 .unwrap_or_else(|_| ChronoDuration::seconds(3600));
@@ -1617,6 +1633,7 @@ mod tests {
         timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
         timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
         recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
+        sweep_requests: HashMap<String, Vec<DateTime<Utc>>>,
         issue_snapshot_calls: HashMap<(String, u64), usize>,
         calls: usize,
     }
@@ -1800,7 +1817,7 @@ mod tests {
         fn list_recently_updated_issues<'a>(
             &'a self,
             repo: &'a str,
-            _since: DateTime<Utc>,
+            since: DateTime<Utc>,
             etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1809,6 +1826,10 @@ mod tests {
             Box::pin(async move {
                 let mut st = self.state.lock().unwrap();
                 st.calls += 1;
+                st.sweep_requests
+                    .entry(repo.to_owned())
+                    .or_default()
+                    .push(since);
                 let Some((issues, current_etag)) = st.recent_issues.get(repo) else {
                     return Ok(ConditionalResponse::Modified {
                         value: Vec::new(),
@@ -1819,7 +1840,11 @@ mod tests {
                     return Ok(ConditionalResponse::NotModified);
                 }
                 Ok(ConditionalResponse::Modified {
-                    value: issues.clone(),
+                    value: issues
+                        .iter()
+                        .filter(|issue| issue.updated_at > since)
+                        .cloned()
+                        .collect(),
                     etag: Some(current_etag.clone()),
                 })
             })
@@ -2265,6 +2290,101 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(35)).await;
         tx.send(true).unwrap();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_initial_sweep_retries_the_original_lookback() {
+        check_partial_sweep_retry(None, dt("2026-12-11T09:31:00Z")).await;
+    }
+
+    #[tokio::test]
+    async fn partial_incremental_sweep_retries_from_the_last_success() {
+        check_partial_sweep_retry(Some(dt("2026-12-11T10:25:00Z")), dt("2026-12-11T10:25:00Z"))
+            .await;
+    }
+
+    async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: DateTime<Utc>) {
+        let repo = "octo/demo";
+        let other = "octo/other";
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos([repo, other]),
+        );
+        let sweep = async |repo: &str, now| {
+            let since = reconciler.compute_sweep_since(repo, now);
+            reconciler.reconcile_sweep(repo, since, now).await.unwrap()
+        };
+        if let Some(now) = previous {
+            client.set_recent_issues(repo, vec![], "\"before\"");
+            sweep(repo, now).await;
+        }
+
+        let issues = [30, 31].map(|number| GitHubIssueSnapshot {
+            number,
+            state: "open".into(),
+            state_reason: None,
+            labels: vec![],
+            created_at: dt("2026-12-11T09:00:00Z"),
+            closed_at: None,
+            updated_at,
+        });
+        client.set_recent_issues(repo, issues.into(), "\"changed\"");
+        store.fail_next_lifecycle_upsert("transient write failure");
+        let now = dt("2026-12-11T10:30:00Z");
+        let partial = sweep(repo, now).await;
+        assert_eq!(partial.failed_issues, 1);
+        assert_eq!(partial.issues_reconciled, 1);
+        assert!(store.get_issue_lifecycle(repo, 30).await.unwrap().is_none());
+        assert!(store.get_issue_lifecycle(repo, 31).await.unwrap().is_some());
+        sweep(other, now).await;
+
+        let retry_at = dt("2026-12-11T10:35:00Z");
+        sweep(other, retry_at).await;
+        let retry = sweep(repo, retry_at).await;
+        assert_eq!(retry.failed_issues, 0);
+        assert_eq!(retry.issues_reconciled, 2);
+        assert_eq!(retry.inserted_github_events, 0);
+        for number in [30, 31] {
+            assert!(
+                store
+                    .get_issue_lifecycle(repo, number)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                store
+                    .get_issue_github_timeline(repo, number)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        assert!(sweep(repo, dt("2026-12-11T10:40:00Z")).await.not_modified);
+        assert!(sweep(repo, dt("2026-12-11T10:45:00Z")).await.not_modified);
+        let state = client.state.lock().unwrap();
+        let requests = &state.sweep_requests[repo];
+        let start = usize::from(previous.is_some());
+        let since = if previous.is_some() {
+            dt("2026-12-11T10:24:30Z")
+        } else {
+            dt("2026-12-11T09:30:00Z")
+        };
+        assert_eq!(
+            &requests[start..],
+            &[
+                since,
+                since,
+                dt("2026-12-11T10:34:30Z"),
+                dt("2026-12-11T10:39:30Z")
+            ]
+        );
+        assert_eq!(state.sweep_requests[other][1], dt("2026-12-11T10:29:30Z"));
     }
 
     #[tokio::test]
