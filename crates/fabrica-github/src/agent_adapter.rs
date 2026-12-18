@@ -781,6 +781,49 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn close_superseded_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .close_issue_with_reason(repo, issue_number, "not_planned")
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn list_decomposition_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        posted: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+        Box::pin(async move {
+            let issues = self
+                .gh
+                .list_decomposition_candidates(repo, posted)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            Ok(issues.into_iter().map(map_issue).collect())
+        })
+    }
+
+    fn create_decomposition_child<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .create_issue_with_retry(repo, title, body, labels, &[], false)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn create_issue<'a>(
         &'a self,
         repo: &'a str,

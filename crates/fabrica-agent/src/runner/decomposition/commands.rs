@@ -3,7 +3,7 @@ use super::{
     DecompositionVerdict, Event, IssueAgentRunner, LABEL, LABEL_NEEDS_CLARIFICATION,
     LABEL_NEEDS_HUMAN, MarkerEntityType, MarkerSurface, PROPOSAL_PAYLOAD, PendingProposal,
     ReasoningStage, SplitHistory, TriggerSource, comment_actor, fingerprint, issue_hash,
-    verify_release,
+    materialize::ApprovedSplit, verify_release,
 };
 use fabrica_core::agent::{LabeledBacklogItem, has_any_label_ci};
 use fabrica_core::backlog::{OUTCOME_IN_PROGRESS, ValidBacklogRow};
@@ -11,13 +11,6 @@ use fabrica_core::decomposition::{SplitAction, parse_split_commands};
 use fabrica_core::marker::{
     MarkerRejection, MarkerRejectionReason, TrustTier, format_decomposition_declined_marker,
 };
-use std::collections::BTreeMap;
-
-enum SplitPoll {
-    Pending,
-    Approved(String),
-    Recovered(CycleOutcome),
-}
 
 impl PendingProposal<'_> {
     fn plan(&self, id: &str, current: &str) -> Option<DecompositionOutput> {
@@ -94,28 +87,24 @@ impl IssueAgentRunner {
                 LABEL_NEEDS_CLARIFICATION,
             )
             .await?;
-        let mut pending = BTreeMap::new();
+        self.observed_split_approvals
+            .retain(|number, _| items.iter().any(|item| item.row.issue_number == *number));
         for item in items {
             if self.ports.runtime.is_shutdown() {
                 return Ok(Some(CycleOutcome::Shutdown));
             }
-            match self.poll_split(&item).await? {
-                SplitPoll::Pending => {}
-                SplitPoll::Approved(key) => {
-                    pending.insert(item.row.issue_number, key);
-                }
-                // At most one handoff per cycle, before claiming any new work.
-                SplitPoll::Recovered(outcome) => {
-                    self.observed_split_approvals.extend(pending);
-                    return Ok(Some(outcome));
-                }
+            // At most one handoff or materialization per cycle.
+            if let Some(outcome) = self.poll_split(&item).await? {
+                return Ok(Some(outcome));
             }
         }
-        self.observed_split_approvals = pending;
         Ok(None)
     }
 
-    async fn poll_split(&self, item: &LabeledBacklogItem) -> Result<SplitPoll, AgentPortError> {
+    async fn poll_split(
+        &mut self,
+        item: &LabeledBacklogItem,
+    ) -> Result<Option<CycleOutcome>, AgentPortError> {
         let row = &item.row;
         let number = row.issue_number;
         let repo = &self.ctx.repo;
@@ -136,7 +125,7 @@ impl IssueAgentRunner {
         let released = row.owner.is_none() && row.outcome == AWAITING_APPROVAL;
         let recover = owned || (released && has_any_label_ci(&item.labels, &[LABEL]));
         if commands.is_empty() && !recover {
-            return Ok(SplitPoll::Pending);
+            return Ok(None);
         }
         let policy = self
             .resolve_trusted_actor_policy_for_actors(
@@ -149,20 +138,20 @@ impl IssueAgentRunner {
             .await;
         let history = self.split_history(number, &comments, &policy);
         if history.open.is_empty() {
-            return Ok(SplitPoll::Pending);
+            return Ok(None);
         }
         let issue = self.ports.github.get_issue_uncached(repo, number).await?;
         if !issue.is_open()
             || issue.is_pull_request
             || !issue.has_any_label(&[LABEL_NEEDS_CLARIFICATION])
         {
-            return Ok(SplitPoll::Pending);
+            return Ok(None);
         }
         if recover
             && !issue.has_any_label(&[LABEL_NEEDS_HUMAN])
             && let Some(outcome) = self.recover_handoff(&issue, &history, owned).await?
         {
-            return Ok(SplitPoll::Recovered(outcome));
+            return Ok(Some(outcome));
         }
         let current = issue_hash(&issue);
         for (comment, parsed) in commands {
@@ -220,9 +209,18 @@ impl IssueAgentRunner {
             match command.action {
                 SplitAction::Decline { .. } => {
                     self.record_decline(row, &current, id, &actor.login).await?;
-                    return Ok(SplitPoll::Pending);
+                    return Ok(None);
                 }
                 SplitAction::Approve { overrides } => {
+                    // Only the proposing identity can recover its own children. Other
+                    // pool runners must not race it with a second set of issues.
+                    if !released
+                        || issue.has_any_label(&[LABEL_NEEDS_HUMAN])
+                        || !policy.is_self(&proposal.comment.author)
+                        || proposal.trigger == TriggerSource::ProactiveGrooming
+                    {
+                        return Ok(None);
+                    }
                     let Some(plan) = proposal.plan(id, &current) else {
                         reject(
                             MarkerRejectionReason::ScopeMismatch,
@@ -242,8 +240,26 @@ impl IssueAgentRunner {
                                         decision_overrides: &choices,
                                     },
                                 );
+                                self.observed_split_approvals.insert(number, key);
                             }
-                            return Ok(SplitPoll::Approved(key));
+                            let split = ApprovedSplit {
+                                id,
+                                posted: proposal
+                                    .comment
+                                    .created_at
+                                    .expect("checked proposal timestamp"),
+                                trigger: proposal.trigger,
+                                plan,
+                                choices,
+                            };
+                            let outcome = self
+                                .materialize_decomposition(&issue, &split)
+                                .await
+                                .inspect_err(|error| {
+                                    self.report_backlog_error(number, split.trigger, error);
+                                })?;
+                            self.observed_split_approvals.remove(&number);
+                            return Ok(Some(outcome));
                         }
                         Err(error) => {
                             reject(
@@ -266,7 +282,7 @@ impl IssueAgentRunner {
                 }
             }
         }
-        Ok(SplitPoll::Pending)
+        Ok(None)
     }
 
     async fn recover_handoff(

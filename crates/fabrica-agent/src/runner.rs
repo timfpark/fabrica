@@ -175,6 +175,10 @@ pub enum CycleOutcome {
         issue_number: u64,
         proposal_id: String,
     },
+    DecompositionMaterialized {
+        issue_number: u64,
+        proposal_id: String,
+    },
     ReadinessBounced {
         issue_number: u64,
         verdict: ReadinessVerdict,
@@ -5627,6 +5631,42 @@ mod tests {
             })
         }
 
+        fn close_superseded_issue<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                self.close_issue(repo, issue_number).await?;
+                self.0
+                    .lock()
+                    .unwrap()
+                    .issues
+                    .get_mut(&issue_number)
+                    .unwrap()
+                    .state_reason = Some("not_planned".into());
+                Ok(())
+            })
+        }
+
+        fn list_decomposition_candidates<'a>(
+            &'a self,
+            _: &'a str,
+            _: DateTime<Utc>,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            Box::pin(async { Ok(self.0.lock().unwrap().issues.values().cloned().collect()) })
+        }
+
+        fn create_decomposition_child<'a>(
+            &'a self,
+            repo: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+        ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.create_issue(repo, title, body, labels, &[])
+        }
+
         fn create_issue<'a>(
             &'a self,
             repo: &'a str,
@@ -8043,6 +8083,30 @@ mod tests {
             issue_number: u64,
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             self.inner.close_issue(r, issue_number)
+        }
+        fn close_superseded_issue<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.close_superseded_issue(repo, issue_number)
+        }
+        fn list_decomposition_candidates<'a>(
+            &'a self,
+            repo: &'a str,
+            posted: DateTime<Utc>,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            self.inner.list_decomposition_candidates(repo, posted)
+        }
+        fn create_decomposition_child<'a>(
+            &'a self,
+            repo: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+        ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.inner
+                .create_decomposition_child(repo, title, body, labels)
         }
         fn create_issue<'a>(
             &'a self,
