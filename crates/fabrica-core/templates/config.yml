@@ -9,7 +9,15 @@ runner:
   min_version: null # Optional SemVer floor (e.g., "0.1.0"); startup fails fast if runner is older
 
 agents:
-  trusted_logins: [] # Optional GitHub logins (e.g., "octo-agent-alejandro[bot]") trusted for cross-agent Tier 1 markers (ADR 0016)
+  # List every automated agent on every runner, never human reviewers.
+  # Example GH_TOKEN pool: trusted_logins: [agent-alpha, agent-beta]
+  # Repeated --trusted-agent-login > comma-separated FABRICA_TRUSTED_AGENT_LOGINS
+  # > agents.trusted_logins from origin/<default> or explicit --config. Self is implicit.
+  # Write access alone does not identify peers for blocking reviews, re-review or
+  # verified suggestions. The roster also trusts cross-agent Tier 1 markers and
+  # excludes agents from human owner/reviewer selection, Stage 6a human approval,
+  # Tier 2 commands and needs-human retry resets.
+  trusted_logins: []
 
 backlog:
   label: fabrica:backlog # Used to locate the open central Backlog Issue

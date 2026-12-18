@@ -1,6 +1,7 @@
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
-use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
+use crate::stage_runtime::StageAttemptOutcome;
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
@@ -429,7 +430,7 @@ impl IssueAgentRunner {
                 .escalate_pr_to_human(
                     s6.issue.number,
                     live_pr,
-                    Stage::ConflictResolution,
+                    StageId::merge(),
                     "pr_still_draft",
                     &format!(
                         "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
@@ -466,7 +467,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         s6.issue.number,
                         &s6.merge_detail.pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "check_run_publish_failed",
                         &format!(
                             "Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"
@@ -611,7 +612,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         live_issue.number,
                         live_pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,
@@ -1010,7 +1011,7 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let attempt = self.run_stage_with_retries(&req, issue_budget).await;
+        let attempt = self.stages().attempts(&req, issue_budget).run().await;
         let _post_run = self.stage_phase(s7_corr, "post_run");
         let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
@@ -1036,7 +1037,6 @@ impl IssueAgentRunner {
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
-                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,

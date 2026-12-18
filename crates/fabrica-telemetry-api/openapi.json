@@ -1551,13 +1551,14 @@
         "tags": [
           "stream"
         ],
-        "summary": "Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded\n`Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.",
+        "summary": "Streams dashboard events with bounded replay or private, live-only GitHub wakeups.",
+        "description": "`topics=wakeups` requires an explicitly configured read bearer even on loopback.\nThe repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`\nwithout an SSE id; `Last-Event-ID` is ignored for this topic.",
         "operationId": "stream_events_handler",
         "parameters": [
           {
             "name": "topics",
             "in": "query",
-            "description": "Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.",
+            "description": "Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1567,7 +1568,7 @@
           {
             "name": "repo",
             "in": "query",
-            "description": "Optional `owner/name` repository filter. Omit to stream across all repositories.",
+            "description": "Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1577,7 +1578,7 @@
           {
             "name": "agent",
             "in": "query",
-            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "description": "Optional dashboard agent login filter. Not allowed for `wakeups`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1587,7 +1588,7 @@
           {
             "name": "Last-Event-ID",
             "in": "header",
-            "description": "Last received SSE event sequence number for bounded reconnection replay",
+            "description": "Last received telemetry sequence for bounded dashboard replay; ignored for wakeups",
             "required": false,
             "schema": {
               "type": [
@@ -1600,7 +1601,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames",
+            "description": "Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required.",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -2654,6 +2655,43 @@
         "properties": {
           "agent": {
             "$ref": "#/components/schemas/FleetAgentView"
+          }
+        }
+      },
+      "GitHubWakeup": {
+        "type": "object",
+        "description": "Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence.",
+        "required": [
+          "v",
+          "repo",
+          "kind"
+        ],
+        "properties": {
+          "head_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "issue": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "kind": {
+            "$ref": "#/components/schemas/WakeupKind"
+          },
+          "pr": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "repo": {
+            "type": "string"
+          },
+          "v": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 1,
+            "minimum": 1
           }
         }
       },
@@ -3849,7 +3887,7 @@
       },
       "StreamResyncRequiredEvent": {
         "type": "object",
-        "description": "SSE `stream.resync_required` payload signaling that the client must execute a full REST\nsnapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an\ninvalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live\nprojection topics (`fleet` or `lifecycle`).",
+        "description": "SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or\nlive delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.",
         "required": [
           "reason",
           "replay_window"
@@ -3864,7 +3902,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,\n`replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`)."
+            "description": "Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,\n`replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`)."
           },
           "replay_window": {
             "type": "integer",
@@ -4081,6 +4119,13 @@
           "intra_phase"
         ]
       },
+      "WakeupKind": {
+        "type": "string",
+        "enum": [
+          "discovery",
+          "ci"
+        ]
+      },
       "WorkflowId": {
         "type": "string",
         "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
@@ -4255,7 +4300,7 @@
     },
     {
       "name": "stream",
-      "description": "Live Server-Sent Events (SSE) stream with Last-Event-ID replay"
+      "description": "Server-Sent Events (SSE) with bounded dashboard replay or live-only GitHub wakeups"
     }
   ]
 }

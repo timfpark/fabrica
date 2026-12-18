@@ -7,9 +7,10 @@ use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
 use fabrica_core::telemetry_api::{
     ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
-    GitHubTimelineClient, GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput, decompose_issue_timeline,
+    GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    TimelineDecompositionInput, decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,6 +36,8 @@ pub const DEFAULT_BACKLOG_LABEL: &str = fabrica_core::init::BACKLOG_ISSUE_LABEL;
 
 const LIST_PAGE_SIZE: usize = 100;
 const SWEEP_OVERLAP_SECONDS: i64 = 30;
+const MAX_LINKAGE_RETRIES_PER_PASS: usize = 10;
+const MAX_LINKAGE_RETRIES_PER_ISSUE: u8 = 10;
 
 /// Configuration for [`GitHubTimelineReconciler`].
 #[derive(Debug, Clone)]
@@ -102,12 +105,18 @@ enum EtagKey {
     IssueTimeline(String, u64),
     PrTimeline(String, u64),
     IssueSnapshot(String, u64),
-    PrSnapshot(String, u64),
+    PrSnapshot { repo: String, issue: u64, pr: u64 },
 }
 
 struct SweepCheckpoint {
     since: DateTime<Utc>,
     etag: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum IssueRead<'a> {
+    Poll(Option<&'a GitHubIssueSnapshot>),
+    Stored,
 }
 
 /// Read-only background GitHub timeline reconciler programmed against `fabrica-core`'s
@@ -119,6 +128,8 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     redactor: SecretRedactor,
     event_hub: Option<TelemetryEventHub>,
     etags: RwLock<HashMap<EtagKey, String>>,
+    linkage_retries: RwLock<HashMap<String, HashMap<u64, u8>>>,
+    pending_pr_refreshes: RwLock<HashMap<String, BTreeSet<u64>>>,
     excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
     sweep_checkpoints: RwLock<BTreeMap<String, SweepCheckpoint>>,
@@ -133,6 +144,8 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             redactor: SecretRedactor::new(),
             event_hub: None,
             etags: RwLock::new(HashMap::new()),
+            linkage_retries: RwLock::new(HashMap::new()),
+            pending_pr_refreshes: RwLock::new(HashMap::new()),
             excluded_backlog_issues: RwLock::new(HashSet::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
             sweep_checkpoints: RwLock::new(BTreeMap::new()),
@@ -299,6 +312,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     fn mark_backlog_issue_excluded(&self, repo: &str, issue_number: u64, excluded: bool) {
+        if excluded {
+            self.set_incomplete_linkage(repo, issue_number, false);
+        }
         let mut set = self
             .excluded_backlog_issues
             .write()
@@ -318,8 +334,42 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .contains(&(repo.to_string(), issue_number))
     }
 
+    fn set_incomplete_linkage(&self, repo: &str, issue_number: u64, incomplete: bool) {
+        let mut retries = self
+            .linkage_retries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if incomplete {
+            retries
+                .entry(repo.to_owned())
+                .or_default()
+                .entry(issue_number)
+                .or_insert(MAX_LINKAGE_RETRIES_PER_ISSUE);
+        } else if let Some(pending) = retries.get_mut(repo) {
+            pending.remove(&issue_number);
+        }
+    }
+
+    fn count_linkage_retry(&self, repo: &str, issue_number: u64) {
+        let mut retries = self
+            .linkage_retries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = retries.get_mut(repo)
+            && let Some(remaining) = pending.get_mut(&issue_number)
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                pending.remove(&issue_number);
+                eprintln!(
+                    "fabrica-telemetry reconciler exhausted PR linkage retries for {repo}#{issue_number}"
+                );
+            }
+        }
+    }
+
     /// Reconciles all active, escalated, and `awaiting_human_merge` issues for `repo`
-    /// plus the original threads recorded by escalation triggers.
+    /// plus original escalation threads and bounded terminal PR linkage retries.
     pub async fn reconcile_active_issues(
         &self,
         repo: &str,
@@ -361,15 +411,30 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         // Resolve tentative targets before any writes or GitHub calls. Only keep
         // full rows for work that still needs polling, not all terminal history.
+        let pending = self
+            .linkage_retries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let mut terminal_retries = BTreeSet::new();
+        let mut terminal_links = BTreeMap::new();
         for_each_issue_lifecycle(self.store.as_ref(), &query, LIST_PAGE_SIZE, |lc| {
             excluded_participant_issues.remove(&lc.issue_number);
-            if lc.status == IssueLifecycleStatus::Closed
-                || (lc.status == IssueLifecycleStatus::Merged && lc.closed_at.is_some())
-            {
-                target_issues.remove(&lc.issue_number);
-            } else {
-                target_issues.insert(lc.issue_number, Some(lc));
+            if is_terminal(&lc) {
+                if let Some(pr) = lc.pr_number.filter(|pr| target_prs.contains(pr)) {
+                    terminal_links.insert(lc.issue_number, pr);
+                }
+                if terminal_retries.len() >= MAX_LINKAGE_RETRIES_PER_PASS
+                    || !pending.contains_key(&lc.issue_number)
+                {
+                    target_issues.remove(&lc.issue_number);
+                    return;
+                }
+                terminal_retries.insert(lc.issue_number);
             }
+            target_issues.insert(lc.issue_number, Some(lc));
         })
         .await?;
 
@@ -387,11 +452,39 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
 
         // Refresh PR evidence before materializing issues that join these timelines.
-        self.reconcile_escalation_prs(repo, target_prs, &mut summary)
+        self.reconcile_escalation_prs(repo, target_prs, &terminal_links, &mut summary)
             .await?;
+        // A PR write can commit before a pass aborts or a lifecycle write fails.
+        // Keep those PRs pending even if the next poll gets a 304 or skips a merge.
+        let mut refreshed = self
+            .pending_pr_refreshes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let keys: Vec<_> = terminal_links
+            .iter()
+            .filter(|(issue, pr)| refreshed.contains(pr) && !target_issues.contains_key(issue))
+            .map(|(&issue, _)| (repo.to_owned(), issue))
+            .collect();
+        if !keys.is_empty() {
+            for ((_, issue), lc) in self.store.get_issue_lifecycles_batch(&keys).await? {
+                if is_terminal(&lc) && lc.pr_number.as_ref() == terminal_links.get(&issue) {
+                    target_issues.insert(issue, Some(lc));
+                }
+            }
+        }
         for (issue_number, existing) in target_issues {
+            let read = if terminal_links.contains_key(&issue_number)
+                && !terminal_retries.contains(&issue_number)
+            {
+                IssueRead::Stored
+            } else {
+                IssueRead::Poll(None)
+            };
             match self
-                .reconcile_issue_with_existing(repo, issue_number, None, existing.as_ref(), now)
+                .reconcile_issue_with_existing(repo, issue_number, read, existing.as_ref(), now)
                 .await
             {
                 Ok(Some(outcome)) => {
@@ -404,12 +497,26 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     return Err(err);
                 }
                 Err(err) => {
+                    if let Some(pr) = terminal_links.get(&issue_number) {
+                        refreshed.remove(pr);
+                    }
                     summary.failed_issues += 1;
                     self.log_reconcile_error("active_issue", repo, Some(issue_number), &err);
                 }
             }
+            if terminal_retries.contains(&issue_number) {
+                self.count_linkage_retry(repo, issue_number);
+            }
         }
 
+        if let Some(pending) = self
+            .pending_pr_refreshes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(repo)
+        {
+            pending.retain(|pr| !refreshed.contains(pr));
+        }
         self.record_repo_sync(repo, now);
         Ok(summary)
     }
@@ -418,17 +525,32 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         &self,
         repo: &str,
         mut target_prs: BTreeSet<u64>,
+        terminal_links: &BTreeMap<u64, u64>,
         summary: &mut ReconcilePassSummary,
     ) -> Result<(), ReconcilerError> {
         // A closed PR can reopen. Only a recorded PR timeline merge is terminal.
         let numbers: Vec<_> = target_prs.iter().copied().collect();
+        let mut previous: HashMap<_, _> = terminal_links
+            .values()
+            .map(|&pr| (pr, HashMap::new()))
+            .collect();
         for event in self.store.list_github_work_events(repo, &numbers).await? {
-            if event.entity_type == "pr" && event.event_type == "merged" {
+            if event.entity_type != "pr" {
+                continue;
+            }
+            if event.event_type == "merged" {
                 target_prs.remove(&event.entity_number);
+            } else if let Some(facts) = previous.get_mut(&event.entity_number)
+                && let Some(fact) = pr_lifecycle_fact(&event)
+            {
+                facts.insert(event.github_event_id, fact);
             }
         }
         for pr in target_prs {
-            match self.reconcile_escalation_pr(repo, pr).await {
+            match self
+                .reconcile_escalation_pr(repo, pr, previous.get(&pr))
+                .await
+            {
                 Ok(count) => summary.inserted_github_events += count,
                 Err(err) if is_pass_abort_error(&err) => return Err(err),
                 Err(err) => {
@@ -441,37 +563,55 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         Ok(())
     }
 
-    async fn reconcile_escalation_pr(&self, repo: &str, pr: u64) -> Result<usize, ReconcilerError> {
+    async fn reconcile_escalation_pr(
+        &self,
+        repo: &str,
+        pr: u64,
+        previous: Option<&HashMap<String, PrLifecycleFact>>,
+    ) -> Result<usize, ReconcilerError> {
         let key = EtagKey::PrTimeline(repo.to_owned(), pr);
         let cached = self.get_etag(&key);
-        // GitHub serves both thread kinds through /issues/{number}/timeline.
-        let ConditionalResponse::Modified { value, etag } = self
+        let ConditionalResponse::Modified { mut value, etag } = self
             .client
-            .fetch_issue_timeline(repo, pr, cached.as_deref())
+            .fetch_timeline(repo, GitHubTimelineTarget::Pr(pr), cached.as_deref())
             .await?
         else {
             return Ok(0);
         };
-        let mut value = value.events;
-        value.retain(|event| {
+        value.events.retain(|event| {
             matches!(
                 event.event_type.as_str(),
-                "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
             )
         });
-        for event in &mut value {
-            event.entity_type = "pr".into();
-            event.pr_number = Some(pr);
-        }
         let mut inserted = 0;
-        if !value.is_empty() {
+        if !value.events.is_empty() || value.coverage.is_some() {
             let mut changes = crate::fleet::FleetChanges::default();
             if self.event_hub.is_some() {
                 changes.watch(self.store.as_ref(), repo).await?;
             }
-            inserted = self.store.upsert_github_timeline_events(&value).await?;
+            // Upsert counts differ by store. Compare the last value for each
+            // returned key; an omitted key is not deleted by a timeline upsert.
+            let refresh = previous.is_some_and(|facts| {
+                let mut seen = HashSet::new();
+                value.events.iter().rev().any(|event| {
+                    event.entity_type == "pr"
+                        && event.entity_number == pr
+                        && seen.insert(&event.github_event_id)
+                        && facts.get(&event.github_event_id).copied() != pr_lifecycle_fact(event)
+                })
+            });
+            inserted = self.store.apply_github_timeline(value).await?;
+            if refresh {
+                self.pending_pr_refreshes
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(repo.to_owned())
+                    .or_default()
+                    .insert(pr);
+            }
             if let Some(hub) = &self.event_hub {
-                changes.publish(self.store.as_ref(), hub).await?;
+                changes.publish(self.store.as_ref(), hub).await;
             }
         }
         self.set_etag(key, etag);
@@ -548,7 +688,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                         .reconcile_issue_with_existing(
                             repo,
                             snapshot.number,
-                            Some(&snapshot),
+                            IssueRead::Poll(Some(&snapshot)),
                             existing,
                             now,
                         )
@@ -615,7 +755,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         self.reconcile_issue_with_existing(
             repo,
             issue_number,
-            prefetched_snapshot,
+            IssueRead::Poll(prefetched_snapshot),
             existing.as_ref(),
             now,
         )
@@ -626,7 +766,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         &self,
         repo: &str,
         issue_number: u64,
-        prefetched_snapshot: Option<&GitHubIssueSnapshot>,
+        read: IssueRead<'_>,
         existing: Option<&IssueLifecycleSummary>,
         now: DateTime<Utc>,
     ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
@@ -636,18 +776,11 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             changes.watch(self.store.as_ref(), repo).await?;
         }
         let result = self
-            .reconcile_and_store(
-                repo,
-                issue_number,
-                prefetched_snapshot,
-                existing,
-                now,
-                &mut changes,
-            )
+            .reconcile_and_store(repo, issue_number, read, existing, now, &mut changes)
             .await;
         // Timeline writes can commit even if a subsequent GitHub fetch fails.
         if let Some(hub) = &self.event_hub {
-            changes.publish(self.store.as_ref(), hub).await?;
+            changes.publish(self.store.as_ref(), hub).await;
         }
         result
     }
@@ -656,7 +789,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         &self,
         repo: &str,
         issue_number: u64,
-        prefetched_snapshot: Option<&GitHubIssueSnapshot>,
+        read: IssueRead<'_>,
         existing: Option<&IssueLifecycleSummary>,
         now: DateTime<Utc>,
         changes: &mut crate::fleet::FleetChanges,
@@ -665,20 +798,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let mut pending_etags: Vec<(EtagKey, Option<String>)> = Vec::new();
 
         // 1. Authoritative issue snapshot
-        let fetched_snapshot = if let Some(snap) = prefetched_snapshot {
-            Some(snap.clone())
-        } else {
-            let key = EtagKey::IssueSnapshot(repo.to_string(), issue_number);
-            let etag = self.get_etag(&key);
-            match self
-                .client
-                .fetch_issue_snapshot(repo, issue_number, etag.as_deref())
-                .await?
-            {
-                ConditionalResponse::NotModified => None,
-                ConditionalResponse::Modified { value, etag } => {
-                    pending_etags.push((key, etag));
-                    Some(value)
+        let fetched_snapshot = match read {
+            IssueRead::Stored => None,
+            IssueRead::Poll(Some(snap)) => Some(snap.clone()),
+            IssueRead::Poll(None) => {
+                let key = EtagKey::IssueSnapshot(repo.to_string(), issue_number);
+                let etag = self.get_etag(&key);
+                match self
+                    .client
+                    .fetch_issue_snapshot(repo, issue_number, etag.as_deref())
+                    .await?
+                {
+                    ConditionalResponse::NotModified => None,
+                    ConditionalResponse::Modified { value, etag } => {
+                        pending_etags.push((key, etag));
+                        Some(value)
+                    }
                 }
             }
         };
@@ -736,17 +871,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 2. Issue timeline events (labels, cross-references, close/reopen)
         let tl_key = EtagKey::IssueTimeline(repo.to_string(), issue_number);
         let tl_etag = self.get_etag(&tl_key);
-        if let ConditionalResponse::Modified { value, etag } = self
-            .client
-            .fetch_issue_timeline(repo, issue_number, tl_etag.as_deref())
-            .await?
+        let mut incomplete_linkage = None;
+        if matches!(read, IssueRead::Poll(_))
+            && let ConditionalResponse::Modified { value, etag } = self
+                .client
+                .fetch_issue_timeline(repo, issue_number, tl_etag.as_deref())
+                .await?
         {
-            pending_etags.push((tl_key, etag));
+            incomplete_linkage = Some(value.incomplete_linkage);
+            pending_etags.push((tl_key, etag.filter(|_| !value.incomplete_linkage)));
             batch.events.extend(value.events);
+            batch.coverage = value.coverage;
             batch.legacy_links = value.legacy_links;
+            batch.incomplete_linkage = value.incomplete_linkage;
         }
 
-        let mut inserted_github_events = if batch.events.is_empty() {
+        let mut inserted_github_events = if batch.events.is_empty() && batch.coverage.is_none() {
             0
         } else {
             self.store.apply_github_timeline(batch).await?
@@ -767,12 +907,24 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .await?;
 
         let pr_number = resolve_pr_number(&runner_events, &github_events);
+        if matches!(read, IssueRead::Stored) && existing.and_then(|lc| lc.pr_number) != pr_number {
+            return Ok(None);
+        }
 
         // 4. Fetch linked PR snapshot for authoritative merged_at / merged_by / merge_commit_sha
         let mut pr_snapshot: Option<GitHubPrSnapshot> = None;
-        if let Some(pr_num) = pr_number {
-            let pr_key = EtagKey::PrSnapshot(repo.to_string(), pr_num);
-            let pr_etag = self.get_etag(&pr_key);
+        if matches!(read, IssueRead::Poll(_))
+            && let Some(pr_num) = pr_number
+        {
+            // A 304 reuses this issue's lifecycle, not another issue's view of the PR.
+            let pr_key = EtagKey::PrSnapshot {
+                repo: repo.to_string(),
+                issue: issue_number,
+                pr: pr_num,
+            };
+            let pr_etag = existing
+                .filter(|lc| lc.pr_number == Some(pr_num) && lc.pr_opened_at.is_some())
+                .and_then(|_| self.get_etag(&pr_key));
             if let ConditionalResponse::Modified { value, etag } = self
                 .client
                 .fetch_pr_snapshot(repo, pr_num, pr_etag.as_deref())
@@ -812,9 +964,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if let Some(pr_num) = pr_number {
                 let mut pr_events = self.store.list_github_work_events(repo, &[pr_num]).await?;
                 pr_events.retain(|ev| ev.entity_type == "pr" && ev.entity_number == pr_num);
-                pr_events.sort_by(|a, b| {
-                    (a.occurred_at, &a.github_event_id).cmp(&(b.occurred_at, &b.github_event_id))
-                });
                 github_events.extend(pr_events);
             }
         }
@@ -831,6 +980,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             existing,
             now,
         );
+        if matches!(read, IssueRead::Stored) && existing == Some(&lifecycle) {
+            return Ok(None);
+        }
 
         // 6. Emit synthetic reconciled milestones for Stage 6 human-merge close-out
         let synthetic = build_human_merge_reconciled_events(
@@ -871,6 +1023,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 7. Persist materialized issue_lifecycles row before caching ETags so a transient
         // store failure cannot cause subsequent polls to short-circuit on 304 Not Modified.
         self.store.upsert_issue_lifecycle(&lifecycle).await?;
+        if let Some(incomplete) = incomplete_linkage {
+            self.set_incomplete_linkage(repo, issue_number, incomplete);
+        }
 
         if let Some(ref hub) = self.event_hub {
             hub.publish_lifecycle_updated(max_synthetic_seq, lifecycle.clone());
@@ -1005,8 +1160,33 @@ fn is_pass_abort_error(err: &ReconcilerError) -> bool {
     )
 }
 
+fn is_terminal(lc: &IssueLifecycleSummary) -> bool {
+    lc.status == IssueLifecycleStatus::Closed
+        || (lc.status == IssueLifecycleStatus::Merged && lc.closed_at.is_some())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrLifecycleFact {
+    Blocker(DateTime<Utc>, &'static str, bool),
+    Merge(DateTime<Utc>),
+}
+
+fn pr_lifecycle_fact(event: &StoredGitHubTimelineEvent) -> Option<PrLifecycleFact> {
+    match event.event_type.as_str() {
+        "labeled" | "unlabeled" => Some(PrLifecycleFact::Blocker(
+            event.occurred_at,
+            fabrica_core::escalations::blocker(event.label_name.as_deref()?)?,
+            event.event_type == "labeled",
+        )),
+        "merged" => Some(PrLifecycleFact::Merge(event.occurred_at)),
+        _ => None,
+    }
+}
+
 fn is_authoritative_pr_link_event(ev: &StoredGitHubTimelineEvent) -> bool {
-    ev.pr_number.is_some() && ev.event_type.eq_ignore_ascii_case("connected")
+    ev.entity_type == "issue"
+        && ev.pr_number.is_some_and(|pr| pr != ev.entity_number)
+        && ev.event_type.eq_ignore_ascii_case("connected")
 }
 
 fn resolve_pr_number(
@@ -1042,7 +1222,7 @@ pub(crate) fn materialize_issue_lifecycle(
     sorted_runner.sort_by_key(|e| e.ts);
 
     let mut sorted_github = github_events.to_vec();
-    sorted_github.sort_by_key(|e| e.occurred_at);
+    sorted_github.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
     let pr_number = resolve_pr_number(&sorted_runner, &sorted_github);
     let existing_matches_pr =
@@ -1562,3102 +1742,4 @@ fn build_human_merge_reconciled_events(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::InMemoryTelemetryStore;
-    use fabrica_core::telemetry::event_fields;
-    use fabrica_core::telemetry_api::{
-        BoxFuture, IssueLifecycleKey, IssueLifecycleMap, IssuesListResponse, PaginationQuery,
-    };
-    use std::sync::Mutex;
-
-    fn dt(rfc3339: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
-    #[derive(Default)]
-    struct LifecycleStoreSpy {
-        inner: InMemoryTelemetryStore,
-        pages: Mutex<HashMap<Option<String>, Result<IssuesListResponse, TelemetryStoreError>>>,
-        singles: Mutex<Vec<IssueLifecycleKey>>,
-        batches: Mutex<Vec<Vec<IssueLifecycleKey>>>,
-    }
-
-    impl TelemetryStore for LifecycleStoreSpy {
-        fabrica_core::delegate_telemetry_store!(
-            self => self.inner,
-            except: [list_issue_lifecycles, get_issue_lifecycle, get_issue_lifecycles_batch]
-        );
-
-        fn list_issue_lifecycles<'a>(
-            &'a self,
-            query: &'a IssuesQuery,
-            pagination: &'a PaginationQuery,
-        ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
-            assert!(matches!(pagination.limit, Some(1..=100)));
-            let mut page = self
-                .pages
-                .lock()
-                .unwrap()
-                .remove(&pagination.cursor)
-                .expect("unexpected lifecycle page request");
-            if let Ok(page) = &mut page
-                && let Some(repo) = &query.range.repo
-            {
-                page.issues.retain(|lc| lc.repo == *repo);
-            }
-            Box::pin(async move { page })
-        }
-
-        fn get_issue_lifecycle<'a>(
-            &'a self,
-            repo: &'a str,
-            issue_number: u64,
-        ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
-            self.singles
-                .lock()
-                .unwrap()
-                .push((repo.into(), issue_number));
-            self.inner.get_issue_lifecycle(repo, issue_number)
-        }
-
-        fn get_issue_lifecycles_batch<'a>(
-            &'a self,
-            keys: &'a [IssueLifecycleKey],
-        ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
-            self.batches.lock().unwrap().push(keys.to_vec());
-            self.inner.get_issue_lifecycles_batch(keys)
-        }
-    }
-
-    #[derive(Default)]
-    struct MockGitHubState {
-        issue_snapshots: HashMap<(String, u64), (GitHubIssueSnapshot, String)>,
-        issue_errors: HashMap<(String, u64), GitHubTimelineClientError>,
-        pr_snapshots: HashMap<(String, u64), (GitHubPrSnapshot, String)>,
-        timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
-        timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
-        recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
-        sweep_requests: HashMap<String, Vec<DateTime<Utc>>>,
-        issue_snapshot_calls: HashMap<(String, u64), usize>,
-        calls: usize,
-    }
-
-    #[derive(Default)]
-    struct MockGitHubTimelineClient {
-        state: Mutex<MockGitHubState>,
-        timeline_gate: Option<tokio::sync::Barrier>,
-    }
-
-    impl MockGitHubTimelineClient {
-        fn set_issue_snapshot(&self, repo: &str, snap: GitHubIssueSnapshot, etag: &str) {
-            self.state
-                .lock()
-                .unwrap()
-                .issue_snapshots
-                .insert((repo.to_string(), snap.number), (snap, etag.to_string()));
-        }
-
-        fn set_issue_error(&self, repo: &str, issue_number: u64, err: GitHubTimelineClientError) {
-            self.state
-                .lock()
-                .unwrap()
-                .issue_errors
-                .insert((repo.to_string(), issue_number), err);
-        }
-
-        fn set_timeline_error(
-            &self,
-            repo: &str,
-            issue_number: u64,
-            err: GitHubTimelineClientError,
-        ) {
-            self.state
-                .lock()
-                .unwrap()
-                .timeline_errors
-                .insert((repo.to_string(), issue_number), err);
-        }
-
-        fn set_pr_snapshot(&self, repo: &str, snap: GitHubPrSnapshot, etag: &str) {
-            self.state
-                .lock()
-                .unwrap()
-                .pr_snapshots
-                .insert((repo.to_string(), snap.number), (snap, etag.to_string()));
-        }
-
-        fn set_timeline(
-            &self,
-            repo: &str,
-            issue_number: u64,
-            events: Vec<StoredGitHubTimelineEvent>,
-            etag: &str,
-        ) {
-            self.state
-                .lock()
-                .unwrap()
-                .timelines
-                .insert((repo.to_string(), issue_number), (events, etag.to_string()));
-        }
-
-        fn set_recent_issues(&self, repo: &str, issues: Vec<GitHubIssueSnapshot>, etag: &str) {
-            self.state
-                .lock()
-                .unwrap()
-                .recent_issues
-                .insert(repo.to_string(), (issues, etag.to_string()));
-        }
-
-        fn issue_snapshot_calls(&self, repo: &str, issue_number: u64) -> usize {
-            self.state
-                .lock()
-                .unwrap()
-                .issue_snapshot_calls
-                .get(&(repo.to_string(), issue_number))
-                .copied()
-                .unwrap_or(0)
-        }
-    }
-
-    impl GitHubTimelineClient for MockGitHubTimelineClient {
-        fn fetch_issue_timeline<'a>(
-            &'a self,
-            repo: &'a str,
-            issue_number: u64,
-            etag: Option<&'a str>,
-        ) -> BoxFuture<
-            'a,
-            Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
-        > {
-            Box::pin(async move {
-                if let Some(gate) = &self.timeline_gate {
-                    gate.wait().await;
-                    gate.wait().await;
-                }
-                let mut st = self.state.lock().unwrap();
-                st.calls += 1;
-                if let Some(err) = st.timeline_errors.get(&(repo.to_string(), issue_number)) {
-                    return Err(err.clone());
-                }
-                let Some((events, current_etag)) =
-                    st.timelines.get(&(repo.to_string(), issue_number))
-                else {
-                    return Ok(ConditionalResponse::Modified {
-                        value: GitHubTimelineBatch::default(),
-                        etag: None,
-                    });
-                };
-                if etag == Some(current_etag.as_str()) {
-                    return Ok(ConditionalResponse::NotModified);
-                }
-                Ok(ConditionalResponse::Modified {
-                    value: GitHubTimelineBatch {
-                        events: events.clone(),
-                        ..Default::default()
-                    },
-                    etag: Some(current_etag.clone()),
-                })
-            })
-        }
-
-        fn fetch_issue_snapshot<'a>(
-            &'a self,
-            repo: &'a str,
-            issue_number: u64,
-            etag: Option<&'a str>,
-        ) -> BoxFuture<
-            'a,
-            Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
-        > {
-            Box::pin(async move {
-                let mut st = self.state.lock().unwrap();
-                st.calls += 1;
-                *st.issue_snapshot_calls
-                    .entry((repo.to_string(), issue_number))
-                    .or_insert(0) += 1;
-                if let Some(err) = st.issue_errors.get(&(repo.to_string(), issue_number)) {
-                    return Err(err.clone());
-                }
-                let Some((snap, current_etag)) =
-                    st.issue_snapshots.get(&(repo.to_string(), issue_number))
-                else {
-                    return Err(GitHubTimelineClientError::Request("not found".to_string()));
-                };
-                if etag == Some(current_etag.as_str()) {
-                    return Ok(ConditionalResponse::NotModified);
-                }
-                Ok(ConditionalResponse::Modified {
-                    value: snap.clone(),
-                    etag: Some(current_etag.clone()),
-                })
-            })
-        }
-
-        fn fetch_pr_snapshot<'a>(
-            &'a self,
-            repo: &'a str,
-            pr_number: u64,
-            etag: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
-        {
-            Box::pin(async move {
-                let mut st = self.state.lock().unwrap();
-                st.calls += 1;
-                let Some((snap, current_etag)) =
-                    st.pr_snapshots.get(&(repo.to_string(), pr_number))
-                else {
-                    return Err(GitHubTimelineClientError::Request("not found".to_string()));
-                };
-                if etag == Some(current_etag.as_str()) {
-                    return Ok(ConditionalResponse::NotModified);
-                }
-                Ok(ConditionalResponse::Modified {
-                    value: snap.clone(),
-                    etag: Some(current_etag.clone()),
-                })
-            })
-        }
-
-        fn list_recently_updated_issues<'a>(
-            &'a self,
-            repo: &'a str,
-            since: DateTime<Utc>,
-            etag: Option<&'a str>,
-        ) -> BoxFuture<
-            'a,
-            Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
-        > {
-            Box::pin(async move {
-                let mut st = self.state.lock().unwrap();
-                st.calls += 1;
-                st.sweep_requests
-                    .entry(repo.to_owned())
-                    .or_default()
-                    .push(since);
-                let Some((issues, current_etag)) = st.recent_issues.get(repo) else {
-                    return Ok(ConditionalResponse::Modified {
-                        value: Vec::new(),
-                        etag: None,
-                    });
-                };
-                if etag == Some(current_etag.as_str()) {
-                    return Ok(ConditionalResponse::NotModified);
-                }
-                Ok(ConditionalResponse::Modified {
-                    value: issues
-                        .iter()
-                        .filter(|issue| issue.updated_at > since)
-                        .cloned()
-                        .collect(),
-                    etag: Some(current_etag.clone()),
-                })
-            })
-        }
-    }
-
-    fn make_runner_event(
-        event: &str,
-        agent: &str,
-        stage: Option<Stage>,
-        issue_number: u64,
-        pr_number: Option<u64>,
-        ts: DateTime<Utc>,
-        fields: Map<String, Value>,
-    ) -> LogRecord {
-        let corr = CorrelationContext {
-            agent: agent.to_string(),
-            repo: "octo/demo".to_string(),
-            run_id: "run-1".to_string(),
-            workflow: None,
-            stage: stage.map(Into::into),
-            issue_number: Some(issue_number),
-            issue_trace_id: Some(compute_issue_trace_id("octo/demo", issue_number)),
-            pr_number,
-            base_sha: None,
-            head_sha: None,
-            merge_commit_sha: None,
-            copilot_session_id: None,
-        };
-        LogRecord::new(LogLevel::Info, event, &corr, ts, fields)
-    }
-
-    #[tokio::test]
-    async fn human_merge_close_out_transitions_awaiting_human_merge_and_deduplicates() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        // Seed runner events up to Stage 6 pr.handoff_human_merge
-        let mut impl_fields = Map::new();
-        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(600_000)); // 10m
-        impl_fields.insert("ai_credits".to_string(), json!(2.5));
-        impl_fields.insert("input_tokens".to_string(), json!(12_000));
-        impl_fields.insert("output_tokens".to_string(), json!(3_000));
-
-        let runner_events = vec![
-            make_runner_event(
-                events::WORK_CLAIMED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                45,
-                None,
-                dt("2026-12-11T10:20:00Z"),
-                Map::new(),
-            ),
-            make_runner_event(
-                events::COPILOT_COMPLETED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                45,
-                Some(90),
-                dt("2026-12-11T10:30:00Z"),
-                impl_fields,
-            ),
-            make_runner_event(
-                events::PR_OPENED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                45,
-                Some(90),
-                dt("2026-12-11T10:31:00Z"),
-                Map::new(),
-            ),
-            make_runner_event(
-                events::PR_HANDOFF_HUMAN_MERGE,
-                "agent-a[bot]",
-                None,
-                45,
-                Some(90),
-                dt("2026-12-11T10:40:00Z"),
-                Map::new(),
-            ),
-        ];
-        store.ingest_events(&runner_events).await.unwrap();
-
-        // Phase 1: PR is still open (awaiting human merge)
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 45,
-                state: "open".to_string(),
-                state_reason: None,
-                labels: vec!["require-human-merge".to_string()],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: None,
-                updated_at: dt("2026-12-11T10:40:00Z"),
-            },
-            "\"iss-v1\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 90,
-                state: "open".to_string(),
-                created_at: dt("2026-12-11T10:31:00Z"),
-                merged_at: None,
-                merged_by: None,
-                merge_commit_sha: None,
-                closed_at: None,
-                updated_at: dt("2026-12-11T10:40:00Z"),
-            },
-            "\"pr-v1\"",
-        );
-        client.set_timeline(
-            "octo/demo",
-            45,
-            vec![StoredGitHubTimelineEvent {
-                repo: "octo/demo".to_string(),
-                entity_type: "issue".to_string(),
-                entity_number: 45,
-                github_event_id: "1001".to_string(),
-                event_type: "unlabeled".to_string(),
-                actor: Some("maintainer".to_string()),
-                label_name: Some("needs-triage".to_string()),
-                pr_number: None,
-                merge_commit_sha: None,
-                state_reason: None,
-                occurred_at: dt("2026-12-11T10:10:00Z"),
-            }],
-            "\"tl-v1\"",
-        );
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let before_merge = reconciler
-            .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T10:50:00Z"))
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        assert_eq!(
-            before_merge.lifecycle.status,
-            IssueLifecycleStatus::AwaitingHumanMerge
-        );
-        assert_eq!(before_merge.lifecycle.lead_time_ms, None);
-        assert_eq!(before_merge.emitted_reconciled_events, Vec::<String>::new());
-
-        // Phase 2: Human merges PR #90 and GitHub closes Issue #45 at 11:00:00Z
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 45,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: Some(dt("2026-12-11T11:00:00Z")),
-                updated_at: dt("2026-12-11T11:00:00Z"),
-            },
-            "\"iss-v2\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 90,
-                state: "closed".to_string(),
-                created_at: dt("2026-12-11T10:31:00Z"),
-                merged_at: Some(dt("2026-12-11T11:00:00Z")),
-                merged_by: Some("maintainer".to_string()),
-                merge_commit_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
-                closed_at: Some(dt("2026-12-11T11:00:00Z")),
-                updated_at: dt("2026-12-11T11:00:00Z"),
-            },
-            "\"pr-v2\"",
-        );
-
-        let after_merge = reconciler
-            .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T11:01:00Z"))
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        assert_eq!(after_merge.lifecycle.status, IssueLifecycleStatus::Merged);
-        assert_eq!(
-            after_merge.lifecycle.merged_by.as_deref(),
-            Some("maintainer")
-        );
-        // Lead time: 10:00 -> 11:00 = 60m = 3_600_000 ms
-        assert_eq!(after_merge.lifecycle.lead_time_ms, Some(3_600_000));
-        // Cycle time: 10:20 -> 11:00 = 40m = 2_400_000 ms
-        assert_eq!(after_merge.lifecycle.cycle_time_ms, Some(2_400_000));
-        // Pre-claim triage: 10:00 -> 10:10 = 10m = 600_000 ms
-        assert_eq!(after_merge.lifecycle.pre_claim_triage_wait_ms, 600_000);
-        // Pre-claim backlog: 10:10 -> 10:20 = 10m = 600_000 ms
-        assert_eq!(after_merge.lifecycle.pre_claim_backlog_wait_ms, 600_000);
-        // Human wait: 10:40 handoff -> 11:00 merge = 20m = 1_200_000 ms
-        assert_eq!(after_merge.lifecycle.human_wait_ms, 1_200_000);
-        // Active execution: 10:20 -> 10:30 = 10m = 600_000 ms
-        assert_eq!(after_merge.lifecycle.active_agent_execution_ms, 600_000);
-        assert_eq!(after_merge.lifecycle.total_input_tokens, 12_000);
-        assert_eq!(after_merge.lifecycle.total_output_tokens, 3_000);
-        assert!((after_merge.lifecycle.total_ai_credits - 2.5).abs() < 1e-6);
-
-        assert_eq!(
-            after_merge.emitted_reconciled_events,
-            vec![
-                events::PR_MERGED_RECONCILED.to_string(),
-                events::ISSUE_COMPLETED_RECONCILED.to_string()
-            ]
-        );
-
-        // Phase 3: Re-reconciling with unchanged ETags (304 Not Modified) is idempotent
-        let repeat = reconciler
-            .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T11:02:00Z"))
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        assert_eq!(repeat.inserted_github_events, 0);
-        assert_eq!(repeat.emitted_reconciled_events, Vec::<String>::new());
-        assert_eq!(repeat.lifecycle.status, IssueLifecycleStatus::Merged);
-        assert_eq!(repeat.lifecycle.lead_time_ms, Some(3_600_000));
-        assert_eq!(repeat.lifecycle.human_wait_ms, 1_200_000);
-    }
-
-    #[tokio::test]
-    async fn label_pause_intervals_and_rework_attribution_are_materialized_accurately() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let mut impl_fields = Map::new();
-        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(300_000)); // 5m
-        let mut review_fields = Map::new();
-        review_fields.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
-        let mut feedback_fields = Map::new();
-        feedback_fields.insert(event_fields::DURATION_MS.to_string(), json!(300_000)); // 5m
-
-        let runner_events = vec![
-            make_runner_event(
-                events::WORK_CLAIMED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                50,
-                None,
-                dt("2026-12-11T10:10:00Z"),
-                Map::new(),
-            ),
-            make_runner_event(
-                events::COPILOT_COMPLETED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                50,
-                Some(95),
-                dt("2026-12-11T10:15:00Z"),
-                impl_fields,
-            ),
-            make_runner_event(
-                events::REVIEW_SUBMITTED,
-                "agent-b[bot]",
-                Some(Stage::Review),
-                50,
-                Some(95),
-                dt("2026-12-11T10:20:00Z"),
-                review_fields,
-            ),
-            make_runner_event(
-                events::COPILOT_COMPLETED,
-                "agent-a[bot]",
-                Some(Stage::Feedback),
-                50,
-                Some(95),
-                dt("2026-12-11T10:25:00Z"),
-                feedback_fields,
-            ),
-            make_runner_event(
-                events::PR_MERGED,
-                "agent-a[bot]",
-                None,
-                50,
-                Some(95),
-                dt("2026-12-11T10:45:00Z"),
-                Map::new(),
-            ),
-        ];
-        store.ingest_events(&runner_events).await.unwrap();
-
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 50,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: Some(dt("2026-12-11T10:45:00Z")),
-                updated_at: dt("2026-12-11T10:45:00Z"),
-            },
-            "\"iss-50\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 95,
-                state: "closed".to_string(),
-                created_at: dt("2026-12-11T10:15:00Z"),
-                merged_at: Some(dt("2026-12-11T10:45:00Z")),
-                merged_by: Some("agent-a[bot]".to_string()),
-                merge_commit_sha: Some("cccccccccccccccccccccccccccccccccccccccc".to_string()),
-                closed_at: Some(dt("2026-12-11T10:45:00Z")),
-                updated_at: dt("2026-12-11T10:45:00Z"),
-            },
-            "\"pr-95\"",
-        );
-        // Human pause via needs-human label: 10:30 -> 10:40 = 10m = 600_000 ms
-        client.set_timeline(
-            "octo/demo",
-            50,
-            vec![
-                StoredGitHubTimelineEvent {
-                    repo: "octo/demo".to_string(),
-                    entity_type: "issue".to_string(),
-                    entity_number: 50,
-                    github_event_id: "3001".to_string(),
-                    event_type: "labeled".to_string(),
-                    actor: Some("agent-a[bot]".to_string()),
-                    label_name: Some("needs-human".to_string()),
-                    pr_number: None,
-                    merge_commit_sha: None,
-                    state_reason: None,
-                    occurred_at: dt("2026-12-11T10:30:00Z"),
-                },
-                StoredGitHubTimelineEvent {
-                    repo: "octo/demo".to_string(),
-                    entity_type: "issue".to_string(),
-                    entity_number: 50,
-                    github_event_id: "3002".to_string(),
-                    event_type: "unlabeled".to_string(),
-                    actor: Some("maintainer".to_string()),
-                    label_name: Some("needs-human".to_string()),
-                    pr_number: None,
-                    merge_commit_sha: None,
-                    state_reason: None,
-                    occurred_at: dt("2026-12-11T10:40:00Z"),
-                },
-            ],
-            "\"tl-50\"",
-        );
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let outcome = reconciler
-            .reconcile_issue("octo/demo", 50, None, dt("2026-12-11T10:46:00Z"))
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        let lc = outcome.lifecycle;
-
-        assert_eq!(lc.status, IssueLifecycleStatus::Merged);
-        assert_eq!(lc.human_wait_ms, 600_000);
-        assert_eq!(lc.rework_rounds, 1);
-        assert_eq!(lc.rework_ms, 300_000);
-        assert_eq!(lc.rework_active_agent_execution_ms, 300_000);
-        assert_eq!(lc.rework_remote_ci_wait_ms, 0);
-        assert_eq!(lc.rework_peer_review_queue_wait_ms, 0);
-        assert_eq!(lc.review_rounds, 1);
-        assert_eq!(lc.active_agent_execution_ms, 600_000);
-        // No handoff happened, so no synthetic reconciled events should be emitted
-        assert_eq!(outcome.emitted_reconciled_events, Vec::<String>::new());
-
-        // Verify phase buckets sum exactly to lead_time_ms
-        let sum = lc.pre_claim_triage_wait_ms
-            + lc.pre_claim_backlog_wait_ms
-            + lc.active_agent_execution_ms
-            + lc.remote_ci_wait_ms
-            + lc.peer_review_queue_wait_ms
-            + lc.human_wait_ms
-            + lc.unattributed_gap_ms;
-        assert_eq!(Some(sum), lc.lead_time_ms);
-    }
-
-    #[tokio::test]
-    async fn sweep_uses_etag_caching_updates_sync_status_and_background_loop_shuts_down() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let snap = GitHubIssueSnapshot {
-            number: 60,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["needs-triage".to_string()],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T09:30:00Z"),
-        };
-        client.set_recent_issues("octo/demo", vec![snap.clone()], "\"sweep-1\"");
-        client.set_timeline("octo/demo", 60, vec![], "\"tl-60\"");
-
-        let reconciler = Arc::new(GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig {
-                repos: vec!["octo/demo".to_string()],
-                active_poll_interval: Duration::from_millis(20),
-                sweep_interval: Duration::from_millis(20),
-                ..ReconcilerConfig::default()
-            },
-        ));
-
-        let first = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:00:00Z"),
-            )
-            .await
-            .unwrap();
-        assert!(!first.not_modified);
-        assert_eq!(first.issues_reconciled, 1);
-
-        let second = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T09:59:30Z"),
-                dt("2026-12-11T10:05:00Z"),
-            )
-            .await
-            .unwrap();
-        assert!(second.not_modified);
-        assert_eq!(second.issues_reconciled, 0);
-
-        let statuses = reconciler.repo_sync_statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].repo, "octo/demo");
-        assert_eq!(statuses[0].last_synced_at, Some(dt("2026-12-11T10:05:00Z")));
-
-        // Verify background loop runs and exits cleanly on shutdown signal
-        let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(Arc::clone(&reconciler).run_until_shutdown(rx));
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        tx.send(true).unwrap();
-        handle.await.unwrap();
-    }
-
-    fn spy_reconciler() -> GitHubTimelineReconciler<LifecycleStoreSpy, MockGitHubTimelineClient> {
-        GitHubTimelineReconciler::new(
-            Arc::new(LifecycleStoreSpy::default()),
-            Arc::new(MockGitHubTimelineClient::default()),
-            ReconcilerConfig::default(),
-        )
-    }
-
-    fn open_snapshot(number: u64) -> GitHubIssueSnapshot {
-        GitHubIssueSnapshot {
-            number,
-            state: "open".into(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        }
-    }
-
-    #[tokio::test]
-    async fn direct_and_sweep_reads_are_keyed_and_preserve_stored_evidence() {
-        let repo = "octo/demo";
-        let reconciler = spy_reconciler();
-        let (store, client) = (&reconciler.store, &reconciler.client);
-        let now = dt("2026-12-11T11:00:00Z");
-        client.set_issue_snapshot(repo, open_snapshot(1), "issue");
-        client.set_timeline(repo, 1, vec![], "timeline");
-        let mut stored = reconciler
-            .reconcile_issue(repo, 1, None, now)
-            .await
-            .unwrap()
-            .unwrap()
-            .lifecycle;
-        stored.owner_agent = Some("previous-agent".into());
-        store.upsert_issue_lifecycle(&stored).await.unwrap();
-
-        // Both conditional requests return Not Modified; only the stored row has the owner.
-        let outcome = reconciler
-            .reconcile_issue(repo, 1, None, now)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(outcome.lifecycle.owner_agent, stored.owner_agent);
-        assert_eq!(*store.singles.lock().unwrap(), vec![(repo.into(), 1); 2]);
-        assert!(store.batches.lock().unwrap().is_empty());
-
-        let mut backlog = open_snapshot(3);
-        backlog.labels.push(DEFAULT_BACKLOG_LABEL.into());
-        client.set_recent_issues(
-            repo,
-            vec![open_snapshot(1), open_snapshot(2), backlog],
-            "recent",
-        );
-        let since = dt("2026-12-11T09:00:00Z");
-        let pass = reconciler.reconcile_sweep(repo, since, now).await.unwrap();
-        assert_eq!(pass.issues_reconciled, 2);
-        assert_eq!(
-            store
-                .inner
-                .get_issue_lifecycle(repo, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .owner_agent,
-            stored.owner_agent
-        );
-        assert!(
-            reconciler
-                .reconcile_sweep(repo, since, now)
-                .await
-                .unwrap()
-                .not_modified
-        );
-        client.set_recent_issues(repo, vec![], "empty");
-        assert_eq!(
-            reconciler
-                .reconcile_sweep(repo, since, now)
-                .await
-                .unwrap()
-                .issues_reconciled,
-            0
-        );
-        assert_eq!(store.singles.lock().unwrap().len(), 2);
-        assert_eq!(
-            *store.batches.lock().unwrap(),
-            [vec![(repo.into(), 1), (repo.into(), 2)]]
-        );
-        assert_eq!(client.state.lock().unwrap().calls, 9);
-    }
-
-    #[tokio::test]
-    async fn discovery_and_active_poll_reach_lifecycles_after_twenty_thousand_rows() {
-        let repo = "octo/demo";
-        let now = dt("2026-12-11T11:00:00Z");
-        let reconciler = spy_reconciler();
-        let (store, client) = (&reconciler.store, &reconciler.client);
-        let event = make_runner_event(
-            events::WORK_CLAIMED,
-            "agent",
-            Some(Stage::Implementation),
-            2,
-            None,
-            now,
-            Map::new(),
-        );
-        let participant = fabrica_core::telemetry_api::derive_issue_participant(&event).unwrap();
-        store
-            .upsert_issue_participants(&[participant])
-            .await
-            .unwrap();
-        client.set_issue_snapshot(repo, open_snapshot(1), "open");
-        client.set_issue_snapshot(repo, open_snapshot(3), "merged");
-
-        let seed_pages = || {
-            let mut pages = store.pages.lock().unwrap();
-            let mut terminal = pre_seeded_backlog_lifecycle(repo, 4);
-            terminal.closed_at = terminal.merged_at;
-            let mut cursor = None;
-            for page in 0..200 {
-                let issues = (0..100)
-                    .map(|offset| {
-                        let issue_number = 20_003 - page * 100 - offset;
-                        IssueLifecycleSummary {
-                            issue_number,
-                            issue_trace_id: compute_issue_trace_id(repo, issue_number),
-                            ..terminal.clone()
-                        }
-                    })
-                    .collect();
-                let next_cursor = Some(format!("page-{}", page + 1));
-                pages.insert(
-                    cursor,
-                    Ok(IssuesListResponse {
-                        issues,
-                        next_cursor: next_cursor.clone(),
-                    }),
-                );
-                cursor = next_cursor;
-            }
-            let mut open = pre_seeded_backlog_lifecycle(repo, 1);
-            open.status = IssueLifecycleStatus::Open;
-            open.merged_at = None;
-            let mut closed = pre_seeded_backlog_lifecycle(repo, 2);
-            closed.status = IssueLifecycleStatus::Closed;
-            closed.closed_at = Some(now);
-            pages.insert(
-                cursor,
-                Ok(IssuesListResponse {
-                    issues: vec![
-                        open,
-                        closed,
-                        pre_seeded_backlog_lifecycle(repo, 3),
-                        pre_seeded_backlog_lifecycle("octo/other", 5),
-                    ],
-                    next_cursor: None,
-                }),
-            );
-        };
-        seed_pages();
-        assert_eq!(
-            reconciler.discover_target_repos().await.unwrap(),
-            ["octo/demo", "octo/other"]
-        );
-        seed_pages();
-        let pass = reconciler.reconcile_active_issues(repo, now).await.unwrap();
-        assert_eq!(pass.issues_reconciled, 2);
-        assert_eq!(client.issue_snapshot_calls(repo, 1), 1);
-        assert_eq!(client.issue_snapshot_calls(repo, 2), 0);
-        assert_eq!(client.issue_snapshot_calls(repo, 3), 1);
-        assert_eq!(client.state.lock().unwrap().calls, 4);
-        assert!(store.pages.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn incomplete_lifecycle_pages_abort_before_polling_or_recording_sync() {
-        let reconciler = spy_reconciler();
-        let (store, client) = (&reconciler.store, &reconciler.client);
-        let page = |cursor: &str| {
-            Ok(IssuesListResponse {
-                issues: vec![pre_seeded_backlog_lifecycle("octo/demo", 1)],
-                next_cursor: Some(cursor.into()),
-            })
-        };
-        for last in [
-            page("b"),
-            page("a"),
-            page(""),
-            Err(TelemetryStoreError::Connection("offline".into())),
-        ] {
-            let pages = [
-                (None, page("a")),
-                (Some("a".into()), page("b")),
-                (Some("b".into()), last.clone()),
-            ];
-            store.pages.lock().unwrap().extend(pages.clone());
-            let error = reconciler.discover_target_repos().await.unwrap_err();
-            if let Err(expected) = last {
-                assert_eq!(error, expected);
-            } else {
-                assert!(matches!(error, TelemetryStoreError::Query(_)));
-            }
-            store.pages.lock().unwrap().extend(pages);
-            let result = reconciler
-                .reconcile_active_issues("octo/demo", dt("2026-12-11T11:00:00Z"))
-                .await;
-            assert_eq!(result, Err(ReconcilerError::Store(error)));
-            assert!(store.pages.lock().unwrap().is_empty());
-        }
-        assert_eq!(
-            reconciler.repo_sync_statuses(),
-            Vec::<RepoSyncStatus>::new()
-        );
-        assert_eq!(client.state.lock().unwrap().calls, 0);
-    }
-
-    #[tokio::test]
-    async fn empty_lifecycle_list_needs_no_follow_up_requests() {
-        let reconciler = spy_reconciler();
-        let empty = || {
-            reconciler
-                .store
-                .pages
-                .lock()
-                .unwrap()
-                .insert(None, Ok(IssuesListResponse::default()));
-        };
-        empty();
-        assert_eq!(
-            reconciler.discover_target_repos().await.unwrap(),
-            Vec::<String>::new()
-        );
-        empty();
-        let pass = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T11:00:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(pass.issues_reconciled, 0);
-        assert_eq!(reconciler.client.state.lock().unwrap().calls, 0);
-    }
-
-    #[tokio::test]
-    async fn partial_initial_sweep_retries_the_original_lookback() {
-        check_partial_sweep_retry(None, dt("2026-12-11T09:31:00Z")).await;
-    }
-
-    #[tokio::test]
-    async fn partial_incremental_sweep_retries_from_the_last_success() {
-        check_partial_sweep_retry(Some(dt("2026-12-11T10:25:00Z")), dt("2026-12-11T10:25:00Z"))
-            .await;
-    }
-
-    async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: DateTime<Utc>) {
-        let repo = "octo/demo";
-        let other = "octo/other";
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos([repo, other]),
-        );
-        let sweep = async |repo: &str, now| {
-            let since = reconciler.compute_sweep_since(repo, now);
-            reconciler.reconcile_sweep(repo, since, now).await.unwrap()
-        };
-        if let Some(now) = previous {
-            client.set_recent_issues(repo, vec![], "\"before\"");
-            sweep(repo, now).await;
-        }
-
-        let issues = [30, 31].map(|number| GitHubIssueSnapshot {
-            number,
-            state: "open".into(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at,
-        });
-        client.set_recent_issues(repo, issues.into(), "\"changed\"");
-        store.fail_next_lifecycle_upsert("transient write failure");
-        let now = dt("2026-12-11T10:30:00Z");
-        let partial = sweep(repo, now).await;
-        assert_eq!(partial.failed_issues, 1);
-        assert_eq!(partial.issues_reconciled, 1);
-        assert!(store.get_issue_lifecycle(repo, 30).await.unwrap().is_none());
-        assert!(store.get_issue_lifecycle(repo, 31).await.unwrap().is_some());
-        sweep(other, now).await;
-
-        let retry_at = dt("2026-12-11T10:35:00Z");
-        sweep(other, retry_at).await;
-        let retry = sweep(repo, retry_at).await;
-        assert_eq!(retry.failed_issues, 0);
-        assert_eq!(retry.issues_reconciled, 2);
-        assert_eq!(retry.inserted_github_events, 0);
-        for number in [30, 31] {
-            assert!(
-                store
-                    .get_issue_lifecycle(repo, number)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            assert_eq!(
-                store
-                    .get_issue_github_timeline(repo, number)
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
-
-        assert!(sweep(repo, dt("2026-12-11T10:40:00Z")).await.not_modified);
-        assert!(sweep(repo, dt("2026-12-11T10:45:00Z")).await.not_modified);
-        let state = client.state.lock().unwrap();
-        let requests = &state.sweep_requests[repo];
-        let start = usize::from(previous.is_some());
-        let since = if previous.is_some() {
-            dt("2026-12-11T10:24:30Z")
-        } else {
-            dt("2026-12-11T09:30:00Z")
-        };
-        assert_eq!(
-            &requests[start..],
-            &[
-                since,
-                since,
-                dt("2026-12-11T10:34:30Z"),
-                dt("2026-12-11T10:39:30Z")
-            ]
-        );
-        assert_eq!(state.sweep_requests[other][1], dt("2026-12-11T10:29:30Z"));
-    }
-
-    #[tokio::test]
-    async fn active_poll_discovers_participants_and_skips_terminal_issues() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let ev = make_runner_event(
-            events::WORK_CLAIMED,
-            "agent-a[bot]",
-            Some(Stage::Implementation),
-            61,
-            None,
-            dt("2026-12-11T10:05:00Z"),
-            Map::new(),
-        );
-        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
-        store.ingest_events(&[ev]).await.unwrap();
-        store
-            .upsert_issue_participants(&[participant])
-            .await
-            .unwrap();
-
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 61,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: Some(dt("2026-12-11T10:20:00Z")),
-                updated_at: dt("2026-12-11T10:20:00Z"),
-            },
-            "\"iss-61\"",
-        );
-        client.set_timeline("octo/demo", 61, vec![], "\"tl-61\"");
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let first = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:21:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(first.issues_reconciled, 1);
-
-        // Once closed, subsequent active polls skip the terminal issue
-        let second = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:22:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(second.issues_reconciled, 0);
-    }
-
-    #[tokio::test]
-    async fn active_and_sweep_isolate_per_issue_errors_and_abort_on_rate_limit_or_auth() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        // Seed two participant issues: #10 will fail with 404, #20 must still reconcile
-        for issue_num in [10u64, 20u64] {
-            let ev = make_runner_event(
-                events::WORK_CLAIMED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                issue_num,
-                None,
-                dt("2026-12-11T10:05:00Z"),
-                Map::new(),
-            );
-            let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
-            store.ingest_events(&[ev]).await.unwrap();
-            store
-                .upsert_issue_participants(&[participant])
-                .await
-                .unwrap();
-        }
-
-        client.set_issue_error(
-            "octo/demo",
-            10,
-            GitHubTimelineClientError::Request("HTTP 404 Not Found".to_string()),
-        );
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 20,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: Some(dt("2026-12-11T10:20:00Z")),
-                updated_at: dt("2026-12-11T10:20:00Z"),
-            },
-            "\"iss-20\"",
-        );
-        client.set_timeline("octo/demo", 20, vec![], "\"tl-20\"");
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let active_summary = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:25:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(active_summary.failed_issues, 1);
-        assert_eq!(active_summary.issues_reconciled, 1);
-        assert_eq!(
-            reconciler.repo_sync_statuses()[0].last_synced_at,
-            Some(dt("2026-12-11T10:25:00Z"))
-        );
-
-        // Sweep also isolates a per-issue timeline failure and does not cache sweep ETag
-        let snap_fail = GitHubIssueSnapshot {
-            number: 30,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T10:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:25:00Z"),
-        };
-        let snap_ok = GitHubIssueSnapshot {
-            number: 31,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T10:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:25:00Z"),
-        };
-        client.set_recent_issues("octo/demo", vec![snap_fail, snap_ok], "\"sweep-partial\"");
-        client.set_timeline_error(
-            "octo/demo",
-            30,
-            GitHubTimelineClientError::Request("HTTP 500".to_string()),
-        );
-        client.set_timeline("octo/demo", 31, vec![], "\"tl-31\"");
-
-        let sweep_summary = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T09:00:00Z"),
-                dt("2026-12-11T10:30:00Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sweep_summary.failed_issues, 1);
-        assert_eq!(sweep_summary.issues_reconciled, 1);
-        assert!(!sweep_summary.not_modified);
-
-        // Pass-wide RateLimited and Auth errors still abort the pass immediately
-        client.set_issue_error(
-            "octo/demo",
-            10,
-            GitHubTimelineClientError::RateLimited("retry after 60s".to_string()),
-        );
-        let rate_err = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:35:00Z"))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            rate_err,
-            ReconcilerError::GitHub(GitHubTimelineClientError::RateLimited(_))
-        ));
-
-        client.set_issue_error(
-            "octo/demo",
-            10,
-            GitHubTimelineClientError::Auth("bad credentials".to_string()),
-        );
-        let auth_err = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:36:00Z"))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            auth_err,
-            ReconcilerError::GitHub(GitHubTimelineClientError::Auth(_))
-        ));
-    }
-
-    enum InterveningUpdate {
-        NewerTrigger,
-        CountOnlyHeartbeat,
-    }
-
-    #[tokio::test]
-    async fn overlapping_fleet_reconciliation_restores_the_streamed_view() {
-        check_overlapping_fleet_watch(InterveningUpdate::NewerTrigger, true).await;
-    }
-
-    #[tokio::test]
-    async fn overlapping_fleet_reconciliation_corrects_a_count_only_heartbeat() {
-        check_overlapping_fleet_watch(InterveningUpdate::CountOnlyHeartbeat, true).await;
-    }
-
-    #[tokio::test]
-    async fn overlapping_fleet_reconciliation_skips_an_already_published_view() {
-        check_overlapping_fleet_watch(InterveningUpdate::NewerTrigger, false).await;
-    }
-
-    async fn check_overlapping_fleet_watch(update: InterveningUpdate, close_issue: bool) {
-        use crate::stream::StreamNotification;
-        use crate::test_support::sample_heartbeat_event;
-        use crate::{FleetLivenessService, TelemetryIngestionService};
-        use fabrica_core::telemetry::RunnerState;
-        use fabrica_core::telemetry_api::IngestEventsRequest;
-
-        let repo = "octo/demo";
-        let agent = "agent-a";
-        let now = dt("2026-12-11T10:00:00Z");
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let hub = TelemetryEventHub::new();
-        let mut rx = hub.subscribe();
-        let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub.clone());
-        let client = Arc::new(MockGitHubTimelineClient {
-            timeline_gate: Some(tokio::sync::Barrier::new(2)),
-            ..Default::default()
-        });
-        let reconciler = GitHubTimelineReconciler::new(
-            store.clone(),
-            client.clone(),
-            ReconcilerConfig::for_repos([repo]),
-        )
-        .with_event_hub(hub);
-        let label = |n| StoredGitHubTimelineEvent {
-            repo: repo.into(),
-            entity_type: "issue".into(),
-            entity_number: n,
-            github_event_id: format!("label-{n}"),
-            event_type: "labeled".into(),
-            label_name: Some("needs-human".into()),
-            actor: None,
-            pr_number: None,
-            merge_commit_sha: None,
-            state_reason: None,
-            occurred_at: now - ChronoDuration::minutes(5),
-        };
-        store
-            .upsert_github_timeline_events(&[label(1), label(2)])
-            .await
-            .unwrap();
-        let trigger = |n, minutes| {
-            make_runner_event(
-                events::ESCALATION_TRIGGERED,
-                agent,
-                None,
-                n,
-                None,
-                now - ChronoDuration::minutes(minutes),
-                Map::from_iter([("label".into(), json!("needs-human"))]),
-            )
-        };
-        let heartbeat = |id, repo, ts| {
-            sample_heartbeat_event(
-                id,
-                repo,
-                agent,
-                "run-1",
-                RunnerState::Idle,
-                None,
-                None,
-                0,
-                ts,
-            )
-        };
-        ingestion
-            .ingest_events(IngestEventsRequest {
-                events: vec![
-                    heartbeat("initial", repo, now - ChronoDuration::minutes(1)),
-                    trigger(1, 3),
-                ],
-            })
-            .await
-            .unwrap();
-        let snapshot = GitHubIssueSnapshot {
-            number: 2,
-            state: if close_issue { "closed" } else { "open" }.into(),
-            state_reason: None,
-            labels: vec!["needs-human".into()],
-            created_at: now - ChronoDuration::minutes(6),
-            closed_at: close_issue.then_some(now),
-            updated_at: now,
-        };
-        let during_fetch = async {
-            let gate = client.timeline_gate.as_ref().unwrap();
-            gate.wait().await;
-            let event = match update {
-                InterveningUpdate::NewerTrigger => trigger(2, 2),
-                InterveningUpdate::CountOnlyHeartbeat => {
-                    // The trigger committed, but only a heartbeat has published its count.
-                    store.ingest_events(&[trigger(2, 4)]).await.unwrap();
-                    heartbeat("next", repo, now)
-                }
-            };
-            ingestion
-                .ingest_events(IngestEventsRequest {
-                    events: vec![event, heartbeat("other", "octo/other", now)],
-                })
-                .await
-                .unwrap();
-            gate.wait().await;
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (result, ()) = tokio::join!(
-                reconciler.reconcile_issue(repo, 2, Some(&snapshot), now),
-                during_fetch
-            );
-            result.unwrap();
-        })
-        .await
-        .expect("ingestion must publish while the GitHub request is pending");
-
-        let mut views = Vec::new();
-        while let Ok(notification) = rx.try_recv() {
-            if let StreamNotification::FleetUpdated { view, .. } = notification {
-                views.push(view);
-            }
-        }
-        let selected = match update {
-            InterveningUpdate::NewerTrigger => 2,
-            InterveningUpdate::CountOnlyHeartbeat => 1,
-        };
-        let mut expected = vec![
-            (repo, Some(1), 1),
-            (repo, Some(selected), 2),
-            ("octo/other", None, 0),
-        ];
-        if close_issue {
-            expected.push((repo, Some(1), 1));
-        }
-        assert_eq!(
-            views
-                .iter()
-                .map(|view| (
-                    view.repo.as_str(),
-                    view.escalation.as_ref().and_then(|e| e.issue_number),
-                    view.outstanding_escalation_count,
-                ))
-                .collect::<Vec<_>>(),
-            expected
-        );
-        let rest = FleetLivenessService::new(store)
-            .list_fleet_agents(Some(repo), None, now)
-            .await
-            .unwrap();
-        assert_eq!(views.iter().rfind(|v| v.repo == repo), rest.agents.first());
-    }
-
-    #[tokio::test]
-    async fn reconcile_issue_publishes_lifecycle_and_reconciled_events_to_event_hub() {
-        use crate::stream::{StreamNotification, TelemetryEventHub};
-
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-        let hub = TelemetryEventHub::new();
-        let mut rx = hub.subscribe();
-
-        let t0 = dt("2026-12-11T10:00:00Z");
-        let t1 = dt("2026-12-11T10:15:00Z");
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 77,
-                state: "open".to_string(),
-                state_reason: None,
-                labels: vec![],
-                created_at: t0,
-                closed_at: None,
-                updated_at: t1,
-            },
-            "\"iss-77\"",
-        );
-        client.set_timeline("octo/demo", 77, vec![], "\"tl-77\"");
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        )
-        .with_event_hub(hub);
-
-        let outcome = reconciler
-            .reconcile_issue("octo/demo", 77, None, t1)
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        assert_eq!(outcome.lifecycle.issue_number, 77);
-
-        let notif = rx.try_recv().expect("lifecycle.updated notification");
-        match notif {
-            StreamNotification::LifecycleUpdated { lifecycle, .. } => {
-                assert_eq!(lifecycle.repo, "octo/demo");
-                assert_eq!(lifecycle.issue_number, 77);
-            }
-            other => panic!("expected LifecycleUpdated, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let runner_events = vec![
-            make_runner_event(
-                events::WORK_CLAIMED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                75,
-                None,
-                dt("2026-12-11T10:10:00Z"),
-                Map::new(),
-            ),
-            make_runner_event(
-                events::PR_OPENED,
-                "agent-a[bot]",
-                Some(Stage::Implementation),
-                75,
-                Some(175),
-                dt("2026-12-11T10:20:00Z"),
-                Map::new(),
-            ),
-            make_runner_event(
-                events::PR_HANDOFF_HUMAN_MERGE,
-                "agent-a[bot]",
-                None,
-                75,
-                Some(175),
-                dt("2026-12-11T10:30:00Z"),
-                Map::new(),
-            ),
-        ];
-        store.ingest_events(&runner_events).await.unwrap();
-
-        // Phase 1: PR is open (awaiting human merge)
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 75,
-                state: "open".to_string(),
-                state_reason: None,
-                labels: vec!["require-human-merge".to_string()],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: None,
-                updated_at: dt("2026-12-11T10:30:00Z"),
-            },
-            "\"iss-75-v1\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 175,
-                state: "open".to_string(),
-                created_at: dt("2026-12-11T10:20:00Z"),
-                merged_at: None,
-                merged_by: None,
-                merge_commit_sha: None,
-                closed_at: None,
-                updated_at: dt("2026-12-11T10:30:00Z"),
-            },
-            "\"pr-175-v1\"",
-        );
-        client.set_timeline("octo/demo", 75, vec![], "\"tl-75-v1\"");
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let before = reconciler
-            .reconcile_issue("octo/demo", 75, None, dt("2026-12-11T10:35:00Z"))
-            .await
-            .unwrap()
-            .expect("non-backlog issue reconciled");
-        assert_eq!(
-            before.lifecycle.status,
-            IssueLifecycleStatus::AwaitingHumanMerge
-        );
-
-        // Phase 2: Human merges PR #175 and closes Issue #75, but store write fails transiently
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 75,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T10:00:00Z"),
-                closed_at: Some(dt("2026-12-11T10:45:00Z")),
-                updated_at: dt("2026-12-11T10:45:00Z"),
-            },
-            "\"iss-75-v2\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 175,
-                state: "closed".to_string(),
-                created_at: dt("2026-12-11T10:20:00Z"),
-                merged_at: Some(dt("2026-12-11T10:45:00Z")),
-                merged_by: Some("maintainer".to_string()),
-                merge_commit_sha: Some("dddddddddddddddddddddddddddddddddddddddd".to_string()),
-                closed_at: Some(dt("2026-12-11T10:45:00Z")),
-                updated_at: dt("2026-12-11T10:45:00Z"),
-            },
-            "\"pr-175-v2\"",
-        );
-
-        // Inject failure on PR merge milestone upsert (before lifecycle upsert)
-        store.fail_next_github_timeline_upsert("simulated sqlite busy");
-        let failed_pass = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:46:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(failed_pass.failed_issues, 1);
-        assert_eq!(failed_pass.issues_reconciled, 0);
-
-        // Inject failure on lifecycle upsert on the next attempt as well
-        store.fail_next_lifecycle_upsert("simulated postgres disconnect");
-        let failed_lifecycle = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:47:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(failed_lifecycle.failed_issues, 1);
-        assert_eq!(failed_lifecycle.issues_reconciled, 0);
-
-        // Phase 3: Store recovers; because ETags were not cached on failed attempts,
-        // the next pass re-fetches and closes out the human merge.
-        let recovered = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:48:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(recovered.failed_issues, 0);
-        assert_eq!(recovered.issues_reconciled, 1);
-
-        let lifecycles = store
-            .list_issue_lifecycles(
-                &IssuesQuery {
-                    range: TimeRangeQuery {
-                        repo: Some("octo/demo".to_string()),
-                        ..TimeRangeQuery::default()
-                    },
-                    statuses: Vec::new(),
-                    role: None,
-                },
-                &PaginationQuery::default(),
-            )
-            .await
-            .unwrap();
-        let lc = lifecycles
-            .issues
-            .into_iter()
-            .find(|i| i.issue_number == 75)
-            .unwrap();
-        assert_eq!(lc.status, IssueLifecycleStatus::Merged);
-        assert_eq!(lc.merged_by.as_deref(), Some("maintainer"));
-        assert_eq!(lc.human_wait_ms, 900_000);
-
-        let stored_event_names: Vec<String> = store
-            .stored_events()
-            .into_iter()
-            .map(|e| e.record.event)
-            .collect();
-        assert!(stored_event_names.contains(&events::PR_MERGED_RECONCILED.to_string()));
-        assert!(stored_event_names.contains(&events::ISSUE_COMPLETED_RECONCILED.to_string()));
-    }
-
-    #[tokio::test]
-    async fn run_until_shutdown_cancels_in_flight_pass_promptly() {
-        struct HangingGitHubTimelineClient {
-            entered: Arc<tokio::sync::Notify>,
-        }
-
-        impl GitHubTimelineClient for HangingGitHubTimelineClient {
-            fn fetch_issue_timeline<'a>(
-                &'a self,
-                _repo: &'a str,
-                _issue_number: u64,
-                _etag: Option<&'a str>,
-            ) -> BoxFuture<
-                'a,
-                Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>,
-            > {
-                Box::pin(async move {
-                    self.entered.notify_waiters();
-                    std::future::pending().await
-                })
-            }
-
-            fn fetch_issue_snapshot<'a>(
-                &'a self,
-                _repo: &'a str,
-                _issue_number: u64,
-                _etag: Option<&'a str>,
-            ) -> BoxFuture<
-                'a,
-                Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
-            > {
-                Box::pin(async move {
-                    self.entered.notify_waiters();
-                    std::future::pending().await
-                })
-            }
-
-            fn fetch_pr_snapshot<'a>(
-                &'a self,
-                _repo: &'a str,
-                _pr_number: u64,
-                _etag: Option<&'a str>,
-            ) -> BoxFuture<
-                'a,
-                Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>,
-            > {
-                Box::pin(async move {
-                    self.entered.notify_waiters();
-                    std::future::pending().await
-                })
-            }
-
-            fn list_recently_updated_issues<'a>(
-                &'a self,
-                _repo: &'a str,
-                _since: DateTime<Utc>,
-                _etag: Option<&'a str>,
-            ) -> BoxFuture<
-                'a,
-                Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
-            > {
-                Box::pin(async move {
-                    self.entered.notify_waiters();
-                    std::future::pending().await
-                })
-            }
-        }
-
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let client = Arc::new(HangingGitHubTimelineClient {
-            entered: Arc::clone(&entered),
-        });
-
-        // Seed an active issue so the active pass immediately invokes the hanging client.
-        let ev = make_runner_event(
-            events::WORK_CLAIMED,
-            "agent-a[bot]",
-            Some(Stage::Implementation),
-            42,
-            None,
-            dt("2026-12-11T10:05:00Z"),
-            Map::new(),
-        );
-        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
-        store.ingest_events(&[ev]).await.unwrap();
-        store
-            .upsert_issue_participants(&[participant])
-            .await
-            .unwrap();
-
-        let mut config = ReconcilerConfig::for_repos(["octo/demo"]);
-        config.active_poll_interval = Duration::from_millis(20);
-        config.sweep_interval = Duration::from_secs(3600);
-
-        let reconciler = Arc::new(GitHubTimelineReconciler::new(store, client, config));
-        let (tx, rx) = watch::channel(false);
-
-        let notified = entered.notified();
-        let handle = tokio::spawn(Arc::clone(&reconciler).run_until_shutdown(rx));
-
-        // Wait until the reconciler pass is blocked inside the hanging client call.
-        tokio::time::timeout(Duration::from_secs(2), notified)
-            .await
-            .expect("reconciler should enter hanging client call");
-
-        tx.send(true).unwrap();
-
-        // Shutdown must cancel the in-flight pass and exit promptly.
-        tokio::time::timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("run_until_shutdown must exit promptly on shutdown")
-            .expect("reconciler task should not panic");
-    }
-
-    #[tokio::test]
-    async fn discover_target_repos_uses_allowlist_when_configured_else_discovers_from_store() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        // Seed participant in octo/demo
-        let ev = make_runner_event(
-            events::WORK_CLAIMED,
-            "agent-a[bot]",
-            Some(Stage::Implementation),
-            88,
-            None,
-            dt("2026-12-11T10:05:00Z"),
-            Map::new(),
-        );
-        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
-        store.ingest_events(&[ev]).await.unwrap();
-        store
-            .upsert_issue_participants(&[participant])
-            .await
-            .unwrap();
-
-        // Dynamic mode (empty allowlist) discovers octo/demo from store
-        let dyn_reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::default(),
-        );
-        let discovered = dyn_reconciler.discover_target_repos().await.unwrap();
-        assert_eq!(discovered, vec!["octo/demo".to_string()]);
-
-        // Explicit allowlist overrides dynamic discovery
-        let allow_reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/pinned"]),
-        );
-        let allowed = allow_reconciler.discover_target_repos().await.unwrap();
-        assert_eq!(allowed, vec!["octo/pinned".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn excludes_backlog_issue_from_sweep_active_and_direct_reconciliation() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let work_snap = GitHubIssueSnapshot {
-            number: 42,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap.clone(), "\"backlog-v1\"");
-        client.set_issue_snapshot("octo/demo", work_snap.clone(), "\"iss-42-v1\"");
-        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
-        client.set_recent_issues(
-            "octo/demo",
-            vec![backlog_snap.clone(), work_snap],
-            "\"sweep-backlog\"",
-        );
-
-        // Even if a participant record exists for #1, active reconciliation must skip it.
-        let ev = make_runner_event(
-            events::WORK_CLAIMED,
-            "agent-a[bot]",
-            Some(Stage::Implementation),
-            1,
-            None,
-            dt("2026-12-11T09:30:00Z"),
-            Map::new(),
-        );
-        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
-        store.ingest_events(&[ev]).await.unwrap();
-        store
-            .upsert_issue_participants(&[participant])
-            .await
-            .unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // 1. Direct reconcile_issue skips #1 (both with prefetched snapshot and fetched snapshot).
-        assert_eq!(
-            reconciler
-                .reconcile_issue(
-                    "octo/demo",
-                    1,
-                    Some(&backlog_snap),
-                    dt("2026-12-11T10:01:00Z")
-                )
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            reconciler
-                .reconcile_issue("octo/demo", 1, None, dt("2026-12-11T10:02:00Z"))
-                .await
-                .unwrap(),
-            None
-        );
-        // Repeat direct call hitting 304 Not Modified on snapshot still skips #1.
-        assert_eq!(
-            reconciler
-                .reconcile_issue("octo/demo", 1, None, dt("2026-12-11T10:03:00Z"))
-                .await
-                .unwrap(),
-            None
-        );
-
-        // 2. Sweep reconciles #42 and skips #1.
-        let sweep = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:04:00Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sweep.issues_reconciled, 1);
-        assert_eq!(sweep.failed_issues, 0);
-
-        // 3. Active pass skips #1 and reconciles only #42.
-        let active = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:05:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(active.issues_reconciled, 1);
-        assert_eq!(active.failed_issues, 0);
-
-        let lifecycles = store
-            .list_issue_lifecycles(&IssuesQuery::default(), &PaginationQuery::default())
-            .await
-            .unwrap();
-        let issue_numbers: Vec<u64> = lifecycles.issues.iter().map(|i| i.issue_number).collect();
-        assert_eq!(issue_numbers, vec![42]);
-    }
-
-    #[tokio::test]
-    async fn cross_referenced_pr_mentions_do_not_link_unrelated_open_issues_or_poison_re_reconciliation()
-     {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        // PR #223 implements #21 and incidentally mentions #157 and #158.
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 223,
-                state: "closed".to_string(),
-                created_at: dt("2026-12-11T10:00:00Z"),
-                merged_at: Some(dt("2026-12-11T11:00:00Z")),
-                merged_by: Some("maintainer".to_string()),
-                merge_commit_sha: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
-                closed_at: Some(dt("2026-12-11T11:00:00Z")),
-                updated_at: dt("2026-12-11T11:00:00Z"),
-            },
-            "\"pr-223\"",
-        );
-
-        for issue_num in [157u64, 158u64] {
-            client.set_issue_snapshot(
-                "octo/demo",
-                GitHubIssueSnapshot {
-                    number: issue_num,
-                    state: "open".to_string(),
-                    state_reason: None,
-                    labels: vec![],
-                    created_at: dt("2026-12-11T09:00:00Z"),
-                    closed_at: None,
-                    updated_at: dt("2026-12-11T10:30:00Z"),
-                },
-                &format!("\"iss-{issue_num}\""),
-            );
-            // Simulate even legacy/unfiltered `cross-referenced` rows carrying `pr_number: Some(223)`.
-            client.set_timeline(
-                "octo/demo",
-                issue_num,
-                vec![StoredGitHubTimelineEvent {
-                    repo: "octo/demo".to_string(),
-                    entity_type: "issue".to_string(),
-                    entity_number: issue_num,
-                    github_event_id: format!("xref-{issue_num}-223"),
-                    event_type: "cross-referenced".to_string(),
-                    actor: Some("agent-a[bot]".to_string()),
-                    label_name: None,
-                    pr_number: Some(223),
-                    merge_commit_sha: None,
-                    state_reason: None,
-                    occurred_at: dt("2026-12-11T10:00:00Z"),
-                }],
-                &format!("\"tl-{issue_num}\""),
-            );
-        }
-
-        // The stale link on #158 must not carry over PR #223's merge or human wait.
-        store
-            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
-                repo: "octo/demo".to_string(),
-                entity_type: "pr".to_string(),
-                entity_number: 223,
-                github_event_id: "label-223".to_string(),
-                event_type: "labeled".to_string(),
-                actor: None,
-                label_name: Some("needs-human".to_string()),
-                pr_number: Some(223),
-                merge_commit_sha: None,
-                state_reason: None,
-                occurred_at: dt("2026-12-11T10:30:00Z"),
-            }])
-            .await
-            .unwrap();
-        store
-            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
-                repo: "octo/demo".to_string(),
-                entity_type: "issue".to_string(),
-                entity_number: 158,
-                github_event_id: "snapshot:pr:223:merged".to_string(),
-                event_type: "merged".to_string(),
-                actor: Some("maintainer".to_string()),
-                label_name: None,
-                pr_number: Some(223),
-                merge_commit_sha: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
-                state_reason: None,
-                occurred_at: dt("2026-12-11T11:00:00Z"),
-            }])
-            .await
-            .unwrap();
-        store
-            .upsert_issue_lifecycle(&IssueLifecycleSummary {
-                repo: "octo/demo".to_string(),
-                issue_number: 158,
-                issue_trace_id: compute_issue_trace_id("octo/demo", 158),
-                status: IssueLifecycleStatus::AwaitingReview,
-                owner_agent: None,
-                pr_number: Some(223),
-                issue_created_at: Some(dt("2026-12-11T09:00:00Z")),
-                triage_completed_at: None,
-                first_claimed_at: None,
-                pr_opened_at: Some(dt("2026-12-11T10:00:00Z")),
-                handoff_at: None,
-                merged_at: Some(dt("2026-12-11T11:00:00Z")),
-                closed_at: None,
-                merged_by: Some("maintainer".to_string()),
-                lead_time_ms: Some(7_200_000),
-                cycle_time_ms: None,
-                pre_claim_triage_wait_ms: 0,
-                pre_claim_backlog_wait_ms: 0,
-                active_agent_execution_ms: 0,
-                remote_ci_wait_ms: 0,
-                peer_review_queue_wait_ms: 0,
-                human_wait_ms: 0,
-                unattributed_gap_ms: 0,
-                rework_ms: 0,
-                rework_active_agent_execution_ms: 0,
-                rework_remote_ci_wait_ms: 0,
-                rework_peer_review_queue_wait_ms: 0,
-                workflow: fabrica_core::telemetry::WorkflowId::default(),
-                has_runner_telemetry: false,
-                pre_claim_human_wait_ms: 0,
-                first_pass_ms: 0,
-                backward_loop_ms: 0,
-                intra_phase_loop_ms: 0,
-                backward_loop_cycles: 0,
-                intra_phase_loop_cycles: 0,
-                loop_breakdown: Vec::new(),
-                rework_rounds: 0,
-                review_rounds: 0,
-                escalation_count: 0,
-                total_ai_credits: 0.0,
-                total_input_tokens: 0,
-                total_output_tokens: 0,
-                updated_at: dt("2026-12-11T11:01:00Z"),
-            })
-            .await
-            .unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let out_157 = reconciler
-            .reconcile_issue("octo/demo", 157, None, dt("2026-12-11T11:05:00Z"))
-            .await
-            .unwrap()
-            .expect("issue 157 reconciled");
-        assert_eq!(out_157.lifecycle.status, IssueLifecycleStatus::Open);
-        assert_eq!(out_157.lifecycle.pr_number, None);
-        assert_eq!(out_157.lifecycle.pr_opened_at, None);
-        assert_eq!(out_157.lifecycle.merged_at, None);
-        assert_eq!(out_157.lifecycle.merged_by, None);
-
-        let out_158 = reconciler
-            .reconcile_issue("octo/demo", 158, None, dt("2026-12-11T11:05:00Z"))
-            .await
-            .unwrap()
-            .expect("issue 158 reconciled");
-        assert_eq!(out_158.lifecycle.status, IssueLifecycleStatus::Open);
-        assert_eq!(out_158.lifecycle.pr_number, None);
-        assert_eq!(out_158.lifecycle.pr_opened_at, None);
-        assert_eq!(out_158.lifecycle.merged_at, None);
-        assert_eq!(out_158.lifecycle.merged_by, None);
-        assert_eq!(out_158.lifecycle.human_wait_ms, 0);
-    }
-
-    #[tokio::test]
-    async fn authoritative_connected_pr_reconciles_merge_without_runner_events() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        client.set_issue_snapshot(
-            "octo/demo",
-            GitHubIssueSnapshot {
-                number: 21,
-                state: "closed".to_string(),
-                state_reason: Some("completed".to_string()),
-                labels: vec![],
-                created_at: dt("2026-12-11T09:00:00Z"),
-                closed_at: Some(dt("2026-12-11T11:00:00Z")),
-                updated_at: dt("2026-12-11T11:00:00Z"),
-            },
-            "\"iss-21\"",
-        );
-        client.set_timeline(
-            "octo/demo",
-            21,
-            vec![StoredGitHubTimelineEvent {
-                repo: "octo/demo".to_string(),
-                entity_type: "issue".to_string(),
-                entity_number: 21,
-                github_event_id: "conn-21-223".to_string(),
-                event_type: "connected".to_string(),
-                actor: Some("agent-a[bot]".to_string()),
-                label_name: None,
-                pr_number: Some(223),
-                merge_commit_sha: None,
-                state_reason: None,
-                occurred_at: dt("2026-12-11T10:00:00Z"),
-            }],
-            "\"tl-21\"",
-        );
-        client.set_pr_snapshot(
-            "octo/demo",
-            GitHubPrSnapshot {
-                number: 223,
-                state: "closed".to_string(),
-                created_at: dt("2026-12-11T10:00:00Z"),
-                merged_at: Some(dt("2026-12-11T11:00:00Z")),
-                merged_by: Some("maintainer".to_string()),
-                merge_commit_sha: Some("ffffffffffffffffffffffffffffffffffffffff".to_string()),
-                closed_at: Some(dt("2026-12-11T11:00:00Z")),
-                updated_at: dt("2026-12-11T11:00:00Z"),
-            },
-            "\"pr-223\"",
-        );
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let first = reconciler
-            .reconcile_issue("octo/demo", 21, None, dt("2026-12-11T11:05:00Z"))
-            .await
-            .unwrap()
-            .expect("issue 21 reconciled");
-        assert_eq!(first.lifecycle.status, IssueLifecycleStatus::Merged);
-        assert_eq!(first.lifecycle.pr_number, Some(223));
-        assert_eq!(
-            first.lifecycle.pr_opened_at,
-            Some(dt("2026-12-11T10:00:00Z"))
-        );
-        assert_eq!(first.lifecycle.merged_at, Some(dt("2026-12-11T11:00:00Z")));
-        assert_eq!(first.lifecycle.merged_by.as_deref(), Some("maintainer"));
-
-        // Subsequent 304 Not Modified poll preserves reconciled PR fields.
-        let second = reconciler
-            .reconcile_issue("octo/demo", 21, None, dt("2026-12-11T11:06:00Z"))
-            .await
-            .unwrap()
-            .expect("issue 21 re-reconciled");
-        assert_eq!(second.lifecycle.status, IssueLifecycleStatus::Merged);
-        assert_eq!(second.lifecycle.pr_number, Some(223));
-        assert_eq!(
-            second.lifecycle.pr_opened_at,
-            Some(dt("2026-12-11T10:00:00Z"))
-        );
-        assert_eq!(second.lifecycle.merged_at, Some(dt("2026-12-11T11:00:00Z")));
-        assert_eq!(second.lifecycle.merged_by.as_deref(), Some("maintainer"));
-    }
-
-    fn pre_seeded_backlog_lifecycle(repo: &str, issue_number: u64) -> IssueLifecycleSummary {
-        IssueLifecycleSummary {
-            repo: repo.to_string(),
-            issue_number,
-            issue_trace_id: compute_issue_trace_id(repo, issue_number),
-            status: IssueLifecycleStatus::Merged,
-            owner_agent: None,
-            pr_number: Some(99),
-            issue_created_at: Some(dt("2026-12-01T00:00:00Z")),
-            triage_completed_at: None,
-            first_claimed_at: None,
-            pr_opened_at: Some(dt("2026-12-02T00:00:00Z")),
-            handoff_at: None,
-            merged_at: Some(dt("2026-12-03T00:00:00Z")),
-            closed_at: None,
-            merged_by: Some("maintainer".to_string()),
-            lead_time_ms: Some(172_800_000),
-            cycle_time_ms: None,
-            pre_claim_triage_wait_ms: 0,
-            pre_claim_backlog_wait_ms: 0,
-            active_agent_execution_ms: 0,
-            remote_ci_wait_ms: 0,
-            peer_review_queue_wait_ms: 0,
-            human_wait_ms: 0,
-            unattributed_gap_ms: 0,
-            rework_ms: 0,
-            rework_active_agent_execution_ms: 0,
-            rework_remote_ci_wait_ms: 0,
-            rework_peer_review_queue_wait_ms: 0,
-            workflow: fabrica_core::telemetry::WorkflowId::default(),
-            has_runner_telemetry: false,
-            pre_claim_human_wait_ms: 0,
-            first_pass_ms: 0,
-            backward_loop_ms: 0,
-            intra_phase_loop_ms: 0,
-            backward_loop_cycles: 0,
-            intra_phase_loop_cycles: 0,
-            loop_breakdown: Vec::new(),
-            rework_rounds: 0,
-            review_rounds: 0,
-            escalation_count: 0,
-            total_ai_credits: 0.0,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            updated_at: dt("2026-12-03T00:01:00Z"),
-        }
-    }
-
-    #[tokio::test]
-    async fn purges_pre_seeded_backlog_issue_row_on_sweep_and_retries_after_store_error() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let work_snap = GitHubIssueSnapshot {
-            number: 42,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap.clone(), "\"backlog-v1\"");
-        client.set_issue_snapshot("octo/demo", work_snap.clone(), "\"iss-42-v1\"");
-        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
-        client.set_recent_issues(
-            "octo/demo",
-            vec![backlog_snap, work_snap],
-            "\"sweep-backlog-purge\"",
-        );
-
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 1))
-            .await
-            .unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // Transient delete failure leaves sweep ETag uncached so the next sweep retries.
-        store.fail_next_lifecycle_delete("transient delete failure");
-        let first_sweep = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:01:00Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(first_sweep.failed_issues, 1);
-        assert_eq!(first_sweep.issues_reconciled, 1);
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 1)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Retry purges #1 and caches the sweep ETag.
-        let second_sweep = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:02:00Z"),
-            )
-            .await
-            .unwrap();
-        assert!(!second_sweep.not_modified);
-        assert_eq!(second_sweep.failed_issues, 0);
-        assert_eq!(second_sweep.issues_reconciled, 1);
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 42)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Subsequent sweep hits cached ETag.
-        let third_sweep = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:03:00Z"),
-            )
-            .await
-            .unwrap();
-        assert!(third_sweep.not_modified);
-    }
-
-    #[tokio::test]
-    async fn purges_pre_seeded_backlog_issue_row_on_active_reconciliation_and_stops_polling() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let work_snap = GitHubIssueSnapshot {
-            number: 42,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap, "\"backlog-v1\"");
-        client.set_issue_snapshot("octo/demo", work_snap, "\"iss-42-v1\"");
-        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
-
-        // Pre-seed #1 as status=Merged with closed_at=None (needs_poll=true) plus active #42.
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 1))
-            .await
-            .unwrap();
-        let mut active_42 = pre_seeded_backlog_lifecycle("octo/demo", 42);
-        active_42.status = IssueLifecycleStatus::Open;
-        active_42.pr_number = None;
-        active_42.pr_opened_at = None;
-        active_42.merged_at = None;
-        active_42.merged_by = None;
-        active_42.lead_time_ms = None;
-        store.upsert_issue_lifecycle(&active_42).await.unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // Transient delete failure leaves #1's snapshot ETag uncached and retries next pass.
-        store.fail_next_lifecycle_delete("transient delete failure");
-        let first_active = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:01:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(first_active.failed_issues, 1);
-        assert_eq!(first_active.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 1)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Second active pass purges #1 from issue_lifecycles.
-        let second_active = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:02:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(second_active.failed_issues, 0);
-        assert_eq!(second_active.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 2);
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 42)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Third active pass must no longer poll #1 at all, while continuing to poll #42.
-        let third_active = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:03:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(third_active.failed_issues, 0);
-        assert_eq!(third_active.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 2);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 3);
-    }
-
-    #[tokio::test]
-    async fn purges_pre_existing_row_on_direct_reconcile_when_issue_later_labeled_backlog() {
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let initial_snap = GitHubIssueSnapshot {
-            number: 55,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        client.set_issue_snapshot("octo/demo", initial_snap, "\"iss-55-v1\"");
-        client.set_timeline("octo/demo", 55, vec![], "\"tl-55\"");
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // Reconcile #55 before it carries the backlog label.
-        assert!(
-            reconciler
-                .reconcile_issue("octo/demo", 55, None, dt("2026-12-11T10:01:00Z"))
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 55)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Later adding the backlog label causes direct fetched reconcile_issue to purge #55.
-        let labeled_snap = GitHubIssueSnapshot {
-            number: 55,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:05:00Z"),
-        };
-        client.set_issue_snapshot("octo/demo", labeled_snap.clone(), "\"iss-55-v2\"");
-
-        assert_eq!(
-            reconciler
-                .reconcile_issue("octo/demo", 55, None, dt("2026-12-11T10:06:00Z"))
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 55)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Direct reconcile_issue with a prefetched backlog snapshot also purges a pre-seeded row.
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 55))
-            .await
-            .unwrap();
-        assert_eq!(
-            reconciler
-                .reconcile_issue(
-                    "octo/demo",
-                    55,
-                    Some(&labeled_snap),
-                    dt("2026-12-11T10:07:00Z")
-                )
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 55)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Repeat direct call hitting 304 Not Modified on an excluded backlog issue also purges
-        // any lingering stale row.
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 55))
-            .await
-            .unwrap();
-        assert_eq!(
-            reconciler
-                .reconcile_issue("octo/demo", 55, None, dt("2026-12-11T10:08:00Z"))
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 55)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_reconciliation_now()
-    {
-        let created = dt("2026-12-10T08:00:00Z");
-        let claimed = dt("2026-12-10T09:00:00Z");
-        let merged = dt("2026-12-10T10:30:00Z");
-        let later_now = dt("2026-12-13T18:00:00Z");
-        let much_later_now = dt("2026-12-14T22:00:00Z");
-
-        let corr = CorrelationContext {
-            agent: "octo-agent-alejandro[bot]".to_string(),
-            repo: "octo/demo".to_string(),
-            run_id: "run-318".to_string(),
-            stage: Some(StageId::from(Stage::Implementation)),
-            issue_number: Some(318),
-            pr_number: Some(400),
-            ..Default::default()
-        };
-        let runner_events = vec![LogRecord::new(
-            LogLevel::Info,
-            events::WORK_CLAIMED,
-            &corr,
-            claimed,
-            Map::new(),
-        )];
-        let pr_snap = GitHubPrSnapshot {
-            number: 400,
-            state: "closed".to_string(),
-            created_at: dt("2026-12-10T10:00:00Z"),
-            merged_at: Some(merged),
-            closed_at: Some(merged),
-            merged_by: Some("octo-agent-alejandro[bot]".to_string()),
-            merge_commit_sha: Some("sha-400".to_string()),
-            updated_at: merged,
-        };
-        let issue_snap = GitHubIssueSnapshot {
-            number: 318,
-            state: "closed".to_string(),
-            state_reason: Some("completed".to_string()),
-            labels: vec![],
-            created_at: created,
-            closed_at: Some(merged),
-            updated_at: merged,
-        };
-
-        let first = materialize_issue_lifecycle(
-            "octo/demo",
-            318,
-            "trace-octo-demo-318",
-            &runner_events,
-            &[],
-            Some(&issue_snap),
-            Some(&pr_snap),
-            None,
-            later_now,
-        );
-        assert_eq!(first.updated_at, merged);
-        assert!(first.has_runner_telemetry);
-        assert_eq!(first.first_pass_ms, 90 * 60 * 1000);
-
-        // Re-reconciling the unchanged issue at a later `now` must not advance `updated_at`.
-        let second = materialize_issue_lifecycle(
-            "octo/demo",
-            318,
-            "trace-octo-demo-318",
-            &runner_events,
-            &[],
-            Some(&issue_snap),
-            Some(&pr_snap),
-            Some(&first),
-            much_later_now,
-        );
-        assert_eq!(second.updated_at, merged);
-
-        // A later reconciled GitHub timeline event advances `updated_at` to that event's timestamp.
-        let gh_follow = dt("2026-12-10T11:00:00Z");
-        let gh_events = vec![StoredGitHubTimelineEvent {
-            repo: "octo/demo".to_string(),
-            entity_type: "issue".to_string(),
-            entity_number: 318,
-            pr_number: Some(400),
-            github_event_id: "gh-ev-1".to_string(),
-            event_type: "commented".to_string(),
-            actor: Some("timfpark".to_string()),
-            label_name: None,
-            merge_commit_sha: None,
-            state_reason: None,
-            occurred_at: gh_follow,
-        }];
-        let third = materialize_issue_lifecycle(
-            "octo/demo",
-            318,
-            "trace-octo-demo-318",
-            &runner_events,
-            &gh_events,
-            Some(&issue_snap),
-            Some(&pr_snap),
-            Some(&second),
-            much_later_now,
-        );
-        assert_eq!(third.updated_at, gh_follow);
-
-        // When no lifecycle or event timestamps exist at all, fall back to `now`.
-        let fallback = materialize_issue_lifecycle(
-            "octo/demo",
-            999,
-            "trace-octo-demo-999",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            later_now,
-        );
-        assert_eq!(fallback.updated_at, later_now);
-    }
-
-    #[tokio::test]
-    async fn purges_backlog_issue_participants_stops_active_polling_and_hides_from_agent_analytics()
-    {
-        use crate::agents::AgentAnalyticsService;
-        use fabrica_core::telemetry_api::{AgentIssueRole, IssueParticipantRecord};
-
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let work_snap = GitHubIssueSnapshot {
-            number: 42,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap, "\"backlog-v1\"");
-        client.set_issue_snapshot("octo/demo", work_snap, "\"iss-42-v1\"");
-        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
-
-        // Seed both issue_lifecycles and issue_participants for backlog issue #1 and active #42.
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 1))
-            .await
-            .unwrap();
-        let mut active_42 = pre_seeded_backlog_lifecycle("octo/demo", 42);
-        active_42.status = IssueLifecycleStatus::Open;
-        active_42.pr_number = None;
-        active_42.pr_opened_at = None;
-        active_42.merged_at = None;
-        active_42.merged_by = None;
-        active_42.lead_time_ms = None;
-        store.upsert_issue_lifecycle(&active_42).await.unwrap();
-
-        let backlog_author = IssueParticipantRecord {
-            repo: "octo/demo".to_string(),
-            issue_number: 1,
-            issue_trace_id: compute_issue_trace_id("octo/demo", 1),
-            agent: "agent-a[bot]".to_string(),
-            role: AgentIssueRole::Author,
-            first_seen_at: dt("2026-12-11T09:30:00Z"),
-            last_seen_at: dt("2026-12-11T09:45:00Z"),
-        };
-        let backlog_reviewer = IssueParticipantRecord {
-            repo: "octo/demo".to_string(),
-            issue_number: 1,
-            issue_trace_id: compute_issue_trace_id("octo/demo", 1),
-            agent: "agent-b[bot]".to_string(),
-            role: AgentIssueRole::Reviewer,
-            first_seen_at: dt("2026-12-11T09:50:00Z"),
-            last_seen_at: dt("2026-12-11T09:55:00Z"),
-        };
-        let work_author = IssueParticipantRecord {
-            repo: "octo/demo".to_string(),
-            issue_number: 42,
-            issue_trace_id: compute_issue_trace_id("octo/demo", 42),
-            agent: "agent-a[bot]".to_string(),
-            role: AgentIssueRole::Author,
-            first_seen_at: dt("2026-12-11T09:30:00Z"),
-            last_seen_at: dt("2026-12-11T09:45:00Z"),
-        };
-        store
-            .upsert_issue_participants(&[
-                backlog_author.clone(),
-                backlog_reviewer.clone(),
-                work_author,
-            ])
-            .await
-            .unwrap();
-
-        let analytics = AgentAnalyticsService::new(Arc::clone(&store));
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // Before reconciliation, AgentAnalyticsService counts both #1 and #42.
-        let before_roster = analytics
-            .list_agents(&TimeRangeQuery::default(), dt("2026-12-11T10:00:00Z"))
-            .await
-            .unwrap();
-        let before_agent_a = before_roster
-            .agents
-            .iter()
-            .find(|a| a.agent == "agent-a[bot]")
-            .expect("agent-a[bot] in roster");
-        assert_eq!(before_agent_a.authored_issues, 2);
-
-        // Pass 1 purges both issue_lifecycles and issue_participants for #1.
-        let pass1 = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:01:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(pass1.failed_issues, 0);
-        assert_eq!(pass1.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert!(
-            store
-                .get_issue_lifecycle("octo/demo", 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let remaining_participants = store
-            .list_issue_participants(&TimeRangeQuery::default(), None)
-            .await
-            .unwrap();
-        assert!(remaining_participants.iter().all(|p| p.issue_number != 1));
-        assert!(remaining_participants.iter().any(|p| p.issue_number == 42));
-
-        // AgentAnalyticsService no longer reports #1 in roster or per-agent activity.
-        let after_roster = analytics
-            .list_agents(&TimeRangeQuery::default(), dt("2026-12-11T10:01:30Z"))
-            .await
-            .unwrap();
-        let after_agent_a = after_roster
-            .agents
-            .iter()
-            .find(|a| a.agent == "agent-a[bot]")
-            .expect("agent-a[bot] in roster");
-        assert_eq!(after_agent_a.authored_issues, 1);
-        assert!(
-            after_roster
-                .agents
-                .iter()
-                .all(|a| a.agent != "agent-b[bot]"),
-            "agent-b[bot] had only the excluded backlog issue participant row"
-        );
-
-        let activity_a = analytics
-            .get_agent_activity(
-                "agent-a[bot]",
-                &TimeRangeQuery::default(),
-                &PaginationQuery::default(),
-                dt("2026-12-11T10:01:30Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(activity_a.totals.authored_issues, 1);
-        assert_eq!(activity_a.recent_issues.len(), 1);
-        assert_eq!(activity_a.recent_issues[0].issue_number, 42);
-
-        // Pass 2 must not issue any fetch_issue_snapshot calls for #1.
-        let pass2 = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:02:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(pass2.failed_issues, 0);
-        assert_eq!(pass2.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 2);
-
-        // Even if historical reprojection rebuilds issue_participants rows for #1,
-        // active polling purges them locally without fetching the GitHub snapshot
-        // so AgentAnalyticsService continues to omit the excluded Backlog Issue.
-        store
-            .upsert_issue_participants(&[backlog_author, backlog_reviewer])
-            .await
-            .unwrap();
-        let pass3 = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:03:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(pass3.failed_issues, 0);
-        assert_eq!(pass3.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 3);
-
-        let post_reproject_participants = store
-            .list_issue_participants(&TimeRangeQuery::default(), None)
-            .await
-            .unwrap();
-        assert!(
-            post_reproject_participants
-                .iter()
-                .all(|p| p.issue_number != 1)
-        );
-        assert!(
-            post_reproject_participants
-                .iter()
-                .any(|p| p.issue_number == 42)
-        );
-
-        let post_reproject_roster = analytics
-            .list_agents(&TimeRangeQuery::default(), dt("2026-12-11T10:03:30Z"))
-            .await
-            .unwrap();
-        let post_reproject_agent_a = post_reproject_roster
-            .agents
-            .iter()
-            .find(|a| a.agent == "agent-a[bot]")
-            .expect("agent-a[bot] in roster");
-        assert_eq!(post_reproject_agent_a.authored_issues, 1);
-        assert!(
-            post_reproject_roster
-                .agents
-                .iter()
-                .all(|a| a.agent != "agent-b[bot]"),
-            "agent-b[bot] had only the re-projected excluded backlog issue participant row"
-        );
-
-        let post_reproject_activity_a = analytics
-            .get_agent_activity(
-                "agent-a[bot]",
-                &TimeRangeQuery::default(),
-                &PaginationQuery::default(),
-                dt("2026-12-11T10:03:30Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(post_reproject_activity_a.totals.authored_issues, 1);
-        assert_eq!(post_reproject_activity_a.recent_issues.len(), 1);
-        assert_eq!(post_reproject_activity_a.recent_issues[0].issue_number, 42);
-    }
-
-    #[tokio::test]
-    async fn reconcile_active_issues_retries_excluded_backlog_participant_purge_after_store_error()
-    {
-        use fabrica_core::telemetry_api::{AgentIssueRole, IssueParticipantRecord};
-
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let work_snap = GitHubIssueSnapshot {
-            number: 42,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec![],
-            created_at: dt("2026-12-11T09:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap, "\"backlog-v1\"");
-        client.set_issue_snapshot("octo/demo", work_snap, "\"iss-42-v1\"");
-        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
-
-        store
-            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 1))
-            .await
-            .unwrap();
-        let mut active_42 = pre_seeded_backlog_lifecycle("octo/demo", 42);
-        active_42.status = IssueLifecycleStatus::Open;
-        active_42.pr_number = None;
-        active_42.pr_opened_at = None;
-        active_42.merged_at = None;
-        active_42.merged_by = None;
-        active_42.lead_time_ms = None;
-        store.upsert_issue_lifecycle(&active_42).await.unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        // First active pass discovers and excludes backlog issue #1.
-        let initial = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:01:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(initial.failed_issues, 0);
-        assert_eq!(initial.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-
-        // Simulate historical reprojection inserting multiple participant rows for #1.
-        store
-            .upsert_issue_participants(&[
-                IssueParticipantRecord {
-                    repo: "octo/demo".to_string(),
-                    issue_number: 1,
-                    issue_trace_id: compute_issue_trace_id("octo/demo", 1),
-                    agent: "agent-a[bot]".to_string(),
-                    role: AgentIssueRole::Author,
-                    first_seen_at: dt("2026-12-11T09:30:00Z"),
-                    last_seen_at: dt("2026-12-11T09:45:00Z"),
-                },
-                IssueParticipantRecord {
-                    repo: "octo/demo".to_string(),
-                    issue_number: 1,
-                    issue_trace_id: compute_issue_trace_id("octo/demo", 1),
-                    agent: "agent-b[bot]".to_string(),
-                    role: AgentIssueRole::Reviewer,
-                    first_seen_at: dt("2026-12-11T09:50:00Z"),
-                    last_seen_at: dt("2026-12-11T09:55:00Z"),
-                },
-            ])
-            .await
-            .unwrap();
-
-        // A transient store delete failure is counted once per deduplicated issue without
-        // polling GitHub for #1 or aborting reconciliation of active issue #42.
-        store.fail_next_lifecycle_delete("transient delete failure");
-        let failed_pass = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:02:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(failed_pass.failed_issues, 1);
-        assert_eq!(failed_pass.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 2);
-        let remaining_after_failure = store
-            .list_issue_participants(&TimeRangeQuery::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            remaining_after_failure
-                .iter()
-                .filter(|p| p.issue_number == 1)
-                .count(),
-            2,
-            "deduplicated single delete call failed, leaving both participant rows for retry"
-        );
-
-        // Subsequent active pass retries the local purge and clears both participant rows.
-        let retry_pass = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:03:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(retry_pass.failed_issues, 0);
-        assert_eq!(retry_pass.issues_reconciled, 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 3);
-        let remaining_after_retry = store
-            .list_issue_participants(&TimeRangeQuery::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(remaining_after_retry, Vec::new());
-    }
-
-    #[tokio::test]
-    async fn purges_participant_only_backlog_issue_on_sweep_and_active_reconciliation() {
-        use fabrica_core::telemetry_api::{AgentIssueRole, IssueParticipantRecord};
-
-        let store = Arc::new(InMemoryTelemetryStore::new());
-        let client = Arc::new(MockGitHubTimelineClient::default());
-
-        let backlog_snap_1 = GitHubIssueSnapshot {
-            number: 1,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-        let backlog_snap_2 = GitHubIssueSnapshot {
-            number: 2,
-            state: "open".to_string(),
-            state_reason: None,
-            labels: vec!["fabrica:backlog".to_string()],
-            created_at: dt("2026-12-01T00:00:00Z"),
-            closed_at: None,
-            updated_at: dt("2026-12-11T10:00:00Z"),
-        };
-
-        client.set_issue_snapshot("octo/demo", backlog_snap_1.clone(), "\"backlog-1-v1\"");
-        client.set_issue_snapshot("octo/demo", backlog_snap_2.clone(), "\"backlog-2-v1\"");
-        client.set_recent_issues("octo/demo", vec![backlog_snap_1], "\"sweep-p-only\"");
-
-        // Seed only issue_participants (no issue_lifecycles rows) for #1 (via sweep) and #2 (via active).
-        store
-            .upsert_issue_participants(&[
-                IssueParticipantRecord {
-                    repo: "octo/demo".to_string(),
-                    issue_number: 1,
-                    issue_trace_id: compute_issue_trace_id("octo/demo", 1),
-                    agent: "agent-a[bot]".to_string(),
-                    role: AgentIssueRole::Author,
-                    first_seen_at: dt("2026-12-11T09:30:00Z"),
-                    last_seen_at: dt("2026-12-11T09:45:00Z"),
-                },
-                IssueParticipantRecord {
-                    repo: "octo/demo".to_string(),
-                    issue_number: 2,
-                    issue_trace_id: compute_issue_trace_id("octo/demo", 2),
-                    agent: "agent-a[bot]".to_string(),
-                    role: AgentIssueRole::Author,
-                    first_seen_at: dt("2026-12-11T09:30:00Z"),
-                    last_seen_at: dt("2026-12-11T09:45:00Z"),
-                },
-            ])
-            .await
-            .unwrap();
-
-        let reconciler = GitHubTimelineReconciler::new(
-            Arc::clone(&store),
-            Arc::clone(&client),
-            ReconcilerConfig::for_repos(["octo/demo"]),
-        );
-
-        let sweep = reconciler
-            .reconcile_sweep(
-                "octo/demo",
-                dt("2026-12-11T08:00:00Z"),
-                dt("2026-12-11T10:01:00Z"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sweep.failed_issues, 0);
-
-        let active = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:02:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(active.failed_issues, 0);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 0);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 2), 1);
-
-        let remaining = store
-            .list_issue_participants(&TimeRangeQuery::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(remaining, Vec::new());
-
-        // Next active pass polls neither #1 nor #2.
-        let active2 = reconciler
-            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:03:00Z"))
-            .await
-            .unwrap();
-        assert_eq!(active2.failed_issues, 0);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 0);
-        assert_eq!(client.issue_snapshot_calls("octo/demo", 2), 1);
-    }
-}
+mod tests;

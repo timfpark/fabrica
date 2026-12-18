@@ -1,4 +1,5 @@
 import type { components } from "../../api/client";
+import type { PhaseGanttSelection } from "../../charts/phaseGanttGeometry";
 import { formatCompactUtc } from "../../lib/format";
 
 export type AgentRoleFilter = components["schemas"]["AgentRoleFilter"];
@@ -321,6 +322,74 @@ export function shouldLinkTimelineActor(entry: TimelineEntry): boolean {
     return false;
   }
   return entry.source === "runner" || actor.endsWith("[bot]");
+}
+
+export function highlightedTraceEntries(
+  entries: readonly TimelineEntry[],
+  selection: PhaseGanttSelection,
+): ReadonlySet<TimelineEntry> {
+  const start = Date.parse(selection.startAt);
+  const end = Date.parse(selection.endAt);
+  const stages =
+    selection.kind === "cycle"
+      ? selection.stages
+      : selection.stage === null
+        ? []
+        : [selection.stage];
+  return new Set(
+    entries.filter((entry) => {
+      const ts = Date.parse(entry.ts);
+      // Opening and completion events can land exactly on either boundary.
+      return (
+        ts >= start &&
+        ts <= end &&
+        (stages.length === 0 || stages.includes(entry.stage ?? ""))
+      );
+    }),
+  );
+}
+
+const RECLAIM_TRIGGERS = new Map([
+  ["review_submitted", "Review submitted"],
+  ["ci_completed", "CI completed"],
+  ["human_unblocked", "Human unblocked"],
+]);
+
+export function prReclaimWaits(entries: readonly TimelineEntry[]) {
+  const waits = new Map<string, number[]>();
+  for (const { source, event, details } of entries) {
+    if (
+      source !== "runner" ||
+      event !== "work.claimed" ||
+      typeof details !== "object" ||
+      details === null ||
+      !("tier" in details) ||
+      details.tier !== 1 ||
+      !("target_type" in details) ||
+      details.target_type !== "pr" ||
+      !("wait_trigger" in details) ||
+      !("queue_wait_ms" in details)
+    ) {
+      continue;
+    }
+    const { wait_trigger, queue_wait_ms: ms } = details;
+    const trigger =
+      typeof wait_trigger === "string"
+        ? RECLAIM_TRIGGERS.get(wait_trigger)
+        : undefined;
+    if (
+      trigger === undefined ||
+      typeof ms !== "number" ||
+      !Number.isSafeInteger(ms) ||
+      ms < 0
+    ) {
+      continue;
+    }
+    const samples = waits.get(trigger) ?? [];
+    samples.push(ms);
+    waits.set(trigger, samples);
+  }
+  return waits;
 }
 
 function truncateText(value: string, maxLength: number): string {

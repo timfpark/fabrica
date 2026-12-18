@@ -1,17 +1,18 @@
+use crate::stage_runtime::{StageAttemptOutcome, StagePhase, StageRuntime};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
-    LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunError,
-    StageRunRequest, StageRunResult, StageRunnerPort, TIER1_EXCLUDED_LABELS,
-    count_conwip_active_items, count_extra_conwip_pr_items, extract_decision_summary,
-    extract_pr_linked_issues_with_verified_trace, extract_pr_linked_issues_without_trace,
-    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
-    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
-    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
+    LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
+    extract_decision_summary, extract_pr_linked_issues_with_verified_trace,
+    extract_pr_linked_issues_without_trace, extract_subsystems_from_issue_body,
+    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
+    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
+    is_issue_eligible_for_tier1_resume, is_issue_eligible_for_tier3_claim,
+    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
+    verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -31,7 +32,7 @@ use fabrica_core::convergence::{
     needs_pre_review_sync, offline_blocking_bot_review_wait_since, review_ci_ready,
     summarize_check_runs, summarize_head_ci,
 };
-use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
+use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent};
 use fabrica_core::delivery::DeliveryEvidence;
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::marker::{
@@ -43,7 +44,7 @@ use fabrica_core::output::{
     ReadinessVerdict, ReviewVerdict, StageOutput,
 };
 use fabrica_core::prompt::{
-    AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, render_stage_prompt,
+    AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, PromptOverrides,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::{ReasoningStage, Stage};
@@ -60,7 +61,6 @@ use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use fabrica_core::worktree::issue_branch_name;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -71,8 +71,6 @@ pub mod delivery;
 mod observation;
 mod planning;
 
-const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
-const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_REASON: &str = "attempt_marker_format_failed";
@@ -162,59 +160,12 @@ pub struct RunnerPorts {
     pub backlog: Arc<dyn BacklogPort>,
     pub git: Arc<dyn GitWorkspacePort>,
     pub stage_runner: Arc<dyn StageRunnerPort>,
+    pub decomposition_planner: Arc<dyn fabrica_core::decomposition::DecompositionPlanner>,
     pub local_checks: Arc<dyn LocalCheckRunnerPort>,
     pub runtime: Arc<dyn AgentRuntimePort>,
     pub telemetry: Arc<dyn TelemetrySink>,
     pub metrics: Arc<dyn MetricsSinkPort>,
     pub redactor: Arc<RwLock<SecretRedactor>>,
-}
-
-/// Close the active phase even on early returns (including readiness bounces and errors).
-pub(crate) struct StagePhase<'a> {
-    ports: &'a RunnerPorts,
-    pub(crate) corr: CorrelationContext,
-    phase: &'static str,
-    started_at: DateTime<Utc>,
-    emitted: bool,
-}
-
-impl StagePhase<'_> {
-    pub(crate) fn finish(mut self) -> DateTime<Utc> {
-        self.emit_now()
-    }
-
-    /// Close the current segment before polling sleeps, even if the wait is cancelled.
-    pub(crate) async fn sleep_or_shutdown(&mut self, duration: Duration) -> bool {
-        self.emit_now();
-        if self.ports.runtime.sleep_or_shutdown(duration).await {
-            return true;
-        }
-        self.started_at = self.ports.runtime.now_utc();
-        self.emitted = false;
-        false
-    }
-
-    fn emit_now(&mut self) -> DateTime<Utc> {
-        let completed_at = self.ports.runtime.now_utc();
-        if !self.emitted {
-            self.emitted = true;
-            self.ports.telemetry.emit(LogRecord::stage_completed(
-                &self.corr,
-                self.phase,
-                self.started_at,
-                completed_at,
-            ));
-        }
-        completed_at
-    }
-}
-
-impl Drop for StagePhase<'_> {
-    fn drop(&mut self) {
-        if !self.emitted {
-            let _ = self.emit_now();
-        }
-    }
 }
 
 /// Outcome of a single [`IssueAgentRunner::run_once`] poll/execution cycle.
@@ -288,19 +239,6 @@ pub enum CycleOutcome {
 pub struct AgentRunSummary {
     pub cycles_executed: u64,
     pub last_outcome: CycleOutcome,
-}
-
-pub(crate) enum StageAttemptOutcome {
-    Completed(Box<StageRunResult>),
-    Cancelled,
-    BudgetExceeded { spent: f64, limit: f64 },
-    Failed { reason_code: String, detail: String },
-}
-
-#[derive(Default)]
-pub(crate) struct StageRetries {
-    transient: u32,
-    timeout: u32,
 }
 
 pub(crate) enum LocalGateOutcome {
@@ -1454,19 +1392,13 @@ impl IssueAgentRunner {
                 )
                 .await?;
             let live_pr = &verified_detail.pr;
-            if needs_pre_review_sync(&verified_detail, self.config.merge.mode) {
+            if !is_current_peer_pr_candidate(live_pr, &self.ctx.agent_login, &candidate_pr.head_sha)
+                || needs_pre_review_sync(&verified_detail, self.config.merge.mode)
+            {
                 self.release_peer_review_claim(candidate_pr).await?;
                 continue;
             }
             if is_bot {
-                if !is_current_peer_pr_candidate(
-                    live_pr,
-                    &self.ctx.agent_login,
-                    &candidate_pr.head_sha,
-                ) {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
-                }
                 let comments = self
                     .read_for_tier2_claim(
                         candidate_pr,
@@ -1508,15 +1440,6 @@ impl IssueAgentRunner {
                         continue;
                     }
                     OwnershipVerification::NotAssigned => continue,
-                }
-
-                if !is_interrupted_peer_review(live_pr, &self.ctx.agent_login)
-                    || !live_pr
-                        .head_sha
-                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
-                {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
                 }
             }
 
@@ -2246,6 +2169,9 @@ impl IssueAgentRunner {
                 .pr
                 .head_sha
                 .eq_ignore_ascii_case(&linked_pr.head_sha)
+            || !self
+                .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                .await
         {
             return Ok(None);
         }
@@ -2412,7 +2338,23 @@ impl IssueAgentRunner {
     }
 
     pub(crate) async fn release_known_review_claim(&self, pr: &AgentPullRequest, has_marker: bool) {
-        self.unassign_self_from_issue_if_user(pr.number).await;
+        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(self.redact(&pr.head_sha));
+        let warn_release = |mechanism: &str, err: AgentPortError| {
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                "review.claim_release_failed",
+                &corr,
+                self.ports.runtime.now_utc(),
+                Map::from_iter([
+                    ("mechanism".into(), json!(mechanism)),
+                    ("error".into(), json!(self.redact(&err.to_string()))),
+                ]),
+            ));
+        };
+        if let Err(err) = self.try_unassign_self_if_user(pr.number).await {
+            warn_release("unassign", err);
+        }
         if !has_marker {
             return;
         }
@@ -2421,29 +2363,33 @@ impl IssueAgentRunner {
             sha: pr.head_sha.clone(),
             state: ReviewClaimState::Released,
         };
-        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
-        corr.head_sha = Some(self.redact(&pr.head_sha));
-        if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr) {
-            let _ = self
+        if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr)
+            && let Err(err) = self
                 .ports
                 .github
                 .comment_issue(&self.ctx.repo, pr.number, &comment)
-                .await;
+                .await
+        {
+            warn_release("comment", err);
         }
     }
 
     pub(crate) async fn unassign_self_from_issue_if_user(&self, issue_number: u64) {
+        let _ = self.try_unassign_self_if_user(issue_number).await;
+    }
+
+    async fn try_unassign_self_if_user(&self, issue_number: u64) -> Result<(), AgentPortError> {
         if !self.is_bot_actor() {
-            let _ = self
-                .ports
+            self.ports
                 .github
                 .remove_issue_assignees(
                     &self.ctx.repo,
                     issue_number,
                     std::slice::from_ref(&self.ctx.agent_login),
                 )
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     pub(crate) fn head_ci(&self, head: &str, checks: &[CheckRunInfo]) -> CiChecksSummary {
@@ -2731,7 +2677,9 @@ impl IssueAgentRunner {
 
         drop(setup);
         let readiness_attempt = self
-            .run_stage_with_retries(&readiness_req, &mut issue_budget)
+            .stages()
+            .attempts(&readiness_req, &mut issue_budget)
+            .run()
             .await;
         let post_run = self.stage_phase(&readiness_req.correlation, "post_run");
 
@@ -2747,7 +2695,7 @@ impl IssueAgentRunner {
                         Stage::Readiness,
                         "budget_exceeded",
                         &format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
                         &issue_budget,
@@ -2972,7 +2920,9 @@ impl IssueAgentRunner {
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
         drop(setup);
         let impl_attempt = self
-            .run_stage_with_retries(&impl_req, &mut issue_budget)
+            .stages()
+            .attempts(&impl_req, &mut issue_budget)
+            .run()
             .await;
         let post_run = self.stage_phase(&impl_req.correlation, "post_run");
         let impl_output: ImplementationOutput = match impl_attempt {
@@ -2988,7 +2938,7 @@ impl IssueAgentRunner {
                         Stage::Implementation,
                         "budget_exceeded",
                         &format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
                         &issue_budget,
@@ -3484,17 +3434,20 @@ impl IssueAgentRunner {
             };
 
             drop(setup);
-            let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
+            let attempt = self
+                .stages()
+                .attempts(&ci_fix_req, issue_budget)
+                .run()
+                .await;
             let _post_run = self.stage_phase(&ci_fix_req.correlation, "post_run");
             match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                    self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
                     return Ok(LocalGateOutcome::Escalated {
                         stage: Stage::CiFix,
                         reason_code: "budget_exceeded".to_string(),
                         detail: format!(
-                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                     });
                 }
@@ -3641,96 +3594,14 @@ impl IssueAgentRunner {
         }
     }
 
-    pub(crate) async fn run_stage_with_retries(
-        &self,
-        req: &StageRunRequest,
-        issue_budget: &mut IssueCreditBudget,
-    ) -> StageAttemptOutcome {
-        let mut retries = StageRetries::default();
-        loop {
-            if let Break(outcome) = self
-                .run_stage_attempt(req, issue_budget, &mut retries)
-                .await
-            {
-                return outcome;
-            }
-        }
-    }
-
-    /// Continue only when another attempt is allowed and any backoff has elapsed.
-    pub(crate) async fn run_stage_attempt(
-        &self,
-        req: &StageRunRequest,
-        issue_budget: &mut IssueCreditBudget,
-        retries: &mut StageRetries,
-    ) -> ControlFlow<StageAttemptOutcome> {
-        if self.ports.runtime.is_shutdown() {
-            return Break(StageAttemptOutcome::Cancelled);
-        }
-        if let Err(error) =
-            issue_budget.planning_credits(req.stage, self.config.decomposition.max_credits)
-        {
-            return Break(StageAttemptOutcome::Failed {
-                reason_code: "credit_exceeded".into(),
-                detail: error.to_string(),
-            });
-        }
-        let is_readonly = matches!(
-            req.stage.workspace_mode(),
-            fabrica_core::stage::WorkspaceMode::ReadOnly
-        );
-        let res = match self
-            .ports
-            .stage_runner
-            .execute_stage(&self.config, req, issue_budget)
-            .await
-        {
-            Ok(res) => res,
-            Err(StageRunError::Cancelled) => return Break(StageAttemptOutcome::Cancelled),
-            Err(StageRunError::IssueBudgetExceeded { spent, limit }) => {
-                return Break(StageAttemptOutcome::BudgetExceeded { spent, limit });
-            }
-            Err(StageRunError::Harness(msg)) => {
-                return Break(StageAttemptOutcome::Failed {
-                    reason_code: "harness_error".to_string(),
-                    detail: self.redact(&msg),
-                });
-            }
-        };
-        if res.cancelled {
-            return Break(StageAttemptOutcome::Cancelled);
-        }
-        if res.issue_budget_exceeded {
-            return Break(StageAttemptOutcome::BudgetExceeded {
-                spent: issue_budget.spent(),
-                limit: issue_budget.limit().unwrap_or(0.0),
-            });
-        }
-        match res.outcome {
-            StageOutcome::Success => Break(StageAttemptOutcome::Completed(Box::new(res))),
-            StageOutcome::TransientError if retries.transient < MAX_TRANSIENT_STAGE_RETRIES => {
-                let backoff = self
-                    .transient_retry_base_delay
-                    .saturating_mul(1u32 << retries.transient.min(4));
-                retries.transient += 1;
-                if self.ports.runtime.sleep_or_shutdown(backoff).await {
-                    Break(StageAttemptOutcome::Cancelled)
-                } else {
-                    Continue(())
-                }
-            }
-            StageOutcome::Timeout
-                if is_readonly && retries.timeout < MAX_READONLY_TIMEOUT_RETRIES =>
-            {
-                retries.timeout += 1;
-                Continue(())
-            }
-            other => Break(StageAttemptOutcome::Failed {
-                reason_code: other.as_str().to_string(),
-                detail: res
-                    .detail
-                    .unwrap_or_else(|| format!("stage exited with {}", other.as_str())),
-            }),
+    pub(crate) fn stages(&self) -> StageRuntime<'_> {
+        StageRuntime {
+            config: &self.config,
+            runner: self.ports.stage_runner.as_ref(),
+            clock: self.ports.runtime.as_ref(),
+            telemetry: self.ports.telemetry.as_ref(),
+            redactor: &self.ports.redactor,
+            transient_retry_base_delay: self.transient_retry_base_delay,
         }
     }
 
@@ -3981,50 +3852,16 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
     ) -> Result<String, AgentError> {
         let stage = stage.into();
-        let overrides = self
-            .ports
+        self.stages()
+            .render_prompt(stage, ctx, corr, &self.prompt_overrides(stage))
+            .map_err(|e| AgentError::Prompt(e.to_string()))
+    }
+
+    fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
+        self.ports
             .git
             .load_prompt_overrides(&self.config.prompts.dir, stage)
-            .unwrap_or_default();
-        let rendered = render_stage_prompt(stage, ctx, &overrides, &self.config.prompts.budgets)
-            .map_err(|e| AgentError::Prompt(e.to_string()))?;
-
-        let now = self.ports.runtime.now_utc();
-        for trunc in &rendered.truncations {
-            let mut fields = Map::new();
-            fields.insert("category".to_string(), json!(trunc.category));
-            fields.insert("original_bytes".to_string(), json!(trunc.original_bytes));
-            fields.insert("budget_bytes".to_string(), json!(trunc.budget_bytes));
-            fields.insert("omitted_bytes".to_string(), json!(trunc.omitted_bytes));
-            self.ports.telemetry.emit(LogRecord::new(
-                LogLevel::Warn,
-                events::PROMPT_TRUNCATED,
-                corr,
-                now,
-                fields,
-            ));
-        }
-
-        let mut fields = Map::new();
-        fields.insert(
-            "template_source".to_string(),
-            json!(rendered.template_source),
-        );
-        fields.insert("append_files".to_string(), json!(rendered.append_files));
-        fields.insert("rendered_bytes".to_string(), json!(rendered.rendered_bytes));
-        fields.insert(
-            "truncated".to_string(),
-            json!(!rendered.truncations.is_empty()),
-        );
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Debug,
-            events::PROMPT_RENDERED,
-            corr,
-            now,
-            fields,
-        ));
-
-        Ok(rendered.content)
+            .unwrap_or_default()
     }
 
     fn base_corr(&self) -> CorrelationContext {
@@ -4049,11 +3886,7 @@ impl IssueAgentRunner {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        self.ports
-            .redactor
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redact(text)
+        self.stages().redact(text)
     }
 
     pub(crate) fn stage_phase(
@@ -4061,13 +3894,7 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         phase: &'static str,
     ) -> StagePhase<'_> {
-        StagePhase {
-            ports: &self.ports,
-            corr: corr.clone(),
-            phase,
-            started_at: self.ports.runtime.now_utc(),
-            emitted: false,
-        }
+        self.stages().phase(corr, phase)
     }
 
     pub(crate) fn emit_stage_transition(
@@ -4264,26 +4091,6 @@ impl IssueAgentRunner {
             level,
             events::CI_RUN_COMPLETED,
             &record_corr,
-            self.ports.runtime.now_utc(),
-            fields,
-        ));
-    }
-
-    pub(crate) fn emit_budget_exceeded(
-        &self,
-        corr: &CorrelationContext,
-        scope: &str,
-        credits_used: f64,
-        credit_limit: f64,
-    ) {
-        let mut fields = Map::new();
-        fields.insert("scope".to_string(), json!(scope));
-        fields.insert("credits_used".to_string(), json!(credits_used));
-        fields.insert("credit_limit".to_string(), json!(credit_limit));
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::BUDGET_EXCEEDED,
-            corr,
             self.ports.runtime.now_utc(),
             fields,
         ));
@@ -4597,8 +4404,9 @@ mod tests {
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
-        IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, LabelApplication,
-        LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
+        IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
+        LabelApplication, LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome,
+        StageRunError, StageRunResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4607,7 +4415,7 @@ mod tests {
         PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
         ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
     };
-    use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
+    use fabrica_core::copilot::{BoxFuture, LocalTimingTotals, StageOutcome};
     use fabrica_core::output::{
         CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
         DispositionAction, ExtractionSource, FeedbackDisposition, FeedbackOutput, FeedbackStatus,
@@ -4795,6 +4603,9 @@ mod tests {
     struct FakeGitHubState {
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
+        links: Vec<IssueLinkMutation>,
+        fail_link: Option<IssueLinkMutation>,
+        child_types: Vec<Option<String>>,
         label_actor: Option<Actor>,
         label_applied_at: Option<DateTime<Utc>>,
         label_actor_error: Option<AgentPortError>,
@@ -4859,6 +4670,7 @@ mod tests {
         posted_comments: Vec<(u64, String)>,
         pr_labels_at_review_release: Option<Vec<String>>,
         review_release_error: Option<String>,
+        remove_assignees_error: Option<String>,
         missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -4876,6 +4688,7 @@ mod tests {
         write_permission_users: HashSet<String>,
         permission_checks: Vec<String>,
         after_gate_publication: Option<fn(&mut FakeGitHubState)>,
+        after_review_publication: Option<fn(&mut FakeGitHubState)>,
         created_issues: Vec<CreatedIssueRecord>,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
@@ -5101,6 +4914,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if let Some(err) = &guard.remove_assignees_error {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 if let Some(issue) = guard.issues.get_mut(&issue_number) {
                     issue
                         .assignees
@@ -5683,6 +5499,14 @@ mod tests {
                         }
                         (456, state.human_gate_publish_error)
                     }
+                    fabrica_core::check_run::CheckGate::PeerReview
+                        if request.conclusion.is_some() =>
+                    {
+                        if let Some(change) = state.after_review_publication.take() {
+                            change(&mut state);
+                        }
+                        (123, None)
+                    }
                     _ => (123, None),
                 };
                 if let Some(status) = state
@@ -5907,8 +5731,29 @@ mod tests {
             title: &'a str,
             body: &'a str,
             labels: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.0
+                .lock()
+                .unwrap()
+                .child_types
+                .push(issue_type.map(str::to_owned));
             self.create_issue(repo, title, body, labels, &[])
+        }
+
+        fn apply_issue_link<'a>(
+            &'a self,
+            _: &'a str,
+            link: IssueLinkMutation,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                if state.fail_link == Some(link) {
+                    return Err(AgentPortError::GitHub("link failed".into()));
+                }
+                state.links.push(link);
+                Ok(())
+            })
         }
 
         fn create_issue<'a>(
@@ -5935,6 +5780,7 @@ mod tests {
                 ));
                 Ok(CreatedIssue {
                     number: num,
+                    database_id: Some(1000 + num),
                     url: format!("https://github.com/{repo}/issues/{num}"),
                 })
             })
@@ -6052,7 +5898,7 @@ mod tests {
             _: &'a str,
             _: &'a BacklogTarget,
         ) -> BoxFuture<'a, Result<BTreeMap<u64, Vec<u64>>, AgentPortError>> {
-            Box::pin(async { Ok(BTreeMap::from([(11, vec![]), (12, vec![11])])) })
+            Box::pin(async { Ok(BTreeMap::from([(11, vec![]), (12, vec![11]), (17, vec![])])) })
         }
 
         fn scan_backlog<'a>(
@@ -6307,7 +6153,9 @@ mod tests {
                     Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string())
                 }
                 "docs/adrs/0099-late.md" => Some(
-                    "## Decision summary\n\n* Late decision.\n## Context\nNot a rule.".to_string(),
+                    "<!--\n## Decision summary\n-->\nObsolete\n## Context\n\
+                     ## Decision summary\n\n* Late<!-- note --> decision.\n# Context\nNot a rule."
+                        .to_string(),
                 ),
                 _ => None,
             }
@@ -6606,6 +6454,8 @@ mod tests {
     fn base_issue(number: u64, assignees: &[&str], labels: &[&str]) -> AgentIssue {
         AgentIssue {
             number,
+            database_id: Some(1000 + number),
+            issue_type: None,
             title: format!("Implement feature #{number}"),
             body: "## Context\n\nDetails\n\n## Subsystems\n\n`agent`\n".to_string(),
             state: "open".to_string(),
@@ -6621,13 +6471,21 @@ mod tests {
 
     fn ok_stage_result(output: StageOutput, credits: f64) -> StageRunResult {
         StageRunResult {
-            session_id: "sess-1".to_string(),
-            outcome: StageOutcome::Success,
             exit_code: Some(0),
             parsed_output: Some(ParsedStageOutput {
                 output,
                 source: ExtractionSource::Sentinels,
             }),
+            ..stage_result(StageOutcome::Success, credits)
+        }
+    }
+
+    fn stage_result(outcome: StageOutcome, credits: f64) -> StageRunResult {
+        StageRunResult {
+            session_id: "sess-1".to_string(),
+            outcome,
+            exit_code: None,
+            parsed_output: None,
             repaired: false,
             duration_ms: 100,
             timing_totals: LocalTimingTotals::default(),
@@ -6718,6 +6576,7 @@ mod tests {
             github,
             backlog,
             git,
+            decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
             stage_runner,
             local_checks,
             runtime,
@@ -8349,9 +8208,17 @@ mod tests {
             title: &'a str,
             body: &'a str,
             labels: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
             self.inner
-                .create_decomposition_child(repo, title, body, labels)
+                .create_decomposition_child(repo, title, body, labels, issue_type)
+        }
+        fn apply_issue_link<'a>(
+            &'a self,
+            repo: &'a str,
+            link: IssueLinkMutation,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.apply_issue_link(repo, link)
         }
         fn create_issue<'a>(
             &'a self,
@@ -8460,6 +8327,7 @@ mod tests {
             github: racing_gh,
             backlog: backlog_b.clone(),
             git: FakeGitWorkspace::new(),
+            decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
             stage_runner: FakeStageRunner::new(vec![]),
             local_checks: FakeLocalChecks::new(vec![]),
             runtime: FakeRuntime::new(),
@@ -9076,6 +8944,7 @@ mod tests {
                 github,
                 backlog,
                 git,
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![]),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -10728,6 +10597,7 @@ mod tests {
                     github,
                     backlog,
                     git: FakeGitWorkspace::new(),
+                    decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                     stage_runner: stages,
                     local_checks: FakeLocalChecks::new(vec![]),
                     runtime: FakeRuntime::new(),
@@ -11148,6 +11018,7 @@ mod tests {
                 github: github.clone(),
                 backlog,
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -16011,6 +15882,7 @@ mod tests {
                     vec![],
                 ),
                 git: git.clone(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -20966,7 +20838,7 @@ mod tests {
             FakeStageRunner::new(vec![]),
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
-            telemetry,
+            telemetry.clone(),
         );
 
         let outcome = runner.run_once().await.unwrap();
@@ -20983,6 +20855,7 @@ mod tests {
             g.merge_pr_attempts, 1,
             "permanent merge failure must not retry"
         );
+        escalation_telemetry::assert_merge_escalation(&g, &telemetry, 72, 75, "pr_merge_failed");
         assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
@@ -21820,6 +21693,7 @@ mod tests {
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
             let mut cfg = FabricaConfig::default();
             cfg.review.draft_pr_lifecycle = draft_pr_lifecycle;
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 cfg,
                 github.clone(),
@@ -21837,7 +21711,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             runner.ctx.repo = repo.into();
 
@@ -21856,6 +21730,13 @@ mod tests {
                 assert!(
                     g.merged_prs.is_empty(),
                     "case {label} must not merge Draft PR"
+                );
+                escalation_telemetry::assert_merge_escalation(
+                    &g,
+                    &telemetry,
+                    13,
+                    104,
+                    "pr_still_draft",
                 );
                 assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
                 let pr104 = g.open_prs.iter().find(|p| p.number == 104).unwrap();
@@ -23475,6 +23356,7 @@ mod tests {
                 github: gh_author.clone(),
                 backlog: backlog_author.clone(),
                 git: git_author,
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages_author,
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -23571,6 +23453,7 @@ mod tests {
                     vec![],
                 ),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages_peer,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -23949,6 +23832,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -23966,6 +23850,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24079,6 +23964,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_body.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24114,6 +24000,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: alejandro_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: alejandro_stages.clone(),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -24183,6 +24070,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![Box::new(|_, req, budget| {
                     assert_eq!(req.stage, Stage::Readiness);
                     budget.record_spend(1.0);
@@ -24300,6 +24188,7 @@ mod tests {
                 github: gh_race,
                 backlog: race_backlog,
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24351,6 +24240,7 @@ mod tests {
                 github: gh.clone(),
                 backlog,
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![]),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -24492,6 +24382,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24582,6 +24473,7 @@ mod tests {
                     github: FakeGitHub::new(FakeGitHubState::default()),
                     backlog,
                     git: FakeGitWorkspace::new(),
+                    decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                     stage_runner: FakeStageRunner::new(vec![]),
                     local_checks: FakeLocalChecks::new(vec![]),
                     runtime: FakeRuntime::new(),
@@ -24643,6 +24535,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24696,6 +24589,7 @@ mod tests {
                 github: gh.clone(),
                 backlog: shared_backlog.clone(),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: alejandro_stages,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -24758,6 +24652,7 @@ mod tests {
                 github: gh,
                 backlog,
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: ready_and_impl_stage_runner(),
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
                 runtime: FakeRuntime::new(),
@@ -24837,6 +24732,7 @@ mod tests {
                     vec![],
                 ),
                 git: git.clone(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -24998,6 +24894,7 @@ mod tests {
                     vec![],
                 ),
                 git: git.clone(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
                 runtime: FakeRuntime::new(),
@@ -25156,6 +25053,7 @@ mod tests {
                     vec![],
                 ),
                 git: git.clone(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -25279,6 +25177,7 @@ mod tests {
                     vec![],
                 ),
                 git: git.clone(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: stages,
                 local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
                 runtime: FakeRuntime::new(),
@@ -25525,6 +25424,7 @@ mod tests {
                     vec![],
                 ),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![]),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -25595,6 +25495,7 @@ mod tests {
                     vec![],
                 ),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![]),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -25653,6 +25554,7 @@ mod tests {
                     vec![],
                 ),
                 git: FakeGitWorkspace::new(),
+                decomposition_planner: Arc::new(decomposition::FakePlanner::default()),
                 stage_runner: FakeStageRunner::new(vec![]),
                 local_checks: FakeLocalChecks::new(vec![]),
                 runtime: FakeRuntime::new(),
@@ -25670,6 +25572,7 @@ mod tests {
             "must never post a malformed release review-claim comment"
         );
         let evs = telemetry.events();
+        assert!(!evs.iter().any(|e| e.event == "review.claim_release_failed"));
         let err_event = evs
             .iter()
             .find(|e| e.event == REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT)

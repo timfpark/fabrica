@@ -847,6 +847,91 @@ describe("IssuesPage (/issues)", () => {
     ).toBe(true);
   });
 
+  it("applies outstanding snapshots during sustained SSE and drops queued work on scope change", async () => {
+    vi.useFakeTimers();
+    const responses: Array<(response: Response) => void> = [];
+    const { requestedUrls } = stubIssuesFetch(
+      () => new Promise<Response>((resolve) => responses.push(resolve)),
+    );
+    const complete = async (
+      index: number,
+      issueNumber: number,
+      cursor: string | null = null,
+    ) => {
+      await act(async () => {
+        responses[index]!(
+          Response.json({
+            issues: [makeIssueSummary({ issue_number: issueNumber })],
+            next_cursor: cursor,
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/issues?escalation=outstanding"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const stream = StubEventSource.instances[0]!;
+    const emitBurst = async () => {
+      await act(async () => {
+        for (let i = 0; i < 6; i += 1) {
+          stream.emitNamedEvent(SSE_EVENT_LIFECYCLE_UPDATED, {
+            lifecycle: makeIssueSummary(),
+          });
+          await vi.advanceTimersByTimeAsync(100);
+        }
+      });
+    };
+
+    await emitBurst();
+    expect(requestedUrls).toHaveLength(1);
+    await complete(0, 151);
+    expect(screen.getByText("#151")).toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[1]!.searchParams.get("to")).toBe(
+      new Date().toISOString(),
+    );
+
+    await act(async () => {
+      stream.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+        reason: "projection_topic_reconnect",
+        replay_window: 1000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await emitBurst();
+    expect(requestedUrls).toHaveLength(2);
+    await complete(1, 152, "old-scope-cursor");
+    expect(screen.getByText("#152")).toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(3);
+    expect(screen.getByText("Load more issues")).toBeInTheDocument();
+
+    await emitBurst();
+    fireEvent.change(screen.getByLabelText("Agent role"), {
+      target: { value: "reviewer" },
+    });
+    expect(screen.queryByText("#152")).not.toBeInTheDocument();
+    expect(screen.queryByText("Load more issues")).not.toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(4);
+    expect(requestedUrls[3]!.searchParams.get("role")).toBe("reviewer");
+    expect(requestedUrls[3]!.searchParams.has("cursor")).toBe(false);
+    await complete(3, 154);
+    await complete(2, 153, "stale-cursor");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(screen.getByText("#154")).toBeInTheDocument();
+    expect(screen.queryByText("#153")).not.toBeInTheDocument();
+    expect(screen.queryByText("Load more issues")).not.toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(4);
+  });
+
   it("applies live lifecycle.updated SSE events and renders untrusted payload strings safely as text", async () => {
     const xssActor = '<img src=x onerror="alert(1)">[bot]';
     stubIssuesFetch(() => {

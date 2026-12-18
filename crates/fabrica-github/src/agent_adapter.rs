@@ -1,6 +1,6 @@
 use crate::backlog::{BacklogCoordinator, BacklogMutationOutcome};
 use crate::backlog_lock::{LockRuntime, SystemLockRuntime};
-use crate::gh::{GhClient, GhError, GhExecutor, GhIssue, GhPullRequest};
+use crate::gh::{GhClient, GhError, GhExecutor, GhIssue, GhPullRequest, IssueCreation};
 use crate::prerequisites::PrerequisiteResolver;
 use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
@@ -8,8 +8,8 @@ use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
-    IssueAssignmentEvent, LabelApplication, LabeledBacklogItem, MergePullRequestResult,
-    ReviewRequestOutcome,
+    IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
+    MergePullRequestResult, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -38,6 +38,8 @@ pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
     let author = raw.author();
     AgentIssue {
         number: raw.number,
+        database_id: raw.id,
+        issue_type: raw.issue_type.map(|t| t.name),
         title: raw.title,
         body: raw.body.unwrap_or_default(),
         state: raw.state,
@@ -842,12 +844,44 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         title: &'a str,
         body: &'a str,
         labels: &'a [String],
+        issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .create_issue_with_retry(repo, title, body, labels, &[], false)
+                .create_issue_with_options(
+                    repo,
+                    title,
+                    body,
+                    labels,
+                    IssueCreation {
+                        issue_type,
+                        ..Default::default()
+                    },
+                )
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn apply_issue_link<'a>(
+        &'a self,
+        repo: &'a str,
+        link: IssueLinkMutation,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            match link {
+                IssueLinkMutation::AddSubIssue { parent, child_id } => {
+                    self.gh.add_sub_issue(repo, parent, child_id).await
+                }
+                IssueLinkMutation::AddBlockedBy { issue, blocker_id } => {
+                    self.gh.add_blocked_by(repo, issue, blocker_id).await
+                }
+                IssueLinkMutation::RemoveBlockedBy { issue, blocker_id } => {
+                    self.gh.remove_blocked_by(repo, issue, blocker_id).await
+                }
+            }
+            .map(|_| ())
+            .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 

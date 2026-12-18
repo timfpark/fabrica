@@ -1186,7 +1186,7 @@ fn evaluate_trusted_agent_logins_check(actor_login: &str, config: &FabricaConfig
             name,
             status: CheckStatus::Pass,
             detail: format!(
-                "authenticated as non-[bot] actor @{actor_login} (no explicit agents.trusted_logins peer allowlist required)"
+                "@{actor_login} has no configured peers; this is valid for a single agent. In a multi-agent GH_TOKEN pool, list all automated peers (not human reviewers) in agents.trusted_logins, FABRICA_TRUSTED_AGENT_LOGINS or repeated --trusted-agent-login flags for re-review and human-only routing"
             ),
         }
     }
@@ -2363,7 +2363,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers_or_non_bot() {
+    fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers() {
         let empty_cfg = FabricaConfig::default();
 
         let bot_no_peers =
@@ -2387,8 +2387,26 @@ mod tests {
             evaluate_trusted_agent_logins_check("acme-agent-alejandro[bot]", &pool_cfg);
         assert_eq!(bot_with_peer.status, CheckStatus::Pass);
         assert!(bot_with_peer.detail.contains("1 trusted peer"));
+    }
 
-        let human_no_peers = evaluate_trusted_agent_logins_check("agent-alpha", &empty_cfg);
-        assert_eq!(human_no_peers.status, CheckStatus::Pass);
+    #[test]
+    fn trusted_agent_logins_check_explains_machine_user_pools_without_requiring_peers() {
+        let mut config = FabricaConfig::default();
+        for logins in [vec![], vec!["Agent-Alpha".to_string()]] {
+            config.agents.trusted_logins = logins;
+            let check = evaluate_trusted_agent_logins_check("agent-alpha", &config);
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert!(check.detail.contains("single agent"));
+            assert!(check.detail.contains("multi-agent GH_TOKEN"));
+            assert!(check.detail.contains("all automated peers"));
+            assert!(check.detail.contains("not human reviewers"));
+            assert!(check.detail.contains("agents.trusted_logins"));
+        }
+
+        config.agents.trusted_logins = vec!["Agent-Alpha".to_string(), "agent-beta".to_string()];
+        let check = evaluate_trusted_agent_logins_check("agent-alpha", &config);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.detail.contains("1 trusted peer"));
+        assert!(!check.detail.contains("single agent"));
     }
 }

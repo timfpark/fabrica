@@ -17,6 +17,28 @@ pub(super) fn only_escalation(telemetry: &RecordingTelemetry) -> LogRecord {
     event
 }
 
+pub(super) fn assert_merge_escalation(
+    state: &FakeGitHubState,
+    telemetry: &RecordingTelemetry,
+    issue: u64,
+    pr: u64,
+    reason: &str,
+) -> LogRecord {
+    let event = only_escalation(telemetry);
+    assert_eq!(event.stage, Some(fabrica_core::stage::StageId::merge()));
+    assert_eq!(event.issue_number, Some(issue));
+    assert_eq!(event.pr_number, Some(pr));
+    assert_eq!(event.fields["reason_code"], reason);
+    for target in [pr, issue] {
+        assert!(state.posted_comments.iter().any(|(number, body)| {
+            *number == target
+                && body.contains("- **Stage:** `merge`")
+                && body.contains(&format!("- **Reason:** `{reason}`"))
+        }));
+    }
+    event
+}
+
 #[tokio::test]
 async fn dual_post_prefers_pr_diagnostic_and_tolerates_missing_comment_ids() {
     for (missing, expected) in [
