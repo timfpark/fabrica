@@ -158,6 +158,14 @@ pub struct NeedsHumanEvent {
     pub created_at: DateTime<Utc>,
 }
 
+/// Uncached review eligibility evidence. A never-paused issue has no release timestamp.
+#[derive(Debug, Clone)]
+pub struct ReviewWaitHistory {
+    pub pr_eligible_since: DateTime<Utc>,
+    pub issue_eligible_since: Option<DateTime<Utc>>,
+    pub pr_unlabels: Vec<NeedsHumanUnlabelEvent>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentEventType {
@@ -1784,6 +1792,14 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
+
+    /// Read both complete timelines. Missing queue entry or ambiguous transitions are errors.
+    fn review_wait_history<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        issue: u64,
+    ) -> BoxFuture<'a, Result<ReviewWaitHistory, AgentPortError>>;
 
     /// Complete, uncached, oldest-first label history for an issue or PR.
     fn needs_human_history<'a>(
