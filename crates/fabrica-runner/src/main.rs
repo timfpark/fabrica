@@ -837,7 +837,7 @@ async fn run_session(session: RunSession) -> ExitCode {
     let runner_ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
         backlog: Arc::new(GitHubBacklogAdapter::new(
-            gh_client,
+            gh_client.clone(),
             logger.clone(),
             metrics.clone(),
             actor_login,
@@ -857,6 +857,7 @@ async fn run_session(session: RunSession) -> ExitCode {
     };
 
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
+        .with_observation(gh_client)
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
         .with_work_graph_capabilities(outcome.work_graph_capabilities);

@@ -1011,6 +1011,8 @@ pub mod events {
     pub const PR_OPENED: &str = "pr.opened";
     pub const PR_CLOSING_ISSUES_UNAVAILABLE: &str = "pr.closing_issues_unavailable";
     pub const PR_DRAFT_STATE_CHANGED: &str = "pr.draft_state_changed";
+    pub const RECONCILIATION_ATTEMPT: &str = "reconciliation.attempt";
+    pub const RECONCILIATION_RESULT: &str = "reconciliation.result";
     pub const PR_DRAFT_UNSUPPORTED: &str = "pr.draft_unsupported";
     pub const PR_REVIEW_REQUESTED: &str = "pr.review_requested";
     pub const PR_REVIEW_REQUEST_SKIPPED: &str = "pr.review_request_skipped";

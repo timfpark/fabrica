@@ -9,9 +9,9 @@ pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
-    AgentPullRequestDetail, CheckRunInfo, CiReadMode, MergeOriginMainResult, PrDiffSnapshot,
-    PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome, ReviewDismissalRequest,
-    ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
+    AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiReadMode, MergeOriginMainResult,
+    PrDiffSnapshot, PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome,
+    ReviewDismissalRequest, ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
@@ -1890,6 +1890,38 @@ pub trait LocalCheckRunnerPort: Send + Sync {
         cache_state: CacheState,
         config: &'a FabricaConfig,
     ) -> BoxFuture<'a, Result<LocalGateCommandResult, AgentPortError>>;
+}
+
+/// One conditional GET per call, with no retries, token minting or implicit hydration.
+/// Oversized CI responses must fail rather than return partial evidence.
+pub trait ObservationPort: Send + Sync {
+    fn policy_revision<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>>;
+
+    fn open_page<'a>(
+        &'a self,
+        repo: &'a str,
+        page: u32,
+    ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
+
+    fn pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<AgentPullRequest, AgentPortError>>;
+
+    fn checks<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+        kind: CiCheckKind,
+    ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>>;
+
+    /// Includes shared foreground throttling and the reserved quota for liveness.
+    fn retry_after(&self) -> Duration;
 }
 
 /// Outbound runtime port for time, cancellable sleeps, jitter, and shutdown polling.

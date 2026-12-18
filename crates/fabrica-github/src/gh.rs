@@ -42,6 +42,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
+mod observation;
+
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
 /// Default safety cap on the number of REST or GraphQL pages followed per paginated read.
@@ -990,6 +992,7 @@ enum RequestPolicy<'a> {
     AppendOnly,
     CheckRunWrite,
     SingleAttempt,
+    Observation,
 }
 
 fn api_error_message(body: &str) -> Option<String> {
@@ -1035,6 +1038,7 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     auth: GhAuth,
     redactor: SecretRedactor,
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
+    observation_quota: Mutex<observation::Quota>,
     status_denials: StatusDenials,
     statuses_warning: Once,
     sub_issues_warning: OnceCell<()>,
@@ -1069,6 +1073,7 @@ impl<E: GhExecutor> GhClient<E> {
             lease_lost: None,
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            observation_quota: Mutex::default(),
             status_denials: Mutex::default(),
             statuses_warning: Once::new(),
             sub_issues_warning: OnceCell::new(),
@@ -1090,6 +1095,7 @@ impl<E: GhExecutor> GhClient<E> {
             lease_lost: None,
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            observation_quota: Mutex::default(),
             status_denials: Mutex::default(),
             statuses_warning: Once::new(),
             sub_issues_warning: OnceCell::new(),
@@ -1158,6 +1164,11 @@ impl<E: GhExecutor> GhClient<E> {
                 .map_err(|e| GhError::SpawnFailed(self.redact(&e.to_string()))),
         }?;
         // Fence every request (including retries) and Git push credentials after token refresh.
+        self.ensure_lease_owned()?;
+        Ok(token)
+    }
+
+    fn ensure_lease_owned(&self) -> Result<(), GhError> {
         if self
             .lease_lost
             .as_ref()
@@ -1168,7 +1179,7 @@ impl<E: GhExecutor> GhClient<E> {
                 message: "runner lease ownership lost".into(),
             });
         }
-        Ok(token)
+        Ok(())
     }
 
     /// Disables backoff sleeps for deterministic testing.
@@ -1193,8 +1204,17 @@ impl<E: GhExecutor> GhClient<E> {
         cwd: Option<&Path>,
     ) -> Result<GhCommandOutput, GhError> {
         let token = self.current_token().await?;
+        self.run_with_token(args, cwd, token.as_ref()).await
+    }
+
+    async fn run_with_token(
+        &self,
+        args: &[String],
+        cwd: Option<&Path>,
+        token: Option<&SecretString>,
+    ) -> Result<GhCommandOutput, GhError> {
         let env_keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-        let (overrides, removals) = build_gh_subprocess_env(token.as_ref(), &env_keys);
+        let (overrides, removals) = build_gh_subprocess_env(token, &env_keys);
         self.executor
             .exec(args, cwd, &overrides, &removals)
             .await
@@ -1258,6 +1278,7 @@ impl<E: GhExecutor> GhClient<E> {
             RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
             RequestPolicy::CheckRunWrite
             | RequestPolicy::AppendOnly
+            | RequestPolicy::Observation
             | RequestPolicy::SingleAttempt => &[],
         };
         let is_get = method.eq_ignore_ascii_case("GET");
@@ -1300,6 +1321,7 @@ impl<E: GhExecutor> GhClient<E> {
                 let redacted_payload = match policy {
                     RequestPolicy::Standard { .. }
                     | RequestPolicy::AppendOnly
+                    | RequestPolicy::Observation
                     | RequestPolicy::SingleAttempt => self.redact(&serialized),
                     RequestPolicy::CheckRunWrite => serialized,
                 };
@@ -1310,7 +1332,13 @@ impl<E: GhExecutor> GhClient<E> {
                 _temp_body_file = Some(tmp);
             }
 
-            let output = self.run_raw(&args, None).await?;
+            let output = if matches!(policy, RequestPolicy::Observation) {
+                // Observation uses cached credentials instead of calling current_token.
+                self.ensure_lease_owned()?;
+                self.run_observation(&args).await?
+            } else {
+                self.run_raw(&args, None).await?
+            };
             let fallback_now = Utc::now();
             let parsed = match parse_gh_api_include_output(&output.stdout, Some(fallback_now)) {
                 Ok(p) => p,
@@ -1329,13 +1357,22 @@ impl<E: GhExecutor> GhClient<E> {
                     && (parsed.rate_limit.remaining == Some(0)
                         || parsed.rate_limit.retry_after_seconds.is_some()
                         || is_rate_limit_message(&parsed.body)));
+            self.observation_quota.lock().expect("quota lock").record(
+                &parsed.rate_limit,
+                now,
+                is_rate_limited,
+                endpoint == "graphql" || endpoint == "/graphql",
+            );
             // Append-only writes must reconcile even when a 5xx looks transient.
             let is_transient_5xx = (500..600).contains(&parsed.status_code)
                 && !(parsed.status_code == 501 && allowed_statuses.contains(&501))
                 && matches!(policy, RequestPolicy::Standard { .. });
 
             if (is_rate_limited || is_transient_5xx)
-                && !matches!(policy, RequestPolicy::SingleAttempt)
+                && !matches!(
+                    policy,
+                    RequestPolicy::SingleAttempt | RequestPolicy::Observation
+                )
                 && attempt < MAX_RATE_LIMIT_RETRIES
             {
                 let delay = if is_rate_limited {
@@ -4479,6 +4516,84 @@ mod tests {
                 .expect("mock response queued");
             std::future::ready(Ok(next))
         }
+    }
+
+    #[tokio::test]
+    async fn observation_stops_before_dispatch_after_runner_lease_loss() {
+        use fabrica_core::agent::ObservationPort;
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let client =
+            check_client(vec![http_200_with_headers("", "[]")]).with_lease_fence(lost.clone());
+        lost.store(true, Ordering::Release);
+
+        let error = client.open_page("example/demo", 1).await.unwrap_err();
+        assert!(error.to_string().contains("runner lease ownership lost"));
+        assert!(client.executor.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observation_rejects_truncated_ci_without_a_next_link() {
+        use fabrica_core::agent::ObservationPort;
+
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"total_count":1,"check_runs":[]}"#),
+            http_200_with_headers("", r#"{"total_count":1,"statuses":[]}"#),
+        ]);
+        for kind in [CiCheckKind::CheckRun, CiCheckKind::CommitStatus] {
+            assert!(client.checks("example/demo", "abc", kind).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_reuses_poll_etags_and_respects_shared_throttling_without_retry() {
+        use fabrica_core::agent::ObservationPort;
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![
+                http_200_with_headers(
+                    "X-RateLimit-Remaining: 100\r\nETag: \"ci\"\r\n",
+                    r#"{"check_runs":[]}"#,
+                ),
+                GhCommandOutput {
+                    status_code: 0,
+                    stdout: "HTTP/2.0 304 Not Modified\r\nX-RateLimit-Remaining: 99\r\n\r\n".into(),
+                    stderr: String::new(),
+                },
+                GhCommandOutput {
+                    status_code: 1,
+                    stdout: "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 600\r\n\r\n{}".into(),
+                    stderr: String::new(),
+                },
+            ]),
+            None,
+            SecretRedactor::default(),
+        )
+        .without_sleep();
+        let repo = "example/demo";
+        assert!(!client.retry_after().is_zero());
+        client
+            .get_check_runs_info(repo, "abc", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .checks(repo, "abc", CiCheckKind::CheckRun)
+                .await
+                .unwrap(),
+            Vec::<CheckRunInfo>::new()
+        );
+        assert!(client.open_page(repo, 2).await.is_err());
+        assert!(client.retry_after() > Duration::from_secs(590));
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls[1]
+                .args
+                .iter()
+                .any(|arg| arg == "If-None-Match: \"ci\"")
+        );
+        assert!(calls[2].args[4].ends_with("&page=2"));
+        assert!(calls.iter().all(|call| call.args[3] == "GET"));
     }
 
     #[tokio::test]

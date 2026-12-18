@@ -1173,7 +1173,7 @@ pub struct CiContext {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewCiPolicy {
     None,
@@ -1181,8 +1181,18 @@ pub enum ReviewCiPolicy {
     Expected(Vec<CiContext>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReconciliationMode {
+    #[default]
+    Off,
+    Observe,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReconciliationConfig {
+    pub mode: ReconciliationMode,
     pub ci: Option<ReviewCiPolicy>,
     // Onboarding records required names without the source kind.
     #[serde(skip)]
@@ -3032,6 +3042,45 @@ mod tests {
         for mode in ["advisory", "enforce", "invalid"] {
             assert!(load(mode).is_err());
         }
+    }
+
+    #[test]
+    fn reconciliation_accepts_only_observation_and_defaults_off() {
+        let load = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        for yaml in ["version: 1", "version: 1\nreconciliation: {mode: off}"] {
+            assert_eq!(
+                load(yaml).unwrap().reconciliation.mode,
+                ReconciliationMode::Off
+            );
+        }
+        assert_eq!(
+            load("version: 1\nreconciliation: {mode: observe}")
+                .unwrap()
+                .reconciliation
+                .mode,
+            ReconciliationMode::Observe
+        );
+        for invalid in ["enabled", "write", "invalid"] {
+            assert!(load(&format!("version: 1\nreconciliation: {{mode: {invalid}}}")).is_err());
+        }
+        let yaml = "version: 1\nreconciliation: {mode: observe, ci: none}";
+        let trusted = load(yaml).unwrap().reconciliation;
+        assert_eq!(trusted.mode, ReconciliationMode::Observe);
+        assert_eq!(trusted.ci, Some(ReviewCiPolicy::None));
+        let fallback = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback.reconciliation, ReconciliationConfig::default());
     }
 
     #[test]

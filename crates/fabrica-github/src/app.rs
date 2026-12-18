@@ -678,6 +678,15 @@ impl AgentAppTokenProvider {
             .map_or(0, |cached| cached.generation)
     }
 
+    /// Optional reads must neither contend with renewal nor initiate a token mint.
+    pub(crate) fn observation_token(&self) -> Option<SecretString> {
+        let cache = self.cached_token.try_lock().ok()?;
+        let cached = cache.as_ref()?;
+        (cached.expires_at
+            > Utc::now() + chrono::Duration::seconds(AGENT_TOKEN_REFRESH_MARGIN_SECS))
+        .then(|| cached.token.clone())
+    }
+
     /// Returns a valid installation token, minting or refreshing proactively before expiry.
     pub async fn current_token(&self) -> Result<SecretString, GitHubAppError> {
         let mut guard = self.cached_token.lock().await;

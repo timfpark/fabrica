@@ -133,6 +133,13 @@ fabrica run --log-format pretty
 | `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
+#### Background PR observation
+
+`reconciliation.mode` accepts `off` (default, no extra polling) or `observe`.
+Write modes, including `enabled`, are rejected. `--once` never starts a worker.
+For continuous runs, [enable and verify observation](./operations.md#observe-authored-prs-during-foreground-work)
+to compare advisory decisions with foreground actions. This does not change Stage 1 selection or CI gates.
+
 ### `fabrica onboard`
 
 Run `fabrica onboard` anywhere inside an existing checkout with Git and an authenticated human `gh` account. Confirm the checkout, repository, GitHub default branch and active operator with `y` or `yes`. **This first confirmation authorizes reads only.** The command requires one GitHub.com HTTPS or SSH `origin` with matching fetch and push targets. It stops on conflicting `FABRICA_REPO`, `GH_REPO`, `GH_HOST` or `repo` settings, repository redirects or missing access. It never guesses `main`.
