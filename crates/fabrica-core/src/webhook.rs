@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use uuid::Uuid;
 
 use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
 
@@ -120,6 +121,35 @@ pub enum WebhookAction {
     Submitted,
     Dismissed,
     Completed,
+}
+
+/// Receiver-configured App and delivery UUID, not a timeline event identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WebhookDeliveryKey {
+    pub app_id: NonZeroU64,
+    pub delivery_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDelivery {
+    pub key: WebhookDeliveryKey,
+    pub received_at: DateTime<Utc>,
+    pub receipt: WebhookReceipt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookInsert {
+    Inserted,
+    Duplicate,
+}
+
+pub const MAX_PENDING_WEBHOOKS: u32 = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWebhook {
+    pub delivery: WebhookDelivery,
+    pub attempts: u32,
+    pub last_attempt_at: Option<DateTime<Utc>>,
 }
 
 /// Body-derived facts only. The receiver supplies App ID, delivery ID and receipt time.

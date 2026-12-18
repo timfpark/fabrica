@@ -21,6 +21,7 @@ use crate::topology::{
     ResolvedWaitIntervals, UnitAttributionBounds, attribute_unit_with_waits,
     correlate_local_gate_repairs, is_active_command_source, split_spans_with_pass_kind,
 };
+use crate::webhook::{PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3281,6 +3282,47 @@ pub trait TelemetryStore: Send + Sync {
         metrics: &'a [MetricRecord],
     ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
 
+    /// Commit a normalized delivery once. A duplicate never changes the existing row.
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>>;
+
+    /// Oldest first, at most `min(limit, MAX_PENDING_WEBHOOKS)`. Include unattempted
+    /// work and attempts strictly before the current reconciliation tick.
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>>;
+
+    /// Original receipt time, including work awaiting its next retry.
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>>;
+
+    /// Record a strictly newer attempt before starting idempotent projection work.
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    /// After durable projection, purge the receipt only for the latest recorded
+    /// attempt. Missing, completed and superseded attempts return an error.
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    /// Remove only keys completed strictly before the operator's retention cutoff.
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>>;
+
     fn upsert_github_timeline_events<'a>(
         &'a self,
         events: &'a [StoredGitHubTimelineEvent],
@@ -3667,6 +3709,70 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.ingest_metrics(metrics)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded insert_webhook [$($except)*] {
+            fn insert_webhook(
+                &$self,
+                delivery: $crate::webhook::WebhookDelivery,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<$crate::webhook::WebhookInsert, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.insert_webhook(delivery)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded pending_webhooks [$($except)*] {
+            fn pending_webhooks(
+                &$self,
+                retry_before: $crate::telemetry_api::__DelegateUtcDateTime,
+                limit: u32,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<::std::vec::Vec<$crate::webhook::PendingWebhook>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.pending_webhooks(retry_before, limit)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded oldest_pending_webhook [$($except)*] {
+            fn oldest_pending_webhook(
+                &$self,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<::core::option::Option<$crate::telemetry_api::__DelegateUtcDateTime>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.oldest_pending_webhook()
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded record_webhook_attempt [$($except)*] {
+            fn record_webhook_attempt(
+                &$self,
+                key: $crate::webhook::WebhookDeliveryKey,
+                attempted_at: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.record_webhook_attempt(key, attempted_at)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded complete_webhook [$($except)*] {
+            fn complete_webhook(
+                &$self,
+                key: $crate::webhook::WebhookDeliveryKey,
+                attempted_at: $crate::telemetry_api::__DelegateUtcDateTime,
+                completed_at: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.complete_webhook(key, attempted_at, completed_at)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded expire_webhooks [$($except)*] {
+            fn expire_webhooks(
+                &$self,
+                completed_before: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.expire_webhooks(completed_before)
             }
         });
 
@@ -4228,6 +4334,24 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except insert_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except pending_webhooks $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except oldest_pending_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except record_webhook_attempt $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except complete_webhook $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except expire_webhooks $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except upsert_github_timeline_events $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4329,6 +4453,12 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded schema_version [schema_version $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded record_webhook_attempt [record_webhook_attempt $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded complete_webhook [complete_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded expire_webhooks [expire_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8582,6 +8712,51 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn insert_webhook(
+                &self,
+                _: WebhookDelivery,
+            ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+                Box::pin(ready(Ok(WebhookInsert::Inserted)))
+            }
+
+            fn pending_webhooks(
+                &self,
+                _: DateTime<Utc>,
+                _: u32,
+            ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn oldest_pending_webhook(
+                &self,
+            ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(None)))
+            }
+
+            fn record_webhook_attempt(
+                &self,
+                _: WebhookDeliveryKey,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn complete_webhook(
+                &self,
+                _: WebhookDeliveryKey,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn expire_webhooks(
+                &self,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+                Box::pin(ready(Ok(0)))
+            }
+
             fn get_workflow_run_events<'a>(
                 &'a self,
                 _: &'a str,
