@@ -1,6 +1,6 @@
 use crate::agent::{
-    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN,
-    LABEL_NEEDS_REVIEW, has_any_label_ci,
+    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
     AuthorAssociation, CommentMarkerRejection, MarkerError, PrConversationComment,
@@ -385,7 +385,7 @@ pub fn summarize_head_ci(
         summary.failed_checks.clear();
     } else if no_ci {
         summary.status = CiCheckStatus::NotRequired;
-    } else if !summary.has_any_failure
+    } else if summary.status == CiCheckStatus::Passed
         && (!observed.is_subset(&current) || !policy.satisfied_by(&current))
     {
         summary.status = CiCheckStatus::Missing;
@@ -1346,6 +1346,7 @@ pub enum AuthoredPrHold {
     NotOpen,
     WrongBaseBranch,
     NeedsHuman,
+    NeedsClarification,
     StaleHead,
     DraftLifecycleDisabled,
 }
@@ -1376,6 +1377,9 @@ pub fn authored_pr_hold(
     }
     if pr.base_ref != default_branch {
         return Some(AuthoredPrHold::WrongBaseBranch);
+    }
+    if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_CLARIFICATION]) {
+        return Some(AuthoredPrHold::NeedsClarification);
     }
     pr_hold(pr)
 }
@@ -2666,6 +2670,10 @@ mod tests {
         let classify = |checks: &[CheckRunInfo], observed: &mut BTreeSet<CiContext>| {
             summarize_head_ci(checks, &policy, observed).status
         };
+        assert_eq!(
+            classify(&[check("Build", "in_progress", None, 1)], &mut observed),
+            CiCheckStatus::Pending
+        );
         assert_eq!(
             classify(std::slice::from_ref(&run), &mut observed),
             CiCheckStatus::Missing

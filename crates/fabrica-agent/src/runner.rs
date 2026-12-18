@@ -993,7 +993,8 @@ impl IssueAgentRunner {
                 pr.number == *number
                     && *head == pr.head_sha
                     && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-                    && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+                    && authored_pr_hold(pr, &self.ctx.agent_login, &self.ctx.default_branch)
+                        .is_none()
             })
         });
         observed.retain(|head, _| heads.contains(head.as_str()));
@@ -1225,7 +1226,7 @@ impl IssueAgentRunner {
                     AuthoredPrDecision::WaitForCi if self.config.review.wait_for_ci => {
                         let now = self.ports.runtime.now_utc();
                         let since = self.start_ci_wait(linked_pr, issue_number, &ci_summary, now);
-                        if ci_summary.status == CiCheckStatus::Pending
+                        if ci_summary.status != CiCheckStatus::Missing
                             && !self.ci_expired(since, now)
                         {
                             break;
@@ -1249,10 +1250,13 @@ impl IssueAgentRunner {
                     .github
                     .get_pr_uncached(&self.ctx.repo, linked_pr.number)
                     .await?;
-                if !self.can_advance_owned_pr(&live_detail.pr)
-                    || !self
-                        .pr_links_issue_verified(&live_detail.pr, issue_number, None)
-                        .await
+                if !self.can_advance_owned_pr(&live_detail.pr) {
+                    self.ci_waits.remove(&linked_pr.number);
+                    continue;
+                }
+                if !self
+                    .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                    .await
                 {
                     continue;
                 }
@@ -1294,12 +1298,16 @@ impl IssueAgentRunner {
                     self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
                     None
                 };
-                return Box::pin(self.execute_stage5_convergence(
+                let outcome = Box::pin(self.execute_stage5_convergence(
                     live_issue,
                     live_detail,
                     pending_claim,
                 ))
-                .await;
+                .await?;
+                if matches!(outcome, CycleOutcome::Escalated { .. }) {
+                    self.ci_waits.remove(&linked_pr.number);
+                }
+                return Ok(outcome);
             }
         }
 

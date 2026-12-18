@@ -279,6 +279,65 @@ async fn review_ci_syncs_a_conflicting_revision_between_two_green_heads() {
 }
 
 #[tokio::test]
+async fn review_ci_unavailable_on_a_behind_pr_waits_across_polls_until_timeout() {
+    let mut state = authored_state();
+    state.human_owner = Some("owner".into());
+    let pr = &mut state.open_prs[0];
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert(pr.head_sha.clone(), green_ci());
+    state
+        .pr_mergeable
+        .insert(95, (Some(true), Some("behind".into()), None));
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+    let clock = FakeRuntime::new();
+    runner.ports.runtime = clock.clone();
+    runner.config.reconciliation.ci = Some(fabrica_core::config::ReviewCiPolicy::None);
+    runner.config.polling.ci_timeout_seconds = 60;
+
+    for _ in 0..2 {
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        *clock.now.lock().unwrap() += TimeDelta::seconds(30);
+    }
+    assert_eq!(github.0.lock().unwrap().pr_reviews_calls, 0);
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "ci_timeout".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn review_ci_clarification_hold_interrupts_the_wait_on_the_same_head() {
+    let mut state = authored_state();
+    let pr = &mut state.open_prs[0];
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert(
+        pr.head_sha.clone(),
+        vec![make_check(1, "Build", "in_progress", None, None)],
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+    let clock = FakeRuntime::new();
+    runner.ports.runtime = clock.clone();
+    runner.config.polling.ci_timeout_seconds = 60;
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    github.0.lock().unwrap().open_prs[0]
+        .labels
+        .push(LABEL_NEEDS_CLARIFICATION.into());
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().check_runs_calls.len(), 1);
+    *clock.now.lock().unwrap() += TimeDelta::seconds(90);
+    github.0.lock().unwrap().open_prs[0]
+        .labels
+        .retain(|label| label != LABEL_NEEDS_CLARIFICATION);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+}
+
+#[tokio::test]
 async fn review_ci_missing_on_clean_draft_expires_without_spending_a_fix() {
     let mut state = authored_state();
     state.human_owner = Some("owner".into());
@@ -304,19 +363,37 @@ async fn review_ci_missing_on_clean_draft_expires_without_spending_a_fix() {
             reason_code: "ci_timeout".into()
         }
     );
-    let state = github.0.lock().unwrap();
-    assert_eq!(state.draft_transitions, []);
-    assert!(
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, []);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("reconciliation.ci"))
+        );
+        assert!(
+            !state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("fabrica:attempt"))
+        );
+        // The operator can rerun CI and requeue the same head before the next poll.
+        let head = state.open_prs[0].head_sha.clone();
         state
-            .posted_comments
+            .check_runs
+            .insert(head, vec![make_check(1, "Build", "queued", None, None)]);
+        state.open_prs[0].labels = vec![LABEL_NEEDS_REVIEW.into()];
+        state.issues.get_mut(&12).unwrap().labels.clear();
+    }
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        telemetry
+            .events()
             .iter()
-            .any(|(_, body)| body.contains("reconciliation.ci"))
-    );
-    assert!(
-        !state
-            .posted_comments
-            .iter()
-            .any(|(_, body)| body.contains("fabrica:attempt"))
+            .filter(|e| e.event == events::CI_REVIEW_WAIT)
+            .count(),
+        2
     );
     assert!(
         !telemetry
