@@ -45,6 +45,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "store_conformance/webhooks.rs"]
+mod webhooks;
+
 const TEST_POSTGRES_URL_ENV: &str = "FABRICA_TEST_POSTGRES_URL";
 
 fn dt(rfc3339: &str) -> DateTime<Utc> {
@@ -5921,17 +5924,20 @@ fn init_sqlite_schema(conn: &rusqlite::Connection, version: u32) {
 }
 
 async fn init_postgres_schema(pool: &PgPool, version: u32) {
+    // Like the production migrator, keep transaction-scoped locks (0010) valid.
+    let mut tx = pool.begin().await.unwrap();
     for migration in fabrica_telemetry_postgres::MIGRATIONS
         .iter()
         .filter(|m| m.version <= version)
     {
-        pool.execute(migration.sql).await.unwrap();
+        tx.execute(migration.sql).await.unwrap();
         sqlx_core::query::query("INSERT INTO schema_migrations (version) VALUES ($1)")
             .bind(i32::try_from(migration.version).unwrap())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]
