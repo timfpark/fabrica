@@ -830,12 +830,43 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .filter(|e| {
                     e.repo == repo
                         && ((e.entity_type == "issue" && e.entity_number == issue_number)
-                            || (e.entity_type == "pr" && linked_pr == Some(e.entity_number)))
+                            || (e.entity_type == "pr"
+                                && linked_pr == Some(e.entity_number)
+                                && e.github_event_id
+                                    != format!("snapshot:pr:{}:merged", e.entity_number)))
                 })
                 .cloned()
                 .collect();
             list.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
             Ok(list)
+        })
+    }
+
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let runner = state
+                .events
+                .iter()
+                .map(|e| &e.record)
+                .filter(|e| e.repo == repo && e.pr_number == Some(pr))
+                .filter_map(|e| e.issue_number.filter(|n| *n > 0));
+            let github = state
+                .github_events
+                .iter()
+                .filter(|e| {
+                    e.repo == repo
+                        && e.entity_type == "issue"
+                        && e.entity_number != pr
+                        && e.pr_number == Some(pr)
+                        && e.event_type.eq_ignore_ascii_case("connected")
+                })
+                .map(|e| e.entity_number);
+            Ok(runner.chain(github).collect())
         })
     }
 
@@ -858,7 +889,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                         && matches!(e.entity_type.as_str(), "issue" | "pr")
                         && matches!(
                             e.event_type.as_str(),
-                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                            "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
                         )
                         && (numbers.contains(&e.entity_number)
                             || (e.event_type == "merged"

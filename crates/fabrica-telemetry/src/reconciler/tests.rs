@@ -6,6 +6,8 @@ use fabrica_core::telemetry_api::{
 };
 use std::sync::Mutex;
 
+mod projection;
+
 fn dt(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339)
         .unwrap()

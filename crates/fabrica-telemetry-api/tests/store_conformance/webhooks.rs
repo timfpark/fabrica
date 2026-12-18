@@ -12,7 +12,100 @@ use fabrica_telemetry::webhook::normalize_webhook;
 use serde_json::{Value, json};
 use sqlx_core::{column::Column, executor::Executor, row::Row};
 use sqlx_postgres::PgPoolOptions;
+use std::sync::Arc;
 use uuid::Uuid;
+
+#[tokio::test]
+async fn webhook_projection_joins_runner_and_verified_links_across_stores() {
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+    let (client, server) = super::serve_timeline(axum::Router::new()).await;
+    let postgres = IsolatedPostgresSchema::setup().await;
+    let mut stores: Vec<Arc<dyn TelemetryStore>> = vec![
+        Arc::new(InMemoryTelemetryStore::default()),
+        Arc::new(SqliteTelemetryStore::open_in_memory().unwrap()),
+    ];
+    if let Some(env) = &postgres {
+        stores.push(Arc::new(env.store.clone()));
+    }
+    let mut item = delivery();
+    let repo = "sample/widget";
+    let at = item.received_at;
+    item.receipt = normalize_webhook(
+        "pull_request",
+        &serde_json::to_vec(&json!({
+            "installation":{"id":21}, "repository":{"id":31,"full_name":repo},
+            "action":"closed","pull_request":{"number":105,"closed_at":at,"merged":true,
+            "merged_at":at,"merged_by":{"login":"maintainer"},"merge_commit_sha":"a".repeat(40)}
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    for store in stores {
+        let mut handoff = super::make_event(
+            "handoff",
+            super::events::PR_HANDOFF_HUMAN_MERGE,
+            repo,
+            "agent",
+            at - Duration::minutes(3),
+            Some(5),
+            None,
+        );
+        handoff.pr_number = Some(105);
+        store.ingest_events(&[handoff]).await.unwrap();
+        let link = StoredGitHubTimelineEvent {
+            entity_number: 6,
+            github_event_id: "77".into(),
+            event_type: "connected".into(),
+            pr_number: Some(105),
+            ..transition("closed", false, 1)
+        };
+        store
+            .upsert_github_timeline_events(&[
+                StoredGitHubTimelineEvent {
+                    repo: "other/widget".into(),
+                    entity_number: 7,
+                    ..link.clone()
+                },
+                StoredGitHubTimelineEvent {
+                    entity_number: 8,
+                    event_type: "cross-referenced".into(),
+                    ..link.clone()
+                },
+                link,
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list_pr_issue_candidates(repo, 105).await.unwrap(),
+            [5, 6].into()
+        );
+        let r = GitHubTimelineReconciler::new(
+            store.clone(),
+            client.clone(),
+            ReconcilerConfig::default(),
+        );
+        let result = r.project_webhook(&item, at).await.unwrap();
+        assert_eq!(result.issues.len(), 2);
+        for issue in result.issues {
+            let n = issue.lifecycle.issue_number;
+            assert_eq!(issue.lifecycle.merged_at, Some(at));
+            assert_eq!(issue.lifecycle.closed_at, None);
+            let rows = store.get_issue_github_timeline(repo, n).await.unwrap();
+            let merges: Vec<_> = rows.iter().filter(|e| e.event_type == "merged").collect();
+            assert_eq!(merges.len(), 1);
+            assert_eq!(
+                (merges[0].entity_type.as_str(), merges[0].entity_number),
+                ("issue", n)
+            );
+            assert_eq!(issue.emitted_reconciled_events.len(), usize::from(n == 5));
+        }
+    }
+    server.abort();
+    if let Some(env) = postgres {
+        env.teardown().await;
+    }
+}
 
 fn delivery() -> WebhookDelivery {
     let body = json!({

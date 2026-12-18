@@ -19,6 +19,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+mod projection;
+pub use projection::WebhookProjection;
+
 /// Default poll interval for active and `awaiting_human_merge` issues per ADR 0007 Section 5.
 pub const DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS: u64 = 60;
 
@@ -117,6 +120,7 @@ struct SweepCheckpoint {
 enum IssueRead<'a> {
     Poll(Option<&'a GitHubIssueSnapshot>),
     Stored,
+    Project(GitHubTimelineTarget, Option<&'a GitHubPrSnapshot>),
 }
 
 /// Read-only background GitHub timeline reconciler programmed against `fabrica-core`'s
@@ -577,7 +581,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if event.entity_type != "pr" {
                 continue;
             }
-            if event.event_type == "merged" {
+            if event.event_type == "merged" && !event.github_event_id.starts_with("snapshot:") {
                 target_prs.remove(&event.entity_number);
             } else if let Some(facts) = previous.get_mut(&event.entity_number)
                 && let Some(fact) = pr_lifecycle_fact(&event)
@@ -840,7 +844,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         // 1. Authoritative issue snapshot
         let fetched_snapshot = match read {
-            IssueRead::Stored => None,
+            IssueRead::Stored | IssueRead::Project(..) => None,
             IssueRead::Poll(Some(snap)) => Some(snap.clone()),
             IssueRead::Poll(None) => {
                 let key = EtagKey::IssueSnapshot(repo.to_string(), issue_number);
@@ -925,6 +929,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             batch.incomplete_linkage = value.incomplete_linkage;
         }
 
+        let coverage = batch.coverage.as_ref().map(|c| c.before);
         let mut inserted_github_events = if batch.events.is_empty() && batch.coverage.is_none() {
             0
         } else {
@@ -945,13 +950,33 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .get_issue_github_timeline(repo, issue_number)
             .await?;
 
-        let pr_number = resolve_pr_number(&runner_events, &github_events);
+        runner_events.sort_by(runner_replay_order);
+        let (pr_number, ambiguous_link) = resolve_pr_link(&runner_events, &github_events);
+        if let IssueRead::Project(target, _) = read {
+            if ambiguous_link
+                || matches!(target, GitHubTimelineTarget::Pr(pr) if pr_number != Some(pr))
+            {
+                return Ok(None);
+            }
+            let backlog = self.config.backlog_label.trim().to_ascii_lowercase();
+            if !backlog.is_empty() && compute_active_labels(None, &github_events).contains(&backlog)
+            {
+                self.store
+                    .delete_issue_lifecycle(repo, issue_number)
+                    .await?;
+                self.mark_backlog_issue_excluded(repo, issue_number, true);
+                return Ok(None);
+            }
+        }
         if matches!(read, IssueRead::Stored) && existing.and_then(|lc| lc.pr_number) != pr_number {
             return Ok(None);
         }
 
         // 4. Fetch linked PR snapshot for authoritative merged_at / merged_by / merge_commit_sha
-        let mut pr_snapshot: Option<GitHubPrSnapshot> = None;
+        let mut pr_snapshot = match read {
+            IssueRead::Project(_, snapshot) => snapshot.cloned(),
+            _ => None,
+        };
         if matches!(read, IssueRead::Poll(_))
             && let Some(pr_num) = pr_number
         {
@@ -970,44 +995,60 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 .await?
             {
                 pending_etags.push((pr_key, etag));
-                if let Some(merged_at) = value.merged_at {
-                    let merge_ev = StoredGitHubTimelineEvent {
-                        repo: repo.to_string(),
-                        entity_type: "issue".to_string(),
-                        entity_number: issue_number,
-                        github_event_id: format!("snapshot:pr:{pr_num}:merged"),
-                        event_type: "merged".to_string(),
-                        actor: value.merged_by.clone(),
-                        label_name: None,
-                        pr_number: Some(pr_num),
-                        merge_commit_sha: value.merge_commit_sha.clone(),
-                        state_reason: None,
-                        occurred_at: merged_at,
-                    };
-                    inserted_github_events += self
-                        .store
-                        .upsert_github_timeline_events(std::slice::from_ref(&merge_ev))
-                        .await?;
-                    github_events = self
-                        .store
-                        .get_issue_github_timeline(repo, issue_number)
-                        .await?;
-                }
                 pr_snapshot = Some(value);
             }
         }
 
         // The timeline join still uses the previous lifecycle's PR until step 7.
-        if existing.and_then(|lc| lc.pr_number) != pr_number {
+        let mut merge = pr_snapshot.as_ref().and_then(|pr| {
+            Some(merge_snapshot(
+                repo,
+                pr.number,
+                pr.merged_at?,
+                pr.merged_by.clone(),
+                pr.merge_commit_sha.clone(),
+            ))
+        });
+        if existing.and_then(|lc| lc.pr_number) != pr_number
+            || matches!(read, IssueRead::Project(..))
+        {
             github_events.retain(|ev| ev.entity_type != "pr");
             if let Some(pr_num) = pr_number {
-                let mut pr_events = self.store.list_github_work_events(repo, &[pr_num]).await?;
-                pr_events.retain(|ev| ev.entity_type == "pr" && ev.entity_number == pr_num);
-                github_events.extend(pr_events);
+                let id = format!("snapshot:pr:{pr_num}:merged");
+                let has_snapshot = github_events.iter().any(|ev| ev.github_event_id == id);
+                for event in self.store.list_github_work_events(repo, &[pr_num]).await? {
+                    if event.entity_type != "pr" || event.entity_number != pr_num {
+                        continue;
+                    }
+                    if event.github_event_id == id {
+                        if !ambiguous_link && !has_snapshot && pr_snapshot.is_none() {
+                            merge = Some(event);
+                        }
+                    } else {
+                        github_events.push(event);
+                    }
+                }
             }
+        }
+        if let Some(mut event) = merge {
+            event.entity_type = "issue".into();
+            event.entity_number = issue_number;
+            inserted_github_events += self
+                .store
+                .upsert_github_timeline_events(std::slice::from_ref(&event))
+                .await?;
+            github_events
+                .retain(|e| e.entity_type != "issue" || e.github_event_id != event.github_event_id);
+            github_events.push(event);
         }
 
         // 5. Materialize lifecycle using fabrica-core's phase-decomposition calculator
+        // A repaired label or closure must not survive through a cached summary.
+        let mut previous = existing.cloned();
+        if let (Some(before), Some(lc)) = (coverage, previous.as_mut()) {
+            lc.triage_completed_at = lc.triage_completed_at.filter(|at| *at >= before);
+            lc.closed_at = lc.closed_at.filter(|at| *at >= before);
+        }
         let lifecycle = materialize_issue_lifecycle(
             repo,
             issue_number,
@@ -1016,7 +1057,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             &github_events,
             fetched_snapshot.as_ref(),
             pr_snapshot.as_ref(),
-            existing,
+            previous.as_ref(),
             now,
         );
         if matches!(read, IssueRead::Stored) && existing == Some(&lifecycle) {
@@ -1028,8 +1069,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             &self.config.reconciler_agent,
             &lifecycle,
             &runner_events,
-            fetched_snapshot.as_ref(),
-            pr_snapshot.as_ref(),
+            &github_events,
         );
 
         let mut emitted_reconciled_events = Vec::new();
@@ -1044,7 +1084,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             for ev in &synthetic {
                 if outcome.accepted_event_ids.contains(&ev.event_id) {
                     emitted_reconciled_events.push(ev.event.clone());
-                    runner_events.push(ev.clone());
                     if let Some(&seq) = seq_by_id.get(ev.event_id.as_str()) {
                         max_synthetic_seq = Some(max_synthetic_seq.map_or(seq, |m| m.max(seq)));
                         changes.advance(repo, seq);
@@ -1204,6 +1243,28 @@ fn is_terminal(lc: &IssueLifecycleSummary) -> bool {
         || (lc.status == IssueLifecycleStatus::Merged && lc.closed_at.is_some())
 }
 
+fn merge_snapshot(
+    repo: &str,
+    pr: u64,
+    occurred_at: DateTime<Utc>,
+    actor: Option<String>,
+    merge_commit_sha: Option<String>,
+) -> StoredGitHubTimelineEvent {
+    StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "pr".into(),
+        entity_number: pr,
+        github_event_id: format!("snapshot:pr:{pr}:merged"),
+        event_type: "merged".into(),
+        actor,
+        label_name: None,
+        pr_number: Some(pr),
+        merge_commit_sha,
+        state_reason: None,
+        occurred_at,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrLifecycleFact {
     Blocker(DateTime<Utc>, &'static str, bool),
@@ -1224,25 +1285,46 @@ fn pr_lifecycle_fact(event: &StoredGitHubTimelineEvent) -> Option<PrLifecycleFac
 
 fn is_authoritative_pr_link_event(ev: &StoredGitHubTimelineEvent) -> bool {
     ev.entity_type == "issue"
-        && ev.pr_number.is_some_and(|pr| pr != ev.entity_number)
+        && ev
+            .pr_number
+            .is_some_and(|pr| pr > 0 && pr != ev.entity_number)
         && ev.event_type.eq_ignore_ascii_case("connected")
 }
 
-fn resolve_pr_number(
+pub(crate) fn runner_replay_order(a: &LogRecord, b: &LogRecord) -> std::cmp::Ordering {
+    a.ts.cmp(&b.ts).then_with(|| a.event_id.cmp(&b.event_id))
+}
+
+// Keep polling's stable tie-break for partial histories, but don't project a
+// delivery onto a guessed link when the latest correlations disagree.
+fn resolve_pr_link(
     runner_events: &[LogRecord],
     github_events: &[StoredGitHubTimelineEvent],
-) -> Option<u64> {
-    runner_events
+) -> (Option<u64>, bool) {
+    let mut runner = runner_events
         .iter()
         .rev()
-        .find_map(|ev| ev.pr_number)
-        .or_else(|| {
-            github_events
-                .iter()
-                .rev()
-                .filter(|ev| is_authoritative_pr_link_event(ev))
-                .find_map(|ev| ev.pr_number)
+        .filter(|e| {
+            !matches!(
+                e.event.as_str(),
+                events::PR_MERGED_RECONCILED | events::ISSUE_COMPLETED_RECONCILED
+            )
         })
+        .filter_map(|ev| Some((ev.ts, ev.pr_number.filter(|n| *n > 0)?)));
+    if let Some((at, pr)) = runner.next() {
+        let ambiguous = runner.take_while(|(ts, _)| *ts == at).any(|(_, n)| n != pr);
+        return (Some(pr), ambiguous);
+    }
+    let mut github = github_events
+        .iter()
+        .rev()
+        .filter(|ev| is_authoritative_pr_link_event(ev))
+        .filter_map(|ev| Some((ev.occurred_at, ev.pr_number?)));
+    let Some((at, pr)) = github.next() else {
+        return (None, false);
+    };
+    let ambiguous = github.take_while(|(ts, _)| *ts == at).any(|(_, n)| n != pr);
+    (Some(pr), ambiguous)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,12 +1340,12 @@ pub(crate) fn materialize_issue_lifecycle(
     now: DateTime<Utc>,
 ) -> IssueLifecycleSummary {
     let mut sorted_runner = runner_events.to_vec();
-    sorted_runner.sort_by_key(|e| e.ts);
+    sorted_runner.sort_by(runner_replay_order);
 
     let mut sorted_github = github_events.to_vec();
     sorted_github.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
 
-    let pr_number = resolve_pr_number(&sorted_runner, &sorted_github);
+    let (pr_number, _) = resolve_pr_link(&sorted_runner, &sorted_github);
     let existing_matches_pr =
         pr_number.is_some() && existing.and_then(|lc| lc.pr_number) == pr_number;
 
@@ -1292,7 +1374,9 @@ pub(crate) fn materialize_issue_lifecycle(
 
     let pr_opened_at = sorted_runner
         .iter()
-        .find(|e| e.event == events::PR_OPENED)
+        .find(|e| {
+            e.event == events::PR_OPENED && (e.pr_number.is_none() || e.pr_number == pr_number)
+        })
         .map(|e| e.ts)
         .or_else(|| pr_snapshot.map(|pr| pr.created_at))
         .or_else(|| {
@@ -1304,31 +1388,37 @@ pub(crate) fn materialize_issue_lifecycle(
     let handoff_at = sorted_runner
         .iter()
         .rev()
-        .find(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE)
+        .find(|e| {
+            e.event == events::PR_HANDOFF_HUMAN_MERGE
+                && (e.pr_number.is_none() || e.pr_number == pr_number)
+        })
         .map(|e| e.ts)
-        .or_else(|| existing.and_then(|lc| lc.handoff_at));
+        .or_else(|| {
+            existing
+                .filter(|lc| lc.pr_number == pr_number)
+                .and_then(|lc| lc.handoff_at)
+        });
 
-    let matching_github_merged = sorted_github.iter().rev().find(|ev| {
-        ev.event_type.eq_ignore_ascii_case("merged")
-            && pr_number.is_some()
-            && ev.pr_number == pr_number
+    let matching_github_merged = sorted_github
+        .iter()
+        .filter(|ev| {
+            ev.event_type.eq_ignore_ascii_case("merged")
+                && pr_number.is_some()
+                && ev.pr_number == pr_number
+        })
+        .max_by_key(|ev| (ev.entity_type == "issue", ev.occurred_at));
+
+    let runner_merge = sorted_runner.iter().rev().find(|e| {
+        matches!(
+            e.event.as_str(),
+            events::PR_MERGED | events::PR_MERGED_RECONCILED
+        ) && (e.pr_number.is_none() || e.pr_number == pr_number)
     });
 
     let merged_at = pr_snapshot
         .and_then(|pr| pr.merged_at)
         .or_else(|| matching_github_merged.map(|ev| ev.occurred_at))
-        .or_else(|| {
-            sorted_runner
-                .iter()
-                .rev()
-                .find(|e| {
-                    matches!(
-                        e.event.as_str(),
-                        events::PR_MERGED | events::PR_MERGED_RECONCILED
-                    )
-                })
-                .map(|e| e.ts)
-        })
+        .or_else(|| runner_merge.map(|e| e.ts))
         .or_else(|| {
             existing_matches_pr
                 .then(|| existing.and_then(|lc| lc.merged_at))
@@ -1341,25 +1431,16 @@ pub(crate) fn materialize_issue_lifecycle(
         .and_then(|pr| pr.merged_by.clone())
         .or_else(|| matching_github_merged.and_then(|ev| ev.actor.clone()))
         .or_else(|| {
-            sorted_runner
-                .iter()
-                .rev()
-                .find(|e| {
-                    matches!(
-                        e.event.as_str(),
-                        events::PR_MERGED | events::PR_MERGED_RECONCILED
-                    )
-                })
-                .and_then(|e| {
-                    e.fields
-                        .get("merged_by")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or_else(|| {
-                            (e.event == events::PR_MERGED && !e.agent.trim().is_empty())
-                                .then(|| e.agent.clone())
-                        })
-                })
+            runner_merge.and_then(|e| {
+                e.fields
+                    .get("merged_by")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        (e.event == events::PR_MERGED && !e.agent.trim().is_empty())
+                            .then(|| e.agent.clone())
+                    })
+            })
         })
         .or_else(|| {
             existing_matches_pr
@@ -1528,30 +1609,29 @@ fn resolve_closed_at(
         }
     }
 
-    let mut github_closed: Option<DateTime<Utc>> = None;
-    let mut saw_state_event = false;
-    for ev in sorted_github.iter().filter(|ev| ev.entity_type == "issue") {
-        if ev.event_type.eq_ignore_ascii_case("closed") {
-            github_closed = Some(ev.occurred_at);
-            saw_state_event = true;
-        } else if ev.event_type.eq_ignore_ascii_case("reopened") {
-            github_closed = None;
-            saw_state_event = true;
+    let mut states = sorted_github.iter().rev().filter(|e| {
+        e.entity_type == "issue"
+            && (e.event_type.eq_ignore_ascii_case("closed")
+                || e.event_type.eq_ignore_ascii_case("reopened"))
+    });
+    if let Some(last) = states.next() {
+        if last.event_type.eq_ignore_ascii_case("reopened")
+            || states
+                .take_while(|e| e.occurred_at == last.occurred_at)
+                .any(|e| {
+                    e.event_type.eq_ignore_ascii_case("reopened")
+                        && (last.is_provisional() || e.is_provisional())
+                })
+        {
+            return None;
         }
-    }
-    if saw_state_event {
-        return github_closed;
+        return Some(last.occurred_at);
     }
 
     sorted_runner
         .iter()
         .rev()
-        .find(|e| {
-            matches!(
-                e.event.as_str(),
-                events::ISSUE_COMPLETED | events::ISSUE_COMPLETED_RECONCILED
-            )
-        })
+        .find(|e| e.event == events::ISSUE_COMPLETED)
         .map(|e| e.ts)
         .or_else(|| existing.and_then(|lc| lc.closed_at))
 }
@@ -1649,65 +1729,94 @@ fn compute_active_labels(
     active
 }
 
+pub(crate) fn update_reconciled_fields(
+    record: &mut LogRecord,
+    lifecycle: &IssueLifecycleSummary,
+    github_events: &[StoredGitHubTimelineEvent],
+) {
+    let fields = &mut record.fields;
+    match record.event.as_str() {
+        events::PR_MERGED_RECONCILED => {
+            if let Some(at) = lifecycle.handoff_at {
+                fields.insert("handoff_at".into(), json!(at.to_rfc3339()));
+            }
+        }
+        events::ISSUE_COMPLETED_RECONCILED => {
+            if let Some(reason) = github_events.iter().find_map(|e| {
+                (e.entity_type == "issue" && e.event_type == "closed" && e.occurred_at == record.ts)
+                    .then_some(e.state_reason.as_ref())
+                    .flatten()
+            }) {
+                fields.insert("state_reason".into(), json!(reason));
+            }
+        }
+        _ => return,
+    }
+    if let Some(by) = &lifecycle.merged_by {
+        fields.insert("merged_by".into(), json!(by));
+    }
+    if let Some(lt) = lifecycle.lead_time_ms {
+        fields.insert("lead_time_ms".into(), json!(lt));
+    }
+    if let Some(ct) = lifecycle.cycle_time_ms {
+        fields.insert("cycle_time_ms".into(), json!(ct));
+    }
+    fields.insert("human_wait_ms".into(), json!(lifecycle.human_wait_ms));
+}
+
 fn build_human_merge_reconciled_events(
     reconciler_agent: &str,
     lifecycle: &IssueLifecycleSummary,
     runner_events: &[LogRecord],
-    issue_snapshot: Option<&GitHubIssueSnapshot>,
-    pr_snapshot: Option<&GitHubPrSnapshot>,
+    github_events: &[StoredGitHubTimelineEvent],
 ) -> Vec<LogRecord> {
-    let had_handoff = lifecycle.handoff_at.is_some()
-        || runner_events
-            .iter()
-            .any(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE);
-    if !had_handoff {
-        return Vec::new();
-    }
-
-    let Some(merged_at) = lifecycle.merged_at else {
+    let (Some(handoff), Some(merged_at), Some(pr_num)) = (
+        lifecycle.handoff_at,
+        lifecycle.merged_at,
+        lifecycle.pr_number,
+    ) else {
         return Vec::new();
     };
+    if merged_at < handoff {
+        return Vec::new();
+    }
+    let merge_commit_sha = github_events
+        .iter()
+        .find(|event| {
+            event.entity_type == "issue"
+                && event.pr_number == Some(pr_num)
+                && event.event_type == "merged"
+                && event.occurred_at == merged_at
+        })
+        .and_then(|event| event.merge_commit_sha.clone());
 
     let mut out = Vec::new();
     let has_pr_merged = runner_events.iter().any(|e| {
-        matches!(
-            e.event.as_str(),
-            events::PR_MERGED | events::PR_MERGED_RECONCILED
-        )
+        (e.pr_number.is_none() || e.pr_number == Some(pr_num))
+            && matches!(
+                e.event.as_str(),
+                events::PR_MERGED | events::PR_MERGED_RECONCILED
+            )
     });
 
+    let corr = CorrelationContext {
+        agent: reconciler_agent.to_string(),
+        repo: lifecycle.repo.clone(),
+        run_id: "reconciler".to_string(),
+        workflow: None,
+        stage: None,
+        issue_number: Some(lifecycle.issue_number),
+        issue_trace_id: Some(lifecycle.issue_trace_id.clone()),
+        pr_number: lifecycle.pr_number,
+        base_sha: None,
+        head_sha: None,
+        merge_commit_sha,
+        copilot_session_id: None,
+    };
     if !has_pr_merged {
-        let pr_num = lifecycle.pr_number.unwrap_or(0);
-        let corr = CorrelationContext {
-            agent: reconciler_agent.to_string(),
-            repo: lifecycle.repo.clone(),
-            run_id: "reconciler".to_string(),
-            workflow: None,
-            stage: None,
-            issue_number: Some(lifecycle.issue_number),
-            issue_trace_id: Some(lifecycle.issue_trace_id.clone()),
-            pr_number: lifecycle.pr_number,
-            base_sha: None,
-            head_sha: None,
-            merge_commit_sha: pr_snapshot.and_then(|p| p.merge_commit_sha.clone()),
-            copilot_session_id: None,
-        };
         let mut fields = Map::new();
         fields.insert("reconciled".to_string(), json!(true));
         fields.insert("merged_at".to_string(), json!(merged_at.to_rfc3339()));
-        if let Some(by) = &lifecycle.merged_by {
-            fields.insert("merged_by".to_string(), json!(by));
-        }
-        if let Some(handoff_at) = lifecycle.handoff_at {
-            fields.insert("handoff_at".to_string(), json!(handoff_at.to_rfc3339()));
-        }
-        if let Some(lt) = lifecycle.lead_time_ms {
-            fields.insert("lead_time_ms".to_string(), json!(lt));
-        }
-        if let Some(ct) = lifecycle.cycle_time_ms {
-            fields.insert("cycle_time_ms".to_string(), json!(ct));
-        }
-        fields.insert("human_wait_ms".to_string(), json!(lifecycle.human_wait_ms));
 
         let mut record = LogRecord::new(
             LogLevel::Info,
@@ -1723,7 +1832,11 @@ fn build_human_merge_reconciled_events(
         out.push(record);
     }
 
-    if let Some(closed_at) = lifecycle.closed_at {
+    if let Some(closed_at) = lifecycle.closed_at
+        && github_events.iter().any(|e| {
+            e.entity_type == "issue" && e.event_type == "closed" && e.occurred_at == closed_at
+        })
+    {
         let has_issue_completed = runner_events.iter().any(|e| {
             matches!(
                 e.event.as_str(),
@@ -1731,36 +1844,9 @@ fn build_human_merge_reconciled_events(
             )
         });
         if !has_issue_completed {
-            let corr = CorrelationContext {
-                agent: reconciler_agent.to_string(),
-                repo: lifecycle.repo.clone(),
-                run_id: "reconciler".to_string(),
-                workflow: None,
-                stage: None,
-                issue_number: Some(lifecycle.issue_number),
-                issue_trace_id: Some(lifecycle.issue_trace_id.clone()),
-                pr_number: lifecycle.pr_number,
-                base_sha: None,
-                head_sha: None,
-                merge_commit_sha: pr_snapshot.and_then(|p| p.merge_commit_sha.clone()),
-                copilot_session_id: None,
-            };
             let mut fields = Map::new();
             fields.insert("reconciled".to_string(), json!(true));
             fields.insert("closed_at".to_string(), json!(closed_at.to_rfc3339()));
-            if let Some(reason) = issue_snapshot.and_then(|s| s.state_reason.as_ref()) {
-                fields.insert("state_reason".to_string(), json!(reason));
-            }
-            if let Some(by) = &lifecycle.merged_by {
-                fields.insert("merged_by".to_string(), json!(by));
-            }
-            if let Some(lt) = lifecycle.lead_time_ms {
-                fields.insert("lead_time_ms".to_string(), json!(lt));
-            }
-            if let Some(ct) = lifecycle.cycle_time_ms {
-                fields.insert("cycle_time_ms".to_string(), json!(ct));
-            }
-            fields.insert("human_wait_ms".to_string(), json!(lifecycle.human_wait_ms));
 
             let mut record = LogRecord::new(
                 LogLevel::Info,
@@ -1777,6 +1863,9 @@ fn build_human_merge_reconciled_events(
         }
     }
 
+    for record in &mut out {
+        update_reconciled_fields(record, lifecycle, github_events);
+    }
     out
 }
 
