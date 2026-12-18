@@ -2,6 +2,9 @@ use crate::issues::for_each_issue_lifecycle;
 use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
+use fabrica_core::merge_ci::{
+    CI_WINDOW, CiOutcome, CiReadFailure, MergeCi, MergeCiUpdate, MergeKey,
+};
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
@@ -1168,8 +1171,90 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             biased;
             () = wait_for_shutdown(&mut shutdown) => {}
             () = self.run_webhook_drain() => {}
+            () = self.run_merge_ci() => {}
             () = self.run_polls() => {}
         }
+    }
+
+    async fn run_merge_ci(&self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECONDS));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(err) = self.reconcile_merge_ci(Utc::now()).await {
+                self.log_reconcile_error("merge_ci", "*", None, &err);
+            }
+        }
+    }
+
+    async fn observe_merge(&self, key: &MergeKey) -> Result<MergeCi, TelemetryStoreError> {
+        let (verified, err) = match self.client.verify_merge(key).await {
+            Ok(Some(merge)) => match self.client.fetch_merge_ci(&merge).await {
+                Ok(ci) => return Ok(ci),
+                Err(err) => (Some(merge), err),
+            },
+            Ok(None) => return Ok(MergeCi::default()),
+            Err(err) => (None, err),
+        };
+        let mut ci = self.store.merge_ci(key).await?.unwrap_or_default();
+        if verified.is_some() && verified != ci.delivery {
+            // A corrected merge must never inherit the previous SHA's evidence.
+            ci = MergeCi {
+                delivery: verified,
+                ..MergeCi::default()
+            };
+        }
+        ci.read_failure = Some(match err {
+            GitHubTimelineClientError::RateLimited(_) => CiReadFailure::RateLimited,
+            GitHubTimelineClientError::Auth(_) => CiReadFailure::Permission,
+            GitHubTimelineClientError::Request(_) => CiReadFailure::Unavailable,
+        });
+        self.log_reconcile_error("merge_ci", &key.repo, Some(key.pr_number), &err.into());
+        Ok(ci)
+    }
+
+    /// Independent of active lifecycle polling: closed deliveries still need late CI.
+    pub async fn reconcile_merge_ci(&self, now: DateTime<Utc>) -> Result<(), ReconcilerError> {
+        let repos: Vec<_> = self
+            .config
+            .repos
+            .iter()
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .collect();
+        for key in self.store.due_merge_ci(&repos, now).await? {
+            let evidence = self.observe_merge(&key).await?;
+            if evidence.read_failure.is_none() && evidence.outcome() == CiOutcome::Incomplete {
+                eprintln!(
+                    "fabrica-telemetry reconciler merge_ci incomplete for {}#{}",
+                    key.repo, key.pr_number
+                );
+            }
+            let stop = matches!(
+                evidence.read_failure,
+                Some(CiReadFailure::RateLimited | CiReadFailure::Permission)
+            );
+            let next_check = match evidence.delivery.as_ref().map(|m| now - m.merged_at) {
+                _ if evidence.read_failure.is_some() => Some(now + ChronoDuration::hours(1)),
+                Some(age) if age < CI_WINDOW => {
+                    Some(now + ChronoDuration::hours(1).min(CI_WINDOW - age))
+                }
+                Some(age) if age >= ChronoDuration::days(30) => None,
+                _ => Some(now + ChronoDuration::days(7)),
+            };
+            self.store
+                .record_merge_ci(MergeCiUpdate {
+                    key,
+                    checked_at: now,
+                    next_check,
+                    evidence,
+                })
+                .await?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn run_polls(&self) {

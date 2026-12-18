@@ -11,6 +11,7 @@ use crate::projections::{
 };
 use crate::topology;
 use chrono::{DateTime, Utc};
+use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 use fabrica_core::telemetry::{
     DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricRecord, WorkflowId, events,
 };
@@ -29,7 +30,7 @@ use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
-use rusqlite::{Connection, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -1165,6 +1166,10 @@ fn webhook_error(err: impl std::fmt::Display) -> TelemetryStoreError {
     TelemetryStoreError::Query(format!("SQLite webhook delivery: {err}"))
 }
 
+fn merge_ci_error(err: impl std::fmt::Display) -> TelemetryStoreError {
+    TelemetryStoreError::Query(format!("merge CI: {err}"))
+}
+
 impl TelemetryStore for SqliteTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
@@ -1172,6 +1177,68 @@ impl TelemetryStore for SqliteTelemetryStore {
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
         Box::pin(async move { self.with_conn(|conn| current_schema_version(conn)).await })
+    }
+
+    fn due_merge_ci<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergeKey>, TelemetryStoreError>> {
+        let repos = serde_json::json!(repos).to_string();
+        Box::pin(self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo, pr_number FROM merge_ci WHERE next_check <= ?1
+                 AND (?2 = '[]' OR repo IN (SELECT value FROM json_each(?2)))
+                 ORDER BY next_check, pr_number DESC, repo LIMIT ?3",
+                )
+                .map_err(merge_ci_error)?;
+            stmt.query_map(params![format_ts(now), repos, MERGE_CI_BATCH], |row| {
+                Ok(MergeKey {
+                    repo: row.get(0)?,
+                    pr_number: row.get(1)?,
+                })
+            })
+            .map_err(merge_ci_error)?
+            .collect::<Result<_, _>>()
+            .map_err(merge_ci_error)
+        }))
+    }
+
+    fn record_merge_ci(
+        &self,
+        update: MergeCiUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let evidence = serde_json::to_string(&update.evidence).map_err(merge_ci_error)?;
+            conn.execute(
+                "UPDATE merge_ci SET checked_at = ?3, next_check = ?4, evidence = ?5
+                 WHERE repo = ?1 AND pr_number = ?2 AND (checked_at IS NULL OR checked_at < ?3)",
+                params![
+                    update.key.repo,
+                    update.key.pr_number,
+                    format_ts(update.checked_at),
+                    update.next_check.map(format_ts),
+                    evidence
+                ],
+            )
+            .map_err(merge_ci_error)?;
+            Ok(())
+        }))
+    }
+
+    fn merge_ci<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<MergeCi>, TelemetryStoreError>> {
+        let key = key.clone();
+        Box::pin(self.with_conn(move |conn| {
+            let raw: Option<String> = conn.query_row(
+                "SELECT evidence FROM merge_ci WHERE repo = ?1 AND pr_number = ?2 AND evidence IS NOT NULL",
+                params![key.repo, key.pr_number], |row| row.get(0)
+            ).optional().map_err(merge_ci_error)?;
+            raw.map(|s| serde_json::from_str(&s)).transpose().map_err(merge_ci_error)
+        }))
     }
 
     fn ingest_events<'a>(
@@ -1254,6 +1321,10 @@ impl TelemetryStore for SqliteTelemetryStore {
 
                     resp.accepted += 1;
                     let seq = tx.last_insert_rowid();
+                    if let Some(key) = MergeKey::from_record(record) {
+                        tx.execute("INSERT INTO merge_ci (repo, pr_number) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                            params![key.repo, key.pr_number]).map_err(merge_ci_error)?;
+                    }
                     if fabrica_core::escalations::affects_escalations(&record.event) {
                         crate::escalations::on_event(&tx, record, issue_i64, pr_i64)?;
                     }

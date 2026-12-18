@@ -19,6 +19,7 @@ use crate::topology;
 use crate::watermark::acquire_ingest_seq_lock;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
@@ -597,6 +598,10 @@ fn webhook_error(err: impl fmt::Display) -> TelemetryStoreError {
     TelemetryStoreError::Query(format!("PostgreSQL webhook delivery: {err}"))
 }
 
+fn merge_ci_error(err: impl fmt::Display) -> TelemetryStoreError {
+    TelemetryStoreError::Query(format!("merge CI: {err}"))
+}
+
 impl TelemetryStore for PostgresTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "postgres"
@@ -618,6 +623,72 @@ impl TelemetryStore for PostgresTelemetryStore {
             u32::try_from(version).map_err(|_| {
                 TelemetryStoreError::Query(format!("negative schema_version: {version}"))
             })
+        })
+    }
+
+    fn due_merge_ci<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergeKey>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = query(
+                "SELECT repo, pr_number FROM merge_ci WHERE next_check <= $1
+                 AND (cardinality($2::text[]) = 0 OR repo = ANY($2))
+                 ORDER BY next_check, pr_number DESC, repo LIMIT $3",
+            )
+            .bind(now)
+            .bind(repos)
+            .bind(i64::from(MERGE_CI_BATCH))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(merge_ci_error)?;
+            rows.iter()
+                .map(|row| {
+                    Ok(MergeKey {
+                        repo: row.try_get("repo").map_err(merge_ci_error)?,
+                        pr_number: crate::query::i64_to_u64(
+                            row.try_get("pr_number").map_err(merge_ci_error)?,
+                            "pr_number",
+                        )?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn record_merge_ci(
+        &self,
+        update: MergeCiUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            query(
+                "UPDATE merge_ci SET checked_at = $3, next_check = $4, evidence = $5
+                   WHERE repo = $1 AND pr_number = $2 AND (checked_at IS NULL OR checked_at < $3)",
+            )
+            .bind(update.key.repo)
+            .bind(u64_to_i64(update.key.pr_number, "pr_number")?)
+            .bind(update.checked_at)
+            .bind(update.next_check)
+            .bind(Json(update.evidence))
+            .execute(&self.pool)
+            .await
+            .map_err(merge_ci_error)?;
+            Ok(())
+        })
+    }
+
+    fn merge_ci<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<MergeCi>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let row = query("SELECT evidence FROM merge_ci WHERE repo = $1 AND pr_number = $2 AND evidence IS NOT NULL")
+                .bind(&key.repo).bind(u64_to_i64(key.pr_number, "pr_number")?)
+                .fetch_optional(&self.pool).await.map_err(merge_ci_error)?;
+            row.map(|r| r.try_get::<Json<MergeCi>, _>("evidence").map(|v| v.0))
+                .transpose()
+                .map_err(merge_ci_error)
         })
     }
 
@@ -724,6 +795,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                 response.accepted += 1;
                 accepted_event_ids.push(record.event_id.clone());
                 accepted_event_seqs.push((record.event_id.clone(), seq));
+                if let Some(key) = MergeKey::from_record(record) {
+                    query("INSERT INTO merge_ci (repo, pr_number) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                        .bind(key.repo).bind(pr_number).execute(&mut *tx).await.map_err(merge_ci_error)?;
+                }
                 if fabrica_core::escalations::affects_escalations(&record.event) {
                     crate::escalations::on_event(&mut tx, record, issue_number, pr_number).await?;
                 }

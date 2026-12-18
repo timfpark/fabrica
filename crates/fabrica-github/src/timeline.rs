@@ -9,6 +9,7 @@ use fabrica_core::marker::{
     ActorUserType, CollaboratorPermission, MarkerActor, TraceVerificationContext,
     TrustedActorPolicy,
 };
+use fabrica_core::merge_ci::{MergeCi, MergeKey, VerifiedMerge};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
     BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
@@ -28,6 +29,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration as StdDuration;
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
+
+mod merge_ci;
 
 /// Default TCP connect timeout for [`HttpGitHubTimelineClient`].
 pub const DEFAULT_TIMELINE_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -1326,6 +1329,20 @@ fn normalize_timeline_event(
 }
 
 impl GitHubTimelineClient for HttpGitHubTimelineClient {
+    fn verify_merge<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<VerifiedMerge>, GitHubTimelineClientError>> {
+        Box::pin(self.read_merge(key))
+    }
+
+    fn fetch_merge_ci<'a>(
+        &'a self,
+        merge: &'a VerifiedMerge,
+    ) -> BoxFuture<'a, Result<MergeCi, GitHubTimelineClientError>> {
+        Box::pin(self.read_merge_ci(merge))
+    }
+
     fn fetch_timeline<'a>(
         &'a self,
         repo: &'a str,
