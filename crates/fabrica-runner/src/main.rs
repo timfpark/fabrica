@@ -846,6 +846,7 @@ async fn run_session(session: RunSession) -> ExitCode {
         )),
         git: Arc::new(git_adapter),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
+        decomposition_planner: Arc::new(fabrica_stage_decomposition::SplitPlanner),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),
             shutdown_rx.clone(),

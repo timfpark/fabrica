@@ -1,8 +1,9 @@
 use super::*;
 use fabrica_core::config::DecompositionMode;
 use fabrica_core::decomposition::{
-    DecompositionInput, DecompositionPlanner, DecompositionProposal, DecompositionStop,
-    DeliverySurface, TriggerSource,
+    DecompositionInput, DecompositionOutput, DecompositionPlanner, DecompositionProposal,
+    DecompositionStop, DeliverySurface, PlanningCall, PlanningExecution, PlanningSnapshot,
+    TriggerSource,
 };
 use fabrica_core::stage::ReasoningStage;
 use fabrica_core::telemetry::{DecompositionFailure, DecompositionSkip};
@@ -29,81 +30,67 @@ fn readiness() -> StageCallback {
     })
 }
 
-fn draft(manual: bool, revised: bool) -> StageCallback {
-    draft_with_parent(manual, revised, None)
+type Reply = Box<
+    dyn FnOnce(
+            &PlanningSnapshot,
+            &IssueCreditBudget,
+        ) -> Result<DecompositionProposal, DecompositionStop>
+        + Send,
+>;
+
+#[derive(Default)]
+pub(super) struct FakePlanner(Mutex<Option<Reply>>);
+
+impl DecompositionPlanner for FakePlanner {
+    fn plan<'a>(
+        &'a self,
+        snapshot: &'a PlanningSnapshot,
+        _: &'a mut dyn PlanningExecution,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<DecompositionProposal, DecompositionStop>> {
+        let reply = self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected planning call");
+        Box::pin(async move { reply(snapshot, budget) })
+    }
 }
 
-fn draft_with_parent(
-    manual: bool,
-    revised: bool,
-    blockers: Option<&'static [&'static str]>,
-) -> StageCallback {
-    Box::new(move |_, req, budget| {
-        assert_eq!(req.stage.as_str(), "decomposition");
-        assert!(req.rendered_prompt.contains("origin/trunk"));
-        assert_eq!(
-            req.rendered_prompt.contains("Two separate operations"),
-            !manual
-        );
-        assert_eq!(req.rendered_prompt.contains("Support export"), !manual);
-        assert_eq!(
-            req.rendered_prompt.contains("Include integration tests"),
-            revised
-        );
-        let request = req.validation_ctx.decomposition.as_ref().unwrap();
-        assert_eq!(request.backlog_snapshot[&12], [11]);
-        let child = |id: &str| {
-            json!({
-                "local_id":id, "title":format!("Operation {id}"), "scope_summary":"Vertical slice",
-                "acceptance_criteria":["Works"], "subsystems":["agent"],
-                "estimated_review_surface":{"files_changed_band":"small","crates_or_dirs":["src"],"risk_level":"low"},
-                "depends_on_local":[], "depends_on_existing":[], "requires_human_merge":false,
-                "body_markdown":"Verify the operation."
-            })
-        };
-        let mut plan = json!({
-            "stage":"decomposition","schema_version":1,"summary":"Two increments","verdict":"proposed",
-            "rationale":if revised {"Integrated"} else {"Separate"}, "parent_disposition":"replace_with_children",
-            "children":[child("c1"),child("c2")],
-            "open_design_decisions":[{"decision_id":"d1","question":"Which format?",
-                "options":[{"id":"text","label":"Text","summary":"Plain","tradeoffs":"Long"},
-                    {"id":"binary","label":"Binary","summary":"Compact","tradeoffs":"Opaque"}],
-                "recommended_option_id":"text","affects_children":["c1"],"blocking":true}],
-            "downstream_prerequisite_rewrites":[{"downstream_issue":12,"keep_parent":false,
-                "replace_parent_with_local":["c2"],"rationale":"Needs export"}]
-        });
-        if let Some(blockers) = blockers {
-            plan["parent_disposition"] = json!("rescope_parent");
-            plan["parent_depends_on_local"] = json!(blockers);
-        }
-        let output = serde_json::from_value(plan).unwrap();
-        budget.record_invocation(req.stage, Some(0.5));
-        Ok(ok_stage_result(StageOutput::Decomposition(output), 0.5))
-    })
+fn draft(blockers: Option<&[&str]>) -> DecompositionOutput {
+    let child = |id: &str| {
+        json!({
+            "local_id":id, "title":format!("Operation {id}"), "scope_summary":"Vertical slice",
+            "acceptance_criteria":["Works"], "subsystems":["agent"],
+            "estimated_review_surface":{"files_changed_band":"small","crates_or_dirs":["src"],"risk_level":"low"},
+            "depends_on_local":[], "depends_on_existing":[], "requires_human_merge":false,
+            "body_markdown":"Verify the operation."
+        })
+    };
+    let mut plan = json!({
+        "stage":"decomposition","schema_version":1,"summary":"Two increments","verdict":"proposed",
+        "rationale":"Integrated", "parent_disposition":"replace_with_children",
+        "children":[child("c1"),child("c2")],
+        "open_design_decisions":[{"decision_id":"d1","question":"Which format?",
+            "options":[{"id":"text","label":"Text","summary":"Plain","tradeoffs":"Long"},
+                {"id":"binary","label":"Binary","summary":"Compact","tradeoffs":"Opaque"}],
+            "recommended_option_id":"text","affects_children":["c1"],"blocking":true}],
+        "downstream_prerequisite_rewrites":[{"downstream_issue":12,"keep_parent":false,
+            "replace_parent_with_local":["c2"],"rationale":"Needs export"}]
+    });
+    if let Some(blockers) = blockers {
+        plan["parent_disposition"] = json!("rescope_parent");
+        plan["parent_depends_on_local"] = json!(blockers);
+    }
+    serde_json::from_value(plan).unwrap()
 }
 
 #[tokio::test]
-async fn decomposition_shows_only_the_revised_parent_blockers_for_approval() {
-    fn expect_blockers(blockers: &[&str], mut stage: StageCallback) -> StageCallback {
-        let field = format!(r#""parent_depends_on_local":{}"#, json!(blockers));
-        Box::new(move |cfg, req, budget| {
-            assert!(req.rendered_prompt.contains(&field));
-            stage(cfg, req, budget)
-        })
-    }
-
+async fn decomposition_shows_the_returned_parent_blockers_for_approval() {
     for (blockers, display) in [(&["c2"][..], "c2"), (&[][..], "None")] {
-        let revision = draft_with_parent(true, true, Some(blockers));
-        let mut f = fixture(
-            DecompositionMode::Manual,
-            true,
-            vec![
-                draft_with_parent(true, false, Some(&["c1"])),
-                expect_blockers(&["c1"], critique("revise")),
-                expect_blockers(&["c1"], revision),
-                expect_blockers(blockers, critique("approve")),
-            ],
-        );
+        let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+        f.respond(move |snapshot, _| Ok(snapshot.proposal(draft(Some(blockers)))));
         f.runner.run_once().await.unwrap();
         let state = f.github.0.lock().unwrap();
         let comment = &state.posted_comments[0].1;
@@ -122,26 +109,15 @@ async fn decomposition_shows_only_the_revised_parent_blockers_for_approval() {
     }
 }
 
-fn critique(verdict: &'static str) -> StageCallback {
-    Box::new(move |_, req, budget| {
-        assert_eq!(
-            req.stage.as_str(),
-            ReasoningStage::DecompositionCritique.as_str()
-        );
-        assert!(req.rendered_prompt.contains("Operation c2"));
-        assert!(req.validation_ctx.critique_targets.contains("c2"));
-        let output = serde_json::from_value(json!({
-            "schema_version":1,"stage":"decomposition_critique","summary":"Review","verdict":verdict,
-            "findings":[{"severity":if verdict=="approve" {"non_blocking"} else {"blocking"},
+fn approved(snapshot: &PlanningSnapshot) -> DecompositionProposal {
+    let mut proposal = snapshot.proposal(draft(None));
+    proposal.critique = Some(serde_json::from_value(json!({
+            "schema_version":1,"stage":"decomposition_critique","summary":"Review","verdict":"approve",
+            "findings":[{"severity":"non_blocking",
                 "category":"scope_gap","target":"c2","message":"Include integration tests"}],
             "missing_decisions":[]
-        })).unwrap();
-        budget.record_invocation(req.stage, Some(0.5));
-        Ok(ok_stage_result(
-            StageOutput::DecompositionCritique(output),
-            0.5,
-        ))
-    })
+        })).unwrap());
+    proposal
 }
 
 struct Fixture {
@@ -153,6 +129,19 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn respond(
+        &mut self,
+        reply: impl FnOnce(
+            &PlanningSnapshot,
+            &IssueCreditBudget,
+        ) -> Result<DecompositionProposal, DecompositionStop>
+        + Send
+        + 'static,
+    ) {
+        self.runner.ports.decomposition_planner =
+            Arc::new(FakePlanner(Mutex::new(Some(Box::new(reply)))));
+    }
+
     async fn plan(&self, manual: bool) -> Result<DecompositionProposal, DecompositionStop> {
         let issue = self.github.0.lock().unwrap().issues[&11].clone();
         let (trigger_source, delivery_surface) = if manual {
@@ -276,8 +265,8 @@ fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) ->
 }
 
 #[tokio::test]
-async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retries() {
-    use crate::runner::planning::{PlanningSnapshot, SplitPlanner};
+async fn planning_attempts_preserve_workflow_checkout_and_budget_across_retries() {
+    use crate::runner::planning::PlanningAttempts;
     use crate::stage_runtime::StageRuntime;
     use fabrica_core::decomposition::DecompositionRequest;
     use fabrica_core::telemetry::WorkflowId;
@@ -298,20 +287,13 @@ async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retrie
         backlog_snapshot: BTreeMap::from([(12, vec![11])]),
         config: config.decomposition.clone(),
     };
-    let mut snapshot = PlanningSnapshot {
-        prompt: PromptContext {
-            repo: "example/repo".into(),
-            issue_number: 11,
-            base_branch: Some("trunk".into()),
-            backlog_snapshot: json!(request.backlog_snapshot).to_string(),
-            decomposition: request.config.clone(),
-            ..Default::default()
-        },
-        request,
-        issue_hash: "issue".into(),
-        adr_hash: "adrs".into(),
-        depth: 0,
-        worktree,
+    let mut prompt = PromptContext {
+        repo: "example/repo".into(),
+        issue_number: 11,
+        base_branch: Some("trunk".into()),
+        backlog_snapshot: json!(request.backlog_snapshot).to_string(),
+        decomposition: request.config.clone(),
+        ..Default::default()
     };
     let stages = FakeStageRunner::new(vec![
         Box::new(|_, req, budget| {
@@ -331,11 +313,33 @@ async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retrie
             budget.record_invocation(req.stage, Some(0.5));
             Ok(stage_result(StageOutcome::Timeout, 0.5))
         }),
-        draft(true, false),
-        critique("approve"),
+        Box::new(|_, req, budget| {
+            assert!(req.rendered_prompt.contains("origin/trunk"));
+            assert_eq!(
+                req.validation_ctx
+                    .decomposition
+                    .as_ref()
+                    .unwrap()
+                    .backlog_snapshot[&12],
+                [11]
+            );
+            budget.record_invocation(req.stage, Some(0.25));
+            budget.record_invocation(req.stage, Some(0.25));
+            let mut result = ok_stage_result(StageOutput::Decomposition(draft(None)), 0.5);
+            result.repaired = true;
+            Ok(result)
+        }),
+        Box::new(|_, req, budget| {
+            assert_eq!(req.stage, ReasoningStage::DecompositionCritique);
+            assert!(req.rendered_prompt.contains("Operation c2"));
+            assert!(req.validation_ctx.critique_targets.contains("c2"));
+            budget.record_invocation(req.stage, Some(0.5));
+            Ok(stage_result(StageOutcome::Timeout, 0.5))
+        }),
     ]);
     let redactor = RwLock::new(SecretRedactor::new());
-    let planner = SplitPlanner {
+    let mut execution = PlanningAttempts {
+        worktree: worktree.as_ref(),
         stages: StageRuntime {
             config: &config,
             runner: stages.as_ref(),
@@ -362,11 +366,21 @@ async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retrie
     };
     let mut budget = IssueCreditBudget::new(Some(4.0), 1.0);
     budget.record_invocation(ReasoningStage::Decomposition, Some(0.5));
-    let proposal = planner
-        .draft_split(&mut snapshot, &mut budget)
+    let (output, _) = execution
+        .run(PlanningCall::Draft(&request), &prompt, &mut budget)
         .await
         .unwrap();
-    assert_eq!(proposal.base_sha, snapshot.worktree.base_sha());
+    prompt.candidate_proposal = json!(output).to_string();
+    let targets = BTreeSet::from(["c2".into()]);
+    assert!(matches!(
+        execution
+            .run(PlanningCall::Critique(&targets), &prompt, &mut budget)
+            .await,
+        Err(DecompositionStop::Failure(
+            DecompositionFailure::CreditExceeded,
+            _
+        ))
+    ));
     assert_eq!(
         budget.planning_credits(
             ReasoningStage::Decomposition,
@@ -381,7 +395,7 @@ async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retrie
     assert_eq!(*clock.sleeps.lock().unwrap(), [Duration::from_secs(2)]);
     assert_eq!(stages.invoked_stages.lock().unwrap().len(), 4);
     assert_eq!(git.live_worktree_count(), 1);
-    snapshot.worktree.cleanup().unwrap();
+    worktree.cleanup().unwrap();
     assert_eq!(git.live_worktree_count(), 0);
     let records = telemetry.events();
     assert!(records.iter().all(|e| e.workflow.as_str() == "preview"
@@ -389,39 +403,16 @@ async fn standalone_planner_preserves_workflow_checkout_and_budget_across_retrie
         && e.issue_number == Some(11)));
     assert_eq!(
         records.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
-        [
-            events::DECOMPOSITION_STARTED,
-            events::PROMPT_RENDERED,
-            events::PROMPT_RENDERED,
-            events::DECOMPOSITION_CRITIQUE_COMPLETED
-        ]
+        [events::PROMPT_RENDERED, events::PROMPT_RENDERED]
     );
 }
 
 #[tokio::test]
-async fn decomposition_planner_returns_the_same_redacted_revision_without_claiming_or_publishing() {
-    let mut ids = Vec::new();
+async fn decomposition_preview_returns_only_the_planner_result_without_writes() {
     for manual in [true, false] {
-        let f = fixture(
-            DecompositionMode::Auto,
-            manual,
-            vec![
-                draft(true, false),
-                critique("revise"),
-                draft(true, true),
-                critique("approve"),
-            ],
-        );
-        f.runner
-            .ports
-            .redactor
-            .write()
-            .unwrap()
-            .register_str("Integrated");
+        let mut f = fixture(DecompositionMode::Auto, manual, vec![]);
+        f.respond(|snapshot, _| Ok(approved(snapshot)));
         let proposal = f.plan(manual).await.unwrap();
-        assert_eq!(proposal.plan.rationale, "[REDACTED]");
-        assert!(!proposal.payload.contains("Integrated"));
-        assert_eq!(proposal.critique.unwrap().summary, "Review");
         assert_eq!(proposal.base_sha, "a".repeat(40));
         assert_eq!(proposal.issue_number, 11);
         assert_eq!(
@@ -432,69 +423,29 @@ async fn decomposition_planner_returns_the_same_redacted_revision_without_claimi
             proposal.delivery_surface == DeliverySurface::ParentIssueComment,
             manual
         );
-        assert_eq!(proposal.id, format!("dec-11-{}", &proposal.hash[..8]));
-        ids.push(proposal.id);
-    }
-    assert_eq!(ids[0], ids[1]);
-}
-
-#[tokio::test]
-async fn decomposition_planner_stops_without_writes_on_invalid_unapproved_or_cancelled_work() {
-    for manual in [true, false] {
-        let mut f = fixture(
-            DecompositionMode::Auto,
-            manual,
-            vec![draft_with_parent(true, false, Some(&["c9"]))],
-        );
-        f.runner.config.decomposition.require_critique = false;
-        assert!(matches!(
-            f.plan(manual).await,
-            Err(DecompositionStop::Failure(
-                DecompositionFailure::SchemaInvalid,
-                _
-            ))
-        ));
-
-        let mut f = fixture(
-            DecompositionMode::Auto,
-            manual,
-            vec![draft(true, false), critique("revise")],
-        );
-        f.runner.config.decomposition.max_critique_rounds = 0;
-        assert!(matches!(
-            f.plan(manual).await,
-            Err(DecompositionStop::Failure(
-                DecompositionFailure::CritiqueUnconverged,
-                _
-            ))
-        ));
-
-        let f = fixture(
-            DecompositionMode::Auto,
-            manual,
-            vec![
-                draft(true, false),
-                Box::new(|_, _, _| Err(StageRunError::Cancelled)),
-            ],
-        );
+        f.respond(|_, _| Err(DecompositionStop::Cancelled));
         assert!(matches!(
             f.plan(manual).await,
             Err(DecompositionStop::Cancelled)
+        ));
+        f.respond(|_, _| {
+            Err(DecompositionStop::Failure(
+                DecompositionFailure::CritiqueRejected,
+                "Rejected".into(),
+            ))
+        });
+        assert!(matches!(
+            f.plan(manual).await,
+            Err(DecompositionStop::Failure(
+                DecompositionFailure::CritiqueRejected,
+                _
+            ))
         ));
     }
     let f = fixture(DecompositionMode::Off, false, vec![]);
     assert!(matches!(
         f.plan(false).await,
         Err(DecompositionStop::Skip(DecompositionSkip::Disabled, _))
-    ));
-    let mut f = fixture(DecompositionMode::Auto, false, vec![draft(true, false)]);
-    f.runner.config.decomposition.max_credits = Some(0.5);
-    assert!(matches!(
-        f.plan(false).await,
-        Err(DecompositionStop::Failure(
-            DecompositionFailure::CreditExceeded,
-            _
-        ))
     ));
 }
 
@@ -505,29 +456,25 @@ async fn decomposition_discards_changed_evidence_before_preview_or_delivery() {
         let mut f = fixture(DecompositionMode::Auto, delivery, vec![]);
         let github = f.github.clone();
         let git = f.git.clone();
-        f.runner.ports.stage_runner = FakeStageRunner::new(vec![
-            draft(true, false),
-            Box::new(move |cfg, req, budget| {
-                let mut state = github.0.lock().unwrap();
-                match change {
-                    "scope" => state
-                        .issues
-                        .get_mut(&11)
-                        .unwrap()
-                        .body
-                        .push_str("New scope"),
-                    "base" => *git.remote_branch.lock().unwrap() = Ok(Some("b".repeat(40))),
-                    "application" => state.label_actor = Some(Actor::bot("other[bot]")),
-                    "permission" => state.write_permission_users.clear(),
-                    "owner" => {
-                        state.issues.get_mut(&11).unwrap().assignees =
-                            vec!["maintainer-bob".into()];
-                    }
-                    _ => unreachable!(),
+        f.respond(move |snapshot, _| {
+            let mut state = github.0.lock().unwrap();
+            match change {
+                "scope" => state
+                    .issues
+                    .get_mut(&11)
+                    .unwrap()
+                    .body
+                    .push_str("New scope"),
+                "base" => *git.remote_branch.lock().unwrap() = Ok(Some("b".repeat(40))),
+                "application" => state.label_actor = Some(Actor::bot("other[bot]")),
+                "permission" => state.write_permission_users.clear(),
+                "owner" => {
+                    state.issues.get_mut(&11).unwrap().assignees = vec!["maintainer-bob".into()];
                 }
-                critique("approve")(cfg, req, budget)
-            }),
-        ]);
+                _ => unreachable!(),
+            }
+            Ok(approved(snapshot))
+        });
         if delivery {
             assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
             let state = f.github.0.lock().unwrap();
@@ -543,22 +490,43 @@ async fn decomposition_discards_changed_evidence_before_preview_or_delivery() {
 }
 
 #[tokio::test]
-async fn decomposition_triggers_revise_then_handoff_a_single_proposal() {
+async fn decomposition_triggers_handoff_a_single_injected_proposal() {
     for (mode, manual) in [
         (DecompositionMode::Auto, false),
         (DecompositionMode::Manual, true),
         (DecompositionMode::Auto, true),
     ] {
-        let mut stages = vec![
-            draft(manual, false),
-            critique("revise"),
-            draft(manual, true),
-            critique("approve"),
-        ];
-        if !manual {
-            stages.insert(0, readiness());
-        }
-        let mut f = fixture(mode, manual, stages);
+        let mut f = fixture(
+            mode,
+            manual,
+            if manual { vec![] } else { vec![readiness()] },
+        );
+        f.runner.config.limits.max_credits_per_issue = Some(12.0);
+        f.respond(move |snapshot, budget| {
+            assert_eq!(budget.limit(), Some(12.0));
+            assert_eq!(budget.spent(), if manual { 0.0 } else { 0.5 });
+            assert_eq!(snapshot.request.backlog_snapshot[&12], [11]);
+            assert_eq!(
+                snapshot.request.trigger_source,
+                if manual {
+                    TriggerSource::ManualLabel
+                } else {
+                    TriggerSource::Stage2TooComplex
+                }
+            );
+            assert_eq!(
+                snapshot.request.seed_rationale.as_deref(),
+                (!manual).then_some("Two separate operations")
+            );
+            assert_eq!(
+                snapshot
+                    .prompt
+                    .seed_subtasks
+                    .contains(&"Support export".into()),
+                !manual
+            );
+            Ok(approved(snapshot))
+        });
         f.runner.run_once().await.unwrap();
         let state = f.github.0.lock().unwrap();
         let issue = &state.issues[&11];
@@ -599,19 +567,15 @@ async fn decomposition_triggers_revise_then_handoff_a_single_proposal() {
                 .filter(|e| e.event.starts_with("decomposition."))
                 .map(|e| e.event.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "decomposition.started",
-                "decomposition.critique_completed",
-                "decomposition.critique_completed",
-                "decomposition.proposed"
-            ]
+            ["decomposition.proposed"]
         );
     }
 }
 
 #[tokio::test]
 async fn decomposition_read_error_keeps_the_claim_and_label_for_retry() {
-    let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
+    let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+    f.respond(|snapshot, _| Ok(snapshot.proposal(draft(None))));
     f.runner.config.decomposition.require_critique = false;
     f.github.0.lock().unwrap().label_actor_error =
         Some(AgentPortError::GitHub("timeline unavailable".into()));
@@ -642,12 +606,14 @@ async fn decomposition_read_error_keeps_the_claim_and_label_for_retry() {
 #[tokio::test]
 async fn decomposition_cleanup_failure_preserves_shutdown_and_proposal() {
     for cancelled in [true, false] {
-        let stage: StageCallback = if cancelled {
-            Box::new(|_, _, _| Err(StageRunError::Cancelled))
-        } else {
-            draft(true, false)
-        };
-        let mut f = fixture(DecompositionMode::Manual, true, vec![stage]);
+        let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+        f.respond(move |snapshot, _| {
+            if cancelled {
+                Err(DecompositionStop::Cancelled)
+            } else {
+                Ok(snapshot.proposal(draft(None)))
+            }
+        });
         f.runner.config.decomposition.require_critique = false;
         f.git.fail_detached_cleanup.store(true, Ordering::SeqCst);
         let outcome = f.runner.run_once().await.unwrap();
@@ -702,13 +668,13 @@ async fn interrupted_handoff(manual: bool, bot: bool, backlog_error: bool) -> Fi
         f.runner.ctx.agent_login = "agent-alpha[bot]".into();
         let row = f.handoff_row(true);
         let backlog = f.backlog.clone();
-        stages.push(Box::new(move |cfg, req, budget| {
+        f.respond(move |snapshot, _| {
             // The fake records the claim but does not materialize its owner cell.
             backlog.labeled_items.lock().unwrap().push(row.clone());
-            draft(manual, false)(cfg, req, budget)
-        }));
+            Ok(snapshot.proposal(draft(None)))
+        });
     } else {
-        stages.push(draft(manual, false));
+        f.respond(|snapshot, _| Ok(snapshot.proposal(draft(None))));
     }
     f.runner.ports.stage_runner = FakeStageRunner::new(stages);
     if backlog_error {
@@ -747,11 +713,8 @@ async fn interrupted_handoff(manual: bool, bot: bool, backlog_error: bool) -> Fi
 
 #[tokio::test]
 async fn decomposition_resumes_auto_proposal_before_readiness_if_clarification_label_failed() {
-    let mut f = fixture(
-        DecompositionMode::Auto,
-        false,
-        vec![readiness(), draft(false, false)],
-    );
+    let mut f = fixture(DecompositionMode::Auto, false, vec![readiness()]);
+    f.respond(|snapshot, _| Ok(snapshot.proposal(draft(None))));
     f.runner.config.decomposition.require_critique = false;
     f.github
         .0
@@ -910,17 +873,20 @@ async fn decomposition_releases_closed_parents_without_a_human_handoff() {
     ] {
         let mut f = fixture(DecompositionMode::Manual, true, vec![]);
         let github = f.github.clone();
-        let mut review = critique(verdict);
-        f.runner.ports.stage_runner = FakeStageRunner::new(vec![
-            draft(true, false),
-            Box::new(move |config, req, budget| {
-                let mut state = github.0.lock().unwrap();
-                let issue = state.issues.get_mut(&11).unwrap();
-                issue.state = "closed".into();
-                issue.state_reason = Some(reason.into());
-                review(config, req, budget)
-            }),
-        ]);
+        f.respond(move |snapshot, _| {
+            let mut state = github.0.lock().unwrap();
+            let issue = state.issues.get_mut(&11).unwrap();
+            issue.state = "closed".into();
+            issue.state_reason = Some(reason.into());
+            if verdict == "reject" {
+                Err(DecompositionStop::Failure(
+                    DecompositionFailure::CritiqueRejected,
+                    "Rejected".into(),
+                ))
+            } else {
+                Ok(approved(snapshot))
+            }
+        });
         assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
         let state = f.github.0.lock().unwrap();
         assert_eq!(state.posted_comments, []);
@@ -971,11 +937,12 @@ fn comment(body: String) -> AgentIssueComment {
 }
 
 async fn pending_split() -> (Fixture, String) {
-    pending_plan(draft(true, false)).await
+    pending_plan(draft(None)).await
 }
 
-async fn pending_plan(draft: StageCallback) -> (Fixture, String) {
-    let mut f = fixture(DecompositionMode::Manual, true, vec![draft]);
+async fn pending_plan(plan: DecompositionOutput) -> (Fixture, String) {
+    let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+    f.respond(move |snapshot, _| Ok(snapshot.proposal(plan)));
     f.runner.config.decomposition.require_critique = false;
     let CycleOutcome::DecompositionProposed { proposal_id, .. } =
         f.runner.run_once().await.unwrap()
@@ -1137,19 +1104,12 @@ async fn split_approval_validates_the_posted_options_before_accepting_a_correcti
     assert_eq!(f.backlog.recorded_mutations.lock().unwrap().len(), 1);
 }
 
-fn dependent_children(blockers: Option<&'static [&'static str]>) -> StageCallback {
-    let mut stage = draft_with_parent(true, false, blockers);
-    Box::new(move |cfg, req, budget| {
-        let mut result = stage(cfg, req, budget)?;
-        let StageOutput::Decomposition(plan) = &mut result.parsed_output.as_mut().unwrap().output
-        else {
-            unreachable!()
-        };
-        plan.children[0].depends_on_local = vec!["c2".into()];
-        plan.children[1].requires_human_merge = true;
-        plan.downstream_prerequisite_rewrites[0].keep_parent = blockers.is_some();
-        Ok(result)
-    })
+fn dependent_children(blockers: Option<&[&str]>) -> DecompositionOutput {
+    let mut plan = draft(blockers);
+    plan.children[0].depends_on_local = vec!["c2".into()];
+    plan.children[1].requires_human_merge = true;
+    plan.downstream_prerequisite_rewrites[0].keep_parent = blockers.is_some();
+    plan
 }
 
 const TABLE: &str = "\
@@ -1264,7 +1224,7 @@ async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() 
 
 #[tokio::test]
 async fn split_rejects_unknown_parent_blocker_before_any_write() {
-    use crate::runner::decomposition::fingerprint;
+    use fabrica_core::decomposition::fingerprint;
 
     let (mut f, original_id) = pending_plan(dependent_children(Some(&["c1"]))).await;
     // Model a hash-consistent stored proposal that the current planner would reject.
@@ -1501,11 +1461,12 @@ async fn decomposition_binds_declines_to_trusted_proposals_issue_and_governing_b
         }
     }
     for manual in [false, true] {
-        let mut calls = vec![draft(manual, false)];
+        let mut calls = vec![];
         if !manual {
             calls.insert(0, readiness());
         }
         let mut f = fixture(DecompositionMode::Auto, manual, calls);
+        f.respond(|snapshot, _| Ok(snapshot.proposal(draft(None))));
         f.runner.config.decomposition.require_critique = false;
         {
             let mut state = f.github.0.lock().unwrap();
@@ -1537,56 +1498,16 @@ async fn decomposition_binds_declines_to_trusted_proposals_issue_and_governing_b
 }
 
 #[tokio::test]
-async fn decomposition_keeps_the_issue_limit_and_charges_repairs_across_revisions() {
-    let mut f = fixture(
-        DecompositionMode::Auto,
-        false,
-        vec![
-            readiness(),
-            Box::new(|cfg, req, budget| {
-                assert_eq!(budget.limit(), Some(12.0));
-                let mut result = draft(false, false)(cfg, req, budget)?;
-                budget.record_invocation(req.stage, Some(0.25));
-                result.repaired = true;
-                result.usage.as_mut().unwrap().ai_credits = Some(0.75);
-                Ok(result)
-            }),
-            Box::new(|cfg, req, budget| {
-                assert_eq!(
-                    budget.planning_credits(req.stage, cfg.decomposition.max_credits),
-                    Ok(Some(1.0))
-                );
-                critique("revise")(cfg, req, budget)
-            }),
-            draft(false, true),
-        ],
-    );
-    f.runner.config.limits.max_credits_per_issue = Some(12.0);
-    f.runner.config.decomposition.max_credits = Some(1.75);
-    f.runner.run_once().await.unwrap();
-    assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
-    assert_eq!(
-        f.telemetry
-            .events()
-            .iter()
-            .filter(|e| e.event == events::DECOMPOSITION_CRITIQUE_COMPLETED)
-            .count(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_handoff() {
-    for (outcome, require_critique) in [
-        (StageOutcome::Success, true),
-        (StageOutcome::Timeout, false),
-        (StageOutcome::Success, false),
-    ] {
+async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_completed_drafts() {
+    use crate::runner::planning::PlanningAttempts;
+    use fabrica_core::decomposition::DecompositionRequest;
+    for outcome in [StageOutcome::Success, StageOutcome::Timeout] {
         let mut f = fixture(
             DecompositionMode::Manual,
             true,
-            vec![Box::new(move |cfg, req, budget| {
-                let mut result = draft(true, false)(cfg, req, budget)?;
+            vec![Box::new(move |_, req, budget| {
+                let mut result = ok_stage_result(StageOutput::Decomposition(draft(None)), 0.5);
+                budget.record_invocation(req.stage, Some(0.5));
                 budget.record_invocation(req.stage, None);
                 result.outcome = outcome;
                 result.repaired = outcome.is_success();
@@ -1594,54 +1515,82 @@ async fn decomposition_unknown_repair_spend_blocks_critique_and_retries_but_not_
             })],
         );
         f.runner.config.decomposition.max_credits = Some(5.0);
-        f.runner.config.decomposition.require_critique = require_critique;
-        let cycle = f.runner.run_once().await.unwrap();
-        if outcome.is_success() && !require_critique {
-            assert!(matches!(cycle, CycleOutcome::DecompositionProposed { .. }));
+        let worktree = f.git.create_detached_readiness_worktree("preview").unwrap();
+        let mut execution = PlanningAttempts {
+            stages: f.runner.stages(),
+            worktree: worktree.as_ref(),
+            correlation: f.runner.issue_corr(11, None),
+            host_profile: &f.runner.ctx.host_profile,
+            copilot_home: None,
+            overrides: &|_| PromptOverrides::default(),
+        };
+        let request = DecompositionRequest {
+            issue_number: 11,
+            trigger_source: TriggerSource::ManualLabel,
+            delivery_surface: DeliverySurface::ParentIssueComment,
+            seed_rationale: None,
+            seed_subtasks: vec![],
+            backlog_snapshot: BTreeMap::new(),
+            config: f.runner.config.decomposition.clone(),
+        };
+        let mut prompt = PromptContext::default();
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let result = execution
+            .run(PlanningCall::Draft(&request), &prompt, &mut budget)
+            .await;
+        let error = if outcome.is_success() {
+            prompt.candidate_proposal = json!(result.unwrap().0).to_string();
+            execution
+                .run(
+                    PlanningCall::Critique(&BTreeSet::new()),
+                    &prompt,
+                    &mut budget,
+                )
+                .await
+                .unwrap_err()
         } else {
-            assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
-            let state = f.github.0.lock().unwrap();
-            assert!(state.posted_comments[0].1.contains("usage unavailable"));
-        }
+            result.unwrap_err()
+        };
+        assert!(
+            matches!(error, DecompositionStop::Failure(DecompositionFailure::CreditExceeded, ref detail) if detail.contains("usage unavailable")),
+            "{error:?}"
+        );
+        worktree.cleanup().unwrap();
     }
 }
 
 #[tokio::test]
 async fn decomposition_never_delivers_unapproved_or_over_budget_splits() {
-    for (verdict, reason) in [
-        ("reject", "critique_rejected"),
-        ("revise", "critique_unconverged"),
+    for (failure, reason) in [
+        (DecompositionFailure::CritiqueRejected, "critique_rejected"),
+        (
+            DecompositionFailure::CritiqueUnconverged,
+            "critique_unconverged",
+        ),
+        (DecompositionFailure::CreditExceeded, "credit_exceeded"),
     ] {
-        let mut f = fixture(
-            DecompositionMode::Manual,
-            true,
-            vec![draft(true, false), critique(verdict)],
-        );
-        f.runner.config.decomposition.max_critique_rounds = 0;
+        let mut f = fixture(DecompositionMode::Auto, false, vec![readiness()]);
+        f.respond(move |_, _| {
+            Err(DecompositionStop::Failure(
+                failure,
+                "Planning stopped".into(),
+            ))
+        });
         f.runner.run_once().await.unwrap();
         assert_reason(&f, events::DECOMPOSITION_FAILED, reason);
         let state = f.github.0.lock().unwrap();
-        assert!(
-            state.posted_comments[0]
-                .1
-                .contains("Include integration tests")
-        );
+        assert_eq!(state.posted_comments.len(), 1);
+        assert!(state.posted_comments[0].1.contains("Planning stopped"));
         assert!(
             !state.posted_comments[0]
                 .1
                 .contains("/fabrica approve-split")
         );
-    }
-    for (split, issue) in [(Some(0.5), None), (None, Some(1.0))] {
-        let mut f = fixture(
-            DecompositionMode::Auto,
-            false,
-            vec![readiness(), draft(false, false)],
+        assert!(
+            !state.posted_comments[0]
+                .1
+                .contains("<!-- fabrica:decomposition")
         );
-        f.runner.config.decomposition.max_credits = split;
-        f.runner.config.limits.max_credits_per_issue = issue;
-        f.runner.run_once().await.unwrap();
-        assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
         assert_eq!(f.git.live_worktree_count(), 0);
     }
 }
