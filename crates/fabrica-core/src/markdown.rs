@@ -22,6 +22,11 @@ impl MarkdownFence {
     }
 }
 
+pub(crate) fn backtick_fence_len(code: &str) -> usize {
+    let longest = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    3.max(longest + 1)
+}
+
 /// Detects a `CommonMark` §4.5 opening code fence on a single line.
 ///
 /// Enforces:

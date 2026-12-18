@@ -15,9 +15,9 @@ use crate::convergence::{
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
-    ThrashingAlert,
+    ThrashingAlert, dirty_worktree_prefix,
 };
-use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
     ActorUserType, ByteSpan, MarkerActor, TraceVerificationContext, TrustedActorPolicy,
     VerifiedTraceAnchor, extract_local_closing_issues, strip_atx_closing_hashes,
@@ -1079,7 +1079,12 @@ pub fn format_escalation_comment(
             "- **Issue AI credits:** {credits_spent:.2} / {limit:.2}"
         );
     }
-    if !detail.trim().is_empty() {
+    if reason_code == StageOutcome::ContractViolation.as_str()
+        && detail.starts_with(&dirty_worktree_prefix(stage.into()))
+    {
+        let fence = "`".repeat(backtick_fence_len(detail));
+        let _ = writeln!(out, "\n### Diagnostics\n\n{fence}\n{detail}\n{fence}");
+    } else if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
     if stage == Stage::Implementation
@@ -2520,6 +2525,85 @@ mod tests {
                 value: "not-a-trace-id".to_string(),
             })
         );
+    }
+
+    fn dirty_worktree_escalation(porcelain: &str) -> (String, String) {
+        use crate::copilot::{
+            GitCommitExpectation, GitWorktreeState, check_git_post_conditions, summarize_git_status,
+        };
+        use crate::secret::SecretRedactor;
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register_str("synthetic-value");
+        let worktree = GitWorktreeState {
+            clean: false,
+            status_summary: summarize_git_status(porcelain, &redactor),
+            head_sha: "a".repeat(40),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        let detail = check_git_post_conditions(
+            Stage::Implementation,
+            &worktree.head_sha,
+            &worktree,
+            GitCommitExpectation::RequireNewCommits,
+        )
+        .unwrap_err();
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            &detail,
+            0,
+            0.0,
+            None,
+        );
+        (detail, comment)
+    }
+
+    #[test]
+    fn escalation_preserves_dirty_worktree_columns_and_literal_filenames() {
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+        let (detail, comment) =
+            dirty_worktree_escalation(" M tracked.rs\nM  staged.rs\n?? [*a*](b)````.md\n");
+        assert!(comment.contains("\n### Diagnostics\n\n`````\n"));
+        assert!(detail.ends_with("worktree:  M tracked.rs; M  staged.rs; ?? [*a*](b)````.md"));
+        let mut events = Parser::new(&comment);
+        assert!(events.any(|event| matches!(event, Event::Start(Tag::CodeBlock(_)))));
+        assert_eq!(
+            events.next(),
+            Some(Event::Text(format!("{detail}\n").into()))
+        );
+        assert_eq!(events.next(), Some(Event::End(TagEnd::CodeBlock)));
+    }
+
+    #[test]
+    fn escalation_fences_the_entire_redacted_truncated_dirty_worktree_detail() {
+        let (detail, comment) = dirty_worktree_escalation(&format!(
+            "?? synthetic-value-{}.rs\n M extra.rs\n",
+            "x".repeat(2500)
+        ));
+        assert!(!comment.contains("synthetic-value"));
+        assert!(comment.contains("?? [REDACTED]-"));
+        assert!(detail.len() <= 2048);
+        assert!(detail.contains(" bytes omitted)"));
+        assert!(detail.ends_with(".rs; ... (1 of 2 omitted)"));
+        assert!(comment.contains(&format!("\n```\n{detail}\n```\n")));
+    }
+
+    #[test]
+    fn escalation_keeps_other_contract_violations_as_markdown() {
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            "  No commits ahead of `base_sha`.  ",
+            0,
+            0.0,
+            None,
+        );
+        assert!(comment.contains("\n### Diagnostics\n\nNo commits ahead of `base_sha`.\n\n"));
     }
 
     #[test]
