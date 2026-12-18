@@ -32,6 +32,7 @@ use fabrica_core::convergence::{
     summarize_check_runs, summarize_head_ci,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
+use fabrica_core::delivery::DeliveryEvidence;
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::marker::{
     MarkerActor, MarkerEntityType, MarkerRejection, TraceVerificationContext, TrustedActorPolicy,
@@ -332,6 +333,7 @@ pub struct IssueAgentRunner {
     observed_ci: Mutex<BTreeMap<String, BTreeSet<CiContext>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
+    delivery: Option<DeliveryEvidence>,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
 
@@ -352,6 +354,7 @@ impl IssueAgentRunner {
             observed_ci: Mutex::default(),
             ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
+            delivery: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
     }
@@ -490,9 +493,7 @@ impl IssueAgentRunner {
         self.config.backlog.dependency_source = effective_source;
         self.ensure_startup_worktree_reap();
         let mut workers = tokio::task::JoinSet::new();
-        let result = self
-            .run_once_inner(continuous.then_some(&mut workers))
-            .await;
+        let result = Box::pin(self.run_once_inner(continuous.then_some(&mut workers))).await;
         self.drain_observation(workers).await;
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
@@ -965,6 +966,11 @@ impl IssueAgentRunner {
             .merge
             .check_runner_support()
             .map_err(|detail| AgentError::UnsupportedCapability(detail.into()))?;
+        let evidence = self.read_delivery_evidence().await?;
+        evidence
+            .check(&self.config, &self.ctx.default_branch)
+            .map_err(AgentError::UnsupportedCapability)?;
+        self.delivery = Some(evidence);
         if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce
             && !self.check_runs_enabled()
         {
@@ -2601,6 +2607,32 @@ impl IssueAgentRunner {
             .into_iter()
             .cloned()
             .collect())
+    }
+
+    async fn read_delivery_evidence(&self) -> Result<DeliveryEvidence, AgentError> {
+        self.ports
+            .github
+            .delivery_evidence(&self.ctx.repo, &self.ctx.default_branch, &self.config)
+            .await
+            .map_err(|err| {
+                AgentError::UnsupportedCapability(self.redact(&format!(
+                    "cannot verify delivery capabilities on {}: {err}",
+                    self.ctx.default_branch
+                )))
+            })
+    }
+
+    pub(crate) async fn guard_delivery_dispatch(
+        &self,
+        pr: &AgentPullRequest,
+    ) -> Result<(), AgentError> {
+        let previous = self.delivery.as_ref().ok_or_else(|| {
+            AgentError::UnsupportedCapability("missing delivery preflight".into())
+        })?;
+        self.read_delivery_evidence()
+            .await?
+            .check_dispatch(&self.config, previous, pr, &self.ctx.agent_login)
+            .map_err(AgentError::UnsupportedCapability)
     }
 
     async fn refresh_config_from_origin_main(&mut self) -> Result<(), AgentError> {
@@ -4832,6 +4864,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
         label_actor: Option<Actor>,
         label_applied_at: Option<DateTime<Utc>>,
@@ -4957,6 +4990,35 @@ mod tests {
     }
 
     impl GitHubAgentPort for FakeGitHub {
+        fn delivery_evidence<'a>(
+            &'a self,
+            _: &'a str,
+            branch: &'a str,
+            config: &'a FabricaConfig,
+        ) -> BoxFuture<'a, Result<DeliveryEvidence, AgentPortError>> {
+            use fabrica_core::delivery::DeliveryOperation;
+            use fabrica_core::governance::{RulesetOptions, build_default_branch_ruleset};
+            Box::pin(async move {
+                let policy =
+                    build_default_branch_ruleset(config, &RulesetOptions::default()).unwrap();
+                let mut evidence = DeliveryEvidence {
+                    default_branch: branch.into(),
+                    rules: serde_json::from_value(policy.as_json()["rules"].clone()).unwrap(),
+                    allowed_methods: vec![config.merge.strategy],
+                    auto_merge_enabled: false,
+                    queue: None,
+                    classic_checks: vec![],
+                    group_checks: vec![],
+                    supported: vec![DeliveryOperation::Merge(config.merge.mode)],
+                    granted: vec![DeliveryOperation::Merge(config.merge.mode)],
+                };
+                if let Some(change) = self.0.lock().unwrap().delivery_change {
+                    change(&mut evidence);
+                }
+                Ok(evidence)
+            })
+        }
+
         fn get_parent_chain<'a>(
             &'a self,
             _: &'a str,
@@ -8016,6 +8078,15 @@ mod tests {
     }
 
     impl GitHubAgentPort for RacingGitHub {
+        fn delivery_evidence<'a>(
+            &'a self,
+            repo: &'a str,
+            branch: &'a str,
+            config: &'a FabricaConfig,
+        ) -> BoxFuture<'a, Result<DeliveryEvidence, AgentPortError>> {
+            self.inner.delivery_evidence(repo, branch, config)
+        }
+
         fn get_parent_chain<'a>(
             &'a self,
             repo: &'a str,

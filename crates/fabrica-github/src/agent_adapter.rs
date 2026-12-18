@@ -196,6 +196,25 @@ impl<E: GhExecutor> GitHubAgentAdapter<E> {
 }
 
 impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
+    fn delivery_evidence<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        config: &'a FabricaConfig,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryEvidence, AgentPortError>> {
+        Box::pin(async move {
+            let rules = self
+                .gh
+                .get_branch_rules(repo, branch)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            self.gh
+                .delivery_evidence(repo, branch, &config.merge, rules)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn get_parent_chain<'a>(
         &'a self,
         repo: &'a str,
@@ -531,7 +550,15 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .get_pr_uncached(repo, pr_number)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            Ok(map_pr_detail(raw))
+            let same_repo = [&raw.head, &raw.base].iter().all(|reference| {
+                reference
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+            });
+            let mut detail = map_pr_detail(raw);
+            detail.pr.is_fork = !same_repo;
+            Ok(detail)
         })
     }
 

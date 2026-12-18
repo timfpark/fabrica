@@ -33,6 +33,9 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::watch;
 
+#[path = "support/delivery.rs"]
+mod delivery;
+
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -267,6 +270,7 @@ impl SharedGitHubState {
 }
 
 struct MultiAgentMockGh {
+    default_branch: String,
     actor_login: String,
     expected_token: String,
     state: Arc<Mutex<SharedGitHubState>>,
@@ -315,7 +319,9 @@ fn find_method_and_endpoint(args: &[String]) -> (String, String) {
             i += 2;
             continue;
         }
-        if args[i].starts_with("/repos/") || args[i] == "/graphql" || args[i] == "/user" {
+        if args[i].starts_with("/repos/")
+            || matches!(args[i].as_str(), "/graphql" | "/user" | "/versions")
+        {
             endpoint.clone_from(&args[i]);
         }
         i += 1;
@@ -347,9 +353,23 @@ impl GhExecutor for MultiAgentMockGh {
         st.tokens_seen
             .push((self.actor_login.clone(), format!("{method} {endpoint}")));
 
+        if method == "GET" && endpoint == "/versions" {
+            return Ok(http_ok(json!(["2022-11-28"])));
+        }
+        if method == "GET"
+            && endpoint.ends_with(&format!(
+                "/rules/branches/{}?per_page=100",
+                self.default_branch
+            ))
+        {
+            return Ok(http_ok(delivery::rules()));
+        }
         if method == "POST" && endpoint == "/graphql" {
             let payload = input.clone().unwrap_or_default();
             let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("DeliveryCapabilities") {
+                return Ok(http_ok(delivery::target(&self.default_branch)));
+            }
             if query.contains("owner { __typename }") && query.contains("blockedBy") {
                 return Ok(http_ok(json!({
                     "data": {
@@ -510,8 +530,8 @@ impl GhExecutor for MultiAgentMockGh {
                         "body": pr.body,
                         "state": "open",
                         "user": { "login": pr.author, "type": "User" },
-                        "head": { "ref": pr.head_ref, "sha": head_sha },
-                        "base": { "ref": pr.base_ref, "sha": "0".repeat(40) },
+                        "head": { "ref": pr.head_ref, "sha": head_sha, "repo":{"full_name":"example-org/example-repo"} },
+                        "base": { "ref": pr.base_ref, "sha": "0".repeat(40), "repo":{"full_name":"example-org/example-repo"} },
                         "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                         "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                         "mergeable": pr.mergeable,
@@ -757,8 +777,8 @@ impl GhExecutor for MultiAgentMockGh {
                 "body": pr.body,
                 "state": "open",
                 "user": { "login": pr.author, "type": "User" },
-                "head": { "ref": pr.head_ref, "sha": head_sha },
-                "base": { "ref": pr.base_ref, "sha": "0".repeat(40) },
+                "head": { "ref": pr.head_ref, "sha": head_sha, "repo":{"full_name":"example-org/example-repo"} },
+                "base": { "ref": pr.base_ref, "sha": "0".repeat(40), "repo":{"full_name":"example-org/example-repo"} },
                 "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                 "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                 "mergeable": pr.mergeable,
@@ -823,7 +843,7 @@ impl GhExecutor for MultiAgentMockGh {
 
         // Repo default branch & commit tree for backlog lock
         if method == "GET" && endpoint == "/repos/example-org/example-repo" {
-            return Ok(http_ok(json!({ "default_branch": "main" })));
+            return Ok(http_ok(json!({ "default_branch": self.default_branch })));
         }
         if method == "GET"
             && endpoint.starts_with("/repos/example-org/example-repo/commits/")
@@ -1141,6 +1161,7 @@ fn build_agent_runner_with_branch(
     let metrics = Arc::new(NoopMetricsSink);
 
     let mock_gh = MultiAgentMockGh {
+        default_branch: default_branch.into(),
         actor_login: actor_login.to_string(),
         expected_token: gh_token.to_string(),
         state: gh_state,

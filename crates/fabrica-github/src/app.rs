@@ -638,6 +638,28 @@ impl AgentAppTokenProvider {
             .map_or_else(|e| e.into_inner().clone(), |r| r.clone())
     }
 
+    /// Recheck the live installation even while the current token is still valid.
+    pub(crate) async fn verify_delivery_grants(&self, repo: &str) -> Result<(), GitHubAppError> {
+        if !self.repo.eq_ignore_ascii_case(repo) {
+            return Err(GitHubAppError::InvalidRepo(repo.into()));
+        }
+        let installation = inspect_agent_app_installation(
+            &self.api_base_url,
+            &self.app_id,
+            &self.key_file,
+            repo,
+            &self.redactor_snapshot(),
+        )
+        .await?;
+        if installation.is_suspended() {
+            return Err(GitHubAppError::Http(
+                "agent installation is suspended".into(),
+            ));
+        }
+        installation.verify_agent()?;
+        Ok(())
+    }
+
     /// Resolves and caches the `<slug>[bot]` actor identity via `GET /app`.
     pub async fn resolve_actor(&self) -> Result<Actor, GitHubAppError> {
         Ok(self.resolve_app_info().await?.to_actor())

@@ -55,6 +55,14 @@ Confirm `rulesets_audit` verifies active protections before rollout. Classic Bra
 * **HTTP `403`:** Use a human account with `administration: write` to provision. Private repositories need GitHub Pro, Team, or Enterprise. Never give agents this permission or add them to `bypass_actors`. Investigate `WARN` in `fabrica pool status` or `fabrica doctor` and remove excess grants. Agent access can verify active rules even when GitHub hides bypasses; use an operator with ruleset write access to inspect those.
 * **HTTP `422`:** Check the JSON and plan. Omit `--include-conventional-commits` and use `active` instead of `evaluate` outside Enterprise. A failed Ruleset step appears in the init report without undoing labels, the Backlog Issue or starter files. Correct the cause and rerun.
 
+### Verify delivery capabilities
+
+No new provisioning is required for fresh or existing installations. Keep `merge.mode: direct` and `merge.update_branch: local`. Run `fabrica doctor --refresh-remote --log-format pretty` with each writer identity and verify `merge_policy`, `rulesets_audit` and `delivery_capabilities` on the reported default branch. Repeat after changing rules or permissions. Offline checks cannot verify delivery.
+
+The configured strategy must be enabled in repository settings and allowed by every applicable PR rule. Use a machine user with repository write access and a token authorized for contents and pull requests, or the existing agent App installation (`contents`, `pull_requests`, `issues` and `actions` write). Fabrica rechecks the installation even if the token has not expired. Only operators change rules. Do not grant agents administration, add bypass actors or enable a queue to resolve a diagnostic.
+
+The [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md) opt-ins remain disabled in this runner. Compatibility checks require protected, enabled Auto-Merge without a queue, or an effective queue matching the configured strategy with `ALLGREEN`. Queue diagnostics look for the latest target `merge_group` in the last 100 group Actions runs, based on the current target tip. They check required names and App pins on that group's SHA using Check Runs and Commit Statuses (read access). Skipped jobs, PR-only `fabrica/*` checks, unverified required workflows or missing group evidence cannot establish coverage. `server_first` requires separate update support and permission; it never waives a local verification requirement.
+
 ### Verify external CI before review
 
 Upgrade authors and peers together. No new GitHub integration or provisioning is required. Older runners accepted empty results. With the default review gate, an existing repository now expects external CI even without a [named policy](./cli.md#external-ci-before-review). Do not infer a no-CI policy from an empty PR, a workflow filename or elapsed time.

@@ -79,6 +79,8 @@ For example, `merge: {strategy: rebase}` changes only the commit history. When e
 
 **This runner supports only `direct` and `local`.** It recognizes `auto_merge`, `merge_queue` and `server_first`, but `doctor` and `run` reject those opt-ins with exit `1` rather than substituting defaults. GitHub settings never opt you in. Check the `merge_policy` result with `fabrica doctor --refresh-remote` or preview an explicit file with `fabrica doctor --offline --config <path>`. The runner rechecks policy before each work cycle after refreshing `origin/<default>`; `--config` pins the startup configuration instead.
 
+Online `delivery_capabilities` checks the actual default branch, allowed merge methods, effective rules, GitHub API support and the current identity's grants. It runs alongside `rulesets_audit` without changing repository settings. A required queue blocks direct and auto-merge. Missing or incompatible evidence fails startup with exit `1`. Even with pinned configuration, the runner reads fresh evidence before discovery and again before merging. A changed target, changed capabilities or an unverified head stops dispatch, never an administrator override or fallback. See [operator verification](./operations.md#verify-delivery-capabilities).
+
 Stage 5c compares the current head with the resolved default-branch tip before creating a sync checkout. The author repairs known conflicts and required updates before requesting review, including after feedback or CI fixes. A clean PR does not need an update just because the target advanced. Early repairs and post-review updates share the same `limits.max_sync_attempts` budget across restarts. The runner verifies the merged tip and runs `checks.local_command` before pushing. A failed gate blocks publication; `null` reports a skip. Each published head needs fresh CI and approvals.
 
 The server-first policy excludes conflicts, incomplete mergeability, required local-check evidence and any configured pre-push verification. This repository's `./tools/check` keeps updates local. Until the runner can execute [test validity verification](./adrs/0010-deterministic-test-validity-and-suite-integrity.md), it rejects `checks.test_validity.mode: advisory` and `enforce` rather than ignoring them. Omitted or `off` leaves this gate disabled.
@@ -221,7 +223,7 @@ fabrica doctor --json
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                                                               |
 | `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                                                                        |
-| `--offline`               | Check local tools and configuration only. Skips GitHub requests and `rulesets_audit`; conflicts with `--refresh-remote`.                                        |
+| `--offline`               | Check local tools and configuration only. Skips GitHub requests, `rulesets_audit` and `delivery_capabilities`; conflicts with `--refresh-remote`.               |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 ### `fabrica render-prompt`

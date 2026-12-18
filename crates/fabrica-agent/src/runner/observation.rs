@@ -530,6 +530,9 @@ impl Sweep<'_> {
             AuthoredPrDecision::Foreground(ForegroundReason::OffReviewQueue) => {
                 ("foreground", "off_review_queue")
             }
+            AuthoredPrDecision::Foreground(ForegroundReason::BaseSync) => {
+                ("foreground", "base_sync")
+            }
             AuthoredPrDecision::Hold(reason) => (
                 "skip",
                 match reason {
