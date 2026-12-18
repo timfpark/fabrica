@@ -1,4 +1,5 @@
 use super::*;
+use fabrica_core::agent::IssueLinkMutation::{AddBlockedBy, AddSubIssue, RemoveBlockedBy};
 use fabrica_core::config::DecompositionMode;
 use fabrica_core::decomposition::{
     DecompositionInput, DecompositionPlanner, DecompositionProposal, DecompositionStop,
@@ -1039,10 +1040,48 @@ const TABLE: &str = "\
 #[tokio::test]
 async fn split_materializes_in_dependency_order_and_replaces_parent_atomically() {
     let (mut f, id) = pending_plan(dependent_children(None)).await;
+    f.runner.config.backlog.issue_types.enabled = true;
+    f.github
+        .0
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&11)
+        .unwrap()
+        .issue_type = Some("Feature".into());
     send_command(&f, &format!("approve-split {id}"));
     f.runner.run_once().await.unwrap();
     let state = f.github.0.lock().unwrap();
     assert_eq!(state.created_issues.len(), 2);
+    assert_eq!(
+        state.child_types,
+        [Some("Feature".into()), Some("Feature".into())]
+    );
+    assert_eq!(
+        state.links,
+        [
+            AddSubIssue {
+                parent: 11,
+                child_id: 1500
+            },
+            AddSubIssue {
+                parent: 11,
+                child_id: 1501
+            },
+            AddBlockedBy {
+                issue: 501,
+                blocker_id: 1500
+            },
+            AddBlockedBy {
+                issue: 12,
+                blocker_id: 1500
+            },
+            RemoveBlockedBy {
+                issue: 12,
+                blocker_id: 1011
+            },
+        ]
+    );
     let (number, title, body, labels, assignees) = &state.created_issues[0];
     assert_eq!((*number, title.as_str()), (500, "Operation c2"));
     assert_eq!(labels, &[LABEL_REQUIRE_HUMAN_MERGE]);
@@ -1082,12 +1121,14 @@ async fn split_materializes_in_dependency_order_and_replaces_parent_atomically()
 
 #[tokio::test]
 async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() {
-    for (ids, expected) in [
-        (&["c1"][..], vec![501]),
-        (&[][..], vec![]),
-        (&["c1", "c2"][..], vec![501, 500]),
+    for (source, ids, expected) in [
+        (DependencySource::Merged, &["c1"][..], vec![501]),
+        (DependencySource::Merged, &[][..], vec![]),
+        (DependencySource::Native, &["c1", "c2"][..], vec![501, 500]),
+        (DependencySource::Table, &["c2"][..], vec![500]),
     ] {
         let (mut f, id) = pending_plan(dependent_children(Some(ids))).await;
+        f.runner.config.backlog.dependency_source = source;
         send_command(&f, &format!("approve-split {id}"));
         f.backlog
             .mutation_statuses
@@ -1133,10 +1174,131 @@ async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() 
         assert!(patch.body.contains("#11, #500, #17"));
         let state = f.github.0.lock().unwrap();
         assert_eq!(state.created_issues.len(), 2);
+        let mut links = vec![
+            AddSubIssue {
+                parent: 11,
+                child_id: 1500,
+            },
+            AddSubIssue {
+                parent: 11,
+                child_id: 1501,
+            },
+        ];
+        if source != DependencySource::Table {
+            links.push(AddBlockedBy {
+                issue: 501,
+                blocker_id: 1500,
+            });
+            links.extend(expected.iter().map(|n| AddBlockedBy {
+                issue: 11,
+                blocker_id: 1000 + n,
+            }));
+            links.push(AddBlockedBy {
+                issue: 12,
+                blocker_id: 1011,
+            });
+            links.push(AddBlockedBy {
+                issue: 12,
+                blocker_id: 1500,
+            });
+        }
+        assert_eq!(state.links, links.repeat(2));
         assert!(state.issues[&11].is_open());
         assert_eq!(state.issues[&11].labels, Vec::<String>::new());
         assert!(state.posted_comments[0].1.contains("Narrowed scope"));
     }
+}
+
+#[tokio::test]
+async fn split_keeps_independent_child_separate_from_explicit_parent_dependencies() {
+    let mut draft = draft_with_parent(true, false, Some(&["c1"]));
+    let (mut f, id) = pending_plan(Box::new(move |cfg, req, budget| {
+        let mut result = draft(cfg, req, budget)?;
+        let StageOutput::Decomposition(plan) = &mut result.parsed_output.as_mut().unwrap().output
+        else {
+            unreachable!()
+        };
+        plan.children[0].depends_on_existing = vec![17];
+        Ok(result)
+    }))
+    .await;
+    f.runner.config.backlog.dependency_source = DependencySource::Native;
+    f.runner.config.decomposition.native_sub_issues = false;
+    f.runner.config.backlog.issue_types.enabled = true;
+    f.runner.config.backlog.issue_types.inherit_on_decompose = false;
+    {
+        let mut state = f.github.0.lock().unwrap();
+        state.issues.get_mut(&11).unwrap().issue_type = Some("Feature".into());
+        state.issues.insert(17, base_issue(17, &[], &[]));
+    }
+    send_command(&f, &format!("approve-split {id}"));
+    f.runner.run_once().await.unwrap();
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.child_types, [None, None]);
+    assert_eq!(
+        state.links,
+        [
+            AddBlockedBy {
+                issue: 500,
+                blocker_id: 1017
+            },
+            AddBlockedBy {
+                issue: 11,
+                blocker_id: 1500
+            },
+            AddBlockedBy {
+                issue: 12,
+                blocker_id: 1501
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn split_uses_table_fallback_without_disabling_sub_issues() {
+    let (mut f, id) = pending_plan(dependent_children(None)).await;
+    f.runner
+        .work_graph_capabilities
+        .as_mut()
+        .unwrap()
+        .blocked_by = false;
+    send_command(&f, &format!("approve-split {id}"));
+    f.runner.run_once().await.unwrap();
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.links.len(), 2);
+    assert!(
+        state
+            .links
+            .iter()
+            .all(|link| matches!(link, AddSubIssue { .. }))
+    );
+    assert_eq!(
+        state.issues[&11].state_reason.as_deref(),
+        Some("not_planned")
+    );
+    let mutations = f.backlog.recorded_mutations.lock().unwrap();
+    let patch = fabrica_core::backlog::patch_backlog_body(TABLE, None, &mutations[0]).unwrap();
+    assert!(patch.body.contains("#500, #17"));
+}
+
+#[tokio::test]
+async fn split_does_not_remove_parent_or_publish_rows_after_failed_replacement_link() {
+    let (mut f, id) = pending_split().await;
+    f.github.0.lock().unwrap().fail_link = Some(AddBlockedBy {
+        issue: 12,
+        blocker_id: 1501,
+    });
+    send_command(&f, &format!("approve-split {id}"));
+    assert!(f.runner.run_once().await.is_err());
+    let state = f.github.0.lock().unwrap();
+    assert!(
+        !state
+            .links
+            .iter()
+            .any(|link| matches!(link, RemoveBlockedBy { .. }))
+    );
+    assert!(state.issues[&11].is_open());
+    assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1314,17 +1476,26 @@ fn assert_reason(f: &Fixture, event: &str, reason: &str) {
 
 #[tokio::test]
 async fn decomposition_honors_lineage_native_depth_and_label_authorization_before_drafting() {
-    for native in [true, false] {
+    use std::fmt::Write as _;
+    for (limit, native, lineage) in [
+        (1, vec![2], 0),
+        (1, vec![], 1),
+        (2, vec![2, 1], 0),
+        (2, vec![2, 1], 1),
+        (2, vec![2], 2),
+    ] {
         let mut f = fixture(DecompositionMode::Manual, true, vec![]);
-        if native {
-            f.github.0.lock().unwrap().parents.push(2);
-        } else {
+        f.runner.config.decomposition.max_depth = limit;
+        f.github.0.lock().unwrap().parents = native;
+        if lineage > 0 {
             let mut state = f.github.0.lock().unwrap();
             let issue = state.issues.get_mut(&11).unwrap();
             issue.author = Some(Actor::human("agent-alpha"));
-            issue
-                .body
-                .push_str("\n<!-- fabrica:lineage v=1 parent=#2 root=#2 depth=1 -->");
+            write!(
+                issue.body,
+                "\n<!-- fabrica:lineage v=1 parent=#2 root=#2 depth={lineage} -->"
+            )
+            .unwrap();
         }
         f.runner.run_once().await.unwrap();
         assert_reason(&f, events::DECOMPOSITION_SKIPPED, "max_depth_exceeded");

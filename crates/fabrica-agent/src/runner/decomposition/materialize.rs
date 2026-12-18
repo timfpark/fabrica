@@ -6,10 +6,10 @@ use super::{
     TrustedActorPolicy, cell, extract_verified_markers, issue_actor,
 };
 use chrono::{DateTime, Utc};
-use fabrica_core::agent::LABEL_REQUIRE_HUMAN_MERGE;
+use fabrica_core::agent::{IssueLinkMutation, LABEL_REQUIRE_HUMAN_MERGE};
 use fabrica_core::backlog::{
-    NewBacklogRow, OUTCOME_BLOCKED_ON_PREREQUISITES, OUTCOME_READY_FOR_IMPLEMENTATION,
-    ParentDisposition as BacklogDisposition,
+    DependencySource, NewBacklogRow, OUTCOME_BLOCKED_ON_PREREQUISITES,
+    OUTCOME_READY_FOR_IMPLEMENTATION, ParentDisposition as BacklogDisposition,
 };
 use fabrica_core::decomposition::ChildStory;
 use fabrica_core::marker::{
@@ -193,14 +193,23 @@ impl IssueAgentRunner {
             .await?;
         let mut numbers = BTreeMap::new();
         let mut children = Vec::new();
+        let types = &self.config.backlog.issue_types;
+        let issue_type = parent
+            .issue_type
+            .as_deref()
+            .filter(|_| types.enabled && types.inherit_on_decompose);
+        let mut database_ids = BTreeMap::new();
+        if let Some(id) = parent.database_id {
+            database_ids.insert(number, id);
+        }
         for child in ordered {
             let key = format!("decompose:{number}:{}:{}", split.id, child.local_id);
             let mut prerequisites = child.depends_on_existing.clone();
             prerequisites.extend(resolve(&child.depends_on_local, &numbers)?);
-            let issue_number = if let Some(existing) =
+            let (issue_number, database_id) = if let Some(existing) =
                 self.recover_child(number, split.trigger, &key, &candidates)
             {
-                existing
+                (existing.number, existing.database_id)
             } else {
                 let body = child_body(child, number, &key, &lineage, &decisions)?;
                 let labels: Vec<_> = child
@@ -208,12 +217,16 @@ impl IssueAgentRunner {
                     .then(|| LABEL_REQUIRE_HUMAN_MERGE.to_owned())
                     .into_iter()
                     .collect();
-                self.ports
+                let created = self
+                    .ports
                     .github
-                    .create_decomposition_child(repo, &child.title, &body, &labels)
-                    .await?
-                    .number
+                    .create_decomposition_child(repo, &child.title, &body, &labels, issue_type)
+                    .await?;
+                (created.number, created.database_id)
             };
+            if let Some(id) = database_id {
+                database_ids.insert(issue_number, id);
+            }
             numbers.insert(child.local_id.as_str(), issue_number);
             children.push(NewBacklogRow {
                 issue_number,
@@ -232,23 +245,30 @@ impl IssueAgentRunner {
         }
         let child_issues: Vec<_> = children.iter().map(|c| c.issue_number).collect();
         let rewritten: Vec<_> = downstream.keys().copied().collect();
+        let backlog_disposition = match disposition {
+            ParentDisposition::ReplaceWithChildren => BacklogDisposition::ReplaceWithChildren,
+            ParentDisposition::RescopeParent => {
+                let child_prerequisites = resolve(&split.plan.parent_depends_on_local, &numbers)?;
+                BacklogDisposition::RescopeParent {
+                    outcome: outcome(!parent_deps.is_empty() || !child_prerequisites.is_empty()),
+                    child_prerequisites,
+                }
+            }
+        };
+        // Keep the approval discoverable until all idempotent links have succeeded.
+        self.write_split_links(
+            number,
+            &children,
+            &backlog_disposition,
+            &downstream,
+            database_ids,
+        )
+        .await?;
         let mutation = BacklogMutation::Decompose {
             issue_number: number,
             agent: self.ctx.agent_login.clone(),
             children,
-            disposition: match disposition {
-                ParentDisposition::ReplaceWithChildren => BacklogDisposition::ReplaceWithChildren,
-                ParentDisposition::RescopeParent => {
-                    let child_prerequisites =
-                        resolve(&split.plan.parent_depends_on_local, &numbers)?;
-                    BacklogDisposition::RescopeParent {
-                        outcome: outcome(
-                            !parent_deps.is_empty() || !child_prerequisites.is_empty(),
-                        ),
-                        child_prerequisites,
-                    }
-                }
-            },
+            disposition: backlog_disposition,
             downstream,
         };
         let mut corr = self.issue_corr(number, None);
@@ -284,6 +304,89 @@ impl IssueAgentRunner {
         })
     }
 
+    async fn write_split_links(
+        &self,
+        parent: u64,
+        children: &[NewBacklogRow],
+        disposition: &BacklogDisposition,
+        downstream: &BTreeMap<u64, Vec<u64>>,
+        mut database_ids: BTreeMap<u64, u64>,
+    ) -> Result<(), AgentPortError> {
+        let repo = &self.ctx.repo;
+        let github = &self.ports.github;
+        if self.config.decomposition.native_sub_issues {
+            for child in children {
+                let child_id = self
+                    .split_database_id(child.issue_number, &mut database_ids)
+                    .await?;
+                github
+                    .apply_issue_link(repo, IssueLinkMutation::AddSubIssue { parent, child_id })
+                    .await?;
+            }
+        }
+        if self.config.backlog.dependency_source == DependencySource::Table {
+            return Ok(());
+        }
+
+        let mut targets: Vec<_> = children
+            .iter()
+            .map(|c| (c.issue_number, &c.prerequisites))
+            .collect();
+        if let BacklogDisposition::RescopeParent {
+            child_prerequisites,
+            ..
+        } = disposition
+        {
+            targets.push((parent, child_prerequisites));
+        }
+        targets.extend(downstream.iter().map(|(&issue, deps)| (issue, deps)));
+        for (issue, blockers) in targets {
+            for &blocker in blockers {
+                let blocker_id = self.split_database_id(blocker, &mut database_ids).await?;
+                github
+                    .apply_issue_link(repo, IssueLinkMutation::AddBlockedBy { issue, blocker_id })
+                    .await?;
+            }
+        }
+        // Never drop a downstream guard before every replacement is in place.
+        if matches!(disposition, BacklogDisposition::ReplaceWithChildren) && !downstream.is_empty()
+        {
+            let blocker_id = self.split_database_id(parent, &mut database_ids).await?;
+            for &issue in downstream.keys() {
+                github
+                    .apply_issue_link(
+                        repo,
+                        IssueLinkMutation::RemoveBlockedBy { issue, blocker_id },
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn split_database_id(
+        &self,
+        number: u64,
+        ids: &mut BTreeMap<u64, u64>,
+    ) -> Result<u64, AgentPortError> {
+        if let Some(&id) = ids.get(&number).filter(|&&id| id != 0) {
+            return Ok(id);
+        }
+        let issue = self
+            .ports
+            .github
+            .get_issue_uncached(&self.ctx.repo, number)
+            .await?;
+        let id = issue
+            .database_id
+            .filter(|&id| id != 0 && issue.number == number && !issue.is_pull_request)
+            .ok_or_else(|| {
+                AgentPortError::GitHub(format!("Missing issue database ID for #{number}"))
+            })?;
+        ids.insert(number, id);
+        Ok(id)
+    }
+
     async fn finalize_parent(
         &self,
         parent: &AgentIssue,
@@ -315,13 +418,13 @@ impl IssueAgentRunner {
         Ok(())
     }
 
-    fn recover_child(
+    fn recover_child<'a>(
         &self,
         parent: u64,
         trigger: TriggerSource,
         key: &str,
-        candidates: &[AgentIssue],
-    ) -> Option<u64> {
+        candidates: &'a [AgentIssue],
+    ) -> Option<&'a AgentIssue> {
         // The normal Tier 1 pool is deliberately too broad for child reuse.
         let own = TrustedActorPolicy::new(&self.ctx.agent_login, [] as [&str; 0]);
         let mut found = None;
@@ -360,7 +463,9 @@ impl IssueAgentRunner {
                 .iter()
                 .any(|m| m.known_kind == KnownMarkerKind::Idempotency)
             {
-                found = Some(found.map_or(issue.number, |n: u64| n.min(issue.number)));
+                if found.is_none_or(|previous: &AgentIssue| issue.number < previous.number) {
+                    found = Some(issue);
+                }
             } else {
                 self.emit_decomposition(
                     parent,

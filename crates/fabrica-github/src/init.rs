@@ -345,13 +345,15 @@ async fn provision_setup<E: GhExecutor>(
                 return (false, items);
             } else {
                 match gh
-                    .create_issue_with_retry(
+                    .create_issue_with_options(
                         repo,
                         BACKLOG_ISSUE_TITLE,
                         STARTER_BACKLOG_ISSUE_BODY,
                         &[BACKLOG_ISSUE_LABEL.to_string()],
-                        &[],
-                        approved.is_none(),
+                        crate::gh::IssueCreation {
+                            retry_server_errors: approved.is_none(),
+                            ..Default::default()
+                        },
                     )
                     .await
                 {
