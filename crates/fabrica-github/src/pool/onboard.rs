@@ -83,7 +83,7 @@ fn slot<'a>(snapshot: &'a Value, key: &str) -> &'a Value {
 
 #[derive(PartialEq, Eq)]
 enum Access {
-    Verified,
+    Verified(AgentAppCapabilities),
     Install,
     Register(ProvisionAppPlan),
     Blocked(&'static str),
@@ -139,31 +139,36 @@ async fn inspect(
         );
     }
     if read_only {
-        if installation.verify_read_only().is_err() {
-            return Access::Blocked("context App must have strictly read-only permissions");
-        }
-    } else {
-        if let Some(warning) = installation.administration_warning() {
-            return Access::Blocked(warning);
-        }
-        let Ok((_, permissions)) = installation.verify_agent() else {
-            return Access::Blocked(
-                "check write grants for contents, issues, pull requests and actions",
-            );
+        return match installation.verify_read_only() {
+            Ok((_, permissions)) => {
+                Access::Verified(AgentAppCapabilities::from_permissions(&permissions))
+            }
+            Err(_) => Access::Blocked("context App must have strictly read-only permissions"),
         };
-        if cfg.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce
-            && !AgentAppCapabilities::from_permissions(&permissions).checks_write
-        {
-            return Access::Blocked("repository policy requires checks: write");
-        }
     }
-    Access::Verified
+    if let Some(warning) = installation.administration_warning() {
+        return Access::Blocked(warning);
+    }
+    let Ok((_, permissions)) = installation.verify_agent() else {
+        return Access::Blocked(
+            "check write grants for contents, issues, pull requests and actions",
+        );
+    };
+    let caps = AgentAppCapabilities::from_permissions(&permissions);
+    if cfg.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce && !caps.checks_write {
+        return Access::Blocked(
+            "Check Runs: change needed - repository policy requires checks: write; update the existing App and approve its installation permissions",
+        );
+    }
+    Access::Verified(caps)
 }
 
 pub struct IdentityPlan {
     opts: ProvisionOptions,
     snapshot: Value,
     identities: Vec<Identity>,
+    check_runs: GitHubCheckRunsMode,
+    include_commit_statuses: bool,
 }
 
 impl IdentityPlan {
@@ -226,6 +231,8 @@ impl IdentityPlan {
             opts,
             snapshot,
             identities,
+            check_runs: cfg.checks.github_check_runs.mode,
+            include_commit_statuses: cfg.checks.include_commit_statuses,
         })
     }
 
@@ -239,16 +246,30 @@ impl IdentityPlan {
                 "write"
             };
             let action = match access {
-                Access::Verified => "verified; reuse unchanged",
-                Access::Install => "reuse App and key; add target installation",
+                Access::Verified(_) => "baseline verified; reuse unchanged",
+                Access::Install => "reuse App and key; add target installation; grants pending",
                 Access::Register(app) => {
                     new_write |= !app.is_read_only;
                     new_context |= app.is_read_only;
-                    "register App, save key and install on target"
+                    "register App, save key and install on target; grants pending"
                 }
                 Access::Blocked(reason) => reason,
             };
             show(&redactor.redact(&format!("  {role} {key} (@{slug}[bot]): {action}")));
+            if let Access::Verified(caps) = access {
+                if key != READ_ONLY_APP_SLUG_KEY && self.check_runs != GitHubCheckRunsMode::Off {
+                    show(&redactor.redact(&format!(
+                        "    Check Runs: {}",
+                        caps.checks_write_detail(slug)
+                    )));
+                }
+                if self.include_commit_statuses {
+                    show(&redactor.redact(&format!(
+                        "    Commit Statuses: {}",
+                        caps.statuses_read_detail(slug)
+                    )));
+                }
+            }
         }
         if new_write || new_context {
             let browser = describe_browser_identity(&self.opts.repo, self.opts.org.as_deref());
@@ -274,7 +295,10 @@ impl IdentityPlan {
                 return Err(reason);
             }
         }
-        Ok(self.identities.iter().any(|i| i.access != Access::Verified))
+        Ok(self
+            .identities
+            .iter()
+            .any(|i| !matches!(i.access, Access::Verified(_))))
     }
 
     fn check_preview(&self) -> Result<(), &'static str> {
@@ -310,6 +334,25 @@ impl IdentityPlan {
             return self.verified_pool();
         }
         let opts = &self.opts;
+        self.check_preview()?;
+        let pool = parse_pool(opts, &self.snapshot)?;
+        for identity in &self.identities {
+            if let Some(app) = record(&pool, &identity.key)
+                && inspect(
+                    opts,
+                    app,
+                    identity.key == READ_ONLY_APP_SLUG_KEY,
+                    cfg,
+                    redactor,
+                )
+                .await
+                    != identity.access
+            {
+                return Err(
+                    "installation or permissions changed since preview; review the selection again",
+                );
+            }
+        }
         for identity in &self.identities {
             let Access::Register(app) = &identity.access else {
                 continue;
@@ -365,7 +408,7 @@ impl IdentityPlan {
             )
             .await;
             if access == Access::Install {
-                if identity.access == Access::Verified {
+                if matches!(identity.access, Access::Verified(_)) {
                     return Err("installation changed since preview");
                 }
                 let url = app_installation_url(&opts.web_base_url, &app.app_slug);

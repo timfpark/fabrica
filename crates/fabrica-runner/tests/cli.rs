@@ -214,6 +214,8 @@ elif [[ "$ARGS" == *"/graphql"* ]]; then
     cat <<'JSON'
 {batch_states_resp}
 JSON
+  elif [[ "$BODY_DATA" == *"blockedBy"* && -n "${{DENY_PROBE:-}}" ]]; then
+    echo '{{"errors":[{{"type":"FORBIDDEN","message":"fixture-private-error"}}]}}'
   else
     cat <<'JSON'
 {graphql_probe_resp}
@@ -334,6 +336,7 @@ elif [[ "$ARGS" == *"/codeowners/errors?ref="* ]]; then
   if [[ -f "$HOME/owner-errors" ]]; then cat "$HOME/owner-errors"; else echo '{{"errors":[]}}'; fi
 elif [[ "$ARGS" == *"/rules/branches/trunk?"* ]]; then
   if [[ "${{GH_TOKEN:-}}" == "fixture-denied" ]]; then hdr "403 Forbidden"; echo '{{}}'; exit 1; fi
+  if [[ -f "$HOME/next-rules" ]]; then mv "$HOME/next-rules" "$HOME/active"; hdr "200 OK"; echo '[]'; exit 0; fi
   if [[ -f "$HOME/active" ]]; then hdr "200 OK"; cat "$HOME/active"; exit 0; fi
   case "${{TEST_RULES:-}}" in
     plan) hdr "403 Forbidden"; echo '{{"message":"Upgrade to GitHub Pro"}}'; exit 1 ;;
@@ -500,9 +503,15 @@ mod onboard {
         "yes\ncargo test\nbuild, unit tests\n2\nrebase\n.fabrica/**,tools/check\n@acme/team\n";
 
     fn merged(dir: &Path) -> (Command, Value) {
+        merged_with(dir, "")
+    }
+
+    fn merged_with(dir: &Path, extra: &str) -> (Command, Value) {
         let mut cmd = checkout(dir);
         cmd.arg("--stdin").env("TEST_RULES", "empty");
-        let yaml = "version: 1\nchecks:\n  local_command: cargo test\nreview:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n";
+        let yaml = &format!(
+            "version: 1\nchecks:\n  local_command: cargo test\nreview:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n{extra}"
+        );
         let mut files: Vec<_> = starter_repository_files(None)
             .into_iter()
             .map(|f| json!({"path":f.relative_path, "content":f.content}))
@@ -582,7 +591,11 @@ mod onboard {
         cmd.env("FABRICA_GITHUB_API_BASE_URL", format!("http://{addr}"));
         let mut requests = Vec::new();
         let read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
-        let write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
+        let mut write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
+        if dir.join("legacy-grants").exists() {
+            write.remove("checks");
+            write.remove("statuses");
+        }
         let app = |id: usize| json!({"id":id,"slug":format!("team-{}", APPS[id-1])});
         let install = "GET /repos/acme/demo/installation ";
         for id in ids.into_iter().chain([5]) {
@@ -740,7 +753,13 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             "{text}"
         );
         let text = handoff(dir, &mut cmd, ids, None);
+        assert!(text.contains("checks: write granted"), "{text}");
+        assert!(text.contains("statuses: read granted"), "{text}");
         execute_blocks(dir, &text, ids, false);
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        let text = handoff(dir, &mut cmd, ids, None);
+        assert!(text.contains("checks: write missing") && text.contains("statuses: read missing"));
+        assert!(text.contains("Launch ready") && !text.contains("Proceed with only"));
         assert!(
             !fs::read_to_string(dir.join("calls"))
                 .unwrap()
@@ -815,9 +834,154 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             text.contains("Governance verified") && !text.contains("Create and activate"),
             "{text}"
         );
+        assert!(text.contains("Rulesets: already effective"), "{text}");
+        assert!(text.contains("Check Runs: pending") && text.contains("mode=auto"));
+        assert!(text.contains("dependency_source=merged") && text.contains("blocked_by supported"));
+        assert!(text.contains("Draft PRs: runtime") && text.contains("wait_for_ci=true"));
+        assert!(!text.contains("Apply only"));
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         assert_eq!(calls.matches("POST /repos/").count(), 1);
         assert!(!calls.contains("PUT ") && !calls.contains("PATCH "));
+    }
+
+    #[test]
+    fn legacy_preview_preserves_explicit_opt_outs_and_skips_native_probe() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin");
+        let yaml = "version: 1
+backlog: {dependency_source: table}
+decomposition: {native_sub_issues: false}
+checks: {local_command: custom, github_check_runs: {mode: off}, include_commit_statuses: false}
+review: {draft_pr_lifecycle: false, request_human_reviewers: off, auto_apply_peer_suggestions: false}
+merge: {require_human_paths: [.github/CODEOWNERS]}
+# Fabrica required CI contexts: []
+";
+        snapshot(
+            dir.path(),
+            "tree",
+            &[
+                json!({"path":".fabrica/config.yml","content":yaml}),
+                json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+            ],
+        );
+        let text = run(&mut cmd, "y\nno\n", false);
+        for feature in [
+            "Native dependencies",
+            "Sub-issues",
+            "Check Runs",
+            "Commit Statuses",
+            "Draft PRs",
+            "Human review requests",
+            "Peer suggestion auto-apply",
+        ] {
+            assert!(
+                text.contains(&format!("{feature}: explicitly disabled")),
+                "{text}"
+            );
+        }
+
+        assert!(
+            text.contains("preserve .fabrica/config.yml") && text.contains("no changes made"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(!calls.contains("blockedBy") && !calls.contains("POST /repos/"));
+    }
+
+    #[test]
+    fn preview_uses_merged_review_policy_and_rejects_unsupported_merge_without_writes() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin");
+        let yaml = "version: 1
+checks: {local_command: custom, github_check_runs: {mode: enforce}}
+review: {wait_for_ci: false, request_human_reviewers: handoff_only, required_approvals: 1}
+merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEOWNERS]}
+# Fabrica required CI contexts: []
+";
+        snapshot(
+            dir.path(),
+            "tree",
+            &[
+                json!({"path":".fabrica/config.yml","content":yaml}),
+                json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+            ],
+        );
+        let local = dir.path().join("repo/.fabrica");
+        fs::create_dir(&local).unwrap();
+        fs::write(
+            local.join("config.yml"),
+            "version: 1\nreview: {draft_pr_lifecycle: false}\n",
+        )
+        .unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        for expected in [
+            "wait_for_ci=false",
+            "handoff_only",
+            "mode=enforce",
+            "merge_queue is not supported",
+            "preserve .fabrica/config.yml",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Apply only"));
+        assert!(
+            fs::read_to_string(dir.path().join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
+    }
+
+    #[test]
+    fn dependency_preview_distinguishes_unsupported_from_unknown_and_respects_native_only() {
+        for source in ["native", "merged"] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let (mut cmd, _) =
+                merged_with(root, &format!("backlog: {{dependency_source: {source}}}\n"));
+            install_fake_cli_tools(root, false, &root.join("calls"));
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("Native dependencies: unavailable"), "{text}");
+            assert_eq!(text.contains("fall back to table"), source == "merged");
+            assert_eq!(
+                text.contains("native requires blocked_by"),
+                source == "native"
+            );
+            cmd.env("DENY_PROBE", "1");
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("blocked_by access unknown"), "{text}");
+            assert!(
+                !text.contains("fall back to table") && !text.contains("fixture-private-error")
+            );
+            assert!(
+                !fs::read_to_string(root.join("calls"))
+                    .unwrap()
+                    .contains("POST /repos/")
+            );
+        }
+    }
+
+    #[test]
+    fn pending_integrations_are_not_advertised_as_supported_or_replaced() {
+        let dir = tempdir().unwrap();
+        let (mut cmd, _) = merged_with(
+            dir.path(),
+            "backlog: {backend: project_v2, project_v2: {number: 7}}\ndecomposition: {mode: manual}\n",
+        );
+        let text = run(&mut cmd, "y\nno\n", false);
+        assert!(
+            text.contains("Projects v2: unavailable") && text.contains("Sub-issues: unavailable"),
+            "{text}"
+        );
+        assert!(!text.contains("Launch ready") && !text.contains("update .fabrica/config.yml"));
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            !calls.contains("blockedBy")
+                && !calls.contains("/issues")
+                && !calls.contains("POST /repos/")
+        );
     }
 
     #[test]
@@ -978,10 +1142,29 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         cmd.env("MOVE_HEAD", "1");
         assert!(run(&mut cmd, &answers, false).contains("changed since preview"));
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+    }
+
+    fn preview_read(line: &str) -> bool {
+        line.starts_with("api --include --method GET ")
+            || (line.contains("POST /graphql")
+                && (line.contains("isPinned") || line.contains("blockedBy"))
+                && !line.contains("mutation"))
+    }
+
+    #[test]
+    fn setup_rechecks_rules_before_writing() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin").env("TEST_FRESH", "1");
+        fs::write(dir.path().join("next-rules"), r#"[{"type":"deletion"}]"#).unwrap();
+        let text = run(&mut cmd, &format!("{CHOICES}yes\n"), false);
+        assert!(text.contains("changed since preview"), "{text}");
         assert!(
-            calls
+            fs::read_to_string(dir.path().join("calls"))
+                .unwrap()
                 .lines()
-                .all(|line| line.starts_with("api --include --method GET "))
+                .all(preview_read)
         );
     }
 
@@ -1066,6 +1249,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             );
             assert!(!text.contains("Local check command"));
             assert!(!text.contains("Governance verified"));
+            assert!(text.contains("Setup PR pending"), "{text}");
         }
         assert!(
             !fs::read_to_string(dir.join("calls"))
@@ -1151,6 +1335,11 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             "create label: needs-review",
             "create and pin",
             "Pending operator steps",
+            "Native GitHub preview",
+            "Sub-issues: unavailable",
+            "CODEOWNERS: change needed",
+            "Rulesets: change needed",
+            "Check Runs: pending",
             "@acme/team",
             "activate",
             "at least 3",
@@ -1170,11 +1359,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         assert_eq!(git(&root, &["show", ":notes"]), b"staged");
         assert!(!dir.path().join("fabrica").exists());
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-        assert!(
-            calls
-                .lines()
-                .all(|line| line.starts_with("api --include --method GET "))
-        );
+        assert!(calls.lines().all(preview_read));
         assert!(calls.contains("/rules/branches/trunk?"));
     }
 
@@ -1222,10 +1407,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         );
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.contains("/issues/8") && !calls.contains("/issues?"));
-        assert!(calls.lines().all(|line| line.contains("--method GET ")
-            || (line.contains("POST /graphql")
-                && line.contains("isPinned")
-                && !line.contains("mutation"))));
+        assert!(calls.lines().all(preview_read));
     }
 
     #[test]

@@ -112,7 +112,7 @@ pub fn build_default_branch_ruleset(
 }
 
 /// Shared projection of effective branch rules and the rules in a per-ID response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepositoryRule {
     Deletion,
@@ -132,7 +132,7 @@ pub enum RepositoryRule {
     Other,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PullRequestParameters {
     pub required_approving_review_count: u8,
@@ -143,18 +143,18 @@ pub struct PullRequestParameters {
     pub allowed_merge_methods: Option<Vec<MergeStrategy>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct StatusCheckParameters {
     pub required_status_checks: Vec<RequiredStatusCheck>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RequiredStatusCheck {
     pub context: String,
     pub integration_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FilePathParameters {
     pub restricted_file_paths: Vec<String>,
 }

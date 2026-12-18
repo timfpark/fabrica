@@ -33,7 +33,7 @@ async fn assert_push_escalated(
         .register_str("synthetic-private-value");
 
     assert_eq!(
-        runner.run_once().await.unwrap(),
+        Box::pin(runner.run_once()).await.unwrap(),
         CycleOutcome::Escalated {
             issue_number: 12,
             reason_code: "check_run_publish_failed".into(),
@@ -43,7 +43,10 @@ async fn assert_push_escalated(
     github.0.lock().unwrap().open_prs[0]
         .head_sha
         .clone_from(&pushed);
-    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        Box::pin(runner.run_once()).await.unwrap(),
+        CycleOutcome::Idle
+    );
     assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
 
     let state = github.0.lock().unwrap();

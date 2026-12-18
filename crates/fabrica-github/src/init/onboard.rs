@@ -10,7 +10,7 @@ use fabrica_core::attempt::is_valid_sha40;
 use fabrica_core::config::BacklogConfig;
 use fabrica_core::governance::{
     CODEOWNERS_CANONICAL_PATH, CODEOWNERS_SHADOWED_PATHS, DEFAULT_BRANCH_RULESET_NAME,
-    RulesetAudit, RulesetPayload,
+    RepositoryRule, RulesetAudit, RulesetPayload,
 };
 use fabrica_core::init::onboard::{
     CONFIG, SetupFiles, audit_onboarding_rules, merged_policy, setup_paths,
@@ -173,6 +173,7 @@ async fn files(
     Ok(files)
 }
 
+#[derive(PartialEq, Eq)]
 pub struct RepositorySetup {
     pub base: String,
     tree: String,
@@ -180,6 +181,7 @@ pub struct RepositorySetup {
     pub pending: Option<SetupFiles>,
     branch_head: Option<String>,
     pub pull: Option<u64>,
+    pub rules: Result<Vec<RepositoryRule>, &'static str>,
 }
 
 impl RepositorySetup {
@@ -204,6 +206,10 @@ impl RepositorySetup {
             pending: None,
             branch_head,
             pull: None,
+            rules: gh
+                .get_branch_rules(repo, branch)
+                .await
+                .map_err(|err| rules_read_error(&err)),
         };
         let Some(sha) = &setup.branch_head else {
             return Ok(setup);
@@ -324,8 +330,10 @@ impl RepositorySetup {
     ) -> Result<Option<u64>, &'static str> {
         self.validate(proposed)?;
         let branch = &target.default_branch;
-        self.check_target(gh, repo, target).await?;
-        if preview_setup(gh, repo, backlog).await? != approved {
+        if onboarding_target(gh, repo).await? != *target
+            || Self::inspect(gh, repo, branch).await? != *self
+            || preview_setup(gh, repo, backlog).await? != approved
+        {
             return Err(CHANGED);
         }
         let (ok, items) = provision_setup(gh, repo, false, backlog, Some(approved)).await;
@@ -395,12 +403,7 @@ impl RepositorySetup {
             .await
             .map_err(|err| rules_read_error(&err))?;
         let (mut audit, plan) = audit_onboarding_rules(&policy, &rules)?;
-        if !target.allows(policy.config.merge.strategy) {
-            audit.errors.push(format!(
-                "Repository settings disallow merge.strategy: {}",
-                json!(policy.config.merge.strategy)
-            ));
-        }
+        target.audit_merge_method(policy.config.merge.strategy, &mut audit);
         if plan.is_some() {
             for summary in gh
                 .list_repo_rulesets(repo, true)
@@ -475,15 +478,30 @@ impl RepositorySetup {
     }
 }
 
+impl OnboardingTarget {
+    pub fn audit_merge_method(
+        &self,
+        strategy: fabrica_core::config::MergeStrategy,
+        audit: &mut RulesetAudit,
+    ) {
+        if !self.allows(strategy) {
+            audit.errors.push(format!(
+                "Repository settings disallow merge.strategy: {}",
+                json!(strategy)
+            ));
+        }
+    }
+}
+
 const ADMIN: &str =
     "use a human repository administrator with administration: write to activate the Ruleset";
-const PLAN: &str = "upgrade to GitHub Pro, Team or Enterprise for private repository Rulesets";
+const PLAN: &str = "Rulesets: unavailable - upgrade to GitHub Pro, Team or Enterprise for private repository Rulesets";
 
 pub fn rules_read_error(err: &GhError) -> &'static str {
     match err.ruleset_forbidden() {
         Some(RulesetForbidden::PlanRestriction) => PLAN,
         _ => {
-            "cannot inspect repository and inherited Rulesets; check plan support and contents: read access"
+            "Rulesets: pending - access unknown; check plan support and contents: read access for repository and inherited Rulesets"
         }
     }
 }

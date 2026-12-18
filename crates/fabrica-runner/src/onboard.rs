@@ -1,13 +1,15 @@
 use crate::config_loader::{ConfigSource, DEFAULT_CONFIG_REL_PATH, load_yaml};
 use crate::doctor::{CheckStatus, DoctorOptions, run_doctor_with_inputs};
 use crate::pool::{resolve_github_api_base_url, resolve_pool_dir};
-use fabrica_core::backlog::parse_backlog_document;
+use fabrica_core::backlog::{DependencySource, parse_backlog_document};
 use fabrica_core::config::{
-    BacklogConfig, CliOverrides, EnvOverrides, FabricaConfig, MergeConfig, MergeStrategy,
+    BacklogBackend, BacklogConfig, CliOverrides, EnvOverrides, FabricaConfig, MergeConfig,
+    MergeStrategy,
 };
-use fabrica_core::governance::{audit_branch_rules, validate_codeowners_owner};
+use fabrica_core::governance::{CODEOWNERS_CANONICAL_PATH, validate_codeowners_owner};
 use fabrica_core::init::onboard::{
-    CONFIG, SetupDecisions, SetupFiles, managed_owners, parse_config, prepare_owners,
+    CONFIG, SetupDecisions, SetupFiles, managed_owners, native_preview, parse_config,
+    prepare_owners,
 };
 use fabrica_core::init::{InitActionStatus, InitItemReport, STARTER_BACKLOG_ISSUE_BODY};
 use fabrica_core::pool::{
@@ -17,9 +19,7 @@ use fabrica_core::pool::{
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
 use fabrica_github::gh::{GhClient, SystemGhExecutor};
-use fabrica_github::init::onboard::{
-    BODY, BRANCH, Governance, RepositorySetup, TITLE, rules_read_error,
-};
+use fabrica_github::init::onboard::{BODY, BRANCH, Governance, RepositorySetup, TITLE};
 use fabrica_github::init::{OnboardingTarget, onboarding_target, preview_setup};
 use fabrica_github::pool::onboard::IdentityPlan;
 use fabrica_github::pool::{ProvisionOptions, load_pool_file};
@@ -264,8 +264,86 @@ fn show_item(item: &InitItemReport) {
 
 fn review(repo: &str, number: u64) {
     println!(
-        "Review https://github.com/{repo}/pull/{number} and rerun `fabrica onboard` after merge."
+        "Setup PR pending; governance, identities and launch are not verified. Review https://github.com/{repo}/pull/{number} and rerun `fabrica onboard` after merge."
     );
+}
+
+async fn show_native(
+    gh: &GhClient,
+    repo: &str,
+    setup: &RepositorySetup,
+    redactor: &mut SecretRedactor,
+) -> Result<(), &'static str> {
+    let yaml = setup.existing.get(CONFIG);
+    let cfg = load_yaml(
+        yaml.map(String::as_str),
+        ConfigSource::GitHubCommit(setup.base.clone()),
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .map_err(|_| "check the default branch .fabrica/config.yml and required CI contexts")?
+    .config;
+    redactor.register_from_env(&cfg.observability.extra_secret_env_vars, |key| {
+        std::env::var(key).ok()
+    });
+    let graph = if cfg.backlog.backend == BacklogBackend::Issue
+        && cfg.backlog.dependency_source != DependencySource::Table
+    {
+        gh.probe_work_graph_capabilities(repo).await.ok()
+    } else {
+        None
+    };
+    let basis = if yaml.is_some() {
+        "default branch with runtime defaults for omitted settings"
+    } else {
+        "runtime defaults; no merged config yet"
+    };
+    println!("\nNative GitHub preview ({basis}; not a readiness check):");
+    for line in native_preview(&cfg, graph.as_ref()) {
+        println!("  {line}");
+    }
+    Ok(())
+}
+
+fn show_policy_preview(
+    target: &OnboardingTarget,
+    setup: &RepositorySetup,
+    files: &SetupFiles,
+    choices: &SetupDecisions,
+    cfg: &FabricaConfig,
+    redactor: &SecretRedactor,
+) {
+    if setup.existing.get(CODEOWNERS_CANONICAL_PATH) == files.get(CODEOWNERS_CANONICAL_PATH) {
+        println!(
+            "  CODEOWNERS: structural coverage verified; GitHub owner access pending merged verification."
+        );
+    } else {
+        println!(
+            "  CODEOWNERS: change needed - review scoped coverage in the setup PR; verify owners after merge."
+        );
+    }
+    match &setup.rules {
+        Err(reason) => println!("  {reason}"),
+        Ok(rules) if rules.is_empty() => println!(
+            "  Rulesets: change needed - no active default-branch rules; have an administrator review and activate protection after merge."
+        ),
+        Ok(rules) => {
+            let mut audit = choices.preview_rules(cfg, rules);
+            target.audit_merge_method(cfg.merge.strategy, &mut audit);
+            if audit.errors.is_empty() {
+                println!(
+                    "  Rulesets: already effective for the proposed requirements; preserve existing protections."
+                );
+            } else {
+                println!(
+                    "  Rulesets: change needed - ask an administrator to reconcile active policy without weakening protection:"
+                );
+            }
+            for detail in audit.errors.iter().chain(&audit.warnings) {
+                println!("    {}", redactor.redact(detail).escape_debug());
+            }
+        }
+    }
 }
 
 fn show_governance(report: &Governance, redactor: &SecretRedactor) -> Result<(), &'static str> {
@@ -378,7 +456,11 @@ async fn identities(
             return Err("origin changed since preview");
         }
         check_checkout(root, repo)?;
-        setup.check_target(gh, repo, target).await?;
+        let current = setup.governance(gh, repo, target).await?;
+        show_governance(&current, redactor)?;
+        if current.plan.is_some() {
+            return Err("restore default-branch protection before changing identities");
+        }
     }
     let pool = plan.apply(cfg, redactor, |line| println!("{line}")).await?;
     if resolve_onboarding_origin(root)? != repo {
@@ -549,19 +631,31 @@ async fn verify_agents(
                 .await;
         let report = outcome.report;
         let login = format!("{}[bot]", agent.app_slug);
+        for check in &report.checks {
+            let status = match check.status {
+                CheckStatus::Fail => "failed",
+                CheckStatus::Warn
+                    if matches!(
+                        check.name.as_str(),
+                        "backlog_dependency_source"
+                            | "checks_write"
+                            | "statuses_read"
+                            | "read_only_github_credential"
+                            | "draft_pr_workflows"
+                    ) =>
+                {
+                    "warning"
+                }
+                _ => continue,
+            };
+            let detail = redactor.redact(&outcome.redactor.redact(&check.detail));
+            eprintln!(
+                "doctor {status} for {name} ({}): {}",
+                check.name,
+                detail.escape_debug()
+            );
+        }
         if !report.ok {
-            for check in report
-                .checks
-                .iter()
-                .filter(|c| c.status == CheckStatus::Fail)
-            {
-                let detail = redactor.redact(&outcome.redactor.redact(&check.detail));
-                eprintln!(
-                    "doctor failed for {name} ({}): {}",
-                    check.name,
-                    detail.escape_debug()
-                );
-            }
             failed = true;
         } else if !report
             .actor_login
@@ -624,15 +718,19 @@ async fn onboard() -> Result<(), &'static str> {
     }
 
     let repo_setup = RepositorySetup::inspect(&gh, &repo, branch).await?;
+    println!(
+        "Default branch commit: {}. Type cancel to stop.",
+        repo_setup.base
+    );
+    show_native(&gh, &repo, &repo_setup, &mut redactor).await?;
     if let Some(number) = repo_setup.pull {
         review(&repo, number);
         return Ok(());
     }
-    let rules = gh.get_branch_rules(&repo, branch).await;
-    if let Err(err) = &rules
+    if let Err(err) = repo_setup.rules
         && repo_setup.existing.contains_key(CONFIG)
     {
-        return Err(rules_read_error(err));
+        return Err(err);
     }
     let shared = pool_summary(&repo, false, &mut redactor)?;
     let local = pool_summary(&repo, true, &mut redactor)?;
@@ -640,12 +738,8 @@ async fn onboard() -> Result<(), &'static str> {
     let mut choices = SetupDecisions::discover(
         &repo,
         source.get(CONFIG).map(String::as_str),
-        rules.as_deref().unwrap_or_default(),
+        repo_setup.rules.as_deref().unwrap_or_default(),
     )?;
-    println!(
-        "Default branch commit: {}. Type cancel to stop.",
-        repo_setup.base
-    );
     collect(&mut choices)?;
     let (mut files, cfg) = choices.prepare(&repo, &repo_setup.existing)?;
     let paths = &cfg.merge.require_human_paths;
@@ -658,7 +752,7 @@ async fn onboard() -> Result<(), &'static str> {
     repo_setup.validate(&files)?;
     let setup = preview_setup(&gh, &repo, &cfg.backlog).await?;
     show_files(&repo_setup.existing, &files, &redactor)?;
-    println!("  CODEOWNERS structural coverage verified; confirm write access online.");
+    show_policy_preview(&target, &repo_setup, &files, &choices, &cfg, &redactor);
     println!(
         "  Required CI contexts: {}",
         redactor.redact(&serde_json::json!(choices.contexts).to_string())
@@ -674,22 +768,11 @@ async fn onboard() -> Result<(), &'static str> {
             "create"
         };
         println!("  {action} {BRANCH} from {branch}; open PR against {branch}: {TITLE}\n  {BODY}");
-        if let Ok(rules) = rules {
-            let audit = audit_branch_rules(&cfg, &rules);
-            if audit.errors.is_empty() {
-                println!("  review effective rules and required checks after merge");
-            } else {
-                println!(
-                    "  have a human admin review and activate compatible default-branch rules:"
-                );
-                for error in audit.errors {
-                    println!("    {error}");
-                }
-            }
-        } else {
-            println!("  rules unknown: check repository plan and contents: read access");
-        }
     }
+    if cfg.backlog.backend == BacklogBackend::ProjectV2 {
+        return Err("project_v2 cannot launch on this runner; review the backlog backend manually");
+    }
+    cfg.merge.check_runner_support()?;
     let approvals = cfg.review.required_approvals;
     println!("\nPending operator steps:");
     println!(
@@ -728,7 +811,10 @@ async fn onboard() -> Result<(), &'static str> {
         check_checkout(&root, &repo)?;
         if let Some(number) = repo_setup
             .apply(&gh, &repo, &target, &files, &cfg.backlog, &setup)
-            .await?
+            .await
+            .inspect_err(|_| {
+                eprintln!("Setup incomplete; recheck labels, Backlog pin and setup branch on rerun. Confirmed changes are not rolled back.");
+            })?
         {
             review(&repo, number);
             return Ok(());
