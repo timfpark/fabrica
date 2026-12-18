@@ -38,10 +38,20 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.
-2. Check the operator's dependency probe. If access is unknown, restore Issues read access and retry. For `merged`, keep the Markdown prerequisites even if native reads work. Review `fabrica backlog sync-dependencies` separately before considering `native`; the probe does not check edge completeness. [Approved splits](#approve-a-proposed-split) create links at runtime. Onboarding does not backfill them or change explicit opt-outs.
-3. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy. Recheck scoped CODEOWNERS and [default-branch protection](#activate-default-branch-protection-before-upgrading-runners). Keep stricter inherited rules. Only missing protection can be created with separate administrator consent.
+2. Check the operator's dependency probe. It verifies read support, not whether all links exist. If access is unknown, restore Issues read access and retry. Only `merged` can fall back to Markdown on an unsupported host; keep the Markdown prerequisites even if native reads work. `table` skips the probe and backfill. Review any setup differences and confirm only the changes you want. If the command stops at a setup PR, review and merge it, then rerun. An open PR is not active policy.
+3. Review the [dependency backfill](#verify-backlog-dependencies) before confirming it separately. Recheck scoped CODEOWNERS and [default-branch protection](#activate-default-branch-protection-before-upgrading-runners). Keep stricter inherited rules. Only missing protection can be created with separate administrator consent.
 4. Select the same pool and names. Check the installed grants before confirming any missing registrations or installations. [Upgrade existing GitHub App permissions](#upgrade-existing-github-app-permissions) separately. Do not assume `auto` warnings mean Check Runs are being published.
 5. On a completed rerun, expect no new setup PR, Ruleset or App registration. Wait for **Launch ready** and review any online doctor warnings. `later` and a pending PR can also exit successfully. After rollout, inspect a real PR for `fabrica/*` checks on the current head and verify that required CI runs while Draft and that the author promotes it. `needs-review` remains the queue label. With `wait_for_ci: false`, expect a Ready PR at creation. Human review requests are best effort; automatic peer suggestions require trusted peers and a local check.
+
+### Verify Backlog dependencies
+
+On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Projects v2 has no issue-table migration.
+
+With Issues write access, answer `yes` at the separate [onboarding prompt](./cli.md#fabrica-onboard). In `merged` mode you can instead enter `skip` and continue. Keep the Markdown prerequisites: this operation neither switches sources nor removes existing links. If the plan changes, review a new preview. For `FAILED` or `UNVERIFIED` pairs, inspect the dependent issue's **Blocked by** list, restore read and write access as needed and rerun. Confirmed changes are not rolled back.
+
+After verification, rerun `fabrica onboard` on the unchanged repository. Expect `ALREADY_EXISTS` for the linked pairs, no dependency prompt and zero dependency writes. Check skipped entries separately before relying on `native`, which ignores the table. The standalone `fabrica backlog sync-dependencies` remains available for a dry run.
+
+[Approved splits](#approve-a-proposed-split) create dependency and Sub-issue links at runtime according to the repository settings. Onboarding only backfills dependencies from the table. It does not attach Sub-issues or change explicit opt-outs.
 
 ### Upgrade existing GitHub App permissions
 
@@ -55,11 +65,27 @@ If you decline an optional upgrade, `auto` can launch without publishing Check R
 
 ### Approve a proposed split
 
-Decomposition defaults to `off`. Applying an approved split uses the existing Issues permissions and coordination labels. In `manual` or `auto`, review the proposal on the `needs-clarification` parent, including the child scopes, downstream rewrites and any new prerequisites for a retained parent. A human collaborator with write access can comment `/fabrica approve-split <proposal_id>` to accept the recommended choices, append overrides such as `d1=opt_b`, or use `/fabrica decline-split <proposal_id>`.
+`decomposition.mode` defaults to `off`. Both `fabrica init` and `fabrica onboard` provision `needs-decomposition` without enabling decomposition, overriding an opt-out or changing existing labels. In `manual` or `auto`, a human with write access can apply the label to an eligible Backlog issue to request a proposal without Stage 2. In `auto`, a Stage 2 `too_complex` verdict also requests a proposal.
+
+**Rollout for `timfpark/fabrica`:** After human review and merge of the protected [configuration](../.fabrica/config.yml) opting into `auto`, rerun `fabrica onboard` with the updated binary in the original checkout. Review the full preview, including `create label: needs-decomposition` (`#7057ff`, `Request agent-assisted issue decomposition`). Decline to make no changes, or confirm the repository setup to create the missing label. Verify it in GitHub under **Issues > Labels**, then rerun `fabrica onboard` and expect `preserve label: needs-decomposition`, not another creation request. No manual label creation is needed.
+
+Verify the rollout from the repository root without splitting live work:
+
+```bash
+cargo test --locked -p fabrica-core loads_repo_config_yml_cleanly
+cargo test --locked -p fabrica-agent --lib -- \
+  decomposition_triggers_handoff_a_single_injected_proposal \
+  split_commands_require_a_live_human_and_a_prior_trusted_proposal \
+  split_materializes_in_dependency_order_and_replaces_parent_atomically
+```
+
+The first test loads the tracked configuration without CLI or environment overrides. The runner tests simulate both triggers and check for one proposal on the `needs-clarification` parent, with no child creation, dependency changes or Backlog split before approval.
+
+Review the child scopes, downstream rewrites and any new prerequisites for a retained parent. Only a human collaborator with write access commenting `/fabrica approve-split <proposal_id>` on the parent can authorize the split. Append overrides such as `d1=opt_b` to change recommended choices, or use `/fabrica decline-split <proposal_id>` to reject the proposal.
 
 Keep the proposing runner identity active. It resumes partial child creation by checking its own issue authorship, idempotency key and parent lineage. If it reports `idempotency_marker_untrusted`, inspect the issue named in the warning; the runner ignores that match. Verify `decomposition.materialized`, the parent's completion comment and the rewritten Backlog rows.
 
-No extra provisioning is required for new or upgraded repositories. After approval, check the following in GitHub:
+Native links use the existing Issues permissions. After approval, check the following in GitHub:
 
 * **Sub-issues:** With `decomposition.native_sub_issues: true` (default), the parent lists each child. Unsupported hosts report `backlog.capability_unavailable` and retain `fabrica:lineage` in child bodies. Setting `false` disables attachment, not the depth check: the greater of trusted lineage depth and native ancestry counts against `max_depth`.
 * **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers first, then retain the parent as a blocker only where `keep_parent: true`. A replaced parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.
@@ -435,13 +461,15 @@ In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the
 
 ### Private repository wakeups
 
-Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress or change runner behavior. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
+Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
 
 To verify access, request `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` over a trusted HTTPS connection with the explicitly configured `FABRICA_TELEMETRY_READ_TOKEN` in the `Authorization: Bearer` header. Use a separate secret from the ingest token. **The read credential covers the entire API's read surface**; the repository filter is not authorization. Only grant it to clients trusted for all repositories.
 
 Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by default. Missing or incorrect credentials, an ingest-only configuration and anonymous loopback access return `401`, even with `--allow-insecure-no-auth`. Use exactly one `owner/name`, no `agent` and no other topics; invalid filters return `400`. Omitted or empty `topics` still select only the dashboard topics.
 
 A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
+
+For new or existing runners, enable [idle discovery wakeups](./cli.md#idle-discovery-wakeups) at launch only. With an idle test runner, verify that a matching live event causes fresh GitHub discovery before the normal interval and that polling continues if the stream disconnects. Restart without `--wakeup-url` to return to polling alone.
 
 ### SQLite persistence, backup, and retention
 

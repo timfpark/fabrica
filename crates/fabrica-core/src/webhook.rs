@@ -25,6 +25,8 @@ pub enum Wakeup {
 /// Optional, single-consumer input to a runner wait. Keep the ordinary poll timer
 /// running; `None` means the source has stopped. Cancelling a wait is safe.
 pub trait WakeupPort: Send + Sync {
+    /// Start a live wait without replaying hints buffered during earlier work.
+    fn discard_pending(&mut self);
     fn next(&mut self) -> crate::telemetry_api::BoxFuture<'_, Option<Wakeup>>;
 }
 

@@ -19,7 +19,9 @@ use fabrica_core::pool::{
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
 use fabrica_github::gh::{GhClient, SystemGhExecutor};
-use fabrica_github::init::onboard::{BODY, BRANCH, Governance, RepositorySetup, TITLE};
+use fabrica_github::init::onboard::{
+    BODY, BRANCH, DependencyPlan, Governance, RepositorySetup, TITLE,
+};
 use fabrica_github::init::{OnboardingTarget, onboarding_target, preview_setup};
 use fabrica_github::pool::onboard::IdentityPlan;
 use fabrica_github::pool::{ProvisionOptions, load_pool_file};
@@ -92,6 +94,13 @@ fn check_checkout(root: &Path, repo: &str) -> Result<(), &'static str> {
         Err(_) => return Err("cannot read .fabrica/config.yml"),
     }
     Ok(())
+}
+
+fn recheck_checkout(root: &Path, repo: &str) -> Result<(), &'static str> {
+    if resolve_onboarding_origin(root)? != repo {
+        return Err("origin changed since preview");
+    }
+    check_checkout(root, repo)
 }
 
 fn pool_summary(
@@ -273,7 +282,7 @@ async fn show_native(
     repo: &str,
     setup: &RepositorySetup,
     redactor: &mut SecretRedactor,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let yaml = setup.existing.get(CONFIG);
     let cfg = load_yaml(
         yaml.map(String::as_str),
@@ -286,9 +295,9 @@ async fn show_native(
     redactor.register_from_env(&cfg.observability.extra_secret_env_vars, |key| {
         std::env::var(key).ok()
     });
-    let graph = if cfg.backlog.backend == BacklogBackend::Issue
-        && cfg.backlog.dependency_source != DependencySource::Table
-    {
+    let probe = cfg.backlog.backend == BacklogBackend::Issue
+        && cfg.backlog.dependency_source != DependencySource::Table;
+    let graph = if probe {
         gh.probe_work_graph_capabilities(repo).await.ok()
     } else {
         None
@@ -302,7 +311,14 @@ async fn show_native(
     for line in native_preview(&cfg, graph.as_ref()) {
         println!("  {line}");
     }
-    Ok(())
+    match graph {
+        None if probe => Err("cannot preview dependencies; check Issues read access"),
+        Some(caps) if caps.blocked_by => Ok(true),
+        Some(_) if cfg.backlog.dependency_source == DependencySource::Native => {
+            Err("native dependencies required but blocked_by is unavailable")
+        }
+        _ => Ok(false),
+    }
 }
 
 fn show_policy_preview(
@@ -372,6 +388,45 @@ fn show_governance(report: &Governance, redactor: &SecretRedactor) -> Result<(),
     Ok(())
 }
 
+async fn backfill(
+    gh: &GhClient,
+    root: &Path,
+    repo: &str,
+    target: &OnboardingTarget,
+    setup: &RepositorySetup,
+    plan: DependencyPlan<'_>,
+) -> Result<(), &'static str> {
+    let required = plan.native_required();
+    let skipped = plan.has_skipped();
+    if plan.has_missing() {
+        if !required {
+            println!("Type skip to keep using Markdown prerequisites without backfilling.");
+        }
+        let answer =
+            ask("Create only the proposed native blocked_by links (Issues write access)? [y/N]")?;
+        match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" => {}
+            "skip" if !required => {
+                println!("Dependency backfill deferred; no links written.");
+                return Ok(());
+            }
+            _ => return Err("dependency backfill declined; no links written"),
+        }
+        recheck_checkout(root, repo)?;
+        setup.check_target(gh, repo, target).await?;
+        plan.apply(gh, |line| println!("{line}")).await?;
+        if !skipped {
+            println!("Dependency backfill verified.");
+        }
+    }
+    if skipped && required {
+        return Err(
+            "native mode ignores table prerequisites; resolve skipped entries before launch",
+        );
+    }
+    Ok(())
+}
+
 async fn governance(
     gh: &GhClient,
     root: &Path,
@@ -390,10 +445,7 @@ async fn governance(
         ) {
             return Err("activation cancelled; ask a repository administrator to activate the reviewed policy");
         }
-        if resolve_onboarding_origin(root)? != repo {
-            return Err("origin changed since preview");
-        }
-        check_checkout(root, repo)?;
+        recheck_checkout(root, repo)?;
         let verified = setup.activate(gh, repo, target, &plan).await?;
         show_governance(&verified, redactor)?;
         if verified.plan.is_some() {
@@ -458,10 +510,7 @@ async fn identities(
         ) {
             return Err("identity setup cancelled; no pool changes made");
         }
-        if resolve_onboarding_origin(root)? != repo {
-            return Err("origin changed since preview");
-        }
-        check_checkout(root, repo)?;
+        recheck_checkout(root, repo)?;
         let current = setup.governance(gh, repo, target).await?;
         show_governance(&current, redactor)?;
         if current.plan.is_some() {
@@ -469,10 +518,7 @@ async fn identities(
         }
     }
     let pool = plan.apply(cfg, redactor, |line| println!("{line}")).await?;
-    if resolve_onboarding_origin(root)? != repo {
-        return Err("origin changed since preview");
-    }
-    check_checkout(root, repo)?;
+    recheck_checkout(root, repo)?;
     let report = setup.governance(gh, repo, target).await?;
     show_governance(&report, redactor)?;
     if report.plan.is_some() {
@@ -743,7 +789,7 @@ async fn onboard() -> Result<(), &'static str> {
         "Default branch commit: {}. Type cancel to stop.",
         repo_setup.base
     );
-    show_native(&gh, &repo, &repo_setup, &mut redactor).await?;
+    let supports_dependencies = show_native(&gh, &repo, &repo_setup, &mut redactor).await?;
     if let Some(number) = repo_setup.pull {
         review(&repo, number);
         return Ok(());
@@ -794,6 +840,22 @@ async fn onboard() -> Result<(), &'static str> {
         return Err("project_v2 cannot launch on this runner; review the backlog backend manually");
     }
     cfg.merge.check_runner_support()?;
+    let dependencies = if supports_dependencies {
+        let plan = DependencyPlan::preview(&gh, &repo, &cfg.backlog, &setup).await?;
+        if let Some(plan) = &plan {
+            for line in plan.preview_lines() {
+                println!("{line}");
+            }
+            if plan.has_missing() && files != repo_setup.existing {
+                println!(
+                    "  Review links again after merging the setup PR; no dependency writes on this run."
+                );
+            }
+        }
+        plan
+    } else {
+        None
+    };
     let approvals = cfg.review.required_approvals;
     println!("\nPending operator steps:");
     println!(
@@ -816,7 +878,7 @@ async fn onboard() -> Result<(), &'static str> {
             )
         })
     {
-        println!("Repository setup already configured. Checking governance.");
+        println!("Repository setup already configured.");
     } else {
         if !matches!(
             ask("Apply only the proposed repository setup above? [y/N]")?
@@ -826,10 +888,7 @@ async fn onboard() -> Result<(), &'static str> {
         ) {
             return Err("setup cancelled; no changes made");
         }
-        if resolve_onboarding_origin(&root)? != repo {
-            return Err("origin changed since preview");
-        }
-        check_checkout(&root, &repo)?;
+        recheck_checkout(&root, &repo)?;
         if let Some(number) = repo_setup
             .apply(&gh, &repo, &target, &files, &cfg.backlog, &setup)
             .await
@@ -841,6 +900,9 @@ async fn onboard() -> Result<(), &'static str> {
             return Ok(());
         }
         println!("GitHub setup applied; no repository file changes needed.");
+    }
+    if let Some(plan) = dependencies {
+        backfill(&gh, &root, &repo, &target, &repo_setup, plan).await?;
     }
     governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await?;
     identities(&gh, &root, &repo, &target, &repo_setup, &cfg, &redactor).await

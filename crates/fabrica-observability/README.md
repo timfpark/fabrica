@@ -30,7 +30,7 @@ estimated_reading_time: 1
 
 ## Private wakeup subscription
 
-Polling remains the default. This adapter adds no CLI or stage wiring. Construct `WakeupClient` only with an operator-pinned HTTPS origin, a dedicated telemetry read token, one repository and the discovery interval. Never use repository settings or the shipper's ingest URL or credentials. The read token grants API-wide access; the repository filter is not authorization.
+Polling remains the default. [Continuous runners](../../docs/cli.md#idle-discovery-wakeups) construct `WakeupClient` only with an operator-pinned HTTPS origin, a dedicated telemetry read token, one repository and the discovery interval. Never use repository settings or the shipper's ingest URL or credentials. The read token grants API-wide access; the repository filter is not authorization.
 
 `start` returns immediately. Its worker requests only `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` for `acme/demo`, with a sensitive bearer header, no redirects and no replay IDs. Only valid live frames reset the 45-second silence deadline. Lag, resync, disconnect, silence and reconnect signal a refresh through the same one-slot channel. Failures report only a category or HTTP status and retry with exponential jitter capped at the discovery interval. Shutdown or dropping the receiver cancels the worker.
 

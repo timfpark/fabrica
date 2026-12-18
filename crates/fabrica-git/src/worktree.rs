@@ -142,7 +142,10 @@ where
 
 pub(crate) fn scrubbed_git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_dir).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV);
     // Never leak Copilot credentials into Git subprocesses.
     strip_copilot_env_vars(&mut cmd, std::env::vars().map(|(k, _)| k));
     cmd
