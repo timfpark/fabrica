@@ -50,7 +50,9 @@ pub fn native_preview(cfg: &FabricaConfig, graph: Option<&WorkGraphCapabilities>
         lines.push(format!(
             "Native dependencies: {status} (dependency_source={source})."
         ));
-        lines.push("Dependency migration: manual - review `fabrica backlog sync-dependencies` separately; no edges changed or verified.".into());
+        if graph.is_some_and(|caps| caps.blocked_by) {
+            lines.push("Dependency backfill: review existing Backlog prerequisites separately; repository setup never authorizes dependency writes.".into());
+        }
     }
     lines.push(if !cfg.decomposition.native_sub_issues {
         "Sub-issues: explicitly disabled - decomposition.native_sub_issues=false."

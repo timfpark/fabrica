@@ -211,6 +211,12 @@ elif [[ "$ARGS" == *"/graphql"* ]]; then
     if [[ -f "$HOME/backlog" && ! -f "$HOME/pinned" ]]; then pinned=false; fi
     printf '{{"data":{{"repository":{{"issue":{{"isPinned":%s}}}}}}}}' "$pinned"
   elif [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
+    if [[ -f "$HOME/linked" ]]; then cat "$HOME/linked"; exit 0; fi
+    if [[ -f "$HOME/states" ]]; then
+      cat "$HOME/states"
+      if [[ -f "$HOME/next-states" ]]; then mv "$HOME/next-states" "$HOME/states"; fi
+      exit 0
+    fi
     cat <<'JSON'
 {batch_states_resp}
 JSON
@@ -222,6 +228,10 @@ JSON
 JSON
   fi
 elif [[ "$ARGS" == *"/dependencies/blocked_by"* ]]; then
+  if [[ "$ARGS" == *"/issues/12/"* ]]; then
+    hdr "403 Forbidden"; echo '{{"message":"fixture-private-error"}}'; exit 1
+  fi
+  if [[ -f "$HOME/after-link" ]]; then cp "$HOME/after-link" "$HOME/linked"; fi
   hdr "201 Created"
   printf '{{}}'
 elif [[ "$ARGS" == *"/git/ref/heads/trunk"* ]]; then
@@ -316,7 +326,12 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/7"* ]]; then
     hdr "403 Forbidden"; echo '{{"message":"fixture-private-error"}}'; exit 1
   fi
   hdr "200 OK"
-  if [[ -f "$HOME/backlog-issue" ]]; then cat "$HOME/backlog-issue"; exit 0; fi
+  if [[ -f "$HOME/backlog-issue" ]]; then
+    cat "$HOME/backlog-issue"
+    if [[ -f "$HOME/next-backlog" ]]; then mv "$HOME/next-backlog" "$HOME/backlog-issue"; fi
+    exit 0
+  fi
+  if [[ -n "${{TEST_FRESH:-}}" ]]; then echo '{starter_issue}'; exit 0; fi
   cat <<'JSON'
 {{"id":90007,"number":7,"title":"Backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
 JSON
@@ -400,6 +415,7 @@ fi
         batch_states_resp = batch_states_resp,
         graphql_probe_resp = graphql_probe_resp,
         backlog_body = backlog_body,
+        starter_issue = serde_json::json!({"number":7,"title":"Backlog","state":"open","body":fabrica_core::init::STARTER_BACKLOG_ISSUE_BODY}),
     );
 
     let fake_gh = bin_dir.join("gh");
@@ -503,7 +519,12 @@ mod onboard {
         "yes\ncargo test\nbuild, unit tests\n2\nrebase\n.fabrica/**,tools/check\n@acme/team\n";
 
     fn merged(dir: &Path) -> (Command, Value) {
+        fs::write(dir.join("backlog-issue"), backlog_issue("")).unwrap();
         merged_with(dir, "")
+    }
+
+    fn backlog_issue(rows: &str) -> String {
+        json!({"number":7,"title":"Backlog","state":"open","body":format!("{STARTER_BACKLOG_ISSUE_BODY}{rows}")}).to_string()
     }
 
     fn merged_with(dir: &Path, extra: &str) -> (Command, Value) {
@@ -771,7 +792,8 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
     fn handoff_requires_a_readable_pinned_backlog_and_resumes_after_manual_repair() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
-        let (mut cmd, plan) = merged(dir);
+        // Exercise final validation independently of the earlier native backfill preview.
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: table}\n");
         provisioned(dir, &mut cmd);
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
         let ids = [1, 2, 3];
@@ -949,9 +971,11 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
                 text.contains("native requires blocked_by"),
                 source == "native"
             );
+            assert_eq!(text.contains("Create and activate"), source == "merged");
             cmd.env("DENY_PROBE", "1");
             let text = run(&mut cmd, "y\nno\n", false);
             assert!(text.contains("blocked_by access unknown"), "{text}");
+            assert!(!text.contains("Create and activate"));
             assert!(
                 !text.contains("fall back to table") && !text.contains("fixture-private-error")
             );
@@ -961,6 +985,183 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
                     .contains("POST /repos/")
             );
         }
+    }
+
+    fn dependency_states(linked: bool) -> String {
+        let issue = |nodes: Vec<Value>| {
+            json!({"__typename":"Issue","state":"OPEN",
+            "blockedBy":{"totalCount":nodes.len(),"pageInfo":{"hasNextPage":false},"nodes":nodes}})
+        };
+        let blockers = if linked {
+            vec![json!({"number":10,"state":"OPEN","repository":{"nameWithOwner":"acme/demo"}})]
+        } else {
+            vec![]
+        };
+        json!({"data":{"repository":{"i10":issue(vec![]),"i11":issue(blockers),"i12":issue(vec![])}}}).to_string()
+    }
+
+    #[test]
+    fn dependency_backfill_confirms_configured_issue_verifies_and_reruns_without_writes() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "backlog: {issue: 8}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("after-link"), dependency_states(true)).unwrap();
+        for answer in ["", "\n", "no\n", "cancel\n"] {
+            let text = run(&mut cmd, &format!("y\n{answer}"), false);
+            assert!(
+                text.contains("acme/demo#8") && text.contains("#11 <- #10"),
+                "{text}"
+            );
+            assert!(!text.contains("Dependency backfill verified"));
+        }
+        let text = run(&mut cmd, "y\nyes\nlater\n", true);
+        assert!(text.contains("Dependency backfill verified"), "{text}");
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("[ALREADY_EXISTS] #11 <- #10") && !text.contains("Create only"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let writes: Vec<_> = calls.lines().filter(|l| !preview_read(l)).collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].contains("POST /repos/acme/demo/issues/11/dependencies/blocked_by")
+                && writes[0].contains("\"issue_id\":90010")
+        );
+        assert!(!calls.contains("/issues/7") && !calls.contains("/issues?"));
+    }
+
+    const CHILD: &str = "| 11 | #11 Child | backlog | | Waiting | #10 |\n";
+    const SECOND: &str = "| 12 | #12 Second | backlog | | Waiting | #10 |\n";
+
+    #[test]
+    fn repository_consent_only_pins_the_backlog_and_merged_can_defer_backfill() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("backlog"), "").unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            dir.join("pinned").exists() && text.contains("Create only"),
+            "{text}"
+        );
+        let text = run(&mut cmd, "y\nskip\nlater\n", true);
+        assert!(
+            text.contains("backfill deferred") && text.contains("Governance verified"),
+            "{text}"
+        );
+        cmd.env("DENY_BACKLOG_READ", "1");
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            text.contains("Issues read access") && !text.contains("fixture-private-error"),
+            "{text}"
+        );
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("/dependencies/blocked_by")
+        );
+    }
+
+    #[test]
+    fn native_mode_does_not_claim_readiness_with_skipped_prerequisites() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: native}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(
+            dir.join("backlog-issue"),
+            backlog_issue("| 10 | #10 Self | backlog | | | #10 |\n"),
+        )
+        .unwrap();
+        let text = run(&mut cmd, "y\nlater\n", false);
+        assert!(
+            text.contains("[SKIPPED] #10 <- #10") && text.contains("resolve skipped entries"),
+            "{text}"
+        );
+        assert!(!text.contains("Dependency backfill verified") && !text.contains("Create only"));
+        assert!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
+    }
+
+    #[test]
+    fn dependency_consent_does_not_cover_changed_backlog_graph_or_default_head() {
+        for change in ["backlog", "graph", "head"] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path();
+            let (mut cmd, _) = merged_with(dir, "");
+            fs::write(dir.join("backlog-issue"), backlog_issue(CHILD)).unwrap();
+            fs::write(dir.join("states"), dependency_states(false)).unwrap();
+            match change {
+                "backlog" => fs::write(
+                    dir.join("next-backlog"),
+                    backlog_issue(&format!("{CHILD}{SECOND}")),
+                )
+                .unwrap(),
+                "graph" => fs::write(dir.join("next-states"), dependency_states(true)).unwrap(),
+                _ => {
+                    cmd.env("MOVE_HEAD", "1");
+                }
+            }
+            let text = run(&mut cmd, "y\nyes\n", false);
+            assert!(
+                text.contains("#11 <- #10") && text.contains("changed since preview"),
+                "{text}"
+            );
+            assert!(
+                fs::read_to_string(dir.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .all(preview_read)
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_backfill_reports_invalid_entries_partial_failure_and_missing_readback() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, _) = merged_with(dir, "");
+        let rows = format!(
+            "{CHILD}{SECOND}| 13 | #13 Bad | backlog | | | TBD |\n| 10 | #10 Self | backlog | | | #10 |\n"
+        );
+        fs::write(dir.join("backlog-issue"), backlog_issue(&rows)).unwrap();
+        fs::write(dir.join("states"), dependency_states(false)).unwrap();
+        fs::write(dir.join("after-link"), dependency_states(true)).unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        for expected in [
+            "#13",
+            "invalid_prerequisite",
+            "[SKIPPED] #10 <- #10",
+            "[VERIFIED] #11 <- #10",
+            "[FAILED] #12 <- #10",
+            "Issues write",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(
+            !text.contains("fixture-private-error")
+                && !text.contains("Dependency backfill verified")
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("/dependencies/blocked_by").count(), 2);
+        assert!(!calls.contains("PATCH ") && !calls.contains("DELETE "));
+
+        fs::remove_file(dir.join("linked")).unwrap();
+        fs::remove_file(dir.join("after-link")).unwrap();
+        fs::write(dir.join("backlog-issue"), backlog_issue(CHILD)).unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            text.contains("[UNVERIFIED] #11 <- #10")
+                && !text.contains("Dependency backfill verified"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1269,7 +1470,9 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         fs::write(dir.join("active"), policy.as_json()["rules"].to_string()).unwrap();
         let text = run(&mut cmd, "yes\nlater\n", true);
         assert!(
-            text.contains("already configured") && text.contains("Governance verified"),
+            text.contains("already configured")
+                && text.contains("Governance verified")
+                && text.contains("No missing valid links"),
             "{text}"
         );
         assert_eq!(before, git(&root, &["status", "--porcelain"]));
@@ -1300,7 +1503,10 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
                 && calls.contains("\"ref\":\"refs/heads/fabrica/onboard\"")
         );
         assert!(
-            !calls.contains("/merge ") && !calls.contains("/rulesets") && !calls.contains("notes")
+            !calls.contains("/merge ")
+                && !calls.contains("/rulesets")
+                && !calls.contains("notes")
+                && !calls.contains("/dependencies/blocked_by")
         );
         provisioned(dir, &mut cmd);
         cmd.env_remove("COPILOT_HOME")
