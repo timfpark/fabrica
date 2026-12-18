@@ -1117,13 +1117,16 @@ pub fn build_stage5a_feedback_entries(
             let _ = write!(loc, ", start_side={}", side(start));
         }
         let _ = writeln!(body, "Thread `{}` ({loc}):", thread.id);
+        let mut inline_comment_starts = Vec::with_capacity(thread.comments.len());
         for c in &thread.comments {
+            inline_comment_starts.push(body.len());
             let _ = writeln!(body, "- @{}:\n{}", c.author, c.body);
         }
         thread_entries.push(CommentEntry {
             id: thread.id.clone(),
             resolved: false,
             body,
+            inline_comment_starts,
         });
     }
 
@@ -1133,14 +1136,14 @@ pub fn build_stage5a_feedback_entries(
         }
         let syn_id = format!("review:{}", rev.id);
         expected_ids.push(syn_id.clone());
-        thread_entries.push(CommentEntry {
-            id: syn_id.clone(),
-            resolved: false,
-            body: format!(
+        thread_entries.push(CommentEntry::new(
+            syn_id.clone(),
+            false,
+            format!(
                 "Review `{syn_id}` by @{} (CHANGES_REQUESTED):\n{}",
                 rev.author, rev.body
             ),
-        });
+        ));
     }
 
     FeedbackReviewEntries {
@@ -1161,11 +1164,7 @@ fn format_pr_review_thread_entry(thread: &PrReviewThread) -> CommentEntry {
     for c in &thread.comments {
         let _ = writeln!(body, "- @{}: {}", c.author, c.body);
     }
-    CommentEntry {
-        id: thread.id.clone(),
-        resolved: thread.is_resolved,
-        body,
-    }
+    CommentEntry::new(thread.id.clone(), thread.is_resolved, body)
 }
 
 fn format_pr_review_body_entry(review: &PrReview, resolved: bool) -> Option<CommentEntry> {
@@ -1180,14 +1179,14 @@ fn format_pr_review_body_entry(review: &PrReview, resolved: bool) -> Option<Comm
     } else {
         state.as_str()
     };
-    Some(CommentEntry {
-        id: id.clone(),
+    Some(CommentEntry::new(
+        id.clone(),
         resolved,
-        body: format!(
+        format!(
             "Review `{id}` by @{} ({state_label}):\n{trimmed_body}",
             review.author
         ),
-    })
+    ))
 }
 
 fn is_stage5a_feedback_summary_comment(
@@ -1205,15 +1204,15 @@ fn is_stage5a_feedback_summary_comment(
 }
 
 fn format_feedback_summary_entry(comment: &PrConversationComment) -> CommentEntry {
-    CommentEntry {
-        id: format!("pr-comment:{}", comment.id),
-        resolved: true,
-        body: format!(
+    CommentEntry::new(
+        format!("pr-comment:{}", comment.id),
+        true,
+        format!(
             "PR feedback summary by @{}:\n{}",
             comment.author_login,
             comment.body.trim()
         ),
-    }
+    )
 }
 
 /// Read-only Stage 5a history, newest activity first, with undated items last.
@@ -1317,11 +1316,11 @@ pub fn build_stage7_followup_review_entries(
     let mut entries: Vec<CommentEntry> =
         threads.iter().map(format_pr_review_thread_entry).collect();
     for c in pr_comments {
-        entries.push(CommentEntry {
-            id: format!("pr-comment:{}", c.id),
-            resolved: true,
-            body: format!("PR comment by @{}: {}", c.author_login, c.body),
-        });
+        entries.push(CommentEntry::new(
+            format!("pr-comment:{}", c.id),
+            true,
+            format!("PR comment by @{}: {}", c.author_login, c.body),
+        ));
     }
     entries.extend(build_review_body_entries(reviews, true));
     entries
