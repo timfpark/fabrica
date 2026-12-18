@@ -1827,12 +1827,61 @@ echo "$cap" >> "{0}"
     }
 
     #[cfg(unix)]
+    const INCOMPLETE_MODEL_USAGE: &str = r#"{"modelMetrics":{"first":{"totalNanoAiu":4000000000},"second":{"aiCreditsStatus":"unavailable","usage":{"inputTokens":7}}}}"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decomposition_accepts_valid_output_but_blocks_critique_on_incomplete_model_credits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = tmp.path().join("calls");
+        let payload = json!({
+            "schema_version": 1, "stage": "decomposition", "summary": "Plan",
+            "verdict": "already_atomic", "rationale": "One operation"
+        });
+        let message = json!({"type":"assistant.message", "data":{"content":format!("<!-- fabrica:output:start -->\n{payload}\n<!-- fabrica:output:end -->")}});
+        let fake = write_exec_script(
+            tmp.path(),
+            "fake-planning",
+            &format!(
+                r#"#!/bin/sh
+echo call >> "{}"
+printf '%s\n' '{message}'
+printf '%s\n' '{{"type":"result","usage":{INCOMPLETE_MODEL_USAGE}}}'
+"#,
+                calls.display()
+            ),
+        );
+        let harness = interruption_harness(&fake, Arc::default());
+        let mut cfg = FabricaConfig::default();
+        cfg.decomposition.max_credits = Some(5.0);
+        let mut req = base_request(tmp.path().into(), tmp.path().join("home"));
+        req.stage = ReasoningStage::Decomposition;
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let result = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, StageOutcome::Success);
+        assert_eq!(result.usage.unwrap().input_tokens, Some(7));
+
+        req.stage = ReasoningStage::DecompositionCritique;
+        assert!(matches!(
+            harness.execute_stage(&cfg, &req, &mut budget).await,
+            Err(HarnessError::PlanningCredits(
+                PlanningCreditError::Unavailable
+            ))
+        ));
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "call\n");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn decomposition_skips_repair_on_exhausted_or_unknown_credits() {
         for (usage, reason) in [
             (r#"{"ai_credits":5}"#, "exhausted"),
             (r#"{"ai_credits":-1}"#, "unavailable"),
             (r#"{"input_tokens":4}"#, "unavailable"),
+            (INCOMPLETE_MODEL_USAGE, "unavailable"),
             ("", "unavailable"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
