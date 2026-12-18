@@ -746,6 +746,93 @@ fn open_snapshot(number: u64) -> GitHubIssueSnapshot {
 }
 
 #[tokio::test]
+async fn reconciled_snapshots_do_not_resolve_a_recurrence_after_the_native_event() {
+    use fabrica_core::escalations::EscalationStatus::{Resolved, Unknown};
+    use fabrica_core::telemetry::DiagnosticTarget::Issue;
+
+    let repo = "octo/demo";
+    let at = dt("2026-12-11T10:00:00Z");
+    for pr in [None, Some(22)] {
+        let reconciler = spy_reconciler();
+        let (store, client) = (&reconciler.store, &reconciler.client);
+        let mut first = make_runner_event(
+            events::ESCALATION_TRIGGERED,
+            "agent",
+            None,
+            1,
+            pr,
+            at - chrono::Duration::minutes(1),
+            Map::new(),
+        );
+        first.event_id = "first".into();
+        let mut next = first.clone();
+        next.ts = at;
+        next.event_id = "recurrence".into();
+        store.ingest_events(&[next, first]).await.unwrap();
+        let mut issue = open_snapshot(1);
+        let action = if let Some(number) = pr {
+            client.set_pr_snapshot(
+                repo,
+                GitHubPrSnapshot {
+                    number,
+                    state: "closed".into(),
+                    created_at: issue.created_at,
+                    merged_at: Some(at),
+                    merged_by: None,
+                    merge_commit_sha: None,
+                    closed_at: Some(at),
+                    updated_at: at,
+                },
+                "pr",
+            );
+            "merged"
+        } else {
+            issue.state = "closed".into();
+            issue.closed_at = Some(at);
+            "closed"
+        };
+        client.set_issue_snapshot(repo, issue, "issue");
+        let number = pr.unwrap_or(1);
+        client.set_timeline(
+            repo,
+            number,
+            vec![StoredGitHubTimelineEvent {
+                repo: repo.into(),
+                entity_type: "issue".into(),
+                entity_number: number,
+                github_event_id: "native".into(),
+                event_type: action.into(),
+                actor: None,
+                label_name: None,
+                pr_number: None,
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: at,
+            }],
+            "timeline",
+        );
+        if let Some(pr) = pr {
+            reconciler.reconcile_escalation_pr(repo, pr).await.unwrap();
+        }
+        for _ in 0..2 {
+            reconciler
+                .reconcile_issue(repo, 1, None, at)
+                .await
+                .unwrap()
+                .unwrap();
+            let facts = store.get_issue_github_timeline(repo, 1).await.unwrap();
+            assert_eq!(facts.iter().filter(|e| e.event_type == action).count(), 2);
+            let snapshot = crate::query_escalations(store.as_ref(), repo, None)
+                .await
+                .unwrap();
+            let history = &snapshot.items[&Issue(1)];
+            assert_eq!(history.previous[0].status, Resolved { at });
+            assert_eq!(history.latest.status, Unknown);
+        }
+    }
+}
+
+#[tokio::test]
 async fn direct_and_sweep_reads_are_keyed_and_preserve_stored_evidence() {
     let repo = "octo/demo";
     let reconciler = spy_reconciler();

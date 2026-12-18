@@ -236,13 +236,97 @@ fn record_merge<'a>(
     }
 }
 
+fn index_github<'a>(
+    evidence: &mut Evidence<'a>,
+    repo: &str,
+    github: &'a [StoredGitHubTimelineEvent],
+) {
+    use DiagnosticTarget::{Issue, Pr};
+
+    let mut seen = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    for e in github.iter().filter(|e| e.repo == repo) {
+        let target = match e.entity_type.as_str() {
+            "issue" => Issue(e.entity_number),
+            "pr" => Pr(e.entity_number),
+            _ => continue,
+        };
+        if !seen.insert((target, &e.github_event_id)) {
+            continue;
+        }
+        let key = (
+            e.occurred_at,
+            e.github_event_id.as_str(),
+            Source::GitHub(target),
+        );
+        let change = match e.event_type.as_str() {
+            "labeled" | "unlabeled" => {
+                let Some(label) = e.label_name.as_deref().and_then(blocker) else {
+                    continue;
+                };
+                Change::Label(label, e.event_type == "labeled")
+            }
+            "closed" => {
+                if let Issue(n) = target
+                    && e.github_event_id == format!("snapshot:issue:{n}:closed")
+                {
+                    snapshots.push((key, target, Change::Closed, None));
+                    continue;
+                }
+                Change::Closed
+            }
+            "reopened" => Change::Reopened,
+            "merged" => {
+                let (issue, pr) = match target {
+                    Issue(n) => (Some(n), e.pr_number),
+                    Pr(n) => (None, Some(n)),
+                };
+                if let Some(n) = pr
+                    && e.github_event_id == format!("snapshot:pr:{n}:merged")
+                {
+                    snapshots.push((key, Pr(n), Change::Merged(pr), issue));
+                    continue;
+                }
+                record_merge(evidence, issue, pr, key);
+                continue;
+            }
+            _ => continue,
+        };
+        evidence.entry(target).or_default().push((key, change));
+    }
+
+    // Resolve snapshots only after indexing all native transitions. An issue-scoped
+    // PR snapshot also links the issue to the merge's original replay position.
+    for (snapshot, target, change, issue) in snapshots {
+        let changes = evidence.entry(target).or_default();
+        let native = changes
+            .iter()
+            .filter(|((at, _, source), c)| {
+                *at == snapshot.0 && matches!(source, Source::GitHub(_)) && *c == change
+            })
+            .map(|&(key, _)| key)
+            .min();
+        if native.is_none() {
+            changes.push((snapshot, change));
+        }
+        if let Some(n) = issue
+            && native.is_none_or(|key| key.2 != Source::GitHub(Issue(n)))
+        {
+            evidence
+                .entry(Issue(n))
+                .or_default()
+                .push((native.unwrap_or(snapshot), change));
+        }
+    }
+}
+
 fn index_evidence<'a>(
     repo: &str,
     runner: &'a [StoredTelemetryEvent],
     github: &'a [StoredGitHubTimelineEvent],
     lifecycles: &IssueLifecycleMap,
 ) -> Evidence<'a> {
-    use DiagnosticTarget::{Issue, Pr};
+    use DiagnosticTarget::Issue;
 
     let mut evidence = Evidence::new();
     let mut seen = BTreeSet::new();
@@ -267,42 +351,7 @@ fn index_evidence<'a>(
             _ => {}
         }
     }
-    let mut seen = BTreeSet::new();
-    for e in github.iter().filter(|e| e.repo == repo) {
-        let target = match e.entity_type.as_str() {
-            "issue" => Issue(e.entity_number),
-            "pr" => Pr(e.entity_number),
-            _ => continue,
-        };
-        if !seen.insert((target, &e.github_event_id)) {
-            continue;
-        }
-        let key = (
-            e.occurred_at,
-            e.github_event_id.as_str(),
-            Source::GitHub(target),
-        );
-        let change = match e.event_type.as_str() {
-            "labeled" | "unlabeled" => {
-                let Some(label) = e.label_name.as_deref().and_then(blocker) else {
-                    continue;
-                };
-                Change::Label(label, e.event_type == "labeled")
-            }
-            "closed" => Change::Closed,
-            "reopened" => Change::Reopened,
-            "merged" => {
-                let (issue, pr) = match target {
-                    Issue(n) => (Some(n), e.pr_number),
-                    Pr(n) => (None, Some(n)),
-                };
-                record_merge(&mut evidence, issue, pr, key);
-                continue;
-            }
-            _ => continue,
-        };
-        evidence.entry(target).or_default().push((key, change));
-    }
+    index_github(&mut evidence, repo, github);
     for lc in lifecycles.values().filter(|lc| lc.repo == repo) {
         let changes = evidence.entry(Issue(lc.issue_number)).or_default();
         let consistent = match lc.status {

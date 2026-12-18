@@ -4933,7 +4933,7 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
             None,
         )
     };
-    let mut boundary = [
+    let mut boundary = vec![
         trigger("b6", Some(6), None, 13),
         completion("a6", 6),
         completion("c7", 7),
@@ -4946,21 +4946,36 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
         trigger("first7", Some(7), None, 12),
         trigger("first8", Some(8), None, 12),
         trigger("first9", Some(9), None, 12),
+        trigger("first14", Some(14), None, 12),
+        trigger("b14", Some(14), None, 13),
+        trigger("b15", Some(15), Some(115), 13),
+        trigger("b16", Some(16), None, 13),
     ];
-    let mut labels = [
+    let mut timeline = vec![
         milestone("issue", 9, "c9", "unlabeled", 13),
         milestone("issue", 10, "b10", "unlabeled", 13),
         milestone("issue", 8, "a8", "unlabeled", 13),
         milestone("issue", 8, "block8", "labeled", 11),
         milestone("issue", 9, "block9", "labeled", 11),
+        // Only the snapshot is redundant, not the two native closures.
+        milestone("issue", 14, "a14", "closed", 13),
+        milestone("issue", 14, "c14", "closed", 13),
+        milestone("issue", 14, "snapshot:issue:14:closed", "closed", 13),
+        milestone("pr", 115, "c15", "closed", 13),
+        StoredGitHubTimelineEvent {
+            pr_number: Some(116),
+            ..milestone("issue", 15, "snapshot:pr:116:merged", "merged", 13)
+        },
+        milestone("issue", 16, "earlier", "closed", 12),
+        milestone("issue", 16, "snapshot:issue:16:closed", "closed", 14),
     ];
     store
-        .upsert_github_timeline_events(&labels[..2])
+        .upsert_github_timeline_events(&timeline[..2])
         .await
         .unwrap();
     store.ingest_events(&boundary).await.unwrap();
     store
-        .upsert_github_timeline_events(&labels[2..])
+        .upsert_github_timeline_events(&timeline[2..])
         .await
         .unwrap();
     let snapshot = query_escalations(store, repo, None).await.unwrap();
@@ -4971,15 +4986,24 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
         (8, resolved, Unknown),
         (9, Outstanding, resolved),
         (10, Unknown, resolved),
+        (14, resolved, resolved),
     ] {
         let history = &snapshot.items[&Issue(n)];
         assert_eq!(history.previous.len(), 1);
         assert_eq!(history.previous[0].status, before, "issue {n}");
         assert_eq!(history.latest.status, after, "issue {n}");
     }
+    assert_eq!(snapshot.items[&Issue(15)].latest.status, Unknown);
+    assert_eq!(
+        snapshot.items[&Issue(16)].latest.status,
+        Resolved { at: at(14) }
+    );
     boundary.reverse();
-    labels.reverse();
-    store.upsert_github_timeline_events(&labels).await.unwrap();
+    timeline.reverse();
+    store
+        .upsert_github_timeline_events(&timeline)
+        .await
+        .unwrap();
     store.ingest_events(&boundary).await.unwrap();
     assert_eq!(
         query_escalations(store, repo, None).await.unwrap(),
@@ -5002,6 +5026,95 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
     assert_eq!(
         fleet[&(repo.into(), "original".into())],
         (snapshot.items[&Issue(9)].latest.clone().into(), 0)
+    );
+
+    // Put the recurrence between the native and snapshot IDs in both directions.
+    // Issue-only triggers also need the PR timeline position, not just the snapshot.
+    let mut replay = Vec::new();
+    let mut expected = Vec::new();
+    for (offset, native, recurrence, reverse, before, after) in [
+        (0, "a", "m", false, resolved, Unknown),
+        (1, "a", "m", true, resolved, Unknown),
+        (2, "z", "t", false, Unknown, resolved),
+        (3, "z", "t", true, Unknown, resolved),
+    ] {
+        for (issue, pr, trigger_pr) in [
+            (20 + offset, None, None),
+            (30 + offset, Some(130 + offset), Some(130 + offset)),
+            (40 + offset, Some(140 + offset), None),
+        ] {
+            let agent = format!("agent-{issue}");
+            let state = make_fleet_state(repo, &agent, "run", RunnerState::Idle, None, at(14));
+            store.upsert_fleet_state(&state).await.unwrap();
+            let mut triggers = [("first", 12), (recurrence, 13)].map(|(id, minute)| {
+                let mut e = trigger(&format!("{id}-{issue}"), Some(issue), trigger_pr, minute);
+                e.agent.clone_from(&agent);
+                e
+            });
+            let (kind, number, action) = match pr {
+                Some(p) => ("pr", p, "merged"),
+                None => ("issue", issue, "closed"),
+            };
+            let id = format!("snapshot:{kind}:{number}:{action}");
+            let mut facts = [
+                milestone(kind, number, native, action, 13),
+                StoredGitHubTimelineEvent {
+                    pr_number: pr,
+                    ..milestone("issue", issue, &id, action, 13)
+                },
+            ];
+            if reverse {
+                triggers.reverse();
+                facts.reverse();
+            }
+            store.ingest_events(&triggers).await.unwrap();
+            store
+                .upsert_github_timeline_events(&facts[..1])
+                .await
+                .unwrap();
+            if reverse {
+                let fallback = query_escalations(store, repo, None).await.unwrap();
+                let history = &fallback.items[&Issue(issue)];
+                assert_eq!(
+                    (history.previous[0].status, history.latest.status),
+                    (after, before)
+                );
+            }
+            store
+                .upsert_github_timeline_events(&facts[1..])
+                .await
+                .unwrap();
+            replay.extend(facts);
+            expected.push((issue, agent, before, after));
+        }
+    }
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    let fleet = store
+        .list_fleet_escalations(Some(repo), None)
+        .await
+        .unwrap();
+    for (issue, agent, before, after) in expected {
+        let history = &snapshot.items[&Issue(issue)];
+        assert_eq!(history.previous.len(), 1);
+        assert_eq!(history.previous[0].status, before, "issue {issue}");
+        assert_eq!(history.latest.status, after, "issue {issue}");
+        assert_eq!(
+            fleet[&(repo.into(), agent)],
+            (history.latest.clone().into(), 0)
+        );
+    }
+    replay.reverse();
+    store.upsert_github_timeline_events(&replay).await.unwrap();
+    assert_eq!(
+        query_escalations(store, repo, None).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store
+            .list_fleet_escalations(Some(repo), None)
+            .await
+            .unwrap(),
+        fleet
     );
     snapshot
 }
