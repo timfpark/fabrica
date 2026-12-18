@@ -12,9 +12,9 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
     IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
     ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
-    normalize_issue_lifecycle_statuses,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
+    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
+    UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -89,6 +89,7 @@ impl IndexedUnit {
 #[derive(Default)]
 struct StoreState {
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
+    repairs: BTreeSet<TimelineRepairKey>,
     completed_webhooks: BTreeMap<WebhookDeliveryKey, DateTime<Utc>>,
     next_seq: i64,
     event_ids: HashSet<String>,
@@ -421,6 +422,43 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .repairs
+                .iter()
+                .filter(|key| after.as_ref().is_none_or(|cursor| *key > cursor))
+                .take(limit.min(MAX_PENDING_WEBHOOKS) as usize)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let key = (repo.to_owned(), target);
+            if pending {
+                state.repairs.insert(key);
+            } else {
+                state.repairs.remove(&key);
+            }
+            Ok(())
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -441,6 +479,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
             }
             let mut inserted = 0usize;
             for ev in batch.events {
+                if ev.is_provisional() {
+                    state.repairs.insert((
+                        ev.repo.clone(),
+                        GitHubTimelineTarget::from_entity(&ev.entity_type, ev.entity_number)?,
+                    ));
+                }
                 if let Some(link) = batch.legacy_links.get(&ev.github_event_id) {
                     let legacy = StoredGitHubTimelineEvent {
                         github_event_id: link.github_event_id.clone(),

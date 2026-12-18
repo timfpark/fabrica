@@ -794,6 +794,8 @@ pub enum GitHubTimelineTarget {
     Pr(u64),
 }
 
+pub type TimelineRepairKey = (String, GitHubTimelineTarget);
+
 impl GitHubTimelineTarget {
     pub fn entity_type(self) -> &'static str {
         match self {
@@ -3394,6 +3396,23 @@ pub trait TelemetryStore: Send + Sync {
         repo: &'a str,
     ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>;
 
+    /// Page durable obligations across repositories, strictly after the last key.
+    /// Unlike provisional rows these survive replacement until lifecycle publication.
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>>;
+
+    /// Schedule missing evidence or acknowledge a fully rebuilt thread. Provisional
+    /// writes also schedule their own thread in the timeline transaction.
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+
     /// Atomically upsert observations, retire provisional transitions strictly
     /// within replacement coverage and refresh affected work projections.
     /// Retire legacy `connected` rows only with the same target, former ID,
@@ -3875,6 +3894,29 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded timeline_repair_batch [$($except)*] {
+            fn timeline_repair_batch(
+                &$self,
+                after: Option<$crate::telemetry_api::TimelineRepairKey>,
+                limit: u32,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<Vec<$crate::telemetry_api::TimelineRepairKey>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.timeline_repair_batch(after, limit)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded set_timeline_repair [$($except)*] {
+            fn set_timeline_repair<'a>(
+                &'a $self,
+                repo: &'a str,
+                target: $crate::telemetry_api::GitHubTimelineTarget,
+                pending: bool,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.set_timeline_repair(repo, target, pending)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded apply_github_timeline [$($except)*] {
             fn apply_github_timeline(
                 &$self,
@@ -4458,6 +4500,12 @@ macro_rules! delegate_telemetry_store {
     (@validate_except pending_timeline_repairs $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except timeline_repair_batch $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except set_timeline_repair $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except apply_github_timeline $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4567,6 +4615,8 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded expire_webhooks [expire_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_timeline_repairs [pending_timeline_repairs $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded timeline_repair_batch [timeline_repair_batch $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded set_timeline_repair [set_timeline_repair $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8934,6 +8984,23 @@ mod tests {
             ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>
             {
                 Box::pin(ready(Ok(BTreeSet::new())))
+            }
+
+            fn timeline_repair_batch(
+                &self,
+                _: Option<TimelineRepairKey>,
+                _: u32,
+            ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn set_timeline_repair<'a>(
+                &'a self,
+                _: &'a str,
+                _: GitHubTimelineTarget,
+                _: bool,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
             }
 
             fn apply_github_timeline(

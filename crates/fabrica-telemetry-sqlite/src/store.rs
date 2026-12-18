@@ -21,9 +21,9 @@ use fabrica_core::telemetry_api::{
     IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
     IssueParticipantRecord, IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord,
     ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection, derive_issue_participant,
-    normalize_issue_lifecycle_statuses,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
+    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
+    derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -39,6 +39,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 500;
 const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
+const SCHEDULE_REPAIR: &str =
+    "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
+    VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING";
 
 const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, \
@@ -1523,6 +1526,60 @@ impl TelemetryStore for SqliteTelemetryStore {
         }))
     }
 
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let (repo, target) = after.unwrap_or((String::new(), GitHubTimelineTarget::Issue(0)));
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo, entity_type, entity_number FROM github_timeline_repairs
+                 WHERE (repo, entity_type, entity_number) > (?1, ?2, ?3)
+                 ORDER BY repo, entity_type, entity_number LIMIT ?4",
+                )
+                .map_err(webhook_error)?;
+            let mut rows = stmt
+                .query(params![
+                    repo,
+                    target.entity_type(),
+                    u64_to_i64(target.number(), "entity_number")?,
+                    limit.min(MAX_PENDING_WEBHOOKS)
+                ])
+                .map_err(webhook_error)?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next().map_err(webhook_error)? {
+                let kind: String = get_col(row, "entity_type")?;
+                let n = i64_to_u64(get_col(row, "entity_number")?, "entity_number")?;
+                keys.push((
+                    get_col(row, "repo")?,
+                    GitHubTimelineTarget::from_entity(&kind, n)?,
+                ));
+            }
+            Ok(keys)
+        }))
+    }
+
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let sql = if pending {
+                SCHEDULE_REPAIR
+            } else {
+                "DELETE FROM github_timeline_repairs WHERE repo = ?1 AND entity_type = ?2 AND entity_number = ?3"
+            };
+            conn.execute(sql, params![repo, target.entity_type(), u64_to_i64(target.number(), "entity_number")?])
+                .map_err(webhook_error)?;
+            Ok(())
+        }))
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -1607,6 +1664,10 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "failed upserting github_timeline_events row: {err}"
                         ))
                     })?;
+                    if ev.is_provisional() {
+                        tx.execute(SCHEDULE_REPAIR, params![ev.repo, ev.entity_type, entity_num])
+                            .map_err(webhook_error)?;
+                    }
                     affected.insert((&ev.repo, entity_num, pr_num));
                 }
                 for (repo, number, pr) in affected {

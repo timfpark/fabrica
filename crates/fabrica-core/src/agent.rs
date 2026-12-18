@@ -2114,7 +2114,38 @@ pub trait LocalCheckRunnerPort: Send + Sync {
     ) -> BoxFuture<'a, Result<LocalGateCommandResult, AgentPortError>>;
 }
 
-/// One conditional GET per call, with no retries, token minting or implicit hydration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftEventKind {
+    Queued,
+    Withdrawn,
+    Draft,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftEvent {
+    pub id: String,
+    pub actor: String,
+    pub kind: DraftEventKind,
+    pub at: DateTime<Utc>,
+}
+
+/// One uncached GitHub view of the PR, its unique local closing issue and
+/// complete queue/Draft history in timeline order.
+pub struct PromotionSnapshot {
+    pub detail: AgentPullRequestDetail,
+    pub default_branch: String,
+    pub base_sha: String,
+    pub issue_open: bool,
+    pub issue_labels: Vec<String>,
+    pub assignees: Vec<String>,
+    pub backlog_owner: Option<String>,
+    pub delivery_pending: bool,
+    pub blocking_review: bool,
+    pub history: Vec<DraftEvent>,
+}
+
+/// One request per call, with no retries, token minting or implicit hydration.
 /// Oversized CI responses must fail rather than return partial evidence.
 pub trait ObservationPort: Send + Sync {
     fn policy_revision<'a>(
@@ -2140,10 +2171,27 @@ pub trait ObservationPort: Send + Sync {
         repo: &'a str,
         head: &'a str,
         kind: CiCheckKind,
+        mode: CiReadMode,
     ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>>;
+
+    fn promotion_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        backlog: Option<u64>,
+    ) -> BoxFuture<'a, Result<PromotionSnapshot, AgentPortError>>;
+
+    /// The only reconciliation write. Even success requires live verification.
+    fn promote<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>>;
 
     /// Includes shared foreground throttling and the reserved quota for liveness.
     fn retry_after(&self) -> Duration;
+
+    /// Admission must leave capacity for the mutation and complete read-back.
+    fn has_promotion_budget(&self) -> bool;
 }
 
 /// Outbound runtime port for time, cancellable sleeps, jitter, and shutdown polling.

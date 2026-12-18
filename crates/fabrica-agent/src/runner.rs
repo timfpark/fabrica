@@ -310,7 +310,7 @@ pub struct IssueAgentRunner {
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
     poll_write_permission_cache: Mutex<BTreeMap<String, bool>>,
     observed_split_approvals: BTreeMap<u64, String>,
-    observed_ci: Mutex<BTreeMap<String, BTreeSet<CiContext>>>,
+    observed_ci: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     delivery: Option<DeliveryEvidence>,
@@ -332,7 +332,7 @@ impl IssueAgentRunner {
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
             poll_write_permission_cache: Mutex::new(BTreeMap::new()),
             observed_split_approvals: BTreeMap::new(),
-            observed_ci: Mutex::default(),
+            observed_ci: Arc::default(),
             ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
             delivery: None,
@@ -981,10 +981,6 @@ impl IssueAgentRunner {
             self.seed_observation(&open_prs);
         }
         let heads: BTreeSet<_> = open_prs.iter().map(|pr| pr.head_sha.as_str()).collect();
-        let observed = self
-            .observed_ci
-            .get_mut()
-            .expect("CI observations poisoned");
         self.ci_waits.retain(|number, (head, _)| {
             open_prs.iter().any(|pr| {
                 pr.number == *number
@@ -994,7 +990,10 @@ impl IssueAgentRunner {
                         .is_none()
             })
         });
-        observed.retain(|head, _| heads.contains(head.as_str()));
+        self.observed_ci
+            .lock()
+            .expect("CI observations poisoned")
+            .retain(|head, _| heads.contains(head.as_str()));
         let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
         let mut tier1a_skipped_prs = BTreeSet::new();
@@ -3293,7 +3292,7 @@ impl IssueAgentRunner {
             }
         };
 
-        self.reserve_published_pr(pr.number);
+        self.reserve_published_pr(pr.number).await;
         pr_open.corr.pr_number = Some(pr.number);
         let pr_corr = pr_open.corr.clone();
         if draft && !pr.is_draft {

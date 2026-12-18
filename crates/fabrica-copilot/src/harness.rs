@@ -373,6 +373,11 @@ impl CopilotStageHarness {
                         Ok(repair_out) => {
                             total_duration_ms =
                                 total_duration_ms.saturating_add(repair_out.duration_ms);
+                            issue_budget.record_invocation(
+                                req.stage,
+                                repair_out.usage.as_ref().and_then(|u| u.ai_credits),
+                            );
+                            total_usage = merge_usage(total_usage, repair_out.usage);
                             if repair_out.cancelled {
                                 invocation.finish(
                                     "cancelled",
@@ -385,11 +390,6 @@ impl CopilotStageHarness {
                             }
                             terminal_exit_code = repair_out.exit_code;
                             repair_failure = repair_out.failure;
-                            issue_budget.record_invocation(
-                                req.stage,
-                                repair_out.usage.as_ref().and_then(|u| u.ai_credits),
-                            );
-                            total_usage = merge_usage(total_usage, repair_out.usage);
                             if let Some(repaired_parsed) = repair_out.parsed {
                                 repaired = true;
                                 if repaired_parsed.source == ExtractionSource::TrailingJsonFallback
@@ -1311,8 +1311,12 @@ fn read_usage_file(path: &std::path::Path) -> UsageReadOutcome {
 }
 
 fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Option<CopilotUsage> {
+    // Both processes ran. Only credits require a complete measurement from each.
     match (first, second) {
-        (None, other) | (other, None) => other,
+        (None, other) | (other, None) => other.and_then(|mut usage| {
+            usage.ai_credits = None;
+            (!usage.is_empty()).then_some(usage)
+        }),
         (Some(primary), Some(repair)) => {
             let sum_counts = |lhs: Option<u64>, rhs: Option<u64>| match (lhs, rhs) {
                 (Some(left), Some(right)) => Some(left.saturating_add(right)),
@@ -1333,7 +1337,11 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
                     repair.cache_write_tokens,
                 ),
                 reasoning_tokens: sum_counts(primary.reasoning_tokens, repair.reasoning_tokens),
-                ai_credits: sum_floats(primary.ai_credits, repair.ai_credits),
+                ai_credits: primary
+                    .ai_credits
+                    .zip(repair.ai_credits)
+                    .map(|(left, right)| left + right)
+                    .filter(|sum| sum.is_finite()),
                 premium_requests: sum_floats(primary.premium_requests, repair.premium_requests),
             })
         }
@@ -2152,6 +2160,7 @@ sleep 30
                 r#"#!/bin/sh
 if {during_repair} && [ ! -f "$0.primary" ]; then
     : > "$0.primary"
+    printf '%s\n' '{{"type":"result","usage":{{"ai_credits":1,"input_tokens":3}}}}'
     exit 0
 fi
 : > "$0.ready"
@@ -2192,6 +2201,15 @@ exec sleep 30
             sent.unwrap();
             assert!(matches!(result, Err(HarnessError::Cancelled)));
             assert!(assert_interrupted(&telemetry, "cancelled") > 0);
+            if during_repair {
+                let records = telemetry.0.lock().unwrap();
+                let completed = records
+                    .iter()
+                    .find(|r| r.event == events::COPILOT_COMPLETED)
+                    .unwrap();
+                assert_eq!(completed.fields["input_tokens"], 3);
+                assert!(!completed.fields.contains_key("ai_credits"));
+            }
         }
     }
 
@@ -2711,6 +2729,83 @@ exit 0
         );
     }
 
+    #[test]
+    fn merged_credit_overflow_does_not_discard_tokens() {
+        let usage = CopilotUsage {
+            ai_credits: Some(f64::MAX),
+            input_tokens: Some(1),
+            ..Default::default()
+        };
+        let merged = merge_usage(Some(usage.clone()), Some(usage)).unwrap();
+        assert_eq!(merged.ai_credits, None);
+        assert_eq!(merged.input_tokens, Some(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_reports_repaired_credits_only_for_complete_measurements() {
+        let measured = r#"{"ai_credits":1,"input_tokens":3,"premium_requests":0.5}"#;
+        let zero = r#"{"ai_credits":0,"input_tokens":2,"premium_requests":0.25}"#;
+        for (primary, repair, credits, tokens, premium, spent) in [
+            (measured, "", None, 3, 0.5, 1.0),
+            ("", measured, None, 3, 0.5, 1.0),
+            (measured, INCOMPLETE_MODEL_USAGE, None, 10, 0.5, 1.0),
+            (measured, measured, Some(2.0), 6, 1.0, 2.0),
+            (zero, zero, Some(0.0), 4, 0.5, 0.0),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let payload = json!({
+                "schema_version": 1, "stage": "readiness", "summary": "Repaired", "verdict": "ready"
+            });
+            let message = json!({
+                "type": "assistant.message",
+                "data": {"content": format!("<!-- fabrica:output:start -->\n{payload}\n<!-- fabrica:output:end -->")}
+            });
+            let fake = write_exec_script(
+                tmp.path(),
+                "fake-copilot",
+                &format!(
+                    r#"#!/bin/sh
+if [ ! -f "$0.primary" ]; then
+    : > "$0.primary"
+    usage='{primary}'
+else
+    printf '%s\n' '{message}'
+    usage='{repair}'
+fi
+if [ -n "$usage" ]; then printf '{{"type":"result","usage":%s}}\n' "$usage"; fi
+"#
+                ),
+            );
+            let telemetry = Arc::new(CapturingTelemetry::default());
+            let harness = interruption_harness(&fake, telemetry.clone());
+            let req = base_request(tmp.path().into(), tmp.path().join("home"));
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let result = harness
+                .execute_stage(&FabricaConfig::default(), &req, &mut budget)
+                .await
+                .unwrap();
+            assert!(result.repaired, "{result:?}");
+            let usage = result.usage.unwrap();
+            assert_eq!(usage.ai_credits, credits, "{primary} + {repair}");
+            assert_eq!(usage.input_tokens, Some(tokens));
+            assert_eq!(usage.premium_requests, Some(premium));
+            assert!((budget.spent() - spent).abs() < 1e-9);
+
+            let records = telemetry.0.lock().unwrap();
+            let completed = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_COMPLETED)
+                .unwrap();
+            assert_eq!(
+                completed.fields.get("ai_credits"),
+                credits.map(|c| json!(c)).as_ref()
+            );
+            assert_eq!(completed.fields["input_tokens"], tokens);
+            assert_eq!(completed.fields["premium_requests"], premium);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn harness_merges_fractional_usage_and_emits_usage_unavailable_on_repair_pass() {
@@ -2778,7 +2873,8 @@ exit 0
         assert!(res.repaired);
         let usage = res.usage.expect("merged usage");
         assert_eq!(usage.input_tokens, Some(1_000));
-        assert!((usage.ai_credits.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(usage.ai_credits, None);
+        assert!((budget.spent() - 2.0).abs() < 1e-9);
         assert!((usage.premium_requests.unwrap() - 1.33).abs() < 1e-9);
 
         let records = telemetry.0.lock().unwrap();
