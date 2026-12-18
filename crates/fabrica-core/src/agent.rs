@@ -90,6 +90,10 @@ static LOCAL_GATE_CRASH_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentIssue {
     pub number: u64,
+    #[serde(default)]
+    pub database_id: Option<u64>,
+    #[serde(default)]
+    pub issue_type: Option<String>,
     pub title: String,
     pub body: String,
     pub state: String,
@@ -234,7 +238,17 @@ pub struct MergePullRequestResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedIssue {
     pub number: u64,
+    #[serde(default)]
+    pub database_id: Option<u64>,
     pub url: String,
+}
+
+/// GitHub addresses the target by repository issue number and the related issue by database ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueLinkMutation {
+    AddSubIssue { parent: u64, child_id: u64 },
+    AddBlockedBy { issue: u64, blocker_id: u64 },
+    RemoveBlockedBy { issue: u64, blocker_id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1700,7 +1714,15 @@ pub trait GitHubAgentPort: Send + Sync {
         title: &'a str,
         body: &'a str,
         labels: &'a [String],
+        issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
+
+    /// Replaying an existing link or removing an absent blocker is idempotent.
+    fn apply_issue_link<'a>(
+        &'a self,
+        repo: &'a str,
+        link: IssueLinkMutation,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
     fn create_issue<'a>(
         &'a self,
@@ -1982,6 +2004,8 @@ mod tests {
     fn make_issue(number: u64, labels: &[&str], assignees: &[&str]) -> AgentIssue {
         AgentIssue {
             number,
+            database_id: None,
+            issue_type: None,
             title: format!("Issue #{number}"),
             body: "Spec".to_string(),
             state: "open".to_string(),
