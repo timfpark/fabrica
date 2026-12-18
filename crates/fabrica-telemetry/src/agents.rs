@@ -1,3 +1,4 @@
+use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
@@ -27,20 +28,13 @@ const ACTIVITY_EVENT_NAMES: &[&str] = &[
     events::PR_MERGED,
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum MergedPrKey {
-    Issue(String, u64),
-    Pr(String, u64),
-    Event(String),
-}
-
 #[derive(Default)]
 struct RosterAccumulator {
     statuses: Vec<FleetAgentStatus>,
     repos: BTreeSet<String>,
     active_issue_count: u32,
     authored_issues: BTreeSet<(String, u64)>,
-    merged_prs: BTreeSet<MergedPrKey>,
+    merged_prs: MergedPrs,
     reviews_submitted: u64,
     escalations: u64,
     total_ai_credits: f64,
@@ -59,7 +53,7 @@ impl RosterAccumulator {
 #[derive(Default)]
 struct RepoActivityAccumulator {
     authored_issues: BTreeSet<u64>,
-    merged_prs: BTreeSet<MergedPrKey>,
+    merged_prs: MergedPrs,
     reviews_submitted: u64,
     escalations: u64,
     active_execution_ms: u64,
@@ -190,12 +184,8 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     acc.escalations = acc.escalations.saturating_add(1);
                 }
                 events::PR_MERGED => {
-                    acc.merged_prs.insert(merged_pr_key(
-                        &rec.repo,
-                        rec.issue_number,
-                        rec.pr_number,
-                        &rec.event_id,
-                    ));
+                    acc.merged_prs
+                        .record(MergedPrKey::from_event(rec), rec.pr_number);
                 }
                 _ => {}
             }
@@ -206,6 +196,10 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             .iter()
             .map(|lc| (lc.repo.clone(), lc.issue_number))
             .collect();
+        let pr_by_issue: BTreeMap<_, _> = merged
+            .iter()
+            .filter_map(|lc| Some(((lc.repo.as_str(), lc.issue_number), lc.pr_number?)))
+            .collect();
         for author in self.store.list_issue_authors_for_keys(&keys).await? {
             if author.agent.trim().is_empty() {
                 continue;
@@ -213,8 +207,13 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             let acc = agents.entry(author.agent).or_default();
             acc.observe_seen(author.last_seen_at);
             acc.repos.insert(author.repo.clone());
-            acc.merged_prs
-                .insert(MergedPrKey::Issue(author.repo, author.issue_number));
+            let pr_number = pr_by_issue
+                .get(&(author.repo.as_str(), author.issue_number))
+                .copied();
+            acc.merged_prs.record(
+                MergedPrKey::Issue(author.repo, author.issue_number),
+                pr_number,
+            );
         }
         for lc in merged {
             let Some(owner) = normalize_filter(lc.owner_agent.as_deref()) else {
@@ -226,7 +225,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                 .get_or_insert_with(|| lc.handoff_at.unwrap_or_else(|| lc.effective_recency_at()));
             acc.repos.insert(lc.repo.clone());
             acc.merged_prs
-                .insert(MergedPrKey::Issue(lc.repo, lc.issue_number));
+                .record(MergedPrKey::Issue(lc.repo, lc.issue_number), lc.pr_number);
         }
 
         let summaries = agents
@@ -239,7 +238,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     repos: acc.repos.into_iter().collect(),
                     active_issue_count: acc.active_issue_count,
                     authored_issues: acc.authored_issues.len() as u64,
-                    merged_prs: acc.merged_prs.len() as u64,
+                    merged_prs: acc.merged_prs.count(),
                     reviews_submitted: acc.reviews_submitted,
                     escalations: acc.escalations,
                     total_ai_credits: acc.total_ai_credits,
@@ -401,12 +400,9 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     if let Some(issue_number) = rec.issue_number {
                         direct_merged_issues.insert((rec.repo.clone(), issue_number));
                     }
-                    repo_acc.merged_prs.insert(merged_pr_key(
-                        &rec.repo,
-                        rec.issue_number,
-                        rec.pr_number,
-                        &rec.event_id,
-                    ));
+                    repo_acc
+                        .merged_prs
+                        .record(MergedPrKey::from_event(rec), rec.pr_number);
                 }
                 _ => {}
             }
@@ -417,7 +413,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                 .entry(lc.repo.clone())
                 .or_default()
                 .merged_prs
-                .insert(MergedPrKey::Issue(lc.repo, lc.issue_number));
+                .record(MergedPrKey::Issue(lc.repo, lc.issue_number), lc.pr_number);
         }
 
         let mut lifecycles = if participated_issues.is_empty() {
@@ -485,7 +481,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                 let summary = AgentRepoActivitySummary {
                     repo: repo_name,
                     authored_issues: acc.authored_issues.len() as u64,
-                    merged_prs: acc.merged_prs.len() as u64,
+                    merged_prs: acc.merged_prs.count(),
                     reviews_submitted: acc.reviews_submitted,
                     escalations: acc.escalations,
                     active_execution_ms: acc.active_execution_ms,
@@ -540,21 +536,6 @@ fn extract_ai_credits(fields: &serde_json::Map<String, Value>) -> f64 {
         .and_then(Value::as_f64)
         .filter(|credits| credits.is_finite() && *credits >= 0.0)
         .unwrap_or(0.0)
-}
-
-fn merged_pr_key(
-    repo: &str,
-    issue_number: Option<u64>,
-    pr_number: Option<u64>,
-    event_id: &str,
-) -> MergedPrKey {
-    if let Some(issue) = issue_number {
-        MergedPrKey::Issue(repo.to_string(), issue)
-    } else if let Some(pr) = pr_number {
-        MergedPrKey::Pr(repo.to_string(), pr)
-    } else {
-        MergedPrKey::Event(event_id.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -1475,6 +1456,116 @@ mod tests {
             .expect("issue #2 present");
         assert_eq!(issue_2.status, IssueLifecycleStatus::InProgress);
         assert_eq!(issue_2.pr_number, Some(102));
+    }
+
+    #[tokio::test]
+    async fn pr_only_merges_match_only_in_scope_issue_evidence() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = AgentAnalyticsService::new(store.clone());
+        let kpis = KpisQueryService::new(store.clone());
+        let author = "author[bot]";
+        let repo = "octo/alpha";
+        let now = dt("2026-12-05T12:00:00Z");
+        let earlier = now - ChronoDuration::days(2);
+        let merge = |event_id, repo, agent, pr_number| {
+            make_event(TestEvent {
+                event_id,
+                repo,
+                agent,
+                event: events::PR_MERGED,
+                stage: None,
+                issue_number: None,
+                pr_number: Some(pr_number),
+                ts: now,
+                fields: Map::new(),
+            })
+        };
+        TelemetryIngestionService::new(store.clone())
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    merge("matched", repo, author, 101),
+                    merge("other-repo", "octo/beta", author, 101),
+                    merge("outside-window", "octo/beta", author, 102),
+                    merge("other-agent", repo, "peer[bot]", 101),
+                ],
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_issue_lifecycle(&sample_lifecycle(
+                "octo/beta",
+                2,
+                IssueLifecycleStatus::Merged,
+                Some(author),
+                Some(102),
+                Some(earlier),
+                now,
+            ))
+            .await
+            .unwrap();
+        let query = TimeRangeQuery {
+            repo: Some(repo.to_string()),
+            agent: Some(author.to_string()),
+            from: Some(now - ChronoDuration::days(1)),
+            to: Some(now),
+        };
+        let mut lifecycle = sample_lifecycle(
+            repo,
+            1,
+            IssueLifecycleStatus::Merged,
+            Some(author),
+            Some(101),
+            Some(now),
+            now,
+        );
+        lifecycle.merged_by = Some("machine-user".to_string());
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+
+        let roster = service.list_agents(&query, now).await.unwrap();
+        assert_eq!(roster.agents[0].agent, author);
+        assert_eq!(roster.agents[0].merged_prs, 1);
+        assert_eq!(roster.agents[1].agent, "peer[bot]");
+        assert_eq!(roster.agents[1].merged_prs, 1);
+        let activity = service
+            .get_agent_activity(author, &query, &PaginationQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(activity.repos[0].merged_prs, 1);
+        assert_eq!(activity.totals.merged_prs, 1);
+        let summary = kpis.get_kpis_summary(&query, now).await.unwrap();
+        assert_eq!(summary.merged_prs, 1);
+        assert_eq!(summary.human_merged_prs, 0);
+
+        // A historical author still gets the merge even without a lifecycle owner.
+        lifecycle.owner_agent = None;
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+        store
+            .upsert_issue_participants(&[IssueParticipantRecord {
+                repo: repo.to_string(),
+                issue_number: 1,
+                issue_trace_id: lifecycle.issue_trace_id,
+                agent: author.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: earlier,
+                last_seen_at: earlier,
+            }])
+            .await
+            .unwrap();
+        let all_repos = TimeRangeQuery {
+            repo: None,
+            ..query
+        };
+        let roster = service.list_agents(&all_repos, now).await.unwrap();
+        assert_eq!(roster.agents[0].merged_prs, 3);
+        let activity = service
+            .get_agent_activity(author, &all_repos, &PaginationQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(activity.repos[0].merged_prs, 1);
+        assert_eq!(activity.repos[1].merged_prs, 2);
+        assert_eq!(activity.totals.merged_prs, 3);
+        let summary = kpis.get_kpis_summary(&all_repos, now).await.unwrap();
+        assert_eq!(summary.merged_prs, 3);
     }
 
     #[tokio::test]

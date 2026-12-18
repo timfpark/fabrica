@@ -1,6 +1,11 @@
 use super::*;
 use fabrica_core::config::DecompositionMode;
+use fabrica_core::decomposition::{
+    DecompositionInput, DecompositionPlanner, DecompositionProposal, DecompositionStop,
+    DeliverySurface, TriggerSource,
+};
 use fabrica_core::stage::ReasoningStage;
+use fabrica_core::telemetry::{DecompositionFailure, DecompositionSkip};
 
 fn readiness() -> StageCallback {
     Box::new(|_, req, budget| {
@@ -148,9 +153,58 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn plan(&self, manual: bool) -> Result<DecompositionProposal, DecompositionStop> {
+        let issue = self.github.0.lock().unwrap().issues[&11].clone();
+        let (trigger_source, delivery_surface) = if manual {
+            (
+                TriggerSource::ManualLabel,
+                DeliverySurface::ParentIssueComment,
+            )
+        } else {
+            (
+                TriggerSource::ProactiveGrooming,
+                DeliverySurface::GroomingProposalBundle,
+            )
+        };
+        let input = DecompositionInput {
+            issue: &issue,
+            subsystems: &["agent".into()],
+            trigger_source,
+            delivery_surface,
+            seed: None,
+        };
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+        let result = self
+            .runner
+            .decomposition_planner()
+            .plan(input, &mut budget)
+            .await;
+        let state = self.github.0.lock().unwrap();
+        assert_eq!(state.posted_comments, []);
+        assert!(state.added_labels.is_empty() && state.removed_labels.is_empty());
+        assert_eq!(state.issues[&11].assignees, issue.assignees);
+        assert_eq!(state.issues[&11].labels, issue.labels);
+        assert!(state.created_prs.is_empty() && state.published.is_empty());
+        assert!(self.backlog.recorded_mutations.lock().unwrap().is_empty());
+        assert!(self.git.pushed_branches.lock().unwrap().is_empty());
+        assert_eq!(self.git.live_worktree_count(), 0);
+        assert!(
+            !self
+                .telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::DECOMPOSITION_PROPOSED)
+        );
+        result
+    }
+
     fn show_handoff_row(&self, owned: bool) {
+        *self.backlog.labeled_items.lock().unwrap() = vec![self.handoff_row(owned)];
+    }
+
+    fn handoff_row(&self, owned: bool) -> LabeledBacklogItem {
         let issue = &self.github.0.lock().unwrap().issues[&11];
-        *self.backlog.labeled_items.lock().unwrap() = vec![LabeledBacklogItem {
+        LabeledBacklogItem {
             row: fabrica_core::backlog::ValidBacklogRow {
                 issue_number: 11,
                 work_item: issue.title.clone(),
@@ -165,7 +219,7 @@ impl Fixture {
                 prerequisites: vec![],
             },
             labels: issue.labels.clone(),
-        }];
+        }
     }
 }
 
@@ -199,6 +253,7 @@ fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) ->
         vec![],
     );
     let git = FakeGitWorkspace::new();
+    *git.remote_branch.lock().unwrap() = Ok(Some("a".repeat(40)));
     let telemetry = RecordingTelemetry::new();
     let runner = make_runner_with_default_branch(
         config,
@@ -217,6 +272,150 @@ fn fixture(mode: DecompositionMode, manual: bool, stages: Vec<StageCallback>) ->
         backlog,
         git,
         telemetry,
+    }
+}
+
+#[tokio::test]
+async fn decomposition_planner_returns_the_same_redacted_revision_without_claiming_or_publishing() {
+    let mut ids = Vec::new();
+    for manual in [true, false] {
+        let f = fixture(
+            DecompositionMode::Auto,
+            manual,
+            vec![
+                draft(true, false),
+                critique("revise"),
+                draft(true, true),
+                critique("approve"),
+            ],
+        );
+        f.runner
+            .ports
+            .redactor
+            .write()
+            .unwrap()
+            .register_str("Integrated");
+        let proposal = f.plan(manual).await.unwrap();
+        assert_eq!(proposal.plan.rationale, "[REDACTED]");
+        assert!(!proposal.payload.contains("Integrated"));
+        assert_eq!(proposal.critique.unwrap().summary, "Review");
+        assert_eq!(proposal.base_sha, "a".repeat(40));
+        assert_eq!(proposal.issue_number, 11);
+        assert_eq!(
+            proposal.trigger_source == TriggerSource::ManualLabel,
+            manual
+        );
+        assert_eq!(
+            proposal.delivery_surface == DeliverySurface::ParentIssueComment,
+            manual
+        );
+        assert_eq!(proposal.id, format!("dec-11-{}", &proposal.hash[..8]));
+        ids.push(proposal.id);
+    }
+    assert_eq!(ids[0], ids[1]);
+}
+
+#[tokio::test]
+async fn decomposition_planner_stops_without_writes_on_invalid_unapproved_or_cancelled_work() {
+    for manual in [true, false] {
+        let mut f = fixture(
+            DecompositionMode::Auto,
+            manual,
+            vec![draft_with_parent(true, false, Some(&["c9"]))],
+        );
+        f.runner.config.decomposition.require_critique = false;
+        assert!(matches!(
+            f.plan(manual).await,
+            Err(DecompositionStop::Failure(
+                DecompositionFailure::SchemaInvalid,
+                _
+            ))
+        ));
+
+        let mut f = fixture(
+            DecompositionMode::Auto,
+            manual,
+            vec![draft(true, false), critique("revise")],
+        );
+        f.runner.config.decomposition.max_critique_rounds = 0;
+        assert!(matches!(
+            f.plan(manual).await,
+            Err(DecompositionStop::Failure(
+                DecompositionFailure::CritiqueUnconverged,
+                _
+            ))
+        ));
+
+        let f = fixture(
+            DecompositionMode::Auto,
+            manual,
+            vec![
+                draft(true, false),
+                Box::new(|_, _, _| Err(StageRunError::Cancelled)),
+            ],
+        );
+        assert!(matches!(
+            f.plan(manual).await,
+            Err(DecompositionStop::Cancelled)
+        ));
+    }
+    let f = fixture(DecompositionMode::Off, false, vec![]);
+    assert!(matches!(
+        f.plan(false).await,
+        Err(DecompositionStop::Skip(DecompositionSkip::Disabled, _))
+    ));
+    let mut f = fixture(DecompositionMode::Auto, false, vec![draft(true, false)]);
+    f.runner.config.decomposition.max_credits = Some(0.5);
+    assert!(matches!(
+        f.plan(false).await,
+        Err(DecompositionStop::Failure(
+            DecompositionFailure::CreditExceeded,
+            _
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn decomposition_discards_changed_evidence_before_preview_or_delivery() {
+    for change in ["scope", "base", "application", "permission", "owner"] {
+        let delivery = !matches!(change, "scope" | "base");
+        let mut f = fixture(DecompositionMode::Auto, delivery, vec![]);
+        let github = f.github.clone();
+        let git = f.git.clone();
+        f.runner.ports.stage_runner = FakeStageRunner::new(vec![
+            draft(true, false),
+            Box::new(move |cfg, req, budget| {
+                let mut state = github.0.lock().unwrap();
+                match change {
+                    "scope" => state
+                        .issues
+                        .get_mut(&11)
+                        .unwrap()
+                        .body
+                        .push_str("New scope"),
+                    "base" => *git.remote_branch.lock().unwrap() = Ok(Some("b".repeat(40))),
+                    "application" => state.label_actor = Some(Actor::bot("other[bot]")),
+                    "permission" => state.write_permission_users.clear(),
+                    "owner" => {
+                        state.issues.get_mut(&11).unwrap().assignees =
+                            vec!["maintainer-bob".into()];
+                    }
+                    _ => unreachable!(),
+                }
+                critique("approve")(cfg, req, budget)
+            }),
+        ]);
+        if delivery {
+            assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            let state = f.github.0.lock().unwrap();
+            assert!(state.posted_comments.is_empty() && state.removed_labels.is_empty());
+            assert_eq!(
+                *f.backlog.recorded_mutations.lock().unwrap(),
+                [BacklogMutation::claim(11, "agent-alpha")]
+            );
+        } else {
+            assert!(matches!(f.plan(false).await, Err(DecompositionStop::Stale)));
+        }
     }
 }
 
@@ -365,20 +564,30 @@ async fn decomposition_only_reports_backlog_failures_for_backlog_mutations() {
 }
 
 async fn interrupted_handoff(manual: bool, bot: bool, backlog_error: bool) -> Fixture {
-    let mut stages = vec![draft(manual, false)];
-    if !manual {
-        stages.insert(0, readiness());
-    }
     let mode = if manual {
         DecompositionMode::Manual
     } else {
         DecompositionMode::Auto
     };
-    let mut f = fixture(mode, manual, stages);
+    let mut f = fixture(mode, manual, vec![]);
     f.runner.config.decomposition.require_critique = false;
+    let mut stages = Vec::new();
+    if !manual {
+        stages.push(readiness());
+    }
     if bot {
         f.runner.ctx.agent_login = "agent-alpha[bot]".into();
+        let row = f.handoff_row(true);
+        let backlog = f.backlog.clone();
+        stages.push(Box::new(move |cfg, req, budget| {
+            // The fake records the claim but does not materialize its owner cell.
+            backlog.labeled_items.lock().unwrap().push(row.clone());
+            draft(manual, false)(cfg, req, budget)
+        }));
+    } else {
+        stages.push(draft(manual, false));
     }
+    f.runner.ports.stage_runner = FakeStageRunner::new(stages);
     if backlog_error {
         f.backlog.mutation_statuses.lock().unwrap().extend([
             BacklogMutationStatus::Updated {
@@ -639,7 +848,11 @@ fn comment(body: String) -> AgentIssueComment {
 }
 
 async fn pending_split() -> (Fixture, String) {
-    let mut f = fixture(DecompositionMode::Manual, true, vec![draft(true, false)]);
+    pending_plan(draft(true, false)).await
+}
+
+async fn pending_plan(draft: StageCallback) -> (Fixture, String) {
+    let mut f = fixture(DecompositionMode::Manual, true, vec![draft]);
     f.runner.config.decomposition.require_critique = false;
     let CycleOutcome::DecompositionProposed { proposal_id, .. } =
         f.runner.run_once().await.unwrap()
@@ -794,8 +1007,266 @@ async fn split_approval_validates_the_posted_options_before_accepting_a_correcti
         .collect();
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0].fields["decision_overrides"]["d1"], "binary");
-    assert_eq!(f.github.0.lock().unwrap().posted_comments.len(), 1);
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.posted_comments.len(), 2);
+    assert!(state.posted_comments[1].1.contains("Binary"));
+    assert!(state.created_issues[0].2.contains("Compact"));
+    assert_eq!(f.backlog.recorded_mutations.lock().unwrap().len(), 1);
+}
+
+fn dependent_children(blockers: Option<&'static [&'static str]>) -> StageCallback {
+    let mut stage = draft_with_parent(true, false, blockers);
+    Box::new(move |cfg, req, budget| {
+        let mut result = stage(cfg, req, budget)?;
+        let StageOutput::Decomposition(plan) = &mut result.parsed_output.as_mut().unwrap().output
+        else {
+            unreachable!()
+        };
+        plan.children[0].depends_on_local = vec!["c2".into()];
+        plan.children[1].requires_human_merge = true;
+        plan.downstream_prerequisite_rewrites[0].keep_parent = blockers.is_some();
+        Ok(result)
+    })
+}
+
+const TABLE: &str = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|---|---|---|---|---|
+|11|#11 Original|agent||Decomposition proposed; awaiting human approval|None|
+|12|#12 Consumer|agent||Blocked on prerequisites|#11, #17|
+";
+
+#[tokio::test]
+async fn split_materializes_in_dependency_order_and_replaces_parent_atomically() {
+    let (mut f, id) = pending_plan(dependent_children(None)).await;
+    send_command(&f, &format!("approve-split {id}"));
+    f.runner.run_once().await.unwrap();
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.created_issues.len(), 2);
+    let (number, title, body, labels, assignees) = &state.created_issues[0];
+    assert_eq!((*number, title.as_str()), (500, "Operation c2"));
+    assert_eq!(labels, &[LABEL_REQUIRE_HUMAN_MERGE]);
+    assert_eq!(assignees, &Vec::<String>::new());
+    assert!(body.contains("Parent: #11"));
+    assert!(body.contains(&format!(
+        "<!-- fabrica:idempotency v=1 key=decompose:11:{id}:c2 -->"
+    )));
+    assert!(body.contains("<!-- fabrica:lineage v=1 parent=#11 root=#11 depth=1 -->"));
+    let (_, title, body, labels, _) = &state.created_issues[1];
+    assert_eq!(title, "Operation c1");
+    assert!(body.contains("## Decided design choices") && body.contains("Plain"));
+    assert_eq!(labels, &Vec::<String>::new());
+    let mutations = f.backlog.recorded_mutations.lock().unwrap();
+    assert_eq!(mutations.len(), 1);
+    let patch = fabrica_core::backlog::patch_backlog_body(TABLE, None, &mutations[0]).unwrap();
+    assert!(!patch.body.contains("#11 Original"));
+    assert!(patch.body.contains("#500, #17"));
+    assert!(patch.body.contains("Blocked on prerequisites | #500 |"));
+    let parent = &state.issues[&11];
+    assert!(!parent.is_open());
+    assert_eq!(parent.state_reason.as_deref(), Some("not_planned"));
+    assert_eq!(parent.labels, Vec::<String>::new());
+    let note = &state.posted_comments[0].1;
+    for text in ["#500", "#501", "Plain", "#12", "superseded"] {
+        assert!(note.contains(text), "{note}");
+    }
+    let events = f.telemetry.events();
+    let event = events
+        .iter()
+        .find(|e| e.event == events::DECOMPOSITION_MATERIALIZED)
+        .unwrap();
+    assert_eq!(event.issue_number, Some(11));
+    assert_eq!(event.fields["child_issues"], json!([500, 501]));
+    assert_eq!(event.fields["rewritten_downstream_issues"], json!([12]));
+}
+
+#[tokio::test]
+async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() {
+    for (ids, expected) in [
+        (&["c1"][..], vec![501]),
+        (&[][..], vec![]),
+        (&["c1", "c2"][..], vec![501, 500]),
+    ] {
+        let (mut f, id) = pending_plan(dependent_children(Some(ids))).await;
+        send_command(&f, &format!("approve-split {id}"));
+        f.backlog
+            .mutation_statuses
+            .lock()
+            .unwrap()
+            .push_back(BacklogMutationStatus::AbortedRowNotFound { issue_number: 11 });
+        assert!(f.runner.run_once().await.is_err());
+        {
+            let mut state = f.github.0.lock().unwrap();
+            assert_eq!(state.posted_comments, []);
+            assert!(state.issues[&11].has_any_label(&[LABEL_NEEDS_CLARIFICATION]));
+            for (n, _, body, _, _) in state.created_issues.clone() {
+                let mut child = base_issue(n, &[], &[]);
+                child.author = Some(Actor::human("Agent-Alpha"));
+                child.body = body;
+                state.issues.insert(n, child);
+            }
+        }
+        assert!(
+            !f.telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::DECOMPOSITION_MATERIALIZED)
+        );
+        f.runner.run_once().await.unwrap();
+        let mutations = f.backlog.recorded_mutations.lock().unwrap();
+        assert_eq!(mutations.len(), 2);
+        assert_eq!(mutations[0], mutations[1]);
+        let BacklogMutation::Decompose {
+            disposition:
+                fabrica_core::backlog::ParentDisposition::RescopeParent {
+                    child_prerequisites,
+                    ..
+                },
+            ..
+        } = &mutations[1]
+        else {
+            panic!("expected rescope")
+        };
+        assert_eq!(*child_prerequisites, expected);
+        let patch = fabrica_core::backlog::patch_backlog_body(TABLE, None, &mutations[1]).unwrap();
+        assert!(patch.body.contains("#11 Original"));
+        assert!(patch.body.contains("#11, #500, #17"));
+        let state = f.github.0.lock().unwrap();
+        assert_eq!(state.created_issues.len(), 2);
+        assert!(state.issues[&11].is_open());
+        assert_eq!(state.issues[&11].labels, Vec::<String>::new());
+        assert!(state.posted_comments[0].1.contains("Narrowed scope"));
+    }
+}
+
+#[tokio::test]
+async fn split_rejects_unknown_parent_blocker_before_any_write() {
+    use crate::runner::decomposition::fingerprint;
+
+    let (mut f, original_id) = pending_plan(dependent_children(Some(&["c1"]))).await;
+    // Model a hash-consistent stored proposal that the current planner would reject.
+    let id = {
+        let mut state = f.github.0.lock().unwrap();
+        let body = &mut state.comments.get_mut(&11).unwrap()[0].body;
+        let payload = body
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let mut stored: serde_json::Value = serde_json::from_str(payload).unwrap();
+        stored["plan"]["parent_depends_on_local"] = json!(["c9"]);
+        let updated = stored.to_string();
+        let hash = fingerprint(&updated);
+        let id = format!("dec-11-{}", &hash[..8]);
+        *body = body
+            .replace(&original_id, &id)
+            .replace(&fingerprint(payload), &hash)
+            .replace(payload, &updated);
+        id
+    };
+    send_command(&f, &format!("approve-split {id}"));
+    let error = f.runner.run_once().await.unwrap_err();
+    assert!(
+        matches!(error, AgentError::Port(AgentPortError::Backlog(ref detail))
+        if detail.contains("unknown local"))
+    );
+    assert_eq!(f.github.0.lock().unwrap().created_issues, []);
     assert!(f.backlog.recorded_mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_ignores_fenced_keys_and_warns_on_spoofed_children() {
+    let (mut f, id) = pending_split().await;
+    send_command(&f, &format!("approve-split {id}"));
+    let key = format!("<!-- fabrica:idempotency v=1 key=decompose:11:{id}:c1 -->");
+    let lineage = "<!-- fabrica:lineage v=1 parent=#11 root=#11 depth=1 -->";
+    for (n, author, body) in [
+        (20, "maintainer-alice", format!("{key}\n{lineage}")),
+        (21, "agent-alpha", format!("{key}\n~~~\n{lineage}\n~~~")),
+        (
+            22,
+            "agent-alpha",
+            format!("{key}\n{}", lineage.replace("#11", "#99")),
+        ),
+        (23, "agent-alpha", format!("```\n{key}\n```\n{lineage}")),
+    ] {
+        let mut candidate = base_issue(n, &[], &[]);
+        candidate.author = Some(Actor::human(author));
+        candidate.body = body;
+        f.github.0.lock().unwrap().issues.insert(n, candidate);
+    }
+    f.runner.run_once().await.unwrap();
+    assert_eq!(f.github.0.lock().unwrap().created_issues.len(), 2);
+    let events = f.telemetry.events();
+    let anomalies: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.event == events::DECOMPOSITION_FAILED
+                && e.level == LogLevel::Warn
+                && e.fields["reason_code"] == "idempotency_marker_untrusted"
+        })
+        .collect();
+    assert_eq!(anomalies.len(), 3);
+    for n in 20..=22 {
+        assert!(anomalies.iter().any(|e| {
+            e.fields["details"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("#{n}"))
+        }));
+    }
+}
+
+#[tokio::test]
+async fn split_only_the_proposing_bot_recovers_its_partial_split() {
+    let (mut f, id) = pending_plan(dependent_children(Some(&["c2"]))).await;
+    f.runner.config.agents.trusted_logins = vec!["alpha[bot]".into(), "peer[bot]".into()];
+    send_command(&f, &format!("approve-split {id}"));
+    {
+        let mut state = f.github.0.lock().unwrap();
+        state.comments.get_mut(&11).unwrap()[0].author = "alpha[bot]".into();
+        for (n, login, local_id) in [(41, "alpha[bot]", "c2"), (42, "peer[bot]", "c1")] {
+            let mut child = base_issue(n, &[], &[]);
+            child.author = Some(Actor::bot(login));
+            child.author_user_type = Some(fabrica_core::marker::ActorUserType::Bot);
+            child.body = format!(
+                "<!-- fabrica:idempotency v=1 key=decompose:11:{id}:{local_id} -->\n<!-- fabrica:lineage v=1 parent=#11 root=#11 depth=1 -->"
+            );
+            state.issues.insert(n, child);
+        }
+    }
+    assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(f.github.0.lock().unwrap().created_issues, []);
+    f.runner.ctx.agent_login = "alpha[bot]".into();
+    f.runner.run_once().await.unwrap();
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.created_issues.len(), 1);
+    assert_eq!(state.created_issues[0].1, "Operation c1");
+    let mutations = f.backlog.recorded_mutations.lock().unwrap();
+    let BacklogMutation::Decompose {
+        disposition:
+            fabrica_core::backlog::ParentDisposition::RescopeParent {
+                child_prerequisites,
+                ..
+            },
+        children,
+        ..
+    } = &mutations[0]
+    else {
+        panic!("expected rescope")
+    };
+    assert_eq!(child_prerequisites, &[41]);
+    assert_eq!(children[1].prerequisites, [41]);
+    assert!(
+        f.telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::DECOMPOSITION_FAILED
+                && e.fields["reason_code"] == "idempotency_marker_untrusted"
+                && e.fields["details"].as_str().unwrap().contains("#42"))
+    );
 }
 
 #[tokio::test]

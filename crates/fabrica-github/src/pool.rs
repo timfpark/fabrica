@@ -211,6 +211,9 @@ async fn check_app_status(
         Err(GitHubAppError::MissingAgentPermissions(err)) => {
             format!("missing write permissions: {err}")
         }
+        Err(err @ (GitHubAppError::Suspended | GitHubAppError::IncompleteInstallation)) => {
+            err.to_string()
+        }
         Err(err) => format!(
             "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
         ),
@@ -1130,6 +1133,8 @@ async fn ensure_app_installed_on_repo<W: std::io::Write>(
         }
         Err(
             err @ (GitHubAppError::InvalidPermissions(_)
+            | GitHubAppError::Suspended
+            | GitHubAppError::IncompleteInstallation
             | GitHubAppError::MissingAgentPermissions(_)),
         ) => {
             return Err(PoolServiceError::GitHubApp(err));
@@ -1190,6 +1195,8 @@ async fn ensure_app_installed_on_repo<W: std::io::Write>(
             }
             Err(
                 err @ (GitHubAppError::InvalidPermissions(_)
+                | GitHubAppError::Suspended
+                | GitHubAppError::IncompleteInstallation
                 | GitHubAppError::MissingAgentPermissions(_)),
             ) => {
                 return Err(PoolServiceError::GitHubApp(err));
@@ -2590,6 +2597,12 @@ mod tests {
                     200,
                     r#"{"id":802,"permissions":{"metadata":"read","issues":"write"}}"#,
                 ),
+                (
+                    "GET /repos/octo/demo/installation ",
+                    200,
+                    r#"{"id":802,"suspended_at":"2026-12-11T00:00:00Z"}"#,
+                ),
+                ("GET /repos/octo/demo/installation ", 200, r#"{"id":801}"#),
             ],
         ));
 
@@ -2619,6 +2632,23 @@ mod tests {
             PoolServiceError::GitHubApp(GitHubAppError::InvalidPermissions(_))
         ));
 
+        ro_opts.skip_install_wait = true;
+        agent_opts.skip_install_wait = true;
+        assert!(matches!(
+            provision_pool(&ro_opts, &redactor, &mut out).await,
+            Err(PoolServiceError::GitHubApp(GitHubAppError::Suspended))
+        ));
+        assert!(matches!(
+            provision_pool(&agent_opts, &redactor, &mut out).await,
+            Err(PoolServiceError::GitHubApp(
+                GitHubAppError::IncompleteInstallation
+            ))
+        ));
+        assert!(
+            !String::from_utf8(out)
+                .unwrap()
+                .contains("/installations/new")
+        );
         server.await.unwrap();
     }
 

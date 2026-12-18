@@ -1,12 +1,15 @@
 //! ADR 0011 planning contracts, prerequisite validation and human split decisions.
 
+use crate::agent::{AgentIssue, AgentPortError};
 use crate::backlog::detect_prerequisite_cycles;
 use crate::config::DecompositionConfig;
+use crate::copilot::{BoxFuture, IssueCreditBudget};
 use crate::marker::{
     ByteSpan, proposal_parent, strip_non_executable_markdown, strip_up_to_three_spaces,
 };
-use crate::output::FindingSeverity;
+use crate::output::{FindingSeverity, ReadinessOutput};
 use crate::stage::ReasoningStage;
+use crate::telemetry::{DecompositionFailure, DecompositionSkip};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +26,61 @@ pub enum TriggerSource {
 pub enum DeliverySurface {
     ParentIssueComment,
     GroomingProposalBundle,
+}
+
+/// A caller's pinned issue and trigger. The planner obtains policy and the
+/// prerequisite graph from trusted sources, not from the issue or model.
+#[derive(Clone, Copy)]
+pub struct DecompositionInput<'a> {
+    pub issue: &'a AgentIssue,
+    pub subsystems: &'a [String],
+    pub trigger_source: TriggerSource,
+    pub delivery_surface: DeliverySurface,
+    pub seed: Option<&'a ReadinessOutput>,
+}
+
+pub trait DecompositionPlanner: Send + Sync {
+    fn plan<'a>(
+        &'a self,
+        input: DecompositionInput<'a>,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<DecompositionProposal, DecompositionStop>>;
+}
+
+/// A redacted, validated candidate, not authorization to publish or apply it.
+#[derive(Debug)]
+pub struct DecompositionProposal {
+    pub id: String,
+    pub hash: String,
+    pub issue_number: u64,
+    pub issue_hash: String,
+    pub adr_hash: String,
+    pub backlog_hash: String,
+    pub base_sha: String,
+    pub depth: u32,
+    pub trigger_source: TriggerSource,
+    pub delivery_surface: DeliverySurface,
+    /// Canonical JSON covered by the existing ADR 0011 marker hash.
+    pub payload: String,
+    pub plan: DecompositionOutput,
+    pub critique: Option<DecompositionCritiqueOutput>,
+}
+
+#[derive(Debug)]
+pub enum DecompositionStop {
+    Cancelled,
+    Stale,
+    Port(AgentPortError),
+    Closed { completed: bool },
+    Skip(DecompositionSkip, String),
+    Failure(DecompositionFailure, String),
+    Clarify(String),
+}
+
+impl From<AgentPortError> for DecompositionStop {
+    fn from(error: AgentPortError) -> Self {
+        Self::Port(error)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +311,36 @@ impl DecompositionOutput {
                 .or_insert_with(|| decision.recommended_option_id.clone());
         }
         Ok(choices)
+    }
+
+    /// Revalidate a persisted proposal against the live graph before creating any issues.
+    /// Break ties between eligible children by their order in the approved proposal.
+    pub fn ordered_children(
+        &self,
+        request: &DecompositionRequest,
+    ) -> Result<Vec<&ChildStory>, String> {
+        if self.schema_version != 1
+            || self.stage != ReasoningStage::Decomposition
+            || self.verdict != DecompositionVerdict::Proposed
+        {
+            return Err("expected a version 1 decomposition proposal".into());
+        }
+        self.validate(Some(request))?;
+        let mut ordered = Vec::new();
+        let mut ready = BTreeSet::new();
+        while ordered.len() < self.children.len() {
+            let child = self
+                .children
+                .iter()
+                .find(|child| {
+                    !ready.contains(&child.local_id)
+                        && child.depends_on_local.iter().all(|id| ready.contains(id))
+                })
+                .ok_or("cycle detected in child prerequisites")?;
+            ready.insert(&child.local_id);
+            ordered.push(child);
+        }
+        Ok(ordered)
     }
 
     pub(crate) fn validate(&self, request: Option<&DecompositionRequest>) -> Result<(), String> {
@@ -610,6 +698,34 @@ mod tests {
         parse_and_validate_stage_output(stage, &body, &ctx)
             .map(|p| p.output)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn decomposition_orders_ready_children_stably_and_rechecks_new_dependents() {
+        let mut plan: DecompositionOutput = serde_json::from_value(proposal()).unwrap();
+        let mut independent = plan.children[0].clone();
+        independent.local_id = "c3".into();
+        plan.children.swap(0, 1);
+        plan.children.insert(1, independent);
+        let mut request = DecompositionRequest {
+            issue_number: 42,
+            trigger_source: TriggerSource::ManualLabel,
+            delivery_surface: DeliverySurface::ParentIssueComment,
+            seed_rationale: None,
+            seed_subtasks: vec![],
+            backlog_snapshot: BTreeMap::from([(42, vec![14]), (55, vec![42])]),
+            config: DecompositionConfig::default(),
+        };
+        let ordered = plan.ordered_children(&request).unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|c| c.local_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c3", "c1", "c2"]
+        );
+        request.backlog_snapshot.insert(56, vec![42]);
+        assert!(plan.ordered_children(&request).unwrap_err().contains("56"));
     }
 
     #[test]

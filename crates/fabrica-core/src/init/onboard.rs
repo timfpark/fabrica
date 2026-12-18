@@ -375,24 +375,20 @@ pub fn merged_policy(
     })
 }
 
-/// Check the reviewed CI names in addition to doctor's effective-rule baseline.
-pub fn audit_onboarding_rules(
-    policy: &MergedPolicy,
-    rules: &[RepositoryRule],
-) -> Result<(RulesetAudit, Option<RulesetPayload>), &'static str> {
-    if rules.is_empty() {
-        let contexts = policy
+impl MergedPolicy {
+    /// Check the reviewed CI names in addition to doctor's effective-rule baseline.
+    pub fn audit_rules(&self, rules: &[RepositoryRule]) -> RulesetAudit {
+        let contexts = self.contexts.as_deref().unwrap_or_default();
+        audit_effective_rules(&self.config, rules, Some(contexts))
+    }
+
+    pub fn creation_plan(&self) -> Result<RulesetPayload, &'static str> {
+        let contexts = self
             .contexts
             .as_deref()
             .ok_or("record required CI contexts in a reviewed setup PR before activating rules")?;
-        return Ok((
-            RulesetAudit::default(),
-            Some(ruleset_plan(&policy.config, contexts)?),
-        ));
+        ruleset_plan(&self.config, contexts)
     }
-    let contexts = policy.contexts.as_deref().unwrap_or_default();
-    let audit = audit_effective_rules(&policy.config, rules, Some(contexts));
-    Ok((audit, None))
 }
 
 fn append(text: &mut String, addition: &str) {

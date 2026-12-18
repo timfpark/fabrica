@@ -1643,6 +1643,22 @@ impl<E: GhExecutor> GhClient<E> {
         Ok((issues_only, resp))
     }
 
+    pub(crate) async fn list_decomposition_candidates(
+        &self,
+        repo: &str,
+        posted: DateTime<Utc>,
+    ) -> Result<Vec<GhIssue>, GhError> {
+        // REST `since` is exclusive. Include the posting second and avoid search index lag.
+        let since = url_encode_query_component(
+            &(posted - chrono::Duration::seconds(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+        let endpoint = format!("/repos/{repo}/issues?state=all&since={since}&per_page=100");
+        let (mut issues, _) = self.get_paginated_list::<GhIssue>(&endpoint, false).await?;
+        issues.retain(|issue| issue.pull_request.is_none());
+        Ok(issues)
+    }
+
     /// Discovers the central Backlog Issue per ADR 0002 & ADR 0005.
     pub async fn discover_backlog_issue(
         &self,
@@ -4048,10 +4064,20 @@ mutation($threadId: ID!) {
 
     /// Explicitly closes a GitHub issue as `completed` via `PATCH /repos/{owner}/{repo}/issues/{n}`.
     pub async fn close_issue(&self, repo: &str, issue_number: u64) -> Result<(), GhError> {
+        self.close_issue_with_reason(repo, issue_number, "completed")
+            .await
+    }
+
+    pub(crate) async fn close_issue_with_reason(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        reason: &str,
+    ) -> Result<(), GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}");
         let payload = serde_json::json!({
             "state": "closed",
-            "state_reason": "completed",
+            "state_reason": reason,
         });
         let _ = self
             .api_request("PATCH", &endpoint, Some(&payload), false)
@@ -5300,6 +5326,51 @@ X-RateLimit-Remaining: 4990\r\n\
             stdout: format!("HTTP/2.0 {status} Error\r\n\r\n{{\"message\":\"{message}\"}}"),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn decomposition_scans_all_issue_pages_and_never_replays_ambiguous_creates() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/issues?state=all&page=2>; rel=\"next\"\r\n",
+                r#"[{"number":50,"title":"PR","state":"open","pull_request":{}}]"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"number":51,"title":"Child","state":"closed","body":"marker","user":{"login":"alpha[bot]","type":"Bot"}}]"#,
+            ),
+            pr_rejected(502, "lost response"),
+            http_200_with_headers("", "{}"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let issues = adapter
+            .list_decomposition_candidates("example/demo", DateTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].author.as_ref().unwrap().login, "alpha[bot]");
+        assert_eq!(issues[0].body, "marker");
+        assert!(
+            adapter
+                .create_decomposition_child("example/demo", "Child", "marker", &[])
+                .await
+                .is_err()
+        );
+        adapter
+            .close_superseded_issue("example/demo", 42)
+            .await
+            .unwrap();
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0].args[4].contains("state=all&since="));
+        assert_eq!(calls[3].args[4], "/repos/example/demo/issues/42");
+        assert_eq!(
+            check_body(&calls[3]),
+            serde_json::json!({"state":"closed","state_reason":"not_planned"})
+        );
     }
 
     #[tokio::test]

@@ -370,7 +370,10 @@ elif [[ "$ARGS" == *"/rulesets?includes_parents=true"* ]]; then
     exit 0
   fi
   echo '[{{"id":1,"name":"org","source_type":"Organization","target":"branch","enforcement":"active"}},{{"id":2,"name":"local","source_type":"Repository","target":"branch","enforcement":"active"}}]'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/rulesets/42?"* && -f "$HOME/detail" ]]; then
+  hdr "200 OK"; cat "$HOME/detail"
 elif [[ "$ARGS" == *"/rulesets/1?"* ]]; then
+  if [[ -f "$HOME/parent" ]]; then hdr "200 OK"; cat "$HOME/parent"; exit 0; fi
   hdr "404 Not Found"; echo '{{}}'; exit 1
 elif [[ "$ARGS" == *"/rulesets/2?"* ]]; then
   hdr "200 OK"
@@ -528,10 +531,14 @@ mod onboard {
     }
 
     fn merged_with(dir: &Path, extra: &str) -> (Command, Value) {
+        merged_config(dir, "", extra)
+    }
+
+    fn merged_config(dir: &Path, checks: &str, extra: &str) -> (Command, Value) {
         let mut cmd = checkout(dir);
         cmd.arg("--stdin").env("TEST_RULES", "empty");
         let yaml = &format!(
-            "version: 1\nchecks:\n  local_command: cargo test\nreview:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n{extra}"
+            "version: 1\nchecks:\n  local_command: cargo test\n{checks}review:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n{extra}"
         );
         let mut files: Vec<_> = starter_repository_files(None)
             .into_iter()
@@ -611,22 +618,39 @@ mod onboard {
         let addr = listener.local_addr().unwrap();
         cmd.env("FABRICA_GITHUB_API_BASE_URL", format!("http://{addr}"));
         let mut requests = Vec::new();
-        let read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
+        let mut read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
         let mut write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
+        let requested = write.clone();
         if dir.join("legacy-grants").exists() {
             write.remove("checks");
             write.remove("statuses");
+            read.remove("statuses");
         }
-        let app = |id: usize| json!({"id":id,"slug":format!("team-{}", APPS[id-1])});
+        let app = |id: usize| {
+            let permissions = if id == 5 {
+                &read
+            } else if failure == Some("approval") {
+                &requested
+            } else {
+                &write
+            };
+            json!({"id":id,"slug":format!("team-{}", APPS[id-1]),"permissions":permissions,
+                "owner":{"type":"Organization","login":"app-owners"}})
+        };
         let install = "GET /repos/acme/demo/installation ";
         for id in ids.into_iter().chain([5]) {
             requests.push(("GET /app ", app(id)));
-            requests.push((
-                install,
-                json!({"id":id,"permissions":if id==5 { &read } else { &write }}),
-            ));
+            let installation = if failure == Some("probe") && id == ids[0] {
+                json!({"id":id,"message":"fixture-incomplete"})
+            } else {
+                json!({"id":id,"permissions":if id==5 { &read } else { &write }})
+            };
+            requests.push((install, installation));
         }
-        if !matches!(failure, Some("protection" | "backlog")) {
+        if !matches!(
+            failure,
+            Some("protection" | "backlog" | "required" | "approval" | "probe")
+        ) {
             for id in ids {
                 let token = if failure == Some(APPS[id - 1]) {
                     "fixture-denied"
@@ -634,14 +658,21 @@ mod onboard {
                     "fixture-agent"
                 };
                 requests.push(("GET /app ", app(id)));
-                let grants = json!({"id":id,"permissions":write});
+                let mut live = write.clone();
+                if failure == Some("revoked") && id == ids[1] {
+                    live.remove("checks");
+                }
+                let grants = json!({"id":id,"permissions":live});
                 requests.push((install, grants.clone()));
                 requests.push((install, grants));
                 requests.push((
                     "POST /app/installations/",
-                    json!({"token":token,"permissions":write}),
+                    json!({"token":token,"permissions":live}),
                 ));
                 requests.push((install, json!({"id":5,"permissions":read})));
+                if !read.contains_key("statuses") && !dir.join("statuses-disabled").exists() {
+                    requests.push(("GET /app ", app(5)));
+                }
             }
         }
         let active = dir.join("active");
@@ -652,6 +683,15 @@ mod onboard {
                 let mut buf = [0; 8192];
                 let n = stream.read(&mut buf).unwrap();
                 assert!(buf[..n].starts_with(prefix.as_bytes()), "expected {prefix}");
+                if prefix.starts_with("POST") {
+                    assert!(
+                        String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .ends_with("/access_tokens HTTP/1.1")
+                    );
+                }
                 if drift && active.exists() {
                     fs::remove_file(&active).unwrap();
                 }
@@ -761,7 +801,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
     fn resumed_handoff_rechecks_protection_and_all_doctors_before_printing_selected_blocks() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
-        let (mut cmd, plan) = merged(dir);
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: table}\n");
         provisioned(dir, &mut cmd);
         let ids = [1, 3, 4];
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
@@ -780,12 +820,103 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         fs::write(dir.join("legacy-grants"), "").unwrap();
         let text = handoff(dir, &mut cmd, ids, None);
         assert!(text.contains("checks: write missing") && text.contains("statuses: read missing"));
+        assert!(
+            text.contains("optional") && text.contains("publication skipped"),
+            "{text}"
+        );
+        let context = text
+            .split_once("read-only readonly (")
+            .unwrap()
+            .1
+            .split_once("Launch ready")
+            .unwrap()
+            .0;
+        assert!(context.contains("statuses: read missing") && !context.contains("checks: write"));
+        assert!(
+            context.contains("/organizations/app-owners/settings/apps/team-readonly/permissions")
+        );
+        assert!(context.contains("/organizations/acme/settings/installations/5"));
         assert!(text.contains("Launch ready") && !text.contains("Proceed with only"));
         assert!(
             !fs::read_to_string(dir.join("calls"))
                 .unwrap()
                 .contains("POST /repos/")
         );
+    }
+
+    #[test]
+    fn required_upgrade_waits_for_effective_grants_then_rechecks_without_app_writes() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_config(
+            dir,
+            "  github_check_runs: {mode: enforce}\n",
+            "backlog: {dependency_source: table}\n",
+        );
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let pool = dir.join("fabrica/pools/shared/pool.json");
+        let before = fs::read(&pool).unwrap();
+        let ids = [1, 3, 4];
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("required"));
+        assert!(
+            text.contains("checks: write missing; required (enforce)")
+                && text.contains("team-carlos/permissions"),
+            "{text}"
+        );
+        let text = handoff(dir, &mut cmd, ids, Some("approval"));
+        assert!(
+            text.contains("pending or declined")
+                && text.contains("/organizations/acme/settings/installations/3"),
+            "{text}"
+        );
+        assert!(!text.contains("team-carlos/permissions") && !text.contains("Proceed with only"));
+        fs::remove_file(dir.join("legacy-grants")).unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("probe"));
+        assert!(
+            text.contains("inconclusive") && !text.contains("checks: write missing"),
+            "{text}"
+        );
+        let text = handoff(dir, &mut cmd, ids, Some("revoked"));
+        assert!(
+            text.contains("doctor failed for carlos (checks_write)"),
+            "{text}"
+        );
+        for _ in 0..2 {
+            let text = handoff(dir, &mut cmd, ids, None);
+            assert!(text.contains("Launch ready") && !text.contains("Proceed with only"));
+            assert_eq!(text.matches("checks: write granted").count(), 3);
+            assert_eq!(text.matches("statuses: read granted").count(), 4);
+            assert!(!text.contains("/settings/installations/"));
+        }
+        assert_eq!(fs::read(pool).unwrap(), before);
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("POST /repos/")
+        );
+    }
+
+    #[test]
+    fn disabled_features_do_not_prompt_legacy_apps_for_upgrades() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_config(
+            dir,
+            "  github_check_runs: {mode: off}\n  include_commit_statuses: false\n",
+            "backlog: {dependency_source: table}\n",
+        );
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        fs::write(dir.join("statuses-disabled"), "").unwrap();
+        let text = handoff(dir, &mut cmd, [1, 2, 3], None);
+        assert!(text.contains("Launch ready"));
+        assert!(
+            !text.contains("checks: write missing") && !text.contains("statuses: read missing")
+        );
+        assert!(!text.contains("/permissions") && !text.contains("/settings/installations/"));
     }
 
     #[test]
@@ -1221,6 +1352,135 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
+    fn governance_plans_only_missing_controls_and_rechecks_manual_repairs() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, mut policy) = merged(dir);
+        policy["id"] = json!(42);
+        policy["source_type"] = json!("Repository");
+        policy["bypass_actors"] = json!([{"actor_type":"Team","actor_id":77}]);
+        let rules = &mut policy["rules"];
+        rules[3]["parameters"]["required_approving_review_count"] = json!(1);
+        rules[3]["parameters"]["require_last_push_approval"] = json!(false);
+        rules[4]["parameters"]["required_status_checks"] = json!([
+            {"context":"build","integration_id":17}, {"context":"extra"}
+        ]);
+        rules.as_array_mut().unwrap().remove(1);
+        rules
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"required_signatures"}));
+        let parent = json!({
+            "id":1,"name":"parent","source_type":"Organization","target":"branch","enforcement":"active",
+            "conditions":{"ref_name":{"include":["~ALL"]}},
+            "rules":[{"type":"pull_request","parameters":{"required_approving_review_count":3}}]
+        });
+        let effective = |local: &Value| {
+            let mut rules = local["rules"].as_array().unwrap().clone();
+            rules.push(parent["rules"][0].clone());
+            fs::write(dir.join("active"), json!(rules).to_string()).unwrap();
+        };
+        fs::write(dir.join("policies"), json!([policy, parent]).to_string()).unwrap();
+        fs::write(dir.join("parent"), parent.to_string()).unwrap();
+        fs::write(dir.join("detail"), policy.to_string()).unwrap();
+        effective(&policy);
+
+        let text = run(&mut cmd, "y\ny\n", false);
+        for expected in [
+            "Administrator change plan",
+            "fabrica-default-branch",
+            "42",
+            "add non_fast_forward",
+            "require_last_push_approval=false -> true",
+            "required_approving_review_count=3",
+            "organization administrator",
+            "preserve stricter approvals",
+            "integration_id=17",
+            "extra",
+            "append it to required_status_checks",
+            "unit tests",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Governance verified") && !text.contains("Choose a pool"));
+        assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
+        assert!(!text.contains("raise to") && !text.contains("add deletion"));
+
+        let rules = &mut policy["rules"];
+        rules[2]["parameters"]["require_last_push_approval"] = json!(true);
+        rules[3]["parameters"]["required_status_checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"context":"unit tests"}));
+        rules
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"non_fast_forward"}));
+        effective(&policy);
+        fs::write(dir.join("detail"), policy.to_string()).unwrap();
+        fs::write(dir.join("owner-errors"), r#"{"errors":[{}]}"#).unwrap();
+        let text = run(&mut cmd, "y\n", false);
+        assert!(text.contains("CODEOWNERS errors") && !text.contains("Governance verified"));
+        fs::remove_file(dir.join("owner-errors")).unwrap();
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("Governance verified") && !text.contains("Administrator change plan")
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read), "{calls}");
+        assert_eq!(calls.matches("/codeowners/errors?ref=aaaaaaaa").count(), 3);
+    }
+
+    #[test]
+    fn governance_routes_uncertain_policy_to_its_administrator_without_a_recipe() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, mut policy) = merged(dir);
+        policy["id"] = json!(42);
+        policy["source_type"] = json!("Repository");
+        policy["rules"][3]["parameters"]["required_approving_review_count"] = json!(1);
+        fs::write(dir.join("active"), policy["rules"].to_string()).unwrap();
+        let org = json!({"id":1,"name":"parent","target":"branch","source_type":"Organization","enforcement":"active"});
+        let mut custom = policy.clone();
+        custom["name"] = json!("custom");
+        for (summaries, detail, expected) in [
+            (json!([org]), &policy, "organization administrator"),
+            (json!([custom]), &custom, "custom or inherited policy"),
+            (json!([policy, policy]), &policy, "ambiguous duplicate"),
+            (json!([policy]), &custom, "changed during inspection"),
+        ] {
+            fs::write(dir.join("policies"), summaries.to_string()).unwrap();
+            fs::write(dir.join("detail"), detail.to_string()).unwrap();
+            let text = run(&mut cmd, "y\ny\n", false);
+            assert!(
+                text.contains(expected) && text.contains("raise to 2"),
+                "{text}"
+            );
+            assert!(!text.contains("Administrator change plan") && !text.contains("Launch ready"));
+        }
+        fs::remove_file(dir.join("active")).unwrap();
+        fs::write(dir.join("policies"), json!([org]).to_string()).unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("parent") && text.contains("unreadable"),
+            "{text}"
+        );
+        assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
+        cmd.env("TEST_RULES", "denied");
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("administrator") && !text.contains("Governance verified"),
+            "{text}"
+        );
+        assert!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
+    }
+
+    #[test]
     fn governance_does_not_overwrite_policy_that_appears_during_confirmation() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
@@ -1286,11 +1546,18 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         assert!(run(&mut cmd, "y\ny\n", false).contains("GitHub Pro"));
         cmd.env("TEST_RULES", "empty");
         for mode in ["evaluate", "disabled"] {
-            let policy = json!([{"id":42,"name":"fabrica-default-branch","target":"branch","source_type":"Repository","enforcement":mode}]);
-            fs::write(dir.join("policies"), policy.to_string()).unwrap();
+            let mut policy = plan.clone();
+            policy["id"] = json!(42);
+            policy["source_type"] = json!("Repository");
+            policy["enforcement"] = json!(mode);
+            fs::write(dir.join("policies"), json!([policy]).to_string()).unwrap();
+            fs::write(dir.join("detail"), policy.to_string()).unwrap();
             let text = run(&mut cmd, "y\ny\n", false);
+            assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
             assert!(
-                text.contains(mode) && !text.contains("Governance verified"),
+                text.contains(mode)
+                    && text.contains("activate only after review")
+                    && !text.contains("Governance verified"),
                 "{text}"
             );
         }

@@ -1,3 +1,4 @@
+use crate::issues::for_each_issue_lifecycle;
 use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
@@ -7,9 +8,8 @@ use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace
 use fabrica_core::telemetry_api::{
     ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
     GitHubTimelineClient, GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
-    decompose_issue_timeline,
+    IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput, decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,7 +33,6 @@ pub const DEFAULT_RECONCILER_AGENT: &str = "github-reconciler";
 /// Default label identifying the central Backlog Issue excluded from `issue_lifecycles`.
 pub const DEFAULT_BACKLOG_LABEL: &str = fabrica_core::init::BACKLOG_ISSUE_LABEL;
 
-const MAX_LIST_PAGES: usize = 200;
 const LIST_PAGE_SIZE: usize = 100;
 const SWEEP_OVERLAP_SECONDS: i64 = 30;
 
@@ -104,7 +103,11 @@ enum EtagKey {
     PrTimeline(String, u64),
     IssueSnapshot(String, u64),
     PrSnapshot(String, u64),
-    RecentIssues(String),
+}
+
+struct SweepCheckpoint {
+    since: DateTime<Utc>,
+    etag: Option<String>,
 }
 
 /// Read-only background GitHub timeline reconciler programmed against `fabrica-core`'s
@@ -118,7 +121,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     etags: RwLock<HashMap<EtagKey, String>>,
     excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
-    last_sweep_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
+    sweep_checkpoints: RwLock<BTreeMap<String, SweepCheckpoint>>,
 }
 
 impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelineReconciler<S, C> {
@@ -132,7 +135,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             etags: RwLock::new(HashMap::new()),
             excluded_backlog_issues: RwLock::new(HashSet::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
-            last_sweep_at: RwLock::new(BTreeMap::new()),
+            sweep_checkpoints: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -206,30 +209,18 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
 
-        let mut cursor: Option<String> = None;
-        let query = IssuesQuery::default();
-        for _ in 0..MAX_LIST_PAGES {
-            let page = self
-                .store
-                .list_issue_lifecycles(
-                    &query,
-                    &PaginationQuery {
-                        limit: Some(LIST_PAGE_SIZE),
-                        cursor: cursor.clone(),
-                    },
-                )
-                .await?;
-            for lc in page.issues {
+        for_each_issue_lifecycle(
+            self.store.as_ref(),
+            &IssuesQuery::default(),
+            LIST_PAGE_SIZE,
+            |lc| {
                 let repo = lc.repo.trim();
                 if !repo.is_empty() {
                     discovered.insert(repo.to_string());
                 }
-            }
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
+            },
+        )
+        .await?;
 
         for participant in self
             .store
@@ -327,41 +318,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .contains(&(repo.to_string(), issue_number))
     }
 
-    async fn list_all_lifecycles_for_repo(
-        &self,
-        repo: &str,
-    ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        let query = IssuesQuery {
-            range: TimeRangeQuery {
-                repo: Some(repo.to_string()),
-                ..TimeRangeQuery::default()
-            },
-            statuses: Vec::new(),
-            role: None,
-        };
-
-        for _ in 0..MAX_LIST_PAGES {
-            let page = self
-                .store
-                .list_issue_lifecycles(
-                    &query,
-                    &PaginationQuery {
-                        limit: Some(LIST_PAGE_SIZE),
-                        cursor: cursor.clone(),
-                    },
-                )
-                .await?;
-            out.extend(page.issues);
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-        Ok(out)
-    }
-
     /// Reconciles all active, escalated, and `awaiting_human_merge` issues for `repo`
     /// plus the original threads recorded by escalation triggers.
     pub async fn reconcile_active_issues(
@@ -369,40 +325,24 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         repo: &str,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
-        let lifecycles = self.list_all_lifecycles_for_repo(repo).await?;
-        let mut lifecycle_by_issue: HashMap<u64, IssueLifecycleSummary> = HashMap::new();
-        let mut target_issues: BTreeSet<u64> = BTreeSet::new();
-
-        for lc in lifecycles {
-            let needs_poll = !matches!(
-                lc.status,
-                IssueLifecycleStatus::Closed | IssueLifecycleStatus::Merged
-            ) || (lc.status == IssueLifecycleStatus::Merged
-                && lc.closed_at.is_none());
-            if needs_poll {
-                target_issues.insert(lc.issue_number);
-            }
-            lifecycle_by_issue.insert(lc.issue_number, lc);
-        }
-
-        let participants = self
+        let query = IssuesQuery {
+            range: TimeRangeQuery {
+                repo: Some(repo.to_owned()),
+                ..TimeRangeQuery::default()
+            },
+            ..IssuesQuery::default()
+        };
+        let mut target_issues = BTreeMap::new();
+        let mut excluded_participant_issues = BTreeSet::new();
+        for participant in self
             .store
-            .list_issue_participants(
-                &TimeRangeQuery {
-                    repo: Some(repo.to_string()),
-                    ..TimeRangeQuery::default()
-                },
-                None,
-            )
-            .await?;
-        let mut excluded_participant_issues: BTreeSet<u64> = BTreeSet::new();
-        for participant in participants {
-            if !lifecycle_by_issue.contains_key(&participant.issue_number) {
-                if self.is_excluded_backlog_issue(repo, participant.issue_number) {
-                    excluded_participant_issues.insert(participant.issue_number);
-                } else {
-                    target_issues.insert(participant.issue_number);
-                }
+            .list_issue_participants(&query.range, None)
+            .await?
+        {
+            if self.is_excluded_backlog_issue(repo, participant.issue_number) {
+                excluded_participant_issues.insert(participant.issue_number);
+            } else {
+                target_issues.insert(participant.issue_number, None);
             }
         }
 
@@ -413,12 +353,25 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             };
             target_prs.insert(pr);
             if let Some(issue) = trigger.record.issue_number.filter(|n| *n > 0)
-                && !lifecycle_by_issue.contains_key(&issue)
                 && !self.is_excluded_backlog_issue(repo, issue)
             {
-                target_issues.insert(issue);
+                target_issues.insert(issue, None);
             }
         }
+
+        // Resolve tentative targets before any writes or GitHub calls. Only keep
+        // full rows for work that still needs polling, not all terminal history.
+        for_each_issue_lifecycle(self.store.as_ref(), &query, LIST_PAGE_SIZE, |lc| {
+            excluded_participant_issues.remove(&lc.issue_number);
+            if lc.status == IssueLifecycleStatus::Closed
+                || (lc.status == IssueLifecycleStatus::Merged && lc.closed_at.is_some())
+            {
+                target_issues.remove(&lc.issue_number);
+            } else {
+                target_issues.insert(lc.issue_number, Some(lc));
+            }
+        })
+        .await?;
 
         let mut summary = ReconcilePassSummary {
             repo: repo.to_string(),
@@ -436,10 +389,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // Refresh PR evidence before materializing issues that join these timelines.
         self.reconcile_escalation_prs(repo, target_prs, &mut summary)
             .await?;
-        for issue_number in target_issues {
-            let existing = lifecycle_by_issue.get(&issue_number);
+        for (issue_number, existing) in target_issues {
             match self
-                .reconcile_issue_with_existing(repo, issue_number, None, existing, now)
+                .reconcile_issue_with_existing(repo, issue_number, None, existing.as_ref(), now)
                 .await
             {
                 Ok(Some(outcome)) => {
@@ -534,8 +486,15 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         since: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
-        let etag_key = EtagKey::RecentIssues(repo.to_string());
-        let cached_etag = self.get_etag(&etag_key);
+        // Pin the initial lookback before any fallible work so it cannot slide past a failed issue.
+        let cached_etag = self
+            .sweep_checkpoints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(repo.to_owned())
+            .or_insert(SweepCheckpoint { since, etag: None })
+            .etag
+            .clone();
 
         let response = self
             .client
@@ -547,16 +506,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             ..ReconcilePassSummary::default()
         };
 
-        match response {
+        let etag = match response {
             ConditionalResponse::NotModified => {
                 summary.not_modified = true;
+                cached_etag
             }
             ConditionalResponse::Modified { value, etag } => {
-                let lifecycles = self.list_all_lifecycles_for_repo(repo).await?;
-                let lifecycle_by_issue: HashMap<u64, IssueLifecycleSummary> = lifecycles
-                    .into_iter()
-                    .map(|lc| (lc.issue_number, lc))
+                let keys: Vec<_> = value
+                    .iter()
+                    .filter(|snapshot| !self.is_backlog_issue_snapshot(snapshot))
+                    .map(|snapshot| (repo.to_owned(), snapshot.number))
                     .collect();
+                let lifecycles = if keys.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    self.store.get_issue_lifecycles_batch(&keys).await?
+                };
 
                 for snapshot in value {
                     if self.is_backlog_issue_snapshot(&snapshot) {
@@ -578,7 +543,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                         self.mark_backlog_issue_excluded(repo, snapshot.number, true);
                         continue;
                     }
-                    let existing = lifecycle_by_issue.get(&snapshot.number);
+                    let existing = lifecycles.get(&(repo.to_owned(), snapshot.number));
                     match self
                         .reconcile_issue_with_existing(
                             repo,
@@ -611,17 +576,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     }
                 }
 
-                if summary.failed_issues == 0 {
-                    self.set_etag(etag_key, etag);
-                }
+                etag.filter(|tag| !tag.trim().is_empty())
             }
+        };
+
+        if summary.failed_issues == 0 {
+            let checkpoint = SweepCheckpoint {
+                since: now - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS),
+                etag,
+            };
+            self.sweep_checkpoints
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(repo.to_owned(), checkpoint);
         }
 
         self.record_repo_sync(repo, now);
-        self.last_sweep_at
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(repo.to_string(), now);
         Ok(summary)
     }
 
@@ -641,10 +611,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         prefetched_snapshot: Option<&GitHubIssueSnapshot>,
         now: DateTime<Utc>,
     ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
-        let lifecycles = self.list_all_lifecycles_for_repo(repo).await?;
-        let existing = lifecycles
-            .into_iter()
-            .find(|lc| lc.issue_number == issue_number);
+        let existing = self.store.get_issue_lifecycle(repo, issue_number).await?;
         self.reconcile_issue_with_existing(
             repo,
             issue_number,
@@ -1003,14 +970,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     fn compute_sweep_since(&self, repo: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-        let last = self
-            .last_sweep_at
+        if let Some(checkpoint) = self
+            .sweep_checkpoints
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(repo)
-            .copied();
-        if let Some(prev) = last {
-            prev - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS)
+        {
+            checkpoint.since
         } else {
             let lookback = ChronoDuration::from_std(self.config.sweep_lookback)
                 .unwrap_or_else(|_| ChronoDuration::seconds(3600));
@@ -1600,13 +1566,70 @@ mod tests {
     use super::*;
     use crate::test_support::InMemoryTelemetryStore;
     use fabrica_core::telemetry::event_fields;
-    use fabrica_core::telemetry_api::BoxFuture;
+    use fabrica_core::telemetry_api::{
+        BoxFuture, IssueLifecycleKey, IssueLifecycleMap, IssuesListResponse, PaginationQuery,
+    };
     use std::sync::Mutex;
 
     fn dt(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[derive(Default)]
+    struct LifecycleStoreSpy {
+        inner: InMemoryTelemetryStore,
+        pages: Mutex<HashMap<Option<String>, Result<IssuesListResponse, TelemetryStoreError>>>,
+        singles: Mutex<Vec<IssueLifecycleKey>>,
+        batches: Mutex<Vec<Vec<IssueLifecycleKey>>>,
+    }
+
+    impl TelemetryStore for LifecycleStoreSpy {
+        fabrica_core::delegate_telemetry_store!(
+            self => self.inner,
+            except: [list_issue_lifecycles, get_issue_lifecycle, get_issue_lifecycles_batch]
+        );
+
+        fn list_issue_lifecycles<'a>(
+            &'a self,
+            query: &'a IssuesQuery,
+            pagination: &'a PaginationQuery,
+        ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+            assert!(matches!(pagination.limit, Some(1..=100)));
+            let mut page = self
+                .pages
+                .lock()
+                .unwrap()
+                .remove(&pagination.cursor)
+                .expect("unexpected lifecycle page request");
+            if let Ok(page) = &mut page
+                && let Some(repo) = &query.range.repo
+            {
+                page.issues.retain(|lc| lc.repo == *repo);
+            }
+            Box::pin(async move { page })
+        }
+
+        fn get_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+            self.singles
+                .lock()
+                .unwrap()
+                .push((repo.into(), issue_number));
+            self.inner.get_issue_lifecycle(repo, issue_number)
+        }
+
+        fn get_issue_lifecycles_batch<'a>(
+            &'a self,
+            keys: &'a [IssueLifecycleKey],
+        ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+            self.batches.lock().unwrap().push(keys.to_vec());
+            self.inner.get_issue_lifecycles_batch(keys)
+        }
     }
 
     #[derive(Default)]
@@ -1617,6 +1640,7 @@ mod tests {
         timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
         timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
         recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
+        sweep_requests: HashMap<String, Vec<DateTime<Utc>>>,
         issue_snapshot_calls: HashMap<(String, u64), usize>,
         calls: usize,
     }
@@ -1800,7 +1824,7 @@ mod tests {
         fn list_recently_updated_issues<'a>(
             &'a self,
             repo: &'a str,
-            _since: DateTime<Utc>,
+            since: DateTime<Utc>,
             etag: Option<&'a str>,
         ) -> BoxFuture<
             'a,
@@ -1809,6 +1833,10 @@ mod tests {
             Box::pin(async move {
                 let mut st = self.state.lock().unwrap();
                 st.calls += 1;
+                st.sweep_requests
+                    .entry(repo.to_owned())
+                    .or_default()
+                    .push(since);
                 let Some((issues, current_etag)) = st.recent_issues.get(repo) else {
                     return Ok(ConditionalResponse::Modified {
                         value: Vec::new(),
@@ -1819,7 +1847,11 @@ mod tests {
                     return Ok(ConditionalResponse::NotModified);
                 }
                 Ok(ConditionalResponse::Modified {
-                    value: issues.clone(),
+                    value: issues
+                        .iter()
+                        .filter(|issue| issue.updated_at > since)
+                        .cloned()
+                        .collect(),
                     etag: Some(current_etag.clone()),
                 })
             })
@@ -2265,6 +2297,342 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(35)).await;
         tx.send(true).unwrap();
         handle.await.unwrap();
+    }
+
+    fn spy_reconciler() -> GitHubTimelineReconciler<LifecycleStoreSpy, MockGitHubTimelineClient> {
+        GitHubTimelineReconciler::new(
+            Arc::new(LifecycleStoreSpy::default()),
+            Arc::new(MockGitHubTimelineClient::default()),
+            ReconcilerConfig::default(),
+        )
+    }
+
+    fn open_snapshot(number: u64) -> GitHubIssueSnapshot {
+        GitHubIssueSnapshot {
+            number,
+            state: "open".into(),
+            state_reason: None,
+            labels: vec![],
+            created_at: dt("2026-12-01T00:00:00Z"),
+            closed_at: None,
+            updated_at: dt("2026-12-11T10:00:00Z"),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_and_sweep_reads_are_keyed_and_preserve_stored_evidence() {
+        let repo = "octo/demo";
+        let reconciler = spy_reconciler();
+        let (store, client) = (&reconciler.store, &reconciler.client);
+        let now = dt("2026-12-11T11:00:00Z");
+        client.set_issue_snapshot(repo, open_snapshot(1), "issue");
+        client.set_timeline(repo, 1, vec![], "timeline");
+        let mut stored = reconciler
+            .reconcile_issue(repo, 1, None, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle;
+        stored.owner_agent = Some("previous-agent".into());
+        store.upsert_issue_lifecycle(&stored).await.unwrap();
+
+        // Both conditional requests return Not Modified; only the stored row has the owner.
+        let outcome = reconciler
+            .reconcile_issue(repo, 1, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.lifecycle.owner_agent, stored.owner_agent);
+        assert_eq!(*store.singles.lock().unwrap(), vec![(repo.into(), 1); 2]);
+        assert!(store.batches.lock().unwrap().is_empty());
+
+        let mut backlog = open_snapshot(3);
+        backlog.labels.push(DEFAULT_BACKLOG_LABEL.into());
+        client.set_recent_issues(
+            repo,
+            vec![open_snapshot(1), open_snapshot(2), backlog],
+            "recent",
+        );
+        let since = dt("2026-12-11T09:00:00Z");
+        let pass = reconciler.reconcile_sweep(repo, since, now).await.unwrap();
+        assert_eq!(pass.issues_reconciled, 2);
+        assert_eq!(
+            store
+                .inner
+                .get_issue_lifecycle(repo, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_agent,
+            stored.owner_agent
+        );
+        assert!(
+            reconciler
+                .reconcile_sweep(repo, since, now)
+                .await
+                .unwrap()
+                .not_modified
+        );
+        client.set_recent_issues(repo, vec![], "empty");
+        assert_eq!(
+            reconciler
+                .reconcile_sweep(repo, since, now)
+                .await
+                .unwrap()
+                .issues_reconciled,
+            0
+        );
+        assert_eq!(store.singles.lock().unwrap().len(), 2);
+        assert_eq!(
+            *store.batches.lock().unwrap(),
+            [vec![(repo.into(), 1), (repo.into(), 2)]]
+        );
+        assert_eq!(client.state.lock().unwrap().calls, 9);
+    }
+
+    #[tokio::test]
+    async fn discovery_and_active_poll_reach_lifecycles_after_twenty_thousand_rows() {
+        let repo = "octo/demo";
+        let now = dt("2026-12-11T11:00:00Z");
+        let reconciler = spy_reconciler();
+        let (store, client) = (&reconciler.store, &reconciler.client);
+        let event = make_runner_event(
+            events::WORK_CLAIMED,
+            "agent",
+            Some(Stage::Implementation),
+            2,
+            None,
+            now,
+            Map::new(),
+        );
+        let participant = fabrica_core::telemetry_api::derive_issue_participant(&event).unwrap();
+        store
+            .upsert_issue_participants(&[participant])
+            .await
+            .unwrap();
+        client.set_issue_snapshot(repo, open_snapshot(1), "open");
+        client.set_issue_snapshot(repo, open_snapshot(3), "merged");
+
+        let seed_pages = || {
+            let mut pages = store.pages.lock().unwrap();
+            let mut terminal = pre_seeded_backlog_lifecycle(repo, 4);
+            terminal.closed_at = terminal.merged_at;
+            let mut cursor = None;
+            for page in 0..200 {
+                let issues = (0..100)
+                    .map(|offset| {
+                        let issue_number = 20_003 - page * 100 - offset;
+                        IssueLifecycleSummary {
+                            issue_number,
+                            issue_trace_id: compute_issue_trace_id(repo, issue_number),
+                            ..terminal.clone()
+                        }
+                    })
+                    .collect();
+                let next_cursor = Some(format!("page-{}", page + 1));
+                pages.insert(
+                    cursor,
+                    Ok(IssuesListResponse {
+                        issues,
+                        next_cursor: next_cursor.clone(),
+                    }),
+                );
+                cursor = next_cursor;
+            }
+            let mut open = pre_seeded_backlog_lifecycle(repo, 1);
+            open.status = IssueLifecycleStatus::Open;
+            open.merged_at = None;
+            let mut closed = pre_seeded_backlog_lifecycle(repo, 2);
+            closed.status = IssueLifecycleStatus::Closed;
+            closed.closed_at = Some(now);
+            pages.insert(
+                cursor,
+                Ok(IssuesListResponse {
+                    issues: vec![
+                        open,
+                        closed,
+                        pre_seeded_backlog_lifecycle(repo, 3),
+                        pre_seeded_backlog_lifecycle("octo/other", 5),
+                    ],
+                    next_cursor: None,
+                }),
+            );
+        };
+        seed_pages();
+        assert_eq!(
+            reconciler.discover_target_repos().await.unwrap(),
+            ["octo/demo", "octo/other"]
+        );
+        seed_pages();
+        let pass = reconciler.reconcile_active_issues(repo, now).await.unwrap();
+        assert_eq!(pass.issues_reconciled, 2);
+        assert_eq!(client.issue_snapshot_calls(repo, 1), 1);
+        assert_eq!(client.issue_snapshot_calls(repo, 2), 0);
+        assert_eq!(client.issue_snapshot_calls(repo, 3), 1);
+        assert_eq!(client.state.lock().unwrap().calls, 4);
+        assert!(store.pages.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn incomplete_lifecycle_pages_abort_before_polling_or_recording_sync() {
+        let reconciler = spy_reconciler();
+        let (store, client) = (&reconciler.store, &reconciler.client);
+        let page = |cursor: &str| {
+            Ok(IssuesListResponse {
+                issues: vec![pre_seeded_backlog_lifecycle("octo/demo", 1)],
+                next_cursor: Some(cursor.into()),
+            })
+        };
+        for last in [
+            page("b"),
+            page("a"),
+            page(""),
+            Err(TelemetryStoreError::Connection("offline".into())),
+        ] {
+            let pages = [
+                (None, page("a")),
+                (Some("a".into()), page("b")),
+                (Some("b".into()), last.clone()),
+            ];
+            store.pages.lock().unwrap().extend(pages.clone());
+            let error = reconciler.discover_target_repos().await.unwrap_err();
+            if let Err(expected) = last {
+                assert_eq!(error, expected);
+            } else {
+                assert!(matches!(error, TelemetryStoreError::Query(_)));
+            }
+            store.pages.lock().unwrap().extend(pages);
+            let result = reconciler
+                .reconcile_active_issues("octo/demo", dt("2026-12-11T11:00:00Z"))
+                .await;
+            assert_eq!(result, Err(ReconcilerError::Store(error)));
+            assert!(store.pages.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            reconciler.repo_sync_statuses(),
+            Vec::<RepoSyncStatus>::new()
+        );
+        assert_eq!(client.state.lock().unwrap().calls, 0);
+    }
+
+    #[tokio::test]
+    async fn empty_lifecycle_list_needs_no_follow_up_requests() {
+        let reconciler = spy_reconciler();
+        let empty = || {
+            reconciler
+                .store
+                .pages
+                .lock()
+                .unwrap()
+                .insert(None, Ok(IssuesListResponse::default()));
+        };
+        empty();
+        assert_eq!(
+            reconciler.discover_target_repos().await.unwrap(),
+            Vec::<String>::new()
+        );
+        empty();
+        let pass = reconciler
+            .reconcile_active_issues("octo/demo", dt("2026-12-11T11:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(pass.issues_reconciled, 0);
+        assert_eq!(reconciler.client.state.lock().unwrap().calls, 0);
+    }
+
+    #[tokio::test]
+    async fn partial_initial_sweep_retries_the_original_lookback() {
+        check_partial_sweep_retry(None, dt("2026-12-11T09:31:00Z")).await;
+    }
+
+    #[tokio::test]
+    async fn partial_incremental_sweep_retries_from_the_last_success() {
+        check_partial_sweep_retry(Some(dt("2026-12-11T10:25:00Z")), dt("2026-12-11T10:25:00Z"))
+            .await;
+    }
+
+    async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: DateTime<Utc>) {
+        let repo = "octo/demo";
+        let other = "octo/other";
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos([repo, other]),
+        );
+        let sweep = async |repo: &str, now| {
+            let since = reconciler.compute_sweep_since(repo, now);
+            reconciler.reconcile_sweep(repo, since, now).await.unwrap()
+        };
+        if let Some(now) = previous {
+            client.set_recent_issues(repo, vec![], "\"before\"");
+            sweep(repo, now).await;
+        }
+
+        let issues = [30, 31].map(|number| GitHubIssueSnapshot {
+            number,
+            state: "open".into(),
+            state_reason: None,
+            labels: vec![],
+            created_at: dt("2026-12-11T09:00:00Z"),
+            closed_at: None,
+            updated_at,
+        });
+        client.set_recent_issues(repo, issues.into(), "\"changed\"");
+        store.fail_next_lifecycle_upsert("transient write failure");
+        let now = dt("2026-12-11T10:30:00Z");
+        let partial = sweep(repo, now).await;
+        assert_eq!(partial.failed_issues, 1);
+        assert_eq!(partial.issues_reconciled, 1);
+        assert!(store.get_issue_lifecycle(repo, 30).await.unwrap().is_none());
+        assert!(store.get_issue_lifecycle(repo, 31).await.unwrap().is_some());
+        sweep(other, now).await;
+
+        let retry_at = dt("2026-12-11T10:35:00Z");
+        sweep(other, retry_at).await;
+        let retry = sweep(repo, retry_at).await;
+        assert_eq!(retry.failed_issues, 0);
+        assert_eq!(retry.issues_reconciled, 2);
+        assert_eq!(retry.inserted_github_events, 0);
+        for number in [30, 31] {
+            assert!(
+                store
+                    .get_issue_lifecycle(repo, number)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                store
+                    .get_issue_github_timeline(repo, number)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        assert!(sweep(repo, dt("2026-12-11T10:40:00Z")).await.not_modified);
+        assert!(sweep(repo, dt("2026-12-11T10:45:00Z")).await.not_modified);
+        let state = client.state.lock().unwrap();
+        let requests = &state.sweep_requests[repo];
+        let start = usize::from(previous.is_some());
+        let since = if previous.is_some() {
+            dt("2026-12-11T10:24:30Z")
+        } else {
+            dt("2026-12-11T09:30:00Z")
+        };
+        assert_eq!(
+            &requests[start..],
+            &[
+                since,
+                since,
+                dt("2026-12-11T10:34:30Z"),
+                dt("2026-12-11T10:39:30Z")
+            ]
+        );
+        assert_eq!(state.sweep_requests[other][1], dt("2026-12-11T10:29:30Z"));
     }
 
     #[tokio::test]
