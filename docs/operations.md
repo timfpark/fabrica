@@ -62,7 +62,7 @@ Keep the proposing runner identity active. It resumes partial child creation by 
 No extra provisioning is required for new or upgraded repositories. After approval, check the following in GitHub:
 
 * **Sub-issues:** With `decomposition.native_sub_issues: true` (default), the parent lists each child. Unsupported hosts report `backlog.capability_unavailable` and retain `fabrica:lineage` in child bodies. Setting `false` disables attachment, not the depth check: the greater of trusted lineage depth and native ancestry counts against `max_depth`.
-* **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers before the superseded parent link is removed and the parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.
+* **Blocked by:** `backlog.dependency_source: merged` (default) and `native` mirror the approved dependencies. Downstream issues receive replacement blockers first, then retain the parent as a blocker only where `keep_parent: true`. A replaced parent closes as `not_planned`. A rescoped parent stays open and gains only the blockers listed in `parent_depends_on_local`. `table` and the unsupported-host `merged` fallback skip native dependency writes.
 * **Issue type:** When `backlog.issue_types.enabled: true` and `inherit_on_decompose: true`, new children inherit the parent's type if present. Retries leave existing children unchanged.
 
 ### Activate default-branch protection before upgrading runners

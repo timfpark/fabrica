@@ -1069,16 +1069,16 @@ async fn split_materializes_in_dependency_order_and_replaces_parent_atomically()
                 child_id: 1501
             },
             AddBlockedBy {
-                issue: 501,
-                blocker_id: 1500
-            },
-            AddBlockedBy {
                 issue: 12,
                 blocker_id: 1500
             },
             RemoveBlockedBy {
                 issue: 12,
                 blocker_id: 1011
+            },
+            AddBlockedBy {
+                issue: 501,
+                blocker_id: 1500
             },
         ]
     );
@@ -1186,14 +1186,6 @@ async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() 
         ];
         if source != DependencySource::Table {
             links.push(AddBlockedBy {
-                issue: 501,
-                blocker_id: 1500,
-            });
-            links.extend(expected.iter().map(|n| AddBlockedBy {
-                issue: 11,
-                blocker_id: 1000 + n,
-            }));
-            links.push(AddBlockedBy {
                 issue: 12,
                 blocker_id: 1011,
             });
@@ -1201,6 +1193,14 @@ async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() 
                 issue: 12,
                 blocker_id: 1500,
             });
+            links.push(AddBlockedBy {
+                issue: 501,
+                blocker_id: 1500,
+            });
+            links.extend(expected.iter().map(|n| AddBlockedBy {
+                issue: 11,
+                blocker_id: 1000 + n,
+            }));
         }
         assert_eq!(state.links, links.repeat(2));
         assert!(state.issues[&11].is_open());
@@ -1209,19 +1209,22 @@ async fn split_rescopes_only_approved_blockers_on_retry_after_backlog_failure() 
     }
 }
 
-#[tokio::test]
-async fn split_keeps_independent_child_separate_from_explicit_parent_dependencies() {
+fn rescope_with_existing_blocker(blocker: u64) -> StageCallback {
     let mut draft = draft_with_parent(true, false, Some(&["c1"]));
-    let (mut f, id) = pending_plan(Box::new(move |cfg, req, budget| {
+    Box::new(move |cfg, req, budget| {
         let mut result = draft(cfg, req, budget)?;
         let StageOutput::Decomposition(plan) = &mut result.parsed_output.as_mut().unwrap().output
         else {
             unreachable!()
         };
-        plan.children[0].depends_on_existing = vec![17];
+        plan.children[0].depends_on_existing = vec![blocker];
         Ok(result)
-    }))
-    .await;
+    })
+}
+
+#[tokio::test]
+async fn split_keeps_independent_child_separate_from_explicit_parent_dependencies() {
+    let (mut f, id) = pending_plan(rescope_with_existing_blocker(17)).await;
     f.runner.config.backlog.dependency_source = DependencySource::Native;
     f.runner.config.decomposition.native_sub_issues = false;
     f.runner.config.backlog.issue_types.enabled = true;
@@ -1239,6 +1242,14 @@ async fn split_keeps_independent_child_separate_from_explicit_parent_dependencie
         state.links,
         [
             AddBlockedBy {
+                issue: 12,
+                blocker_id: 1501
+            },
+            RemoveBlockedBy {
+                issue: 12,
+                blocker_id: 1011
+            },
+            AddBlockedBy {
                 issue: 500,
                 blocker_id: 1017
             },
@@ -1246,9 +1257,43 @@ async fn split_keeps_independent_child_separate_from_explicit_parent_dependencie
                 issue: 11,
                 blocker_id: 1500
             },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn split_drops_downstream_parent_before_adding_dependencies_that_would_form_a_cycle() {
+    let (mut f, id) = pending_plan(rescope_with_existing_blocker(12)).await;
+    f.runner.config.backlog.dependency_source = DependencySource::Merged;
+    f.runner.config.decomposition.native_sub_issues = false;
+    f.github
+        .0
+        .lock()
+        .unwrap()
+        .issues
+        .insert(12, base_issue(12, &[], &[]));
+    send_command(&f, &format!("approve-split {id}"));
+    f.runner.run_once().await.unwrap();
+    let state = f.github.0.lock().unwrap();
+    assert!(state.issues[&11].is_open());
+    assert_eq!(
+        state.links,
+        [
             AddBlockedBy {
                 issue: 12,
                 blocker_id: 1501
+            },
+            RemoveBlockedBy {
+                issue: 12,
+                blocker_id: 1011
+            },
+            AddBlockedBy {
+                issue: 500,
+                blocker_id: 1012
+            },
+            AddBlockedBy {
+                issue: 11,
+                blocker_id: 1500
             },
         ]
     );

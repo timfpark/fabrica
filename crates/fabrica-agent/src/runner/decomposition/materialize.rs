@@ -328,31 +328,15 @@ impl IssueAgentRunner {
             return Ok(());
         }
 
-        let mut targets: Vec<_> = children
-            .iter()
-            .map(|c| (c.issue_number, &c.prerequisites))
-            .collect();
-        if let BacklogDisposition::RescopeParent {
-            child_prerequisites,
-            ..
-        } = disposition
-        {
-            targets.push((parent, child_prerequisites));
-        }
-        targets.extend(downstream.iter().map(|(&issue, deps)| (issue, deps)));
-        for (issue, blockers) in targets {
-            for &blocker in blockers {
-                let blocker_id = self.split_database_id(blocker, &mut database_ids).await?;
-                github
-                    .apply_issue_link(repo, IssueLinkMutation::AddBlockedBy { issue, blocker_id })
-                    .await?;
-            }
-        }
         // Never drop a downstream guard before every replacement is in place.
-        if matches!(disposition, BacklogDisposition::ReplaceWithChildren) && !downstream.is_empty()
-        {
-            let blocker_id = self.split_database_id(parent, &mut database_ids).await?;
-            for &issue in downstream.keys() {
+        for (&issue, blockers) in downstream {
+            self.add_split_blockers(issue, blockers, &mut database_ids)
+                .await?;
+        }
+        // A rescoped parent may now depend on a child that depends on this downstream issue.
+        for (&issue, blockers) in downstream {
+            if !blockers.contains(&parent) {
+                let blocker_id = self.split_database_id(parent, &mut database_ids).await?;
                 github
                     .apply_issue_link(
                         repo,
@@ -360,6 +344,37 @@ impl IssueAgentRunner {
                     )
                     .await?;
             }
+        }
+        for child in children {
+            self.add_split_blockers(child.issue_number, &child.prerequisites, &mut database_ids)
+                .await?;
+        }
+        if let BacklogDisposition::RescopeParent {
+            child_prerequisites,
+            ..
+        } = disposition
+        {
+            self.add_split_blockers(parent, child_prerequisites, &mut database_ids)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn add_split_blockers(
+        &self,
+        issue: u64,
+        blockers: &[u64],
+        database_ids: &mut BTreeMap<u64, u64>,
+    ) -> Result<(), AgentPortError> {
+        for &blocker in blockers {
+            let blocker_id = self.split_database_id(blocker, database_ids).await?;
+            self.ports
+                .github
+                .apply_issue_link(
+                    &self.ctx.repo,
+                    IssueLinkMutation::AddBlockedBy { issue, blocker_id },
+                )
+                .await?;
         }
         Ok(())
     }
