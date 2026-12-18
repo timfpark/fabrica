@@ -1,17 +1,14 @@
-pub(super) use super::planning::fingerprint;
-use super::planning::{PlanningSnapshot, SplitPlanner, emit};
+use super::planning::{PlanningAttempts, emit};
 use super::{
     AgentError, AgentIssue, AgentPortError, BacklogMutation, BacklogMutationStatus, CommentEntry,
     CycleOutcome, IssueAgentRunner, IssueCreditBudget, LABEL_NEEDS_CLARIFICATION,
     LABEL_NEEDS_HUMAN, MarkerActor, MarkerEntityType, PromptContext, ReasoningStage,
 };
-use fabrica_core::agent::{AgentIssueComment, LabelApplication};
-use fabrica_core::config::DecompositionMode;
-use fabrica_core::copilot::BoxFuture;
+use fabrica_core::agent::{AgentIssueComment, LabelApplication, WorktreeLease};
 use fabrica_core::decomposition::{
-    DecompositionInput, DecompositionOutput, DecompositionPlanner, DecompositionProposal,
-    DecompositionRequest, DecompositionStop as Stop, DecompositionVerdict, DeliverySurface,
-    ParentDisposition, TriggerSource,
+    DecompositionInput, DecompositionOutput, DecompositionProposal, DecompositionRequest,
+    DecompositionStop as Stop, DecompositionVerdict, DeliverySurface, ParentDisposition,
+    PlanningSnapshot, TriggerSource, fingerprint,
 };
 use fabrica_core::marker::{
     ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext, TrustedActorPolicy,
@@ -78,7 +75,7 @@ fn issue_hash(issue: &AgentIssue) -> String {
 }
 
 impl IssueAgentRunner {
-    pub fn decomposition_planner(&self) -> impl DecompositionPlanner + '_ {
+    pub fn decomposition_planner(&self) -> PlanningRuntime<'_> {
         PlanningRuntime(self)
     }
 
@@ -386,48 +383,50 @@ impl IssueAgentRunner {
 }
 
 /// Delivery's read-only adapter owns evidence collection, revalidation and the lease.
-struct PlanningRuntime<'a>(&'a IssueAgentRunner);
+pub struct PlanningRuntime<'a>(&'a IssueAgentRunner);
 
 struct Prepared {
     snapshot: PlanningSnapshot,
+    worktree: Box<dyn WorktreeLease>,
     comments: Vec<AgentIssueComment>,
     application: Option<LabelApplication>,
 }
 
-impl DecompositionPlanner for PlanningRuntime<'_> {
-    fn plan<'a>(
-        &'a self,
-        input: DecompositionInput<'a>,
-        budget: &'a mut IssueCreditBudget,
-    ) -> BoxFuture<'a, Result<DecompositionProposal, Stop>> {
-        Box::pin(async move {
-            let mut prepared = self.prepare(input, budget).await?;
-            let runner = self.0;
-            budget.start_decomposition();
-            let planner = SplitPlanner {
-                stages: runner.stages(),
-                correlation: runner.issue_corr(input.issue.number, None),
-                host_profile: &runner.ctx.host_profile,
-                copilot_home: runner.ctx.copilot_home.as_deref(),
-                overrides: &|stage| runner.prompt_overrides(stage),
-            };
-            let result = planner.draft_split(&mut prepared.snapshot, budget).await;
-            let verified = if matches!(result, Err(Stop::Cancelled)) {
-                Err(Stop::Cancelled)
-            } else {
-                self.verify(input, &prepared).await
-            };
-            let _ = prepared.snapshot.worktree.cleanup();
-            if runner.ports.runtime.is_shutdown() {
-                return Err(Stop::Cancelled);
-            }
-            verified?;
-            result
-        })
-    }
-}
-
 impl PlanningRuntime<'_> {
+    pub async fn plan(
+        &self,
+        input: DecompositionInput<'_>,
+        budget: &mut IssueCreditBudget,
+    ) -> Result<DecompositionProposal, Stop> {
+        let prepared = self.prepare(input, budget).await?;
+        let runner = self.0;
+        budget.start_decomposition();
+        let mut execution = PlanningAttempts {
+            stages: runner.stages(),
+            worktree: prepared.worktree.as_ref(),
+            correlation: runner.issue_corr(input.issue.number, None),
+            host_profile: &runner.ctx.host_profile,
+            copilot_home: runner.ctx.copilot_home.as_deref(),
+            overrides: &|stage| runner.prompt_overrides(stage),
+        };
+        let result = runner
+            .ports
+            .decomposition_planner
+            .plan(&prepared.snapshot, &mut execution, budget)
+            .await;
+        let verified = if matches!(result, Err(Stop::Cancelled)) {
+            Err(Stop::Cancelled)
+        } else {
+            self.verify(input, &prepared).await
+        };
+        let _ = prepared.worktree.cleanup();
+        if runner.ports.runtime.is_shutdown() {
+            return Err(Stop::Cancelled);
+        }
+        verified?;
+        result
+    }
+
     async fn prepare(
         &self,
         input: DecompositionInput<'_>,
@@ -447,18 +446,7 @@ impl PlanningRuntime<'_> {
         if runner.ports.runtime.is_shutdown() {
             return Err(Stop::Cancelled);
         }
-        if config.mode == DecompositionMode::Off
-            || (trigger == TriggerSource::Stage2TooComplex
-                && config.mode != DecompositionMode::Auto)
-        {
-            return Err(Stop::Skip(
-                Skip::Disabled,
-                "Decomposition is disabled for this trigger.".into(),
-            ));
-        }
-        config
-            .validate()
-            .map_err(|e| Stop::Failure(Failure::SchemaInvalid, e.to_string()))?;
+        trigger.validate_policy(config)?;
         if let Some(cap) = runner.config.limits.max_credits_per_issue
             && !budget.limit().is_some_and(|limit| limit <= cap)
         {
@@ -558,8 +546,17 @@ impl PlanningRuntime<'_> {
                 issue_hash: issue_hash(issue),
                 adr_hash,
                 depth,
-                worktree,
+                base_sha: worktree.base_sha().into(),
+                draft_model: runner
+                    .config
+                    .resolved_model(ReasoningStage::Decomposition)
+                    .into(),
+                critique_model: runner
+                    .config
+                    .resolved_model(ReasoningStage::DecompositionCritique)
+                    .into(),
             },
+            worktree,
             comments,
             application,
         })
@@ -600,7 +597,7 @@ impl PlanningRuntime<'_> {
                 .git
                 .remote_branch_sha(&runner.ctx.default_branch)?
                 .as_deref()
-                != Some(snapshot.worktree.base_sha())
+                != Some(snapshot.base_sha.as_str())
             || runner.governing_adr_hash(input.subsystems, &snapshot.prompt.relevant_adrs)?
                 != snapshot.adr_hash
             || (trigger == TriggerSource::ManualLabel
