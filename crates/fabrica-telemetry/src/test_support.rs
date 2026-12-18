@@ -8,11 +8,11 @@ use fabrica_core::telemetry::{DEFAULT_WORKFLOW, LogRecord, MetricRecord, Workflo
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch,
-    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
+    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord,
+    ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
     normalize_issue_lifecycle_statuses,
 };
@@ -405,6 +405,22 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .unwrap()
+                .github_events
+                .iter()
+                .filter(|row| row.repo == repo && row.is_provisional())
+                .map(|row| GitHubTimelineTarget::from_entity(&row.entity_type, row.entity_number))
+                .collect()
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -413,6 +429,15 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut state = self.inner.lock().unwrap();
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
+            }
+            if let Some(coverage) = batch.replacement_coverage()? {
+                state.github_events.retain(|row| {
+                    !(row.repo == coverage.repo
+                        && row.entity_type == coverage.target.entity_type()
+                        && row.entity_number == coverage.target.number()
+                        && row.occurred_at < coverage.before
+                        && row.is_provisional())
+                });
             }
             let mut inserted = 0usize;
             for ev in batch.events {

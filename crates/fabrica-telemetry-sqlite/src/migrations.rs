@@ -68,10 +68,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0011_github_webhook_deliveries",
         sql: include_str!("../migrations/0011_github_webhook_deliveries.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_provisional_timeline",
+        sql: include_str!("../migrations/0012_provisional_timeline.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 11;
+pub const LATEST_SCHEMA_VERSION: u32 = 12;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

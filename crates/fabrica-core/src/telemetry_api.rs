@@ -788,13 +788,30 @@ pub struct AgentActivityResponse {
 }
 
 /// GitHub serves both kinds of thread at the same timeline endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitHubTimelineTarget {
     Issue(u64),
     Pr(u64),
 }
 
 impl GitHubTimelineTarget {
+    pub fn entity_type(self) -> &'static str {
+        match self {
+            Self::Issue(_) => "issue",
+            Self::Pr(_) => "pr",
+        }
+    }
+
+    pub fn from_entity(kind: &str, number: u64) -> Result<Self, TelemetryStoreError> {
+        match kind {
+            "issue" => Ok(Self::Issue(number)),
+            "pr" => Ok(Self::Pr(number)),
+            _ => Err(TelemetryStoreError::Validation(
+                "invalid timeline entity".into(),
+            )),
+        }
+    }
+
     pub fn number(self) -> u64 {
         match self {
             Self::Issue(n) | Self::Pr(n) => n,
@@ -825,6 +842,30 @@ pub struct GitHubTimelineBatch {
     pub incomplete_linkage: bool,
 }
 
+impl GitHubTimelineBatch {
+    /// An empty complete history can also supersede provisional evidence.
+    pub fn replacement_coverage(
+        &self,
+    ) -> Result<Option<&GitHubTimelineCoverage>, TelemetryStoreError> {
+        let Some(coverage) = &self.coverage else {
+            return Ok(None);
+        };
+        if self.incomplete_linkage
+            || self.events.iter().any(|event| {
+                event.repo != coverage.repo
+                    || event.entity_type != coverage.target.entity_type()
+                    || event.entity_number != coverage.target.number()
+                    || event.is_provisional()
+            })
+        {
+            return Err(TelemetryStoreError::Validation(
+                "inconsistent timeline coverage".into(),
+            ));
+        }
+        Ok(Some(coverage))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyTimelineLink {
     pub github_event_id: String,
@@ -853,6 +894,20 @@ pub struct StoredGitHubTimelineEvent {
 }
 
 impl StoredGitHubTimelineEvent {
+    pub fn is_transition(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            "labeled" | "unlabeled" | "closed" | "reopened"
+        )
+    }
+
+    pub fn is_provisional(&self) -> bool {
+        self.is_transition()
+            && self
+                .github_event_id
+                .starts_with(crate::webhook::PROVISIONAL_TIMELINE_PREFIX)
+    }
+
     /// Replay within one repository by time, then lexical ID. IDs can repeat across threads.
     pub fn cmp_replay_order(&self, other: &Self) -> std::cmp::Ordering {
         self.occurred_at
@@ -3333,8 +3388,16 @@ pub trait TelemetryStore: Send + Sync {
         })
     }
 
-    /// Atomically upsert observations and retire only matching legacy `connected`
-    /// rows with the same target, former ID, occurrence time, actor and source PR.
+    /// Discover outstanding repairs independently of receipts and lifecycle state.
+    fn pending_timeline_repairs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>;
+
+    /// Atomically upsert observations, retire provisional transitions strictly
+    /// within replacement coverage and refresh affected work projections.
+    /// Retire legacy `connected` rows only with the same target, former ID,
+    /// occurrence time, actor and source PR.
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -3787,6 +3850,20 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.upsert_github_timeline_events(events)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded pending_timeline_repairs [$($except)*] {
+            fn pending_timeline_repairs<'a>(
+                &'a $self,
+                repo: &'a str,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<
+                ::std::collections::BTreeSet<$crate::telemetry_api::GitHubTimelineTarget>,
+                $crate::telemetry_api::TelemetryStoreError,
+            >> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.pending_timeline_repairs(repo)
             }
         });
 
@@ -4355,6 +4432,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except upsert_github_timeline_events $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except pending_timeline_repairs $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except apply_github_timeline $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4460,6 +4540,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded complete_webhook [complete_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded expire_webhooks [expire_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded pending_timeline_repairs [pending_timeline_repairs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8818,6 +8899,14 @@ mod tests {
                 _metrics: &'a [MetricRecord],
             ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
                 Box::pin(ready(Ok(IngestResponse::default())))
+            }
+
+            fn pending_timeline_repairs<'a>(
+                &'a self,
+                _repo: &'a str,
+            ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(BTreeSet::new())))
             }
 
             fn apply_github_timeline(

@@ -74,6 +74,8 @@ struct MockGitHubState {
     pr_snapshots: HashMap<(String, u64), (GitHubPrSnapshot, String)>,
     pr_not_modified: usize,
     timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
+    covered_before: Option<DateTime<Utc>>,
+    timeline_not_modified: bool,
     incomplete_linkage: bool,
     timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
     recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
@@ -180,12 +182,19 @@ impl GitHubTimelineClient for MockGitHubTimelineClient {
                     etag: None,
                 });
             };
-            if etag == Some(current_etag.as_str()) {
+            if st.timeline_not_modified || etag == Some(current_etag.as_str()) {
                 return Ok(ConditionalResponse::NotModified);
             }
             Ok(ConditionalResponse::Modified {
                 value: GitHubTimelineBatch {
                     events: events.clone(),
+                    coverage: st.covered_before.map(|before| {
+                        fabrica_core::telemetry_api::GitHubTimelineCoverage {
+                            repo: repo.into(),
+                            target,
+                            before,
+                        }
+                    }),
                     incomplete_linkage: st.incomplete_linkage,
                     ..Default::default()
                 },
@@ -746,6 +755,140 @@ fn open_snapshot(number: u64) -> GitHubIssueSnapshot {
         closed_at: None,
         updated_at: dt("2026-12-11T10:00:00Z"),
     }
+}
+
+#[tokio::test]
+async fn provisional_repair_bypasses_validators_until_a_complete_write() {
+    let repo = "octo/demo";
+    let now = dt("2026-12-11T10:00:00Z");
+    let reconciler = spy_reconciler();
+    let (store, client) = (&reconciler.store, &reconciler.client);
+    client.set_issue_snapshot(repo, open_snapshot(1), "snapshot");
+    client.set_timeline(repo, 1, vec![], "unchanged");
+    let poll = || reconciler.reconcile_issue(repo, 1, None, now);
+    poll().await.unwrap();
+    let interim = StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "issue".into(),
+        entity_number: 1,
+        github_event_id: "provisional:7:00000000-0000-0000-0000-000000000001:0".into(),
+        event_type: "labeled".into(),
+        label_name: Some("needs-human".into()),
+        actor: None,
+        pr_number: None,
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: now - ChronoDuration::minutes(1),
+    };
+    store
+        .upsert_github_timeline_events(std::slice::from_ref(&interim))
+        .await
+        .unwrap();
+    client.state.lock().unwrap().timeline_not_modified = true;
+    poll().await.unwrap();
+    client.state.lock().unwrap().timeline_not_modified = false;
+    client.set_timeline_error(
+        repo,
+        1,
+        GitHubTimelineClientError::Request("page failed".into()),
+    );
+    assert!(poll().await.is_err());
+    client.state.lock().unwrap().timeline_errors.clear();
+    let ambiguous = StoredGitHubTimelineEvent {
+        github_event_id: "synthetic:labeled:123:needs-human".into(),
+        ..interim.clone()
+    };
+    client.set_timeline(repo, 1, vec![ambiguous], "unchanged");
+    poll().await.unwrap();
+    assert!(
+        store
+            .get_issue_github_timeline(repo, 1)
+            .await
+            .unwrap()
+            .contains(&interim)
+    );
+    client.set_timeline(repo, 1, vec![], "unchanged");
+    client.state.lock().unwrap().covered_before = Some(now);
+    store.inner.fail_next_github_timeline_upsert("interrupted");
+    assert!(poll().await.is_err());
+    assert_eq!(
+        store.pending_timeline_repairs(repo).await.unwrap(),
+        [GitHubTimelineTarget::Issue(1)].into()
+    );
+    let outcome = poll().await.unwrap().unwrap();
+    assert_eq!(outcome.lifecycle.human_wait_ms, 0);
+    assert!(
+        store
+            .pending_timeline_repairs(repo)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_issue_github_timeline(repo, 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn provisional_pr_blocker_removal_rebuilds_the_linked_terminal_issue() {
+    let repo = "octo/demo";
+    let now = dt("2026-12-11T11:05:00Z");
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let reconciler =
+        GitHubTimelineReconciler::new(store.clone(), client.clone(), ReconcilerConfig::default());
+    let pr = merged_pr_snapshot();
+    client.set_issue_snapshot(
+        repo,
+        GitHubIssueSnapshot {
+            state: "closed".into(),
+            closed_at: pr.merged_at,
+            ..open_snapshot(61)
+        },
+        "closed",
+    );
+    client.set_pr_snapshot(repo, pr.clone(), "merged");
+    client.set_timeline(repo, pr.number, vec![], "pr");
+    store
+        .ingest_events(&[make_runner_event(
+            events::ESCALATION_TRIGGERED,
+            "agent",
+            None,
+            61,
+            Some(pr.number),
+            pr.created_at,
+            Map::new(),
+        )])
+        .await
+        .unwrap();
+    store
+        .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+            repo: repo.into(),
+            entity_type: "pr".into(),
+            entity_number: pr.number,
+            github_event_id: "provisional:7:00000000-0000-0000-0000-000000000002:0".into(),
+            event_type: "labeled".into(),
+            label_name: Some("needs-human".into()),
+            actor: None,
+            pr_number: Some(pr.number),
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: pr.created_at + ChronoDuration::minutes(15),
+        }])
+        .await
+        .unwrap();
+    let poll = || reconciler.reconcile_active_issues(repo, now);
+    let lifecycle = || store.get_issue_lifecycle(repo, 61);
+    poll().await.unwrap();
+    assert!(lifecycle().await.unwrap().unwrap().human_wait_ms > 0);
+    client.state.lock().unwrap().covered_before = Some(now);
+    assert_eq!(poll().await.unwrap().issues_reconciled, 1);
+    assert_eq!(lifecycle().await.unwrap().unwrap().human_wait_ms, 0);
 }
 
 #[tokio::test]
