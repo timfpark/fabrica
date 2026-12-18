@@ -250,10 +250,18 @@ async fn stage5b_queued_rerun_waits_through_empty_poll_for_reused_id_to_pass() {
 async fn rerun_timeout(failures: Vec<CheckRunInfo>, polls: [Vec<CheckRunInfo>; 3]) -> LogRecord {
     let sha = "a".repeat(40);
     let mut state = inherited_state(&failures);
-    state.human_owner = Some("owner".into());
     let sequence = state.check_runs_sequence.get_mut(&sha).unwrap();
     sequence.push_back(failures); // Still failing when main recovers.
     sequence.extend(polls);
+    assert_rerun_timeout(state, &sha, 6).await
+}
+
+async fn assert_rerun_timeout(
+    mut state: FakeGitHubState,
+    sha: &str,
+    expected_reads: usize,
+) -> LogRecord {
+    state.human_owner = Some("owner".into());
     let github = FakeGitHub::new(state);
     let telemetry = RecordingTelemetry::new();
     let mut cfg = FabricaConfig::default();
@@ -280,10 +288,10 @@ async fn rerun_timeout(failures: Vec<CheckRunInfo>, polls: [Vec<CheckRunInfo>; 3
     assert_eq!(state.rerun_workflows, [100]);
     assert_eq!(
         state.check_runs_calls.iter().filter(|r| **r == sha).count(),
-        6
+        expected_reads
     );
     let event = super::escalation_telemetry::only_escalation(&telemetry);
-    assert_eq!(event.head_sha, Some(sha));
+    assert_eq!(event.head_sha.as_deref(), Some(sha));
     assert_eq!(event.fields["reason_code"], "ci_timeout");
     event
 }
@@ -334,24 +342,82 @@ async fn stage5b_rerun_timeout_keeps_latest_outstanding_targets_without_duplicat
     }
 }
 
-#[tokio::test]
-async fn stage5b_inherited_rechecks_rejected_rerun_for_concurrent_retry() {
+fn concurrent_retry_state(refreshed_lint: CheckRunInfo) -> FakeGitHubState {
     let sha = "a".repeat(40);
     let lint = make_check(12, "Lint", "completed", Some("failure"), Some(100));
     let mut state = inherited_state(&[failed(), lint.clone()]);
-    // One job is already queued while another still shows its previous failure.
+    let mut queued = make_check(11, " rust CI ", "queued", None, Some(100));
+    queued.run_attempt = 2;
+    let mut status = make_check(14, "Lint", "pending", None, None);
+    status.kind = CiCheckKind::CommitStatus;
     state.check_runs_sequence.get_mut(&sha).unwrap().extend([
-        vec![failed(), lint.clone()],
-        vec![make_check(11, "Rust CI", "queued", None, Some(100)), lint],
-        vec![
-            passed(),
-            make_check(13, "Lint", "completed", Some("success"), Some(100)),
-        ],
+        vec![failed(), lint],
+        vec![failed(), queued, refreshed_lint, status],
     ]);
     state
         .rerun_workflow_error
         .insert(100, "already running".into());
+    state
+}
+
+#[tokio::test]
+async fn stage5b_inherited_rechecks_rejected_rerun_for_concurrent_retry() {
+    let sha = "a".repeat(40);
+    // One job is already queued while another still shows its previous failure.
+    let mut state = concurrent_retry_state(make_check(
+        12,
+        "Lint",
+        "completed",
+        Some("failure"),
+        Some(100),
+    ));
+    state
+        .check_runs_sequence
+        .get_mut(&sha)
+        .unwrap()
+        .push_back(vec![
+            passed(),
+            make_check(13, "Lint", "completed", Some("success"), Some(100)),
+        ]);
     assert_recovered(state, &sha, &[100]).await;
+}
+
+#[tokio::test]
+async fn stage5b_concurrent_retry_timeout_retains_only_outstanding_refresh_targets() {
+    let sha = "a".repeat(40);
+    let recovered = make_check(13, "Lint", "completed", Some("success"), Some(100));
+    let mut state = concurrent_retry_state(recovered);
+    state
+        .check_runs_sequence
+        .get_mut(&sha)
+        .unwrap()
+        .extend([vec![], vec![], vec![]]);
+    let event = assert_rerun_timeout(state, &sha, 7).await;
+    assert_eq!(
+        event.fields.get("checks"),
+        Some(&json!([{"check_kind": "check_run", "check_id": 11, "workflow_run_id": 100}]))
+    );
+}
+
+#[tokio::test]
+async fn stage5b_concurrent_retry_timeout_discards_refresh_targets_on_push() {
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let recovered = make_check(13, "Lint", "completed", Some("success"), Some(100));
+    let mut state = concurrent_retry_state(recovered);
+    // The rejection refresh sees the original head; the next watch sees the push.
+    let mut heads = VecDeque::from(vec![old; 6]);
+    heads.push_back(new.clone());
+    state.pr_head_sha_on_get.insert(91, heads);
+    state.check_runs.insert(
+        new.clone(),
+        vec![make_check(20, "Web", "queued", None, Some(200))],
+    );
+    let event = assert_rerun_timeout(state, &new, 3).await;
+    assert_eq!(
+        event.fields.get("checks"),
+        Some(&json!([{"check_kind": "check_run", "check_id": 20, "workflow_run_id": 200}]))
+    );
 }
 
 #[tokio::test]
