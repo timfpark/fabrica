@@ -1357,7 +1357,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                  FROM github_timeline_events \
                  WHERE repo = $1 AND ( \
                      (entity_type = 'issue' AND entity_number = $2) OR \
-                     (entity_type = 'pr' AND entity_number = ( \
+                     (entity_type = 'pr' AND github_event_id != 'snapshot:pr:' || entity_number || ':merged' \
+                      AND entity_number = ( \
                          SELECT pr_number FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2 \
                      )) \
                  ) \
@@ -1373,6 +1374,34 @@ impl TelemetryStore for PostgresTelemetryStore {
             })?;
 
             rows.iter().map(row_to_github_timeline_event).collect()
+        })
+    }
+
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = query(
+                "SELECT issue_number FROM telemetry_events
+                 WHERE repo = $1 AND pr_number = $2 AND issue_number > 0
+                 UNION
+                 SELECT entity_number FROM github_timeline_events
+                 WHERE repo = $1 AND pr_number = $2 AND entity_type = 'issue'
+                   AND lower(event_type) = 'connected' AND entity_number != $2",
+            )
+            .bind(repo)
+            .bind(u64_to_i64(pr, "pr_number")?)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(webhook_error)?;
+            rows.iter()
+                .map(|row| {
+                    let number = row.try_get("issue_number").map_err(webhook_error)?;
+                    crate::query::i64_to_u64(number, "issue_number")
+                })
+                .collect()
         })
     }
 
@@ -1394,7 +1423,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                         actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
                  FROM github_timeline_events
                  WHERE repo = $1 AND entity_type IN ('issue', 'pr')
-                   AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged')
+                   AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged', 'reviewed')
                    AND (entity_number = ANY($2) OR (event_type = 'merged' AND pr_number = ANY($2)))",
             )
             .bind(repo)

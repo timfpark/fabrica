@@ -1972,6 +1972,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                                (entity_type = 'issue' AND entity_number = ?2)
                                OR (
                                    entity_type = 'pr'
+                                   AND github_event_id != 'snapshot:pr:' || entity_number || ':merged'
                                    AND entity_number IN (
                                        SELECT pr_number FROM issue_lifecycles
                                        WHERE repo = ?1 AND issue_number = ?2 AND pr_number IS NOT NULL
@@ -2006,6 +2007,33 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn list_pr_issue_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> BoxFuture<'a, Result<BTreeSet<u64>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(self.with_conn(move |conn| {
+            let pr = u64_to_i64(pr, "pr_number")?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT issue_number FROM telemetry_events
+                 WHERE repo = ?1 AND pr_number = ?2 AND issue_number > 0
+                 UNION
+                 SELECT entity_number FROM github_timeline_events
+                 WHERE repo = ?1 AND pr_number = ?2 AND entity_type = 'issue'
+                   AND lower(event_type) = 'connected' AND entity_number != ?2",
+                )
+                .map_err(webhook_error)?;
+            let mut rows = stmt.query(params![repo, pr]).map_err(webhook_error)?;
+            let mut issues = BTreeSet::new();
+            while let Some(row) = rows.next().map_err(webhook_error)? {
+                issues.insert(i64_to_u64(get_col(row, "issue_number")?, "issue_number")?);
+            }
+            Ok(issues)
+        }))
+    }
+
     fn list_github_work_events<'a>(
         &'a self,
         repo: &'a str,
@@ -2029,7 +2057,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                             actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
                      FROM github_timeline_events
                      WHERE repo = ?1 AND entity_type IN ('issue', 'pr')
-                       AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged')
+                       AND event_type IN ('labeled', 'unlabeled', 'closed', 'reopened', 'merged', 'reviewed')
                        AND (entity_number IN numbers OR (event_type = 'merged' AND pr_number IN numbers))",
                 ).map_err(error)?;
                 let mut rows = stmt.query(params![repo, numbers]).map_err(error)?;

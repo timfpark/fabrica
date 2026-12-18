@@ -324,6 +324,8 @@ For an explicitly configured receiver, proxy only that POST route over HTTPS, pr
 
 Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
 
+Receipt acceptance does not mean the dashboard has updated. The [reconciler library](../crates/fabrica-telemetry/README.md) can project one receipt and repair its original thread with REST. No additional provisioning is required. To verify a human handoff, inspect `/v1/issues/{n}/timeline` for `pr.merged_reconciled` on the linked issue. Expect `issue.completed_reconciled` only after the issue itself closes. A submitted GitHub review is timeline evidence, not a runner approval.
+
 **New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
 
 ```bash

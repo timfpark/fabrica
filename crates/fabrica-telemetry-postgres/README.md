@@ -29,6 +29,7 @@ estimated_reading_time: 2
 * `query`: Keyset cursor encoding/decoding and multi-repo / per-agent SQL query builders.
 * `store`: `PostgresTelemetryStore` implementing `fabrica_core::TelemetryStore`.
   * Migration `0012` marks provisional timeline transitions and indexes pending repairs by repository, thread and occurrence time. Existing rows remain confirmed. `apply_github_timeline` retires covered rows, upserts REST observations and refreshes Fleet escalations under the same repository lock and transaction.
+  * `list_pr_issue_candidates` combines runner and verified GitHub links, including issues not yet materialized. The issue timeline joins PR reviews and transitions but shows only the issue copy of a merge snapshot, not its retained PR source.
   * `list_events_for_work_items` pairs each PR, issue trace, or issue lookup with its repository. Migration `0009` adds partial PR and issue indexes alongside the existing trace index.
   * `list_github_work_events` binds an array of original issue and PR numbers in one repository, including PR merges recorded on issue timelines, for [work-level escalations](../fabrica-telemetry/README.md#work-level-escalations).
   * `list_issue_lifecycles_scoped` pairs repository and issue number arrays with `UNNEST` to select outstanding issue keys before pagination.

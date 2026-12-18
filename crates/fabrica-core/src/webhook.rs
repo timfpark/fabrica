@@ -223,6 +223,9 @@ pub struct WebhookReceipt {
     pub event: WebhookEvent,
     pub action: WebhookAction,
     pub wakeup: GitHubWakeup,
+    /// The issue carried the default central Backlog label at delivery time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backlog: bool,
     /// Scoped to the issue or PR in `wakeup`, never an inferred linked issue.
     pub facts: Vec<TimelineFact>,
     /// Fetch the original thread for provisional transitions or incomplete evidence.
