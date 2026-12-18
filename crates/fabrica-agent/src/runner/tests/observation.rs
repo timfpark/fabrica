@@ -6,32 +6,6 @@ use tokio::time::Instant;
 
 const POLICY: &str = "version: 1\nreconciliation: {mode: observe}";
 
-struct Clock {
-    start: Instant,
-    shutdown: watch::Receiver<bool>,
-}
-
-impl AgentRuntimePort for Clock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        DateTime::UNIX_EPOCH + self.start.elapsed()
-    }
-    fn is_shutdown(&self) -> bool {
-        *self.shutdown.borrow()
-    }
-    fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            let mut rx = self.shutdown.clone();
-            tokio::select! {
-                () = tokio::time::sleep(duration) => false,
-                _ = rx.wait_for(|done| *done) => true,
-            }
-        })
-    }
-    fn claim_jitter_duration(&self) -> Duration {
-        Duration::from_secs(1)
-    }
-}
-
 struct StalledStage(watch::Sender<bool>);
 
 impl StageRunnerPort for StalledStage {
