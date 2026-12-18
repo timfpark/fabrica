@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+mod drain;
+pub use drain::WebhookProcessingStatus;
 mod projection;
 pub use projection::WebhookProjection;
 
@@ -119,6 +121,7 @@ struct SweepCheckpoint {
 #[derive(Clone, Copy)]
 enum IssueRead<'a> {
     Poll(Option<&'a GitHubIssueSnapshot>),
+    Repair,
     Stored,
     Project(GitHubTimelineTarget, Option<&'a GitHubPrSnapshot>),
 }
@@ -131,6 +134,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     config: ReconcilerConfig,
     redactor: SecretRedactor,
     event_hub: Option<TelemetryEventHub>,
+    webhooks: drain::WebhookWorker,
     etags: RwLock<HashMap<EtagKey, String>>,
     linkage_retries: RwLock<HashMap<String, HashMap<u64, u8>>>,
     pending_pr_refreshes: RwLock<HashMap<String, BTreeSet<u64>>>,
@@ -147,6 +151,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             config,
             redactor: SecretRedactor::new(),
             event_hub: None,
+            webhooks: drain::WebhookWorker::default(),
             etags: RwLock::new(HashMap::new()),
             linkage_retries: RwLock::new(HashMap::new()),
             pending_pr_refreshes: RwLock::new(HashMap::new()),
@@ -418,6 +423,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         repo: &str,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
+        let _guard = self.webhooks.lock_repo(repo).await;
         let query = IssuesQuery {
             range: TimeRangeQuery {
                 repo: Some(repo.to_owned()),
@@ -594,7 +600,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 .reconcile_escalation_pr(repo, pr, previous.get(&pr))
                 .await
             {
-                Ok(count) => summary.inserted_github_events += count,
+                Ok((count, _)) => summary.inserted_github_events += count,
                 Err(err) if is_pass_abort_error(&err) => return Err(err),
                 Err(err) => {
                     summary.failed_issues += 1;
@@ -611,14 +617,15 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         repo: &str,
         pr: u64,
         previous: Option<&HashMap<String, PrLifecycleFact>>,
-    ) -> Result<usize, ReconcilerError> {
+    ) -> Result<(usize, bool), ReconcilerError> {
         let key = EtagKey::PrTimeline(repo.to_owned(), pr);
         let ConditionalResponse::Modified { mut value, etag } = self
             .read_timeline(repo, GitHubTimelineTarget::Pr(pr), &key)
             .await?
         else {
-            return Ok(0);
+            return Ok((0, false));
         };
+        let complete = value.coverage.is_some() && !value.incomplete_linkage;
         value.events.retain(|event| {
             event.is_transition() || matches!(event.event_type.as_str(), "merged" | "reviewed")
         });
@@ -660,7 +667,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         }
         self.set_etag(key, etag);
-        Ok(inserted)
+        Ok((inserted, complete))
     }
 
     /// Sweeps recently updated GitHub issues for `repo` since `since` using conditional
@@ -671,6 +678,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         since: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
+        let _guard = self.webhooks.lock_repo(repo).await;
         // Pin the initial lookback before any fallible work so it cannot slide past a failed issue.
         let cached_etag = self
             .sweep_checkpoints
@@ -796,6 +804,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         prefetched_snapshot: Option<&GitHubIssueSnapshot>,
         now: DateTime<Utc>,
     ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
+        let _guard = self.webhooks.lock_repo(repo).await;
         let existing = self.store.get_issue_lifecycle(repo, issue_number).await?;
         self.reconcile_issue_with_existing(
             repo,
@@ -846,7 +855,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let fetched_snapshot = match read {
             IssueRead::Stored | IssueRead::Project(..) => None,
             IssueRead::Poll(Some(snap)) => Some(snap.clone()),
-            IssueRead::Poll(None) => {
+            IssueRead::Poll(None) | IssueRead::Repair => {
                 let key = EtagKey::IssueSnapshot(repo.to_string(), issue_number);
                 let etag = self.get_etag(&key);
                 match self
@@ -854,6 +863,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     .fetch_issue_snapshot(repo, issue_number, etag.as_deref())
                     .await?
                 {
+                    ConditionalResponse::NotModified if matches!(read, IssueRead::Repair) => {
+                        return Err(drain::incomplete_refresh());
+                    }
                     ConditionalResponse::NotModified => None,
                     ConditionalResponse::Modified { value, etag } => {
                         pending_etags.push((key, etag));
@@ -916,7 +928,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 2. Issue timeline events (labels, cross-references, close/reopen)
         let tl_key = EtagKey::IssueTimeline(repo.to_string(), issue_number);
         let mut incomplete_linkage = None;
-        if matches!(read, IssueRead::Poll(_))
+        if matches!(read, IssueRead::Poll(_) | IssueRead::Repair)
             && let ConditionalResponse::Modified { value, etag } = self
                 .read_timeline(repo, GitHubTimelineTarget::Issue(issue_number), &tl_key)
                 .await?
@@ -930,6 +942,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         }
 
         let coverage = batch.coverage.as_ref().map(|c| c.before);
+        if matches!(read, IssueRead::Repair) && (coverage.is_none() || batch.incomplete_linkage) {
+            return Err(drain::incomplete_refresh());
+        }
         let mut inserted_github_events = if batch.events.is_empty() && batch.coverage.is_none() {
             0
         } else {
@@ -952,6 +967,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         runner_events.sort_by(runner_replay_order);
         let (pr_number, ambiguous_link) = resolve_pr_link(&runner_events, &github_events);
+        if matches!(read, IssueRead::Repair) && ambiguous_link {
+            return Err(drain::incomplete_refresh());
+        }
         if let IssueRead::Project(target, _) = read {
             if ambiguous_link
                 || matches!(target, GitHubTimelineTarget::Pr(pr) if pr_number != Some(pr))
@@ -977,7 +995,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             IssueRead::Project(_, snapshot) => snapshot.cloned(),
             _ => None,
         };
-        if matches!(read, IssueRead::Poll(_))
+        if matches!(read, IssueRead::Poll(_) | IssueRead::Repair)
             && let Some(pr_num) = pr_number
         {
             // A 304 reuses this issue's lifecycle, not another issue's view of the PR.
@@ -987,6 +1005,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 pr: pr_num,
             };
             let pr_etag = existing
+                .filter(|_| !matches!(read, IssueRead::Repair))
                 .filter(|lc| lc.pr_number == Some(pr_num) && lc.pr_opened_at.is_some())
                 .and_then(|_| self.get_etag(&pr_key));
             if let ConditionalResponse::Modified { value, etag } = self
@@ -996,6 +1015,8 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             {
                 pending_etags.push((pr_key, etag));
                 pr_snapshot = Some(value);
+            } else if matches!(read, IssueRead::Repair) {
+                return Err(drain::incomplete_refresh());
             }
         }
 
@@ -1123,12 +1144,18 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     /// Runs the background polling loop (default 60s active/handoff poll, 300s sweep)
     /// until `shutdown` transitions to `true` or its sender is dropped.
     pub async fn run_until_shutdown(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        if *shutdown.borrow() {
-            return;
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => {}
+            () = self.run_webhook_drain() => {}
+            () = self.run_polls() => {}
         }
+    }
 
+    async fn run_polls(&self) {
         let mut active_tick = tokio::time::interval(self.config.active_poll_interval);
         active_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut after = None;
 
         let mut sweep_tick = tokio::time::interval(self.config.sweep_interval);
         sweep_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1136,67 +1163,38 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         loop {
             tokio::select! {
                 biased;
-                () = wait_for_shutdown(&mut shutdown) => {
-                    break;
-                }
                 _ = active_tick.tick() => {
-                    let pass = async {
-                        let now = Utc::now();
-                        let repos = match self.discover_target_repos().await {
-                            Ok(repos) => repos,
-                            Err(err) => {
-                                self.log_reconcile_error(
-                                    "discover_repos",
-                                    "*",
-                                    None,
-                                    &ReconcilerError::Store(err),
-                                );
-                                return;
-                            }
-                        };
-                        for repo in &repos {
-                            if let Err(err) = self.reconcile_active_issues(repo, now).await {
-                                self.log_reconcile_error("active_pass", repo, None, &err);
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut shutdown) => {
-                            break;
-                        }
-                        () = pass => {}
+                    match self.repair_batch(Utc::now(), after.take()).await {
+                        Ok(next) => after = next,
+                        Err(err) => self.log_reconcile_error("repair_queue", "*", None, &err),
                     }
+                    self.poll_repositories(true).await;
                 }
                 _ = sweep_tick.tick() => {
-                    let pass = async {
-                        let now = Utc::now();
-                        let repos = match self.discover_target_repos().await {
-                            Ok(repos) => repos,
-                            Err(err) => {
-                                self.log_reconcile_error(
-                                    "discover_repos",
-                                    "*",
-                                    None,
-                                    &ReconcilerError::Store(err),
-                                );
-                                return;
-                            }
-                        };
-                        for repo in &repos {
-                            let since = self.compute_sweep_since(repo, now);
-                            if let Err(err) = self.reconcile_sweep(repo, since, now).await {
-                                self.log_reconcile_error("sweep_pass", repo, None, &err);
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut shutdown) => {
-                            break;
-                        }
-                        () = pass => {}
-                    }
+                    self.poll_repositories(false).await;
+                }
+            }
+        }
+    }
+
+    async fn poll_repositories(&self, active: bool) {
+        let now = Utc::now();
+        let repos = match self.discover_target_repos().await {
+            Ok(repos) => repos,
+            Err(err) => {
+                self.log_reconcile_error("discover_repos", "*", None, &err.into());
+                return;
+            }
+        };
+        for repo in &repos {
+            if active {
+                if let Err(err) = self.reconcile_active_issues(repo, now).await {
+                    self.log_reconcile_error("active_pass", repo, None, &err);
+                }
+            } else {
+                let since = self.compute_sweep_since(repo, now);
+                if let Err(err) = self.reconcile_sweep(repo, since, now).await {
+                    self.log_reconcile_error("sweep_pass", repo, None, &err);
                 }
             }
         }
