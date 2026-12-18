@@ -5460,6 +5460,7 @@ async fn synthetic_cross_reference_store_conformance() {
 async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     use axum::{
         Json, Router,
+        extract::Query,
         routing::{get, post},
     };
     use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -5493,12 +5494,32 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
 
     let complete = Arc::new(AtomicBool::new(false));
     let available = Arc::clone(&complete);
+    let closed = move |number| {
+        json!({
+            "number": number, "state": "closed",
+            "created_at": at, "closed_at": at, "updated_at": at
+        })
+    };
     let app = Router::new()
         .route(
+            "/repos/octo/demo/issues",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>| async move {
+                    if dt(&params["since"]) < at {
+                        Json(json!([closed(45), closed(47)]))
+                    } else {
+                        Json(json!([]))
+                    }
+                },
+            ),
+        )
+        .route(
             "/repos/octo/demo/issues/45",
-            get(move || async move {
-                Json(json!({"number":45,"state":"open","created_at":at,"updated_at":at}))
-            }),
+            get(move || async move { Json(closed(45)) }),
+        )
+        .route(
+            "/repos/octo/demo/issues/47/timeline",
+            get(|| async { Json(json!([])) }),
         )
         .route(
             "/repos/octo/demo/issues/45/timeline",
@@ -5544,9 +5565,17 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
         Arc::new(client),
         ReconcilerConfig::default(),
     );
-    let poll = || reconciler.reconcile_issue(repo, 45, None, at);
     let timeline = || store.get_issue_github_timeline(repo, 45);
-    poll().await.unwrap();
+    let now = at + Duration::minutes(1);
+    let sweep = reconciler
+        .reconcile_sweep(repo, at - Duration::hours(1), now)
+        .await
+        .unwrap();
+    assert_eq!(sweep.issues_reconciled, 2);
+    assert_eq!(sweep.failed_issues, 0);
+    let initial = store.get_issue_lifecycle(repo, 45).await.unwrap().unwrap();
+    assert_eq!(initial.status, IssueLifecycleStatus::Closed);
+    assert!(initial.pr_number.is_some());
     let partial = timeline().await.unwrap();
     assert!(
         partial.contains(&legacy),
@@ -5554,13 +5583,34 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     );
     assert!(partial.iter().any(|row| row.pr_number == Some(72)));
 
+    let later = now + Duration::minutes(5);
+    let next = reconciler
+        .reconcile_sweep(repo, now - Duration::seconds(30), later)
+        .await
+        .unwrap();
+    assert_eq!(next.issues_reconciled, 0);
+    assert_eq!(next.failed_issues, 0);
     complete.store(true, Ordering::SeqCst);
-    for _ in 0..2 {
-        let lifecycle = poll().await.unwrap().unwrap().lifecycle;
+    let retry = reconciler
+        .reconcile_active_issues(repo, later)
+        .await
+        .unwrap();
+    assert_eq!(retry.issues_reconciled, 1);
+    assert_eq!(
+        retry.failed_issues, 0,
+        "do not poll unrelated closed issues"
+    );
+    let assert_repaired = async || {
+        let lifecycle = store.get_issue_lifecycle(repo, 45).await.unwrap().unwrap();
+        assert_eq!(lifecycle.status, IssueLifecycleStatus::Closed);
         assert_eq!(lifecycle.pr_number, None);
         assert_eq!(lifecycle.pr_opened_at, None);
         let events = timeline().await.unwrap();
-        assert_eq!(events.len(), 3, "creation and two distinct references");
+        assert_eq!(
+            events.len(),
+            4,
+            "creation, closure and two distinct references"
+        );
         assert_eq!(
             events
                 .iter()
@@ -5569,7 +5619,17 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
             2
         );
         assert!(events.iter().all(|e| e.pr_number.is_none()));
-    }
+    };
+    assert_repaired().await;
+    let done = reconciler
+        .reconcile_active_issues(repo, later + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(done.issues_reconciled, 0, "a complete read needs no ETag");
+    assert_eq!(done.failed_issues, 0);
+    let poll = || reconciler.reconcile_issue(repo, 45, None, later + Duration::minutes(2));
+    poll().await.unwrap();
+    assert_repaired().await;
     assert_eq!(
         store.get_issue_github_timeline(repo, 46).await.unwrap(),
         [other]

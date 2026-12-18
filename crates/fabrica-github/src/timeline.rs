@@ -1198,6 +1198,7 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                     let etag = etag.filter(|_| complete);
                     let mut batch = GitHubTimelineBatch {
                         events: Vec::with_capacity(value.len()),
+                        incomplete_linkage: !complete,
                         ..Default::default()
                     };
                     for raw in value {
@@ -2620,6 +2621,7 @@ mod tests {
         else {
             panic!("expected modified timeline");
         };
+        assert!(!value.incomplete_linkage);
         assert_eq!(value.legacy_links.len(), 1);
         assert!(
             value
@@ -2706,6 +2708,7 @@ mod tests {
             panic!("expected modified timeline");
         };
         assert_eq!(etag, None, "retry unavailable references on the next poll");
+        assert!(value.incomplete_linkage);
         assert!(value.legacy_links.is_empty());
         let value = value.events;
         assert_eq!(

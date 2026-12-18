@@ -73,6 +73,7 @@ struct MockGitHubState {
     issue_errors: HashMap<(String, u64), GitHubTimelineClientError>,
     pr_snapshots: HashMap<(String, u64), (GitHubPrSnapshot, String)>,
     timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
+    incomplete_linkage: bool,
     timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
     recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
     sweep_requests: HashMap<String, Vec<DateTime<Utc>>>,
@@ -183,6 +184,7 @@ impl GitHubTimelineClient for MockGitHubTimelineClient {
             Ok(ConditionalResponse::Modified {
                 value: GitHubTimelineBatch {
                     events: events.clone(),
+                    incomplete_linkage: st.incomplete_linkage,
                     ..Default::default()
                 },
                 etag: Some(current_etag.clone()),
@@ -1199,6 +1201,92 @@ async fn active_poll_discovers_participants_and_skips_terminal_issues() {
         .await
         .unwrap();
     assert_eq!(second.issues_reconciled, 0);
+}
+
+#[tokio::test]
+async fn linkage_retry_survives_merge_and_failed_lifecycle_write() {
+    let repo = "octo/demo";
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::clone(&client),
+        ReconcilerConfig::for_repos([repo]),
+    );
+    let now = dt("2026-12-11T10:30:00Z");
+    client.set_issue_snapshot(repo, open_snapshot(1), "open");
+    client.set_timeline(repo, 1, vec![], "unchanged");
+    client.state.lock().unwrap().incomplete_linkage = true;
+    reconciler
+        .reconcile_issue(repo, 1, None, now)
+        .await
+        .unwrap();
+
+    // Another writer closes the lifecycle before the next active pass.
+    let mut merged = pre_seeded_backlog_lifecycle(repo, 1);
+    merged.closed_at = merged.merged_at;
+    store.upsert_issue_lifecycle(&merged).await.unwrap();
+    client.set_issue_snapshot(
+        repo,
+        GitHubIssueSnapshot {
+            state: "closed".into(),
+            closed_at: merged.closed_at,
+            ..open_snapshot(1)
+        },
+        "closed",
+    );
+    client.state.lock().unwrap().incomplete_linkage = false;
+    store.fail_next_lifecycle_upsert("transient write failure");
+    let poll = || reconciler.reconcile_active_issues(repo, now);
+    assert_eq!(poll().await.unwrap().failed_issues, 1);
+    assert_eq!(poll().await.unwrap().issues_reconciled, 1);
+    assert_eq!(poll().await.unwrap().issues_reconciled, 0);
+}
+
+#[tokio::test]
+async fn terminal_linkage_retries_are_bounded_per_pass_and_per_issue() {
+    let repo = "octo/demo";
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let reconciler = GitHubTimelineReconciler::new(
+        store,
+        Arc::clone(&client),
+        ReconcilerConfig::for_repos([repo]),
+    );
+    let now = dt("2026-12-11T10:30:00Z");
+    client.state.lock().unwrap().incomplete_linkage = true;
+    let count = MAX_LINKAGE_RETRIES_PER_PASS + 1;
+    for number in 1..=count as u64 {
+        let snapshot = GitHubIssueSnapshot {
+            state: "closed".into(),
+            closed_at: Some(now),
+            ..open_snapshot(number)
+        };
+        client.set_issue_snapshot(repo, snapshot, "issue");
+        client.set_timeline(repo, number, vec![], "timeline");
+        reconciler
+            .reconcile_issue(repo, number, None, now)
+            .await
+            .unwrap();
+    }
+
+    let mut total = 0;
+    for _ in 0..=count * usize::from(MAX_LINKAGE_RETRIES_PER_ISSUE) {
+        let pass = reconciler.reconcile_active_issues(repo, now).await.unwrap();
+        assert_eq!(pass.failed_issues, 0);
+        assert!(pass.issues_reconciled <= MAX_LINKAGE_RETRIES_PER_PASS);
+        if pass.issues_reconciled == 0 {
+            break;
+        }
+        total += pass.issues_reconciled;
+    }
+    assert_eq!(total, count * usize::from(MAX_LINKAGE_RETRIES_PER_ISSUE));
+    for number in 1..=count as u64 {
+        assert_eq!(
+            client.issue_snapshot_calls(repo, number),
+            1 + usize::from(MAX_LINKAGE_RETRIES_PER_ISSUE)
+        );
+    }
 }
 
 #[tokio::test]
