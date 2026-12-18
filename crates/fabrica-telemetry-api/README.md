@@ -37,3 +37,4 @@ estimated_reading_time: 1
   * The same suite checks repository-scoped sweep checkpoints and compares HTTP backfill after a failed page and SQLite restart with uninterrupted polling.
   * The same suite compares repaired issue and PR histories and Fleet escalations with REST-only evidence, including equal-time label cycles, closure and reopening, duplicate deliveries and a transition at the refresh boundary.
   * Single-delivery projection checks cover runner and verified GitHub links, repository isolation and one visible merge snapshot per linked issue.
+  * `store_conformance/merge_ci.rs` exercises migration, retry and replay of default-branch CI observations against synthetic GitHub REST responses.

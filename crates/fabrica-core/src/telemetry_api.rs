@@ -3424,6 +3424,23 @@ pub trait TelemetryStore: Send + Sync {
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>>;
 
+    /// At most `MERGE_CI_BATCH` due deliveries, across all repos if the allowlist is empty.
+    fn due_merge_ci<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::MergeKey>, TelemetryStoreError>>;
+
+    fn record_merge_ci(
+        &self,
+        update: crate::merge_ci::MergeCiUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    fn merge_ci<'a>(
+        &'a self,
+        key: &'a crate::merge_ci::MergeKey,
+    ) -> BoxFuture<'a, Result<Option<crate::merge_ci::MergeCi>, TelemetryStoreError>>;
+
     /// Persists validated [`LogRecord`] events idempotently by `event_id`
     /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
     ///
@@ -3911,6 +3928,24 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded due_merge_ci [$($except)*] {
+            fn due_merge_ci<'a>(&'a $self, repos: &'a [String], now: $crate::telemetry_api::__DelegateUtcDateTime)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Vec<$crate::merge_ci::MergeKey>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.due_merge_ci(repos, now)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded record_merge_ci [$($except)*] {
+            fn record_merge_ci(&$self, update: $crate::merge_ci::MergeCiUpdate)
+                -> $crate::telemetry_api::BoxFuture<'_, Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.record_merge_ci(update)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded merge_ci [$($except)*] {
+            fn merge_ci<'a>(&'a $self, key: &'a $crate::merge_ci::MergeKey)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Option<$crate::merge_ci::MergeCi>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.merge_ci(key)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded ingest_events [$($except)*] {
             fn ingest_events<'a>(
                 &'a $self,
@@ -4662,6 +4697,15 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except due_merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except record_merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except checkpoint_github_sweep $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4804,6 +4848,9 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded checkpoint_github_sweep [checkpoint_github_sweep $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded due_merge_ci [due_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded record_merge_ci [record_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded merge_ci [merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded record_webhook_attempt [record_webhook_attempt $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4908,6 +4955,29 @@ pub struct GitHubPrSnapshot {
 /// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
 /// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
 pub trait GitHubTimelineClient: Send + Sync {
+    fn verify_merge<'a>(
+        &'a self,
+        _key: &'a crate::merge_ci::MergeKey,
+    ) -> BoxFuture<'a, Result<Option<crate::merge_ci::VerifiedMerge>, GitHubTimelineClientError>>
+    {
+        Box::pin(async {
+            Err(GitHubTimelineClientError::Request(
+                "merge verification not supported".into(),
+            ))
+        })
+    }
+
+    fn fetch_merge_ci<'a>(
+        &'a self,
+        _merge: &'a crate::merge_ci::VerifiedMerge,
+    ) -> BoxFuture<'a, Result<crate::merge_ci::MergeCi, GitHubTimelineClientError>> {
+        Box::pin(async {
+            Err(GitHubTimelineClientError::Request(
+                "merge CI not supported".into(),
+            ))
+        })
+    }
+
     /// Pass `None` for an unconditional refresh of a specific thread, including
     /// a closed PR. Even a modified result need not supply replacement coverage.
     fn fetch_timeline<'a>(
@@ -9125,6 +9195,28 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn due_merge_ci<'a>(
+                &'a self,
+                _: &'a [String],
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::MergeKey>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+            fn record_merge_ci(
+                &self,
+                _: crate::merge_ci::MergeCiUpdate,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+            fn merge_ci<'a>(
+                &'a self,
+                _: &'a crate::merge_ci::MergeKey,
+            ) -> BoxFuture<'a, Result<Option<crate::merge_ci::MergeCi>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(None)))
+            }
+
             fn checkpoint_github_sweep<'a>(
                 &'a self,
                 _: &'a str,

@@ -412,6 +412,25 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 2. **Manual alternative:** Register one shared GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json), install it on participating repositories, and supply `FABRICA_GITHUB_READ_APP_ID` + mode-`0400` `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
 3. For small setups without a read-only GitHub App, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
 
+### Default-branch CI evidence
+
+Migration `0016` queues `feature_delivery` PRs from `pr.merged` or `pr.merged_reconciled` events and merged issue lifecycles, including human merges without a Stage 6 handoff. New events and lifecycle updates enter the same queue, once per repository and PR. The telemetry API's read-only GitHub reconciler respects the repository allowlist. No webhook, runner change, new permission or `fabrica onboard` write is needed. Without read credentials the queue waits.
+
+The worker verifies the PR's base repository, current default branch, merge actor, timestamp and SHA, unique PR association and first parent. It supports a single Actions `push` run of `.github/workflows/ci.yml` or `ci.yaml` on that branch and SHA. The applicable jobs are the complete attempt-specific job lists of that workflow, including matrix names. Other workflows, PR heads, merge groups, duration baselines and nearby commits cannot supply a pass. A custom workflow without this convention has no measured result.
+
+At startup and every five minutes the worker takes up to four due PRs across repositories. Each uses at most nine REST reads before authentication retries: PR, association, commit, run list and up to five attempts. Collections must fit one 100-item page. Ambiguity, missing attempts or overflow prevent measurement. Authentication and throttling failures stop the batch. Look for `merge_ci` diagnostics in server logs. Failed reads retry after an hour, retaining prior observations as incomplete. Successful reads revisit the first day hourly and at the 24-hour boundary, then weekly until a read at age 30 days or later. Unverified candidates retry weekly. Restarting resumes the persisted schedule.
+
+To verify access, check the shared App installation or fine-grained token for read access to Metadata, Contents, Pull requests and Actions on the repository. If missing, the App owner must request those read permissions and the installation administrator must approve them. Compare a known merged PR and its push run in GitHub with the following read-only query on the telemetry database:
+
+```sql
+SELECT repo, pr_number, checked_at, next_check, evidence
+FROM merge_ci WHERE repo = 'sample/widget' AND pr_number = 7;
+```
+
+Replace the sample key. A null `checked_at` means queued. Check `delivery.sha`, `delivery.default_branch`, `run.run_id`, job IDs, attempts and `source_through`. `read_failure` must be null. No run means missing evidence, not success. [ADR 0032](./adrs/0032-delivery-efficiency-analytics.md) counts a failing or timed-out job in the first 24 hours once per merge even after a successful rerun. Both the observation watermark and reporting cutoff must reach that boundary. Later reruns remain visible but do not change the measured result. Cancelled, skipped-only, incomplete and pending results are not passes.
+
+Compare matching logical jobs only with the exact first parent. Its initial CI may finish after the child merges, but must finish within the parent's own 24-hour window. A retry must turn green before the child merges to establish a recurrence. A repeated failure is not proof of a new regression.
+
 ### Optional shared App webhook
 
 Polling remains the default. **Behind NAT**, run `fabrica run` without `--wakeup-url` and leave App hooks inactive. Allow outbound GitHub access; open no inbound ports. The runner discovers work and checks external CI on its own timers. Optional telemetry can still reconcile by outbound REST.

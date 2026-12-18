@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 #[cfg(test)]
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, MetricKind, RunnerHeartbeatFields, RunnerState,
@@ -88,6 +89,7 @@ impl IndexedUnit {
 
 #[derive(Default)]
 struct StoreState {
+    merge_ci: BTreeMap<MergeKey, Option<MergeCiUpdate>>,
     sweeps: BTreeMap<String, GitHubSweepCheckpoint>,
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
     repairs: BTreeSet<TimelineRepairKey>,
@@ -113,6 +115,9 @@ struct StoreState {
 
 impl StoreState {
     fn index_event(&mut self, record: &LogRecord) {
+        if let Some(key) = MergeKey::from_record(record) {
+            self.merge_ci.entry(key).or_default();
+        }
         let Some(event) = TopologyEventUnit::from_record(record) else {
             return;
         };
@@ -139,6 +144,9 @@ impl StoreState {
     ) -> Result<(), TelemetryStoreError> {
         if let Some(msg) = self.fail_next_lifecycle_upsert.take() {
             return Err(TelemetryStoreError::Connection(msg));
+        }
+        if let Some(key) = MergeKey::from_lifecycle(summary) {
+            self.merge_ci.entry(key).or_default();
         }
         let unit = self
             .topology
@@ -219,6 +227,63 @@ impl TelemetryStore for InMemoryTelemetryStore {
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
         Box::pin(async { Ok(1) })
+    }
+
+    fn due_merge_ci<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergeKey>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut due = Vec::new();
+            for (key, update) in &state.merge_ci {
+                let at = update
+                    .as_ref()
+                    .map_or(Some(DateTime::UNIX_EPOCH), |v| v.next_check);
+                if at.is_some_and(|t| t <= now) && (repos.is_empty() || repos.contains(&key.repo)) {
+                    due.push((at, Reverse(key.pr_number), key.clone()));
+                }
+            }
+            due.sort();
+            Ok(due
+                .into_iter()
+                .take(MERGE_CI_BATCH as usize)
+                .map(|(_, _, k)| k)
+                .collect())
+        })
+    }
+
+    fn record_merge_ci(
+        &self,
+        update: MergeCiUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            if let Some(row) = self.inner.lock().unwrap().merge_ci.get_mut(&update.key)
+                && row
+                    .as_ref()
+                    .is_none_or(|v| v.checked_at < update.checked_at)
+            {
+                *row = Some(update);
+            }
+            Ok(())
+        })
+    }
+
+    fn merge_ci<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<MergeCi>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .merge_ci
+                .get(key)
+                .and_then(Option::as_ref)
+                .map(|v| v.evidence.clone()))
+        })
     }
 
     fn ingest_events<'a>(
