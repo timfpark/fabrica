@@ -255,6 +255,36 @@ impl DecompositionOutput {
         Ok(choices)
     }
 
+    /// Revalidate a persisted proposal against the live graph before creating any issues.
+    /// Break ties between eligible children by their order in the approved proposal.
+    pub fn ordered_children(
+        &self,
+        request: &DecompositionRequest,
+    ) -> Result<Vec<&ChildStory>, String> {
+        if self.schema_version != 1
+            || self.stage != ReasoningStage::Decomposition
+            || self.verdict != DecompositionVerdict::Proposed
+        {
+            return Err("expected a version 1 decomposition proposal".into());
+        }
+        self.validate(Some(request))?;
+        let mut ordered = Vec::new();
+        let mut ready = BTreeSet::new();
+        while ordered.len() < self.children.len() {
+            let child = self
+                .children
+                .iter()
+                .find(|child| {
+                    !ready.contains(&child.local_id)
+                        && child.depends_on_local.iter().all(|id| ready.contains(id))
+                })
+                .ok_or("cycle detected in child prerequisites")?;
+            ready.insert(&child.local_id);
+            ordered.push(child);
+        }
+        Ok(ordered)
+    }
+
     pub(crate) fn validate(&self, request: Option<&DecompositionRequest>) -> Result<(), String> {
         if !self.parent_depends_on_local.is_empty()
             && (self.verdict != DecompositionVerdict::Proposed
@@ -610,6 +640,34 @@ mod tests {
         parse_and_validate_stage_output(stage, &body, &ctx)
             .map(|p| p.output)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn decomposition_orders_ready_children_stably_and_rechecks_new_dependents() {
+        let mut plan: DecompositionOutput = serde_json::from_value(proposal()).unwrap();
+        let mut independent = plan.children[0].clone();
+        independent.local_id = "c3".into();
+        plan.children.swap(0, 1);
+        plan.children.insert(1, independent);
+        let mut request = DecompositionRequest {
+            issue_number: 42,
+            trigger_source: TriggerSource::ManualLabel,
+            delivery_surface: DeliverySurface::ParentIssueComment,
+            seed_rationale: None,
+            seed_subtasks: vec![],
+            backlog_snapshot: BTreeMap::from([(42, vec![14]), (55, vec![42])]),
+            config: DecompositionConfig::default(),
+        };
+        let ordered = plan.ordered_children(&request).unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|c| c.local_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c3", "c1", "c2"]
+        );
+        request.backlog_snapshot.insert(56, vec![42]);
+        assert!(plan.ordered_children(&request).unwrap_err().contains("56"));
     }
 
     #[test]
