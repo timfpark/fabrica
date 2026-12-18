@@ -1,0 +1,22 @@
+# Optional override only: see docs/operations.md#webhook-rollout-and-rollback.
+# Keep the base loopback binding and volume. The host proxy is configured separately.
+services:
+  telemetry-api:
+    command: ["--bind", "0.0.0.0:8080"]
+    environment:
+      FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:?Set a dedicated ingest token}
+      FABRICA_TELEMETRY_READ_TOKEN: ${FABRICA_TELEMETRY_READ_TOKEN:?Set a separate private read token}
+      FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:?Set the shared read-only App ID}
+      FABRICA_GITHUB_READ_APP_KEY_FILE: /run/secrets/fabrica-ro-app.pem
+      FABRICA_TELEMETRY_WEBHOOK_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:?Set the shared read-only App ID}
+      FABRICA_TELEMETRY_WEBHOOK_REPOS: ${FABRICA_TELEMETRY_WEBHOOK_REPOS:?Set installation_id:repo_id:owner/name}
+      FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE: /run/secrets/github-hook
+      FABRICA_TELEMETRY_WEBHOOK_PAUSED: ${FABRICA_TELEMETRY_WEBHOOK_PAUSED:-true}
+    secrets:
+      - source: github_hook
+        target: /run/secrets/github-hook
+        mode: 0400
+
+secrets:
+  github_hook:
+    file: ${FABRICA_WEBHOOK_SECRET_PATH:?Set the absolute path to the private webhook secret file}

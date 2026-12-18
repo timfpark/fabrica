@@ -411,7 +411,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 
 Use a persistent SQLite file or PostgreSQL with migrations through `0014`. Provide `FABRICA_GITHUB_READ_APP_ID` matching the webhook App and `FABRICA_GITHUB_READ_APP_KEY_FILE`, or a dedicated `FABRICA_GITHUB_READ_TOKEN` without the App pair. The polling-only `GH_TOKEN` fallback cannot enable delivery. For a custom REST endpoint, `--github-api-base-url` overrides the reconciler's GitHub API base URL. Use only a trusted HTTPS origin or loopback HTTP for testing; the reconciler sends GitHub credentials there.
 
-Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [activation, verification and rollback](./operations.md#optional-shared-app-webhook).
+Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [shared App provisioning](./operations.md#optional-shared-app-webhook) and [webhook rollout and rollback](./operations.md#webhook-rollout-and-rollback) for the paused Compose override, HTTPS proxy, parity tests and recovery checks.
 
 ## Environment variables
 

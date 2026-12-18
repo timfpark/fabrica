@@ -568,6 +568,7 @@ dependencies = [
 name = "fabrica-runner"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -578,12 +579,19 @@ dependencies = [
  "fabrica-github",
  "fabrica-observability",
  "fabrica-stage-decomposition",
+ "fabrica-telemetry",
+ "fabrica-telemetry-sqlite",
+ "hex",
+ "hmac",
+ "http-body-util",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "uuid",
 ]
 

@@ -35,6 +35,8 @@ use tokio::sync::watch;
 
 #[path = "support/delivery.rs"]
 mod delivery;
+#[path = "support/webhook_parity.rs"]
+mod webhook_parity;
 
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
@@ -1820,7 +1822,19 @@ fi
 }
 
 #[tokio::test]
-async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths() {
+async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths_webhook_parity() {
+    let polling = reserved_path_handoff(false).await;
+    let assisted = reserved_path_handoff(true).await;
+    for (assignments, actor) in polling.iter().zip(["agent-adam", "agent-betty"]) {
+        assert_eq!(
+            assignments.iter().filter(|login| *login == actor).count(),
+            1
+        );
+    }
+    assert_eq!(assisted, polling);
+}
+
+async fn reserved_path_handoff(webhooks: bool) -> [Vec<String>; 2] {
     let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -1923,7 +1937,7 @@ fi
         author_logs.clone(),
         rx.clone(),
     );
-    let mut peer = build_agent_runner(
+    let peer = build_agent_runner(
         "agent-betty",
         "gho_synthetic_peer_token_44444",
         &clone_peer,
@@ -1945,6 +1959,7 @@ fi
         other => panic!("expected PrOpened, got {other:?}"),
     };
     let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let mut peer = webhook_parity::wait_for_external_ci(peer, &gh_state, &head_sha, webhooks).await;
     gh_state.lock().unwrap().check_runs_by_sha.insert(
         head_sha,
         vec![json!({
@@ -2044,6 +2059,14 @@ fi
         author_log_after.contains("\"event\":\"backlog.reconciled\""),
         "expected backlog.reconciled telemetry event in NDJSON logs"
     );
+    let state = gh_state.lock().unwrap();
+    [20, 100].map(|number| {
+        state.timelines[&number]
+            .iter()
+            .filter(|entry| entry["event"] == "assigned")
+            .map(|entry| entry["assignee"]["login"].as_str().unwrap().to_owned())
+            .collect()
+    })
 }
 
 #[tokio::test]

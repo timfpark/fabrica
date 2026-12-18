@@ -32,6 +32,7 @@ estimated_reading_time: 1
 * Hosts `tests/store_conformance.rs`, including ADR 0017 topology and [work-level escalation](../fabrica-telemetry/README.md#work-level-escalations) parity checks against the in-memory reference, SQLite, and PostgreSQL (when `FABRICA_TEST_POSTGRES_URL` is set), plus SQLite restart, fresh-schema and upgrade tests.
   * `store_conformance/webhooks.rs` checks ADR 0024 receipt races, retries and retention across the same stores, plus SQL upgrade, rollback, stored fields and worker restart after commit, fact writes and lifecycle publication.
   * `store_conformance/webhook_api.rs` runs the binary on SQLite and opt-in PostgreSQL with signed deliveries, an unavailable REST server, concurrent duplicates, commit failures, a stalled subscriber and paused restart recovery.
+  * Its [polling parity scenario](../../docs/operations.md#automated-evidence-without-github) compares final handoff lifecycles and milestone counts after a polling-only restart and REST backfill.
   * The same suite checks repository-scoped sweep checkpoints and compares HTTP backfill after a failed page and SQLite restart with uninterrupted polling.
   * The same suite compares repaired issue and PR histories and Fleet escalations with REST-only evidence, including equal-time label cycles, closure and reopening, duplicate deliveries and a transition at the refresh boundary.
   * Single-delivery projection checks cover runner and verified GitHub links, repository isolation and one visible merge snapshot per linked issue.

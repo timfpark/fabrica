@@ -414,7 +414,9 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 
 ### Optional shared App webhook
 
-Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
+Polling remains the default. **Behind NAT**, run `fabrica run` without `--wakeup-url` and leave App hooks inactive. Allow outbound GitHub access; open no inbound ports. The runner discovers work and checks external CI on its own timers. Optional telemetry can still reconcile by outbound REST.
+
+[ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
 
 **Receiver activation:** On a fresh installation or upgrade without [webhook settings](./cli.md#telemetry-api-webhook-configuration), verify that `POST /v1/webhooks/github` returns `404` on the private listener. No new secret or public route is required. Rerunning `fabrica onboard` leaves the App subscription and receiver settings unchanged.
 
@@ -428,11 +430,7 @@ fabrica-telemetry-api --database-url ./fabrica-telemetry.db \
 
 For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
 
-Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
-
 Receipt acceptance does not mean the dashboard has updated. The API signals the worker and publishes a live hint only after commit. Restarting with the same database recovers committed receipts without repeating live hints. Failed projections retry on the next active tick (default 60 seconds).
-
-**Drain or roll back:** Disable delivery in App settings first. Restart the API with `--webhook-paused` and the same receiver settings. Verify `404` and keep REST access and repository coverage in place until `github_webhook_deliveries` has no rows with `completed_at IS NULL` and `github_timeline_repairs` is empty. A partial refresh or `304` does not clear a repair, even for a closed PR. For rollback remove all webhook settings, including the pause flag, withdraw the proxy route and keep REST polling. For rotation replace the secret at both ends, remove the pause flag, verify delivery and backfill the gap.
 
 **REST recovery:** The telemetry reconciler checks active work and human handoffs at startup and every `--reconciler-active-interval` (60 seconds by default). For each repository with healthy processing and a newly accepted delivery within the last `--reconciler-sweep-interval` (300 seconds by default), it runs that check with the sweep instead. It still checks linked PRs when the issue is unchanged. Pending receipts and timeline repairs keep the active schedule. Failures or a full sweep interval of silence restore ordinary polling. Pings, rejections, duplicates and traffic in other repositories do not extend the interval. Runner timers are unchanged.
 
@@ -452,7 +450,62 @@ fabrica pool provision --readonly-only --dry-run \
 
 Mount the generated `0600` file read-only at the receiver, not in runner containers. Never put it in arguments, `pool.json`, `pool env` or repository configuration. Restrict the receiver to the intended installations and repositories. For additional installations or repeat provisioning, omit both [webhook flags](./cli.md#fabrica-pool); Fabrica reuses the App without changing delivery.
 
-**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Reactivate delivery, check **Advanced > Recent Deliveries** and verify that the receiver accepted a signed delivery. Reconcile any gap from GitHub.
+**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Follow the rollout below before enabling delivery.
+
+### Webhook rollout and rollback
+
+#### Automated evidence without GitHub
+
+Run from the repository root on Unix. The [two-agent rehearsal](../crates/fabrica-runner/tests/support/webhook_parity.rs) compares polling with signed App requests through the API router and authenticated SSE frames delivered to the runner's wakeup port. It checks fresh reads before the deadline, pending external CI despite a completion hint, subscriber loss, claims, review, human handoff and backlog cleanup. The [API binary rehearsal](../crates/fabrica-telemetry-api/tests/store_conformance/webhook_api.rs) replays that handoff on a fixed clock, delivers a duplicate merge and an older label, rejects an oversized closure and restarts without ingress. It checks the pre-outage REST boundary, identical final lifecycles and one merge and completion each. No production credentials, public endpoint or live GitHub calls are involved.
+
+```bash
+cargo test --locked --no-default-features -p fabrica-runner --test peer_review_convergence webhook_parity
+cargo test --locked --no-default-features -p fabrica-telemetry-api --test store_conformance webhook_parity -- --nocapture
+```
+
+SQLite runs locally. For both stores, set `FABRICA_TEST_POSTGRES_URL` to a [disposable PostgreSQL 16+ database](./development.md) with schema creation rights before the second command, as in [CI](../.github/workflows/ci.yml). A skipped PostgreSQL case is **not** evidence of a pass on that backend.
+
+For local event inspection only, `gh webhook forward --repo=demo/widget --events=issues,pull_request --url=http://127.0.0.1:9000/capture` forwards repository or organization hooks to a disposable private collector, **not GitHub App deliveries**. Use the isolated signed tests above or a disposable App and test repository with a certificate-verified HTTPS tunnel restricted to the single POST route. Never disable HMAC or reuse production secrets.
+
+#### Stage a paused receiver
+
+The [Compose override](../deploy/compose.webhook.example.yml) is not loaded by the [base example](../deploy/compose.example.yml). It reuses the API's loopback port and database, removes `--allow-insecure-no-auth` and starts **paused**. It does not subscribe runners. Keep one API process for ingress and private SSE: shared PostgreSQL does not fan out live hints across replicas.
+
+1. Keep App delivery off while staging. For a new manifest that activates delivery immediately, pause it in App settings after exchange and plan to backfill the setup gap. Start with a successful polling-only sweep. Use the [observability profile](#start-the-local-compose-observability-profile) with distinct ingest and read tokens. Set `FABRICA_GITHUB_READ_APP_ID`, `FABRICA_RO_APP_KEY_PATH` and `FABRICA_TELEMETRY_WEBHOOK_REPOS` (for example `456:789:demo/widget`). Check the [ID and REST coverage rules](./cli.md#telemetry-api-webhook-configuration).
+2. Set `FABRICA_WEBHOOK_SECRET_PATH` to the **host path**, not the value. Only the API gets `/run/secrets/github-hook`. File-backed Compose secrets can retain host ownership and mode: provision an owner-only file readable by container UID `10001` and check the read-only App PEM separately. Never grant group or world read access. Protect the environment file and do not print rendered secrets.
+3. Validate the merged configuration and start only the API. Verify private health, an advancing sweep, `404` on the paused POST and no public API port.
+
+```bash
+compose=(docker compose --env-file deploy/.env -f deploy/compose.example.yml
+  -f deploy/compose.webhook.example.yml --profile observability)
+"${compose[@]}" config --quiet
+"${compose[@]}" up -d telemetry-api
+"${compose[@]}" exec telemetry-api fabrica-telemetry-api healthcheck
+```
+
+Use the standalone [host Caddyfile](../deploy/Caddyfile.webhook.example), **not** the dashboard proxy. Set `HOOK_HOST` to the callback hostname, `HOOK_CHAIN` and `HOOK_KEY` to a trusted full certificate chain and its key, and `FABRICA_TELEMETRY_PORT` to the same loopback port as Compose (default `8080`). Validate with `caddy validate --adapter caddyfile --config deploy/Caddyfile.webhook.example`. The example binds loopback until you explicitly set `HOOK_BIND` to the intended interface. Have the proxy operator publish only HTTPS on port 443, maintain certificate renewal and keep GitHub SSL verification enabled. No App key, hook secret or bearer belongs at this proxy.
+
+The proxy passes only exact `POST /v1/webhooks/github`, without decoding, rewriting or resigning the body. It preserves GitHub event, delivery and signature headers, caps requests at 1 MiB, limits concurrent upstream requests to 16 and bounds read, dial and response times. Keep diagnostics private and do not log bodies or signatures.
+
+#### Optional live canary and go/no-go checks
+
+1. Verify the hostname and certificate chain without skipping verification. Expect `404` externally for `/`, `/v1/health`, `/v1/stream/events`, `/v1/ingest/events` and GET on the hook. Set `FABRICA_TELEMETRY_WEBHOOK_PAUSED=false` and recreate the API. An unsigned JSON POST must return `401`. **Stop** on any exposed private route, signature bypass, failed sweep or unexpected mount.
+2. With operator approval enable the shared App subscription. In **Advanced > Recent Deliveries** verify a signed ping (`204`), then a supported change (`202` after commit within ten seconds). Select the same delivery and **Redeliver**: expect `204`, a duplicate count and no second hint or milestone. Ignored actions also return `204`; a ping alone does not prove repository authorization.
+3. Opt in one trusted runner using [private repository wakeups](#private-repository-wakeups) and a separate private HTTPS origin pointing to this same API. The read bearer grants **API-wide** access, not just the filtered repository. Verify fresh discovery and watched-head CI reads, normal polling after disconnect and no claim or approval from a notification alone. Expand only if the queue drains, REST stays current and the linked handoff has exactly one merge and one completion after closure.
+
+GitHub does not automatically retry failures. For `503` or timeouts, check private diagnostics and storage, correct the cause, then redeliver manually or let REST recover. For `401` check the secret and unmodified bytes; for `403` verify IDs and canonical name. GitHub can omit large events and some external checks or legacy statuses have no matching delivery. For omissions or `413`, rely on runner polling and the next complete REST sweep, not retries of an oversized body. Never advance a cursor by hand.
+
+#### Drain, rotate or roll back
+
+1. Disable the subscription in App settings first. Set `FABRICA_TELEMETRY_WEBHOOK_PAUSED=true`, recreate the API with the same database, credentials and allowlist, and verify `404`. Keep recovery running until both queries return zero. If blocked, repair REST access or storage before proceeding; a partial read or `304` cannot retire a pending repair.
+
+   ```sql
+   SELECT COUNT(*) FROM github_webhook_deliveries WHERE completed_at IS NULL;
+   SELECT COUNT(*) FROM github_timeline_repairs;
+   ```
+
+2. Confirm normal active reconciliation resumes after a sweep interval without new deliveries. Verify a successful sweep covers the gap on each repository. **To rotate**, replace the secret in App settings and at the receiver while paused, recreate the container to remount it, then unpause, reactivate, verify a signed change and backfill through the rotation interval.
+3. **To roll back**, withdraw the public route and recreate the API with only the base Compose file and `--profile observability`, keeping its database, private read/ingest authentication, REST credentials and repository coverage. Remove all webhook settings including the pause flag and mount. Restart runners without `--wakeup-url` or the runner read bearer. Verify the private POST returns `404`, ordinary discovery and external CI polling continue, and `/v1/health` reports fresh `repo_sync` after a sweep. No GitHub ownership, runner state or dashboard migration is needed.
 
 ## 5. Multi-agent container deployment and egress sandboxing
 
