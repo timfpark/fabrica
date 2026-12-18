@@ -15,6 +15,242 @@ use sqlx_postgres::PgPoolOptions;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq)]
+enum StopAfter {
+    Facts,
+    Publication,
+    Completion,
+}
+
+struct InterruptedStore {
+    inner: Arc<dyn TelemetryStore>,
+    stop: StopAfter,
+    reached: tokio::sync::Notify,
+}
+
+impl TelemetryStore for InterruptedStore {
+    fabrica_core::delegate_telemetry_store!(
+        self => self.inner, except: [upsert_github_timeline_events, complete_webhook]
+    );
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> super::BoxFuture<'a, Result<usize, super::TelemetryStoreError>> {
+        Box::pin(async move {
+            let count = self.inner.upsert_github_timeline_events(events).await?;
+            if self.stop == StopAfter::Facts {
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(count)
+        })
+    }
+
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: chrono::DateTime<chrono::Utc>,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) -> super::BoxFuture<'_, Result<(), super::TelemetryStoreError>> {
+        Box::pin(async move {
+            if self.stop == StopAfter::Publication {
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner
+                .complete_webhook(key, attempted_at, completed_at)
+                .await?;
+            self.reached.notify_one();
+            Ok(())
+        })
+    }
+}
+
+async fn restart_worker<S: TelemetryStore + 'static>(open: impl AsyncFn() -> Arc<S>) {
+    use super::events::{ISSUE_COMPLETED_RECONCILED, PR_HANDOFF_HUMAN_MERGE, PR_MERGED_RECONCILED};
+    use axum::{Json, Router, routing::get};
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+    let (client, server) = super::serve_timeline(Router::new().route(
+        "/repos/other/widget/issues",
+        get(|| async { Json(json!([])) }),
+    ))
+    .await;
+    let repo = "sample/widget";
+    let item = merged_delivery();
+    let at = item.received_at;
+    let mut handoff = super::make_event(
+        "handoff",
+        PR_HANDOFF_HUMAN_MERGE,
+        repo,
+        "agent",
+        at - Duration::minutes(3),
+        Some(5),
+        None,
+    );
+    handoff.pr_number = Some(105);
+    let store = open().await;
+    store.ingest_events(&[handoff]).await.unwrap();
+    store
+        .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+            github_event_id: "99".into(),
+            occurred_at: at + Duration::seconds(1),
+            ..transition("closed", false, 1)
+        }])
+        .await
+        .unwrap();
+    store.insert_webhook(item.clone()).await.unwrap();
+    drop(store); // Crash between commit and notification.
+
+    let hub = super::TelemetryEventHub::new();
+    let mut updates = hub.subscribe();
+    for (index, stop) in [
+        StopAfter::Facts,
+        StopAfter::Publication,
+        StopAfter::Completion,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = Arc::new(InterruptedStore {
+            inner: open().await,
+            stop,
+            reached: tokio::sync::Notify::new(),
+        });
+        let worker = Arc::new(
+            GitHubTimelineReconciler::new(
+                store.clone(),
+                client.clone(),
+                ReconcilerConfig::for_repos(["other/widget"]),
+            )
+            .with_event_hub(hub.clone()),
+        );
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(worker.run_until_shutdown(rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.reached.notified())
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
+        task.await.unwrap();
+        let rows = store
+            .pending_webhooks(chrono::Utc::now() + Duration::minutes(1), 10)
+            .await
+            .unwrap();
+        if stop == StopAfter::Completion {
+            assert_eq!(rows, []);
+        } else {
+            assert_eq!(rows[0].delivery, item);
+            assert_eq!(rows[0].attempts as usize, index + 1);
+        }
+        assert_eq!(
+            store.timeline_repair_batch(None, 1).await.unwrap(),
+            [(repo.into(), GitHubTimelineTarget::Pr(105))]
+        );
+        let lc = store.get_issue_lifecycle(repo, 5).await.unwrap();
+        if stop == StopAfter::Facts {
+            assert!(lc.is_none());
+        } else {
+            assert_eq!(lc.unwrap().merged_at, Some(at));
+        }
+    }
+    let store = open().await;
+    assert_eq!(
+        store.insert_webhook(item).await.unwrap(),
+        WebhookInsert::Duplicate
+    );
+    let rows = store
+        .get_issue_events(repo, &super::compute_issue_trace_id(repo, 5))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut published = Vec::new();
+    let mut lifecycles = 0;
+    while let Ok(event) = updates.try_recv() {
+        match event {
+            super::StreamNotification::TelemetryEvent(ev) => published.push(ev.record.event),
+            super::StreamNotification::LifecycleUpdated { .. } => lifecycles += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(lifecycles, 2);
+    assert_eq!(
+        published,
+        [PR_MERGED_RECONCILED, ISSUE_COMPLETED_RECONCILED]
+    );
+    for name in published {
+        assert_eq!(
+            rows.iter().filter(|row| row.record.event == name).count(),
+            1
+        );
+    }
+    server.abort();
+}
+
+async fn repair_queue(store: &dyn TelemetryStore) {
+    let repo = "sample/widget";
+    let pr = GitHubTimelineTarget::Pr(105);
+    let issue = GitHubTimelineTarget::Issue(5);
+    store
+        .upsert_github_timeline_events(&[transition("closed", true, 1)])
+        .await
+        .unwrap();
+    store.set_timeline_repair(repo, issue, true).await.unwrap();
+    let first = store.timeline_repair_batch(None, 1).await.unwrap();
+    assert_eq!(first, [(repo.into(), issue)]);
+    store
+        .apply_github_timeline(complete(pr, Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .timeline_repair_batch(first.last().cloned(), 1)
+            .await
+            .unwrap(),
+        [(repo.into(), pr)]
+    );
+    store.set_timeline_repair(repo, pr, false).await.unwrap();
+    assert_eq!(store.timeline_repair_batch(None, 2).await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn webhook_worker_restarts_after_commit_facts_and_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.db");
+    restart_worker(async || Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        let opts = (*env.admin_pool.connect_options())
+            .clone()
+            .options([("search_path", &env.schema_name)]);
+        restart_worker(async || {
+            Arc::new(PostgresTelemetryStore::from_pool(
+                PgPoolOptions::new()
+                    .connect_with(opts.clone())
+                    .await
+                    .unwrap(),
+            ))
+        })
+        .await;
+        env.teardown().await;
+    }
+}
+
+fn merged_delivery() -> WebhookDelivery {
+    let mut item = delivery();
+    let at = item.received_at;
+    item.receipt = normalize_webhook(
+        "pull_request",
+        &serde_json::to_vec(&json!({
+            "installation":{"id":21}, "repository":{"id":31,"full_name":"sample/widget"},
+            "action":"closed","pull_request":{"number":105,"closed_at":at,"merged":true,
+            "merged_at":at,"merged_by":{"login":"maintainer"},"merge_commit_sha":"a".repeat(40)}
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    item
+}
+
 #[tokio::test]
 async fn webhook_projection_joins_runner_and_verified_links_across_stores() {
     use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
@@ -27,20 +263,9 @@ async fn webhook_projection_joins_runner_and_verified_links_across_stores() {
     if let Some(env) = &postgres {
         stores.push(Arc::new(env.store.clone()));
     }
-    let mut item = delivery();
+    let item = merged_delivery();
     let repo = "sample/widget";
     let at = item.received_at;
-    item.receipt = normalize_webhook(
-        "pull_request",
-        &serde_json::to_vec(&json!({
-            "installation":{"id":21}, "repository":{"id":31,"full_name":repo},
-            "action":"closed","pull_request":{"number":105,"closed_at":at,"merged":true,
-            "merged_at":at,"merged_by":{"login":"maintainer"},"merge_commit_sha":"a".repeat(40)}
-        }))
-        .unwrap(),
-    )
-    .unwrap()
-    .unwrap();
     for store in stores {
         let mut handoff = super::make_event(
             "handoff",
@@ -504,13 +729,16 @@ async fn webhook_conformance() {
     }
     let memory = Forward(InMemoryTelemetryStore::default());
     lifecycle(&memory, &memory).await;
+    repair_queue(&memory).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fresh.db");
     let sqlite = SqliteTelemetryStore::open(&path).unwrap();
     let other = SqliteTelemetryStore::open(&path).unwrap();
     lifecycle(&sqlite, &other).await;
+    repair_queue(&sqlite).await;
     if let Some(env) = IsolatedPostgresSchema::setup().await {
         lifecycle(&env.store, &env.store).await;
+        repair_queue(&env.store).await;
         env.teardown().await;
     }
 }

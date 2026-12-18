@@ -28,7 +28,7 @@ use fabrica_core::telemetry_api::{
     IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
     MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
     TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
     UnitTopologyProjection,
 };
@@ -46,6 +46,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
+const SCHEDULE_REPAIR: &str =
+    "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
+    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
 
 const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
@@ -1005,6 +1008,60 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let (repo, target) = after.unwrap_or((String::new(), GitHubTimelineTarget::Issue(0)));
+            let rows = query(
+                "SELECT repo, entity_type, entity_number FROM github_timeline_repairs
+                 WHERE (repo, entity_type, entity_number) > ($1, $2, $3)
+                 ORDER BY repo, entity_type, entity_number LIMIT $4",
+            )
+            .bind(repo)
+            .bind(target.entity_type())
+            .bind(u64_to_i64(target.number(), "entity_number")?)
+            .bind(i64::from(limit.min(MAX_PENDING_WEBHOOKS)))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(webhook_error)?;
+            rows.iter()
+                .map(|row| {
+                    let repo = row.try_get("repo").map_err(webhook_error)?;
+                    let kind = row.try_get("entity_type").map_err(webhook_error)?;
+                    let number = row.try_get("entity_number").map_err(webhook_error)?;
+                    let n = crate::query::i64_to_u64(number, "entity_number")?;
+                    Ok((repo, GitHubTimelineTarget::from_entity(kind, n)?))
+                })
+                .collect()
+        })
+    }
+
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let sql = if pending {
+                SCHEDULE_REPAIR
+            } else {
+                "DELETE FROM github_timeline_repairs WHERE repo = $1 AND entity_type = $2 AND entity_number = $3"
+            };
+            query(sql)
+                .bind(repo)
+                .bind(target.entity_type())
+                .bind(u64_to_i64(target.number(), "entity_number")?)
+                .execute(&self.pool)
+                .await
+                .map_err(webhook_error)?;
+            Ok(())
+        })
+    }
+
     fn apply_github_timeline(
         &self,
         batch: GitHubTimelineBatch,
@@ -1123,6 +1180,15 @@ impl TelemetryStore for PostgresTelemetryStore {
                         "failed to upsert github_timeline_events: {e}"
                     ))
                 })?;
+                if ev.is_provisional() {
+                    query(SCHEDULE_REPAIR)
+                        .bind(&ev.repo)
+                        .bind(&ev.entity_type)
+                        .bind(entity_number)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(webhook_error)?;
+                }
                 affected.insert((&ev.repo, entity_number, pr_number));
             }
             for (repo, number, pr) in affected {

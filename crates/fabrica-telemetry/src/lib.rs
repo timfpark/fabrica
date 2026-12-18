@@ -48,7 +48,7 @@ pub use reconciler::{
     DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_BACKLOG_LABEL, DEFAULT_RECONCILER_AGENT,
     DEFAULT_SWEEP_INTERVAL_SECONDS, DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler,
     ReconcileIssueOutcome, ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
-    WebhookProjection,
+    WebhookProcessingStatus, WebhookProjection,
 };
 pub use reviews::{ReviewEffectivenessService, compute_reviews_effectiveness};
 pub use stream::{
