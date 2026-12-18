@@ -1355,6 +1355,7 @@ pub enum AuthoredPrHold {
 pub enum ForegroundReason {
     OffReviewQueue,
     CiFailure,
+    BaseSync,
 }
 
 fn pr_hold(pr: &AgentPullRequest) -> Option<AuthoredPrHold> {
@@ -1923,7 +1924,25 @@ pub enum Stage5cSync {
     Exhausted,
 }
 
-/// Plan only after polling mergeability on the same head and verifying CI and review quorum.
+fn confirmed_behind(detail: &AgentPullRequestDetail) -> bool {
+    detail.mergeable == Some(true)
+        && detail
+            .mergeable_state
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("behind"))
+}
+
+fn queue_can_combine(detail: &AgentPullRequestDetail, mode: MergeMode) -> bool {
+    mode == MergeMode::MergeQueue && confirmed_behind(detail)
+}
+
+/// Only an explicit update requirement blocks review. A merge queue can combine
+/// a clean behind head; ancestry and inconclusive results alone are not conflicts.
+pub fn needs_pre_review_sync(detail: &AgentPullRequestDetail, mode: MergeMode) -> bool {
+    is_pr_github_behind_or_conflicted(detail) && !queue_can_combine(detail, mode)
+}
+
+/// Plan a repair on the pinned head. A skipped repair is never permission to merge.
 pub fn plan_stage5c_sync(
     detail: &AgentPullRequestDetail,
     target: &Stage5cTarget,
@@ -1931,15 +1950,7 @@ pub fn plan_stage5c_sync(
     config: &FabricaConfig,
     sync_attempts: u32,
 ) -> Stage5cSync {
-    let confirmed_behind = detail.mergeable == Some(true)
-        && detail
-            .mergeable_state
-            .as_deref()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("behind"));
-    let queue_can_combine = config.merge.mode == MergeMode::MergeQueue
-        && requirement == Stage5cRequirement::Normal
-        && confirmed_behind;
-    if queue_can_combine
+    if (requirement == Stage5cRequirement::Normal && queue_can_combine(detail, config.merge.mode))
         || !needs_stage5c_sync(
             detail,
             target.is_ancestor,
@@ -1955,7 +1966,7 @@ pub fn plan_stage5c_sync(
         && !is_pr_github_behind_or_conflicted(detail)
         && !is_pr_mergeability_unknown(detail);
     if config.merge.update_branch == BranchUpdatePolicy::ServerFirst
-        && (confirmed_behind || clean)
+        && (confirmed_behind(detail) || clean)
         && !target.is_ancestor
         && is_valid_sha40(&target.sha)
         && is_valid_sha40(&detail.pr.head_sha)

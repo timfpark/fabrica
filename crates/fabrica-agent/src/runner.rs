@@ -22,15 +22,14 @@ use fabrica_core::config::{
     CiContext, CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
-    ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiCheckStatus,
-    CiChecksSummary, CiReadMode, PeerReviewRoutingDecision, PrReview, ReviewClaimMarker,
-    ReviewClaimState, active_bot_changes_requested_reviews, authored_pr_hold,
-    evaluate_active_review_claims, evaluate_authored_pr, evaluate_peer_review_routing,
-    filter_external_ci_checks, find_timed_out_pr_assignees, is_check_completed,
-    is_current_peer_pr_candidate, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    is_pr_github_behind_or_conflicted, latest_check_runs_by_name,
-    offline_blocking_bot_review_wait_since, review_ci_ready, summarize_check_runs,
-    summarize_head_ci,
+    ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiChecksSummary, CiReadMode,
+    ForegroundReason, PeerReviewRoutingDecision, PrReview, ReviewClaimMarker, ReviewClaimState,
+    active_bot_changes_requested_reviews, authored_pr_hold, evaluate_active_review_claims,
+    evaluate_authored_pr, evaluate_peer_review_routing, filter_external_ci_checks,
+    find_timed_out_pr_assignees, is_check_completed, is_current_peer_pr_candidate,
+    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
+    needs_pre_review_sync, offline_blocking_bot_review_wait_since, review_ci_ready,
+    summarize_check_runs, summarize_head_ci,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -808,6 +807,15 @@ impl IssueAgentRunner {
             && !issue.has_any_label(&[LABEL_NEEDS_HUMAN])
     }
 
+    pub(crate) async fn issue_allows_work(&self, number: u64) -> Result<bool, AgentPortError> {
+        let issue = self
+            .ports
+            .github
+            .get_issue_uncached(&self.ctx.repo, number)
+            .await?;
+        Ok(Self::can_advance_linked_issue(&issue, number))
+    }
+
     /// Ensures ADR 0019 host work-graph capabilities are probed whenever `dependency_source`
     /// requires native GraphQL hydration (`merged` or `native`), and enforces them: fails fast
     /// with [`AgentError::UnsupportedCapability`] when `native` is requested on an unsupported
@@ -1191,16 +1199,16 @@ impl IssueAgentRunner {
         // Also discover authored open PRs directly by `pr.author` in case the PR was opened
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
-        let mut draft_checks = BTreeMap::new();
+        let mut queued = BTreeMap::new();
         for pr in open_prs.iter().filter(|pr| self.can_advance_owned_pr(pr)) {
-            let issue = self.resolve_pr_issue_number(pr, None).await;
-            if let Some(issue_num) = issue
-                && !authored_candidates.contains(&issue_num)
-            {
-                authored_candidates.push(issue_num);
+            let Some(issue) = self.resolve_pr_issue_number(pr, None).await else {
+                continue;
+            };
+            if !authored_candidates.contains(&issue) {
+                authored_candidates.push(issue);
             }
-            if let Some(checks) = self.reconcile_draft(pr, issue).await? {
-                draft_checks.insert(pr.number, checks);
+            if let Some(observation) = self.reconcile_review_queue(pr, issue).await? {
+                queued.insert(pr.number, observation);
             }
         }
         // Keep owned_issues immutable below for active issue count.
@@ -1216,17 +1224,24 @@ impl IssueAgentRunner {
                     continue;
                 }
 
-                let (checks, ci_summary) =
-                    if let Some(checks) = draft_checks.remove(&linked_pr.number) {
-                        checks
+                let (checks, ci_summary, decision) =
+                    if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_REVIEW]) {
+                        let Some(observation) = queued.remove(&linked_pr.number) else {
+                            continue;
+                        };
+                        (
+                            observation.checks,
+                            observation.summary,
+                            observation.decision,
+                        )
                     } else {
                         let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
                         let summary = self.head_ci(&linked_pr.head_sha, &checks);
-                        (checks, summary)
+                        let decision =
+                            self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &summary);
+                        (checks, summary, decision)
                     };
 
-                let decision =
-                    self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &ci_summary);
                 if decision != AuthoredPrDecision::WaitForCi {
                     self.ci_waits.remove(&linked_pr.number);
                 }
@@ -1250,9 +1265,8 @@ impl IssueAgentRunner {
                     AuthoredPrDecision::WaitForCi if self.config.review.wait_for_ci => {
                         let now = self.ports.runtime.now_utc();
                         let since = self.start_ci_wait(linked_pr, issue_number, &ci_summary, now);
-                        if ci_summary.status != CiCheckStatus::Missing
-                            && !self.ci_expired(since, now)
-                        {
+                        // Queue observation already routed known conflicts to BaseSync.
+                        if !self.ci_expired(since, now) {
                             break;
                         }
                     }
@@ -1284,18 +1298,24 @@ impl IssueAgentRunner {
                 {
                     continue;
                 }
-                if decision == AuthoredPrDecision::WaitForCi {
-                    if live_detail.pr.head_sha != linked_pr.head_sha
-                        || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
-                    {
-                        continue;
-                    }
-                    let now = self.ports.runtime.now_utc();
-                    if !is_pr_github_behind_or_conflicted(&live_detail)
-                        && !self.ci_expired(self.ci_waits[&linked_pr.number].1, now)
-                    {
-                        break;
-                    }
+                let needs_sync = needs_pre_review_sync(&live_detail, self.config.merge.mode);
+                if matches!(
+                    decision,
+                    AuthoredPrDecision::WaitForCi
+                        | AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
+                ) && (!live_detail
+                    .pr
+                    .head_sha
+                    .eq_ignore_ascii_case(&linked_pr.head_sha)
+                    || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]))
+                {
+                    continue;
+                }
+                if (decision == AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
+                    && !needs_sync)
+                    || (needs_sync && self.review_in_progress(&live_detail.pr).await?)
+                {
+                    continue;
                 }
 
                 let claimed_at = self.ports.runtime.now_utc();
@@ -1407,6 +1427,20 @@ impl IssueAgentRunner {
                 continue;
             }
 
+            let before_claim = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
+                .await?;
+            if !is_current_peer_pr_candidate(
+                &before_claim.pr,
+                &self.ctx.agent_login,
+                &candidate_pr.head_sha,
+            ) || needs_pre_review_sync(&before_claim, self.config.merge.mode)
+                || before_claim.pr.assignees != candidate_pr.assignees
+            {
+                continue;
+            }
             if is_bot {
                 // Bot-safe claim via canonical `fabrica:review-claim` comment + jitter + race verification (ADR 0006).
                 let claim_marker = ReviewClaimMarker {
@@ -1466,6 +1500,10 @@ impl IssueAgentRunner {
                 )
                 .await?;
             let live_pr = &verified_detail.pr;
+            if needs_pre_review_sync(&verified_detail, self.config.merge.mode) {
+                self.release_peer_review_claim(candidate_pr).await?;
+                continue;
+            }
             if is_bot {
                 if !is_current_peer_pr_candidate(
                     live_pr,
@@ -2102,6 +2140,49 @@ impl IssueAgentRunner {
         ));
     }
 
+    pub(crate) async fn review_in_progress(
+        &self,
+        pr: &AgentPullRequest,
+    ) -> Result<bool, AgentError> {
+        let comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+            .await?;
+        self.has_live_review_claim(
+            pr,
+            &comments,
+            self.ports.runtime.now_utc(),
+            Duration::from_secs(self.config.polling.review_claim_timeout_seconds),
+        )
+        .await
+    }
+
+    pub(crate) async fn has_live_review_claim(
+        &self,
+        pr: &AgentPullRequest,
+        comments: &[PrConversationComment],
+        now: DateTime<Utc>,
+        timeout: Duration,
+    ) -> Result<bool, AgentError> {
+        if !self
+            .active_review_claims_verified(pr, comments, now, timeout, None)
+            .await
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        if pr.assignees.is_empty() {
+            return Ok(false);
+        }
+        let timeline = self
+            .ports
+            .github
+            .get_issue_assignment_timeline(&self.ctx.repo, pr.number)
+            .await?;
+        Ok(find_timed_out_pr_assignees(&pr.assignees, &timeline, now, timeout).is_none())
+    }
+
     /// Bounded safety net in Stage 1 Tier 1c for authored PRs carrying `needs-review` while an
     /// automated `CHANGES_REQUESTED` reviewer is offline or removed from the pool.
     ///
@@ -2144,24 +2225,11 @@ impl IssueAgentRunner {
             .get_pr_conversation_comments(&self.ctx.repo, linked_pr.number)
             .await?;
         let now = self.ports.runtime.now_utc();
-        if !self
-            .active_review_claims_verified(linked_pr, &comments, now, claim_timeout, None)
-            .await
-            .is_empty()
+        if self
+            .has_live_review_claim(linked_pr, &comments, now, claim_timeout)
+            .await?
         {
             return Ok(None);
-        }
-        if !linked_pr.assignees.is_empty() {
-            let timeline = self
-                .ports
-                .github
-                .get_issue_assignment_timeline(&self.ctx.repo, linked_pr.number)
-                .await?;
-            if find_timed_out_pr_assignees(&linked_pr.assignees, &timeline, now, claim_timeout)
-                .is_none()
-            {
-                return Ok(None);
-            }
         }
 
         let unlabel_events = self
@@ -2255,35 +2323,11 @@ impl IssueAgentRunner {
             .get_pr_conversation_comments(&self.ctx.repo, live_detail.pr.number)
             .await?;
         let live_now = self.ports.runtime.now_utc();
-        if !self
-            .active_review_claims_verified(
-                &live_detail.pr,
-                &live_comments,
-                live_now,
-                claim_timeout,
-                None,
-            )
-            .await
-            .is_empty()
+        if self
+            .has_live_review_claim(&live_detail.pr, &live_comments, live_now, claim_timeout)
+            .await?
         {
             return Ok(None);
-        }
-        if !live_detail.pr.assignees.is_empty() {
-            let live_timeline = self
-                .ports
-                .github
-                .get_issue_assignment_timeline(&self.ctx.repo, live_detail.pr.number)
-                .await?;
-            if find_timed_out_pr_assignees(
-                &live_detail.pr.assignees,
-                &live_timeline,
-                live_now,
-                claim_timeout,
-            )
-            .is_none()
-            {
-                return Ok(None);
-            }
         }
 
         let live_unlabels = self
@@ -3239,10 +3283,17 @@ impl IssueAgentRunner {
                 "GitHub rejected Draft creation; opened a Ready pull request instead.",
             );
         }
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
-            .await?;
+        if let Some(live) = self
+            .review_head(pr.number, &head_sha, &branch, issue.number, true)
+            .await?
+            && !needs_pre_review_sync(&live, self.config.merge.mode)
+            && self.issue_allows_work(issue.number).await?
+        {
+            self.ports
+                .github
+                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+                .await?;
+        }
         let pr_opened_at = pr_open.finish();
 
         // Run Stage 3 housekeeping before emitting `pr.opened` so topology attribution
@@ -4777,8 +4828,10 @@ mod tests {
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
         assignment_timeline_error: Option<String>,
         open_prs: Vec<AgentPullRequest>,
+        newly_opened: Vec<AgentPullRequest>,
         pr_get_error: Option<String>,
         pr_mergeable: HashMap<u64, PrMergeableMeta>,
+        mergeability_after_push: VecDeque<PrMergeableMeta>,
         pr_reviews: HashMap<u64, Vec<PrReview>>,
         pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
         pr_review_comments: HashMap<u64, Vec<ReviewCommentSource>>,
@@ -5194,6 +5247,12 @@ mod tests {
                     base.to_string(),
                     pr_number,
                 ));
+                let mut opened = make_pr(pr_number, 0, "agent-alpha", &"b".repeat(40), &[], &[]);
+                opened.body = body.into();
+                opened.head_ref = head.into();
+                opened.base_ref = base.into();
+                opened.is_draft = draft && !guard.draft_unsupported;
+                guard.newly_opened.push(opened);
                 Ok(CreatedPullRequest {
                     number: pr_number,
                     node_id: None,
@@ -5326,6 +5385,7 @@ mod tests {
                 let mut pr = guard
                     .open_prs
                     .iter()
+                    .chain(&guard.newly_opened)
                     .find(|p| p.number == pr_number)
                     .cloned()
                     .ok_or_else(|| AgentPortError::GitHub(format!("PR #{pr_number} not found")))?;
@@ -6061,6 +6121,8 @@ mod tests {
         branch_probes: Mutex<Vec<String>>,
         remote_branch: Mutex<Result<Option<String>, String>>,
         pushed_branches: Mutex<Vec<String>>,
+        remote: Mutex<Option<Arc<FakeGitHub>>>,
+        current_head: Mutex<String>,
         head_shas: Mutex<VecDeque<String>>,
         pr_diff: Mutex<PrDiffSnapshot>,
         origin_main_ancestors: Mutex<VecDeque<bool>>,
@@ -6088,6 +6150,8 @@ mod tests {
                 branch_probes: Mutex::new(Vec::new()),
                 remote_branch: Mutex::new(Ok(None)),
                 pushed_branches: Mutex::new(Vec::new()),
+                remote: Mutex::new(None),
+                current_head: Mutex::new(String::new()),
                 head_shas: Mutex::new(VecDeque::new()),
                 pr_diff: Mutex::new(PrDiffSnapshot {
                     unified_diff: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n".to_string(),
@@ -6266,12 +6330,14 @@ mod tests {
         }
 
         fn current_head_sha(&self, _workdir: &Path) -> Result<String, AgentPortError> {
-            Ok(self
+            let head = self
                 .head_shas
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| "b".repeat(40)))
+                .unwrap_or_else(|| "b".repeat(40));
+            self.current_head.lock().unwrap().clone_from(&head);
+            Ok(head)
         }
 
         fn is_working_tree_clean(&self, workdir: &Path) -> Result<bool, AgentPortError> {
@@ -6358,6 +6424,17 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(branch.to_string());
+            if let Some(remote) = self.remote.lock().unwrap().as_ref() {
+                let mut state = remote.0.lock().unwrap();
+                if let Some(pr) = state.open_prs.iter_mut().find(|pr| pr.head_ref == branch) {
+                    let number = pr.number;
+                    pr.head_sha.clone_from(&self.current_head.lock().unwrap());
+                    state.pr_mergeable.remove(&number);
+                    if let Some(meta) = state.mergeability_after_push.pop_front() {
+                        state.pr_mergeable.insert(number, meta);
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -6538,6 +6615,7 @@ mod tests {
         runtime: Arc<FakeRuntime>,
         telemetry: Arc<RecordingTelemetry>,
     ) -> IssueAgentRunner {
+        *git.remote.lock().unwrap() = Some(github.clone());
         let ctx = RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: default_branch.to_string(),
@@ -9311,6 +9389,9 @@ mod tests {
         let sha = "a".repeat(40);
         let mut state = FakeGitHubState::default();
         for number in 50..=53 {
+            state
+                .issues
+                .insert(number - 40, base_issue(number - 40, &[], &[]));
             let mut pr = make_pr(
                 number,
                 number - 40,
@@ -9383,6 +9464,7 @@ mod tests {
         pr.is_draft = true;
         let github = FakeGitHub::new(FakeGitHubState {
             draft_unsupported: true,
+            issues: HashMap::from([(10, base_issue(10, &[], &[]))]),
             check_runs: HashMap::from([(pr.head_sha.clone(), green_ci())]),
             open_prs: vec![pr],
             ..Default::default()
@@ -19515,6 +19597,7 @@ mod tests {
         let synced = "f".repeat(40);
         let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
         let mut gh = FakeGitHubState::default();
+        gh.issues.insert(12, base_issue(12, &["agent-alpha"], &[]));
         gh.open_prs.push(pr.clone());
         gh.pr_reviews.insert(
             90,
@@ -19542,6 +19625,7 @@ mod tests {
             VecDeque::from([
                 (None, Some("unknown".into()), None),
                 (None, Some("unknown".into()), None),
+                (Some(true), Some("behind".into()), None),
                 (Some(true), Some("behind".into()), None),
                 (Some(true), Some("clean".into()), Some("APPROVED".into())),
                 (Some(true), Some("clean".into()), None),
@@ -19644,21 +19728,14 @@ mod tests {
         ] {
             let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
             let mut gh = FakeGitHubState::default();
+            gh.issues.insert(12, base_issue(12, &["agent-alpha"], &[]));
             gh.open_prs.push(pr.clone());
-            gh.pr_head_sha_on_get.insert(
-                90,
-                VecDeque::from([old.clone(), old.clone(), synced.clone()]),
-            );
             let state_meta =
                 |state: &str, decision| (Some(true), Some(state.to_string()), decision);
-            gh.pr_mergeable_on_get.insert(
-                90,
-                VecDeque::from([
-                    state_meta("behind", Some("APPROVED".to_string())),
-                    state_meta("behind", Some("APPROVED".to_string())),
-                    state_meta("clean", decision.map(str::to_string)),
-                ]),
-            );
+            gh.pr_mergeable
+                .insert(90, state_meta("behind", Some("APPROVED".to_string())));
+            gh.mergeability_after_push
+                .push_back(state_meta("clean", decision.map(str::to_string)));
             let mut post_push = vec![review(state)];
             if state == "CHANGES_REQUESTED" {
                 post_push.push(PrReview {
@@ -19792,25 +19869,18 @@ mod tests {
                     assert_eq!(req.stage, Stage::ConflictResolution);
                     assert!(req.rendered_prompt.contains("feat(adr): add ADR 0012"));
                     assert!(req.rendered_prompt.contains("- Document ADR 0012"));
-                    // Simulate remote PR updating to sha_2 and becoming clean after conflict resolution
                     let mut g = gh_for_cb.0.lock().unwrap();
-                    if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
-                        p.head_sha = sha_2_cb.clone();
-                    }
                     let reviews = g.pr_reviews.get_mut(&90).unwrap();
                     reviews.push(PrReview {
                         id: 2,
                         commit_id: Some(sha_2_cb.clone()),
                         ..reviews[0].clone()
                     });
-                    g.pr_mergeable.insert(
-                        90,
-                        (
-                            Some(true),
-                            Some("clean".to_string()),
-                            Some("APPROVED".to_string()),
-                        ),
-                    );
+                    g.mergeability_after_push.push_back((
+                        Some(true),
+                        Some("clean".to_string()),
+                        Some("APPROVED".to_string()),
+                    ));
                     Ok(ok_stage_result(
                         StageOutput::ConflictResolution(ConflictResolutionOutput {
                             schema_version: 1,
@@ -20626,23 +20696,17 @@ mod tests {
                 assert_eq!(req.stage, Stage::ConflictResolution);
                 let mut g = gh_for_cb.0.lock().unwrap();
                 assert_eq!(g.merge_pr_attempts, 1, "sync must follow the 405");
-                if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
-                    p.head_sha = sha_2_cb.clone();
-                }
                 let reviews = g.pr_reviews.get_mut(&75).unwrap();
                 reviews.push(PrReview {
                     id: 2,
                     commit_id: Some(sha_2_cb.clone()),
                     ..reviews[0].clone()
                 });
-                g.pr_mergeable.insert(
-                    75,
-                    (
-                        Some(true),
-                        Some("clean".to_string()),
-                        Some("APPROVED".to_string()),
-                    ),
-                );
+                g.mergeability_after_push.push_back((
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ));
                 Ok(ok_stage_result(
                     StageOutput::ConflictResolution(ConflictResolutionOutput {
                         schema_version: 1,

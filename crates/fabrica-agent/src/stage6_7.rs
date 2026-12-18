@@ -22,7 +22,7 @@ use fabrica_core::convergence::{
     AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrReview, PrReviewThread,
     are_required_approvals_met, build_stage7_followup_review_entries,
     count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
-    is_check_passing_conclusion, latest_check_runs_by_name,
+    is_check_passing_conclusion, latest_check_runs_by_name, needs_pre_review_sync,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
@@ -302,6 +302,9 @@ impl IssueAgentRunner {
         }
         let issue = github.get_issue_uncached(repo, issue_number).await?;
         if !Self::can_advance_linked_issue(&issue, issue_number) {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
+        if needs_pre_review_sync(&detail, self.config.merge.mode) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
         if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
