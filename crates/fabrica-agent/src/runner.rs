@@ -4362,9 +4362,9 @@ mod tests {
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
-        IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, LabelApplication,
-        LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome, StageRunError,
-        StageRunResult, WorktreeLease,
+        IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
+        LabelApplication, LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome,
+        StageRunError, StageRunResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4560,6 +4560,9 @@ mod tests {
     #[derive(Default)]
     struct FakeGitHubState {
         parents: Vec<u64>,
+        links: Vec<IssueLinkMutation>,
+        fail_link: Option<IssueLinkMutation>,
+        child_types: Vec<Option<String>>,
         label_actor: Option<Actor>,
         label_applied_at: Option<DateTime<Utc>>,
         label_actor_error: Option<AgentPortError>,
@@ -5643,8 +5646,29 @@ mod tests {
             title: &'a str,
             body: &'a str,
             labels: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.0
+                .lock()
+                .unwrap()
+                .child_types
+                .push(issue_type.map(str::to_owned));
             self.create_issue(repo, title, body, labels, &[])
+        }
+
+        fn apply_issue_link<'a>(
+            &'a self,
+            _: &'a str,
+            link: IssueLinkMutation,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                if state.fail_link == Some(link) {
+                    return Err(AgentPortError::GitHub("link failed".into()));
+                }
+                state.links.push(link);
+                Ok(())
+            })
         }
 
         fn create_issue<'a>(
@@ -5671,6 +5695,7 @@ mod tests {
                 ));
                 Ok(CreatedIssue {
                     number: num,
+                    database_id: Some(1000 + num),
                     url: format!("https://github.com/{repo}/issues/{num}"),
                 })
             })
@@ -5788,7 +5813,7 @@ mod tests {
             _: &'a str,
             _: &'a BacklogTarget,
         ) -> BoxFuture<'a, Result<BTreeMap<u64, Vec<u64>>, AgentPortError>> {
-            Box::pin(async { Ok(BTreeMap::from([(11, vec![]), (12, vec![11])])) })
+            Box::pin(async { Ok(BTreeMap::from([(11, vec![]), (12, vec![11]), (17, vec![])])) })
         }
 
         fn scan_backlog<'a>(
@@ -6342,6 +6367,8 @@ mod tests {
     fn base_issue(number: u64, assignees: &[&str], labels: &[&str]) -> AgentIssue {
         AgentIssue {
             number,
+            database_id: Some(1000 + number),
+            issue_type: None,
             title: format!("Implement feature #{number}"),
             body: "## Context\n\nDetails\n\n## Subsystems\n\n`agent`\n".to_string(),
             state: "open".to_string(),
@@ -8085,9 +8112,17 @@ mod tests {
             title: &'a str,
             body: &'a str,
             labels: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
             self.inner
-                .create_decomposition_child(repo, title, body, labels)
+                .create_decomposition_child(repo, title, body, labels, issue_type)
+        }
+        fn apply_issue_link<'a>(
+            &'a self,
+            repo: &'a str,
+            link: IssueLinkMutation,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.apply_issue_link(repo, link)
         }
         fn create_issue<'a>(
             &'a self,

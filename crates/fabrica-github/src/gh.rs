@@ -281,6 +281,8 @@ impl GhError {
 pub struct GhIssue {
     #[serde(default)]
     pub id: Option<u64>,
+    #[serde(rename = "type", default)]
+    pub issue_type: Option<GhIssueType>,
     pub number: u64,
     pub title: String,
     #[serde(default)]
@@ -298,6 +300,11 @@ pub struct GhIssue {
     /// Present on GitHub `/issues` responses when the item is actually a pull request.
     #[serde(default)]
     pub pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhIssueType {
+    pub name: String,
 }
 
 impl GhIssue {
@@ -890,8 +897,16 @@ struct MergePrResponse {
 #[derive(Debug, Deserialize)]
 struct CreatedIssueResponse {
     number: u64,
+    id: Option<u64>,
     #[serde(default)]
     html_url: String,
+}
+
+#[derive(Default)]
+pub(crate) struct IssueCreation<'a> {
+    pub assignees: &'a [String],
+    pub issue_type: Option<&'a str>,
+    pub retry_server_errors: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2236,7 +2251,12 @@ impl<E: GhExecutor> GhClient<E> {
             .await?;
         if resp.status_code == 422 {
             let lower = resp.body.to_ascii_lowercase();
-            if lower.contains("already") || lower.contains("duplicate") {
+            if lower.contains("already exists")
+                || lower.contains("already_exists")
+                || lower.contains("already a dependency")
+                || lower.contains("already blocked by this issue")
+                || lower.contains("duplicate")
+            {
                 return Ok(false);
             }
             return Err(GhError::ApiStatus {
@@ -4094,18 +4114,27 @@ mutation($threadId: ID!) {
         labels: &[String],
         assignees: &[String],
     ) -> Result<CreatedIssue, GhError> {
-        self.create_issue_with_retry(repo, title, body_markdown, labels, assignees, true)
-            .await
+        self.create_issue_with_options(
+            repo,
+            title,
+            body_markdown,
+            labels,
+            IssueCreation {
+                assignees,
+                retry_server_errors: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    pub(crate) async fn create_issue_with_retry(
+    pub(crate) async fn create_issue_with_options(
         &self,
         repo: &str,
         title: &str,
         body_markdown: &str,
         labels: &[String],
-        assignees: &[String],
-        retry_server_errors: bool,
+        creation: IssueCreation<'_>,
     ) -> Result<CreatedIssue, GhError> {
         let endpoint = format!("/repos/{repo}/issues");
         let mut obj = serde_json::Map::new();
@@ -4117,13 +4146,19 @@ mutation($threadId: ID!) {
         if !labels.is_empty() {
             obj.insert("labels".to_string(), serde_json::json!(labels));
         }
-        if !assignees.is_empty() {
-            obj.insert("assignees".to_string(), serde_json::json!(assignees));
+        if !creation.assignees.is_empty() {
+            obj.insert(
+                "assignees".to_string(),
+                serde_json::json!(creation.assignees),
+            );
+        }
+        if let Some(name) = creation.issue_type {
+            obj.insert("type".into(), serde_json::json!(name));
         }
         let payload = serde_json::Value::Object(obj);
         // A lost response may already have created the issue. Reconcile by
         // discovery on the next run rather than blindly replaying a POST.
-        let policy = if retry_server_errors {
+        let policy = if creation.retry_server_errors {
             RequestPolicy::Standard {
                 allowed_statuses: &[],
             }
@@ -4137,6 +4172,7 @@ mutation($threadId: ID!) {
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         Ok(CreatedIssue {
             number: parsed.number,
+            database_id: parsed.id,
             url: parsed.html_url,
         })
     }
@@ -5355,7 +5391,7 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(issues[0].body, "marker");
         assert!(
             adapter
-                .create_decomposition_child("example/demo", "Child", "marker", &[])
+                .create_decomposition_child("example/demo", "Child", "marker", &[], None)
                 .await
                 .is_err()
         );
@@ -5370,6 +5406,78 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(
             check_body(&calls[3]),
             serde_json::json!({"state":"closed","state_reason":"not_planned"})
+        );
+    }
+
+    #[tokio::test]
+    async fn decomposition_adapter_links_typed_child_by_database_id_across_retries() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::{GitHubAgentPort, IssueLinkMutation::*};
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"{"id":7042,"number":42,"title":"Parent","state":"open","type":{"name":"Story"}}"#,
+            ),
+            http_200_with_headers("", r#"{"id":8051,"number":51}"#),
+            pr_rejected(501, "Not Implemented"),
+            http_200_with_headers("", "{}"),
+            pr_rejected(422, "Blocked by issue already exists"),
+            pr_rejected(404, "Not Found"),
+            pr_rejected(422, "Cannot add circular dependency"),
+            pr_rejected(422, "Issue already has the maximum number of dependencies"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let repo = "example/demo";
+        let parent = adapter.get_issue_uncached(repo, 42).await.unwrap();
+        let child = adapter
+            .create_decomposition_child(
+                repo,
+                "Child",
+                "marker",
+                &["review".into()],
+                parent.issue_type.as_deref(),
+            )
+            .await
+            .unwrap();
+        let child_id = child.database_id.unwrap();
+        let blocker = AddBlockedBy {
+            issue: 42,
+            blocker_id: child_id,
+        };
+        for link in [
+            AddSubIssue {
+                parent: 42,
+                child_id,
+            },
+            blocker,
+            blocker,
+            RemoveBlockedBy {
+                issue: 60,
+                blocker_id: parent.database_id.unwrap(),
+            },
+        ] {
+            adapter.apply_issue_link(repo, link).await.unwrap();
+        }
+        assert!(adapter.apply_issue_link(repo, blocker).await.is_err());
+        assert!(adapter.apply_issue_link(repo, blocker).await.is_err());
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(
+            check_body(&calls[1]),
+            serde_json::json!({"title":"Child","body":"marker","labels":["review"],"type":"Story"})
+        );
+        assert_eq!(
+            check_body(&calls[2]),
+            serde_json::json!({"sub_issue_id":8051})
+        );
+        assert_eq!(
+            calls[3].args[4],
+            "/repos/example/demo/issues/42/dependencies/blocked_by"
+        );
+        assert_eq!(check_body(&calls[3]), serde_json::json!({"issue_id":8051}));
+        assert_eq!(
+            calls[5].args[4],
+            "/repos/example/demo/issues/60/dependencies/blocked_by/7042"
         );
     }
 
