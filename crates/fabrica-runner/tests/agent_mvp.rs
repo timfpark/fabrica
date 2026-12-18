@@ -545,6 +545,7 @@ impl GhExecutor for MockGitHubApiExecutor {
                 guard.created_pr = Some(payload.clone());
                 let resp = json!({
                     "number": 42,
+                    "draft": payload["draft"],
                     "html_url": "https://github.com/example-org/example-repo/pull/42",
                     "head": {"ref": payload["head"], "sha": guard.pr_sha}
                 });
@@ -554,6 +555,7 @@ impl GhExecutor for MockGitHubApiExecutor {
                 let payload = guard.created_pr.as_ref().unwrap();
                 let resp = json!({
                     "number": 42, "state": "open", "title": payload["title"], "body": payload["body"],
+                    "draft": payload["draft"],
                     "user": {"login": guard.pr_author},
                     "head": {"ref": payload["head"], "sha": guard.pr_sha},
                     "base": {"ref": payload["base"], "sha": run_git(&guard.origin, &["--git-dir=.", "rev-parse", "main"])},
@@ -1577,6 +1579,7 @@ exit 1
         "dead sibling worktree must be reaped automatically"
     );
     let logs = String::from_utf8(log_buf.0.lock().unwrap().clone()).unwrap();
+    assert!(!logs.contains("\"event\":\"pr.draft_unsupported\""));
     assert!(
         logs.contains("\"event\":\"worktree.reaped\""),
         "expected worktree.reaped telemetry event in logs: {logs}"
