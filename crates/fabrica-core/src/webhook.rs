@@ -4,29 +4,52 @@ use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use uuid::Uuid;
 
 use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
 
 pub const SSE_EVENT_GITHUB_WAKEUP: &str = "github.wakeup";
 
+/// A live hint or a gap in delivery. Neither is evidence of GitHub state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wakeup {
+    Hint(GitHubWakeup),
+    Refresh,
+}
+
+/// Optional, single-consumer input to a runner wait. Keep the ordinary poll timer
+/// running; `None` means the source has stopped. Cancelling a wait is safe.
+pub trait WakeupPort: Send + Sync {
+    fn next(&mut self) -> crate::telemetry_api::BoxFuture<'_, Option<Wakeup>>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WakeupKind {
     Discovery,
     Ci,
 }
 
-/// Advisory only. No event, action or timeline evidence crosses this boundary.
+/// Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GitHubWakeup {
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 1))]
     v: u8,
     pub repo: String,
     pub kind: WakeupKind,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
     pub issue: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
     pub pr: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = false, pattern = "^[0-9a-f]{40}$")
+    )]
     pub head_sha: Option<String>,
 }
 
@@ -111,6 +134,35 @@ pub enum WebhookAction {
     Submitted,
     Dismissed,
     Completed,
+}
+
+/// Receiver-configured App and delivery UUID, not a timeline event identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WebhookDeliveryKey {
+    pub app_id: NonZeroU64,
+    pub delivery_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDelivery {
+    pub key: WebhookDeliveryKey,
+    pub received_at: DateTime<Utc>,
+    pub receipt: WebhookReceipt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookInsert {
+    Inserted,
+    Duplicate,
+}
+
+pub const MAX_PENDING_WEBHOOKS: u32 = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWebhook {
+    pub delivery: WebhookDelivery,
+    pub attempts: u32,
+    pub last_attempt_at: Option<DateTime<Utc>>,
 }
 
 /// Body-derived facts only. The receiver supplies App ID, delivery ID and receipt time.

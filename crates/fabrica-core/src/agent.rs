@@ -893,38 +893,102 @@ pub fn select_relevant_adrs(
     }
 }
 
-/// Extracts the `## Decision summary` section from an ADR Markdown file (falling back to the
-/// leading content if no explicit `## Decision summary` heading exists).
+/// Extracts the first visible `## Decision summary` up to the next level-one or
+/// level-two heading. Without that section, returns the first 30 source lines.
 pub fn extract_decision_summary(adr_markdown: &str) -> String {
+    let mut in_frontmatter = adr_markdown.lines().next() == Some("---");
+    let mut in_comment = false;
+    let mut fence: Option<MarkdownFence> = None;
     let mut in_summary = false;
-    let mut lines = Vec::new();
+    let mut result = String::new();
 
-    for line in adr_markdown.lines() {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("## Decision summary") {
-            in_summary = true;
-            continue;
+    for (index, mut line) in adr_markdown.lines().enumerate() {
+        // As in tools/check, recognize fences before comments, at any indentation.
+        let literal = if in_frontmatter {
+            in_frontmatter = index == 0 || line != "---";
+            true
+        } else if let Some(open) = fence {
+            if open.is_closed_by(line.trim()) {
+                fence = None;
+            }
+            true
+        } else if in_comment {
+            false
+        } else {
+            fence = MarkdownFence::from_prefix(line.trim_start());
+            fence.is_some()
+        };
+
+        let visible;
+        if !literal && (in_comment || line.contains("<!--")) {
+            visible = strip_adr_comments(line, &mut in_comment);
+            if visible.trim().is_empty() {
+                continue;
+            }
+            line = &visible;
         }
-        if in_summary {
-            if trimmed.starts_with("## ") {
+        if !literal
+            && line
+                .strip_prefix("##")
+                .or_else(|| line.strip_prefix('#'))
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            if in_summary {
                 break;
             }
-            lines.push(line);
+            if line.trim_end().eq_ignore_ascii_case("## Decision summary") {
+                result.clear();
+                in_summary = true;
+                continue;
+            }
+        }
+        if in_summary || index < 30 {
+            result.push_str(line);
+            result.push('\n');
         }
     }
+    result.trim().to_string()
+}
 
-    let extracted = lines.join("\n").trim().to_string();
-    if !extracted.is_empty() {
-        return extracted;
+fn strip_adr_comments(mut line: &str, in_comment: &mut bool) -> String {
+    const PREFIX: &str = "text ";
+
+    if *in_comment {
+        let Some((_, rest)) = line.split_once("-->") else {
+            return String::new();
+        };
+        *in_comment = false;
+        line = rest;
     }
 
-    adr_markdown
-        .lines()
-        .take(30)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    // Force inline parsing so a leading HTML block cannot hide later literal marker examples.
+    let paragraph = format!("{PREFIX}{line}");
+    let mut code = pulldown_cmark::Parser::new(&paragraph)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, pulldown_cmark::Event::Code(_)).then_some(range)
+        })
+        .peekable();
+    let mut visible = String::new();
+    let mut cursor = PREFIX.len();
+    for (start, _) in paragraph.match_indices("<!--") {
+        if start < cursor {
+            continue;
+        }
+        while code.next_if(|range| range.end <= start).is_some() {}
+        if code.peek().is_some_and(|range| range.contains(&start)) {
+            continue;
+        }
+        visible.push_str(&paragraph[cursor..start]);
+        let after = start + "<!--".len();
+        let Some(end) = paragraph[after..].find("-->") else {
+            *in_comment = true;
+            return visible;
+        };
+        cursor = after + end + "-->".len();
+    }
+    visible.push_str(&paragraph[cursor..]);
+    visible
 }
 
 pub(crate) fn normalize_issue_subsystems<'a>(
@@ -1108,7 +1172,8 @@ pub fn format_escalation_comment(
         );
     }
     if reason_code == StageOutcome::ContractViolation.as_str()
-        && detail.starts_with(&dirty_worktree_prefix(stage.as_str()))
+        && let Ok(reasoning_stage) = stage.as_str().parse()
+        && detail.starts_with(&dirty_worktree_prefix(reasoning_stage))
     {
         let fence = "`".repeat(backtick_fence_len(detail));
         let _ = writeln!(out, "\n### Diagnostics\n\n{fence}\n{detail}\n{fence}");
@@ -2900,6 +2965,55 @@ _No response_
         let adr_md =
             "# Title\n\n## Decision summary\n\n* Rule A\n* Rule B\n\n## Context\n\nMore text\n";
         assert_eq!(extract_decision_summary(adr_md), "* Rule A\n* Rule B");
+    }
+
+    #[test]
+    fn decision_summary_ignores_hidden_and_example_headings() {
+        let adr = "---\n## Decision summary\n---\n\
+                   <!--\n## Decision summary\n```\n-->\nObsolete\n## Context\n\
+                   ````markdown\n```\n## Decision summary\nExample\n````\n\
+                   ~~~\n## Decision summary\n<!--\n~~~~\n\
+                   <!-- note -->## DECISION SUMMARY <!-- draft -->\nCurrent\n";
+        assert_eq!(extract_decision_summary(adr), "Current");
+    }
+
+    #[test]
+    fn decision_summary_preserves_visible_text_and_literal_examples() {
+        let adr = "## Decision summary\n\
+                   Before<!-- one --> and <!-- two -->after\n\
+                   Left<!--\n# Hidden\n--><!-- more -->Right\n\
+                   ### Examples\n<!-- draft -->`<!-- marker -->` and `<!--`\n\
+                   ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+                   Still here\n# Context\nNot included";
+        assert_eq!(
+            extract_decision_summary(adr),
+            "Before and after\nLeft\nRight\n\
+             ### Examples\n`<!-- marker -->` and `<!--`\n\
+             ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+             Still here"
+        );
+    }
+
+    #[test]
+    fn decision_summary_stops_at_visible_top_level_sections_only() {
+        for boundary in [
+            "# Context",
+            "##\tContext",
+            "<!-- end -->## Decision summary",
+        ] {
+            let adr = format!("## Decision summary\nRule\n  ## Indented\n{boundary}\nMore");
+            assert_eq!(extract_decision_summary(&adr), "Rule\n  ## Indented");
+        }
+    }
+
+    #[test]
+    fn decision_summary_falls_back_to_the_first_thirty_lines_without_comments() {
+        let lines = "Leading text\n".repeat(28);
+        let adr = format!("Title<!-- draft -->\n{lines}Last\nNot included");
+        assert_eq!(
+            extract_decision_summary(&adr),
+            format!("Title\n{lines}Last")
+        );
     }
 
     #[test]

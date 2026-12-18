@@ -403,10 +403,20 @@ Default `docker compose up -d` starts only the stateless agent pool. To enable t
 
 In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the private container network with `--allow-insecure-no-auth`, while publishing the port **exclusively** to host loopback (`127.0.0.1:${FABRICA_TELEMETRY_PORT:-8080}:8080`):
 
-* **Read-only UI, `/v1/*` queries, and `/v1/stream/events` SSE** are accessible from the local host without browser token headers when `FABRICA_TELEMETRY_READ_TOKEN` is unset.
+* **Read-only UI, `/v1/*` queries, and dashboard SSE topics** are accessible from the local host without browser token headers when `FABRICA_TELEMETRY_READ_TOKEN` is unset. The private `wakeups` topic is unavailable in that configuration.
 * **`/v1/ingest/*` write ingestion** still enforces `Authorization: Bearer ${FABRICA_TELEMETRY_INGEST_TOKEN}` whenever `FABRICA_TELEMETRY_INGEST_TOKEN` is set (there is no implicit fallback from `FABRICA_TELEMETRY_READ_TOKEN` to `FABRICA_TELEMETRY_INGEST_TOKEN` in this mode).
 * Agent containers ship events over the private `fabrica_telemetry` internal bridge network (`http://telemetry-api:8080`), while `telemetry-api` uses the mounted read-only `fabrica_ro_app_key` secret (mode `0400`) for GitHub timeline reconciliation.
 * **Never** bind `telemetry-api` to a public interface or remove the `127.0.0.1:` host publish prefix while `--allow-insecure-no-auth` is enabled.
+
+### Private repository wakeups
+
+Polling remains the default. The [ADR 0024](./adrs/0024-github-app-webhooks.md) stream requires no GitHub provisioning or `fabrica onboard` changes. Subscribing does not enable webhook ingress or change runner behavior. Keep SSE private and connect to the API process that publishes the hints; sharing a database does not share live notifications.
+
+To verify access, request `GET /v1/stream/events?topics=wakeups&repo=acme%2Fdemo` over a trusted HTTPS connection with the explicitly configured `FABRICA_TELEMETRY_READ_TOKEN` in the `Authorization: Bearer` header. Use a separate secret from the ingest token. **The read credential covers the entire API's read surface**; the repository filter is not authorization. Only grant it to clients trusted for all repositories.
+
+Expect `200 text/event-stream` and a `stream.heartbeat` every 15 seconds by default. Missing or incorrect credentials, an ingest-only configuration and anonymous loopback access return `401`, even with `--allow-insecure-no-auth`. Use exactly one `owner/name`, no `agent` and no other topics; invalid filters return `400`. Omitted or empty `topics` still select only the dashboard topics.
+
+A live `github.wakeup` frame contains `v: 1`, `repo`, `kind` (`discovery` or `ci`) and optional `issue`, `pr` and `head_sha`. Hints have no SSE `id` or history. After lag or reconnect, check GitHub for current state; never treat a hint as approval or evidence that CI passed.
 
 ### SQLite persistence, backup, and retention
 

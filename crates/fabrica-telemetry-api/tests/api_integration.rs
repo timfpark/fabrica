@@ -827,13 +827,18 @@ impl ReqwestSseReader {
 
     async fn next_frame(&mut self) -> Option<SseFrame> {
         loop {
+            if let Some(frame) = parse_sse_frame(&self.next_block().await?) {
+                return Some(frame);
+            }
+        }
+    }
+
+    async fn next_block(&mut self) -> Option<String> {
+        loop {
             if let Some(idx) = self.buffer.find("\n\n") {
                 let block = self.buffer[..idx].to_string();
                 self.buffer.drain(..idx + 2);
-                if let Some(frame) = parse_sse_frame(&block) {
-                    return Some(frame);
-                }
-                continue;
+                return Some(block);
             }
             let chunk = self.response.chunk().await.expect("SSE chunk")?;
             let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
@@ -1046,6 +1051,123 @@ async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth
     assert_eq!(resync.reason, "replay_window_exceeded");
     assert_eq!(resync.last_event_id, Some(0));
     assert_eq!(resync.replay_window, 2);
+}
+
+#[tokio::test]
+async fn wakeups_are_live_only_and_isolated_from_other_repositories_and_dashboard_replay() {
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::webhook::{GitHubWakeup, WakeupKind};
+    use fabrica_telemetry::TelemetryAuthConfig;
+    use std::num::NonZeroU64;
+
+    let store = Arc::new(SqliteTelemetryStore::open_in_memory().unwrap());
+    let hub = TelemetryEventHub::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth = TelemetryAuthConfig {
+        read_token: Some(SecretString::new("read")),
+        ..Default::default()
+    }
+    .resolve(addr)
+    .unwrap();
+    let router = build_telemetry_router(
+        store.clone(),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::new(),
+        TelemetryServerConfig {
+            auth,
+            event_hub: Some(hub.clone()),
+            ..Default::default()
+        },
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let subscribe = async |query: &str, last_id: Option<&str>| {
+        let mut req = client
+            .get(format!("http://{addr}/v1/stream/events{query}"))
+            .bearer_auth("read");
+        if let Some(id) = last_id {
+            req = req.header("last-event-id", id);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        ReqwestSseReader::new(response)
+    };
+    let demo = "?topics=wakeups&repo=acme%2Fdemo";
+    let mut first = subscribe(demo, None).await;
+    let mut second = subscribe("?topics=wakeups&repo=acme%2Fother", None).await;
+    let mut dashboard = subscribe("", None).await;
+    let mut empty = subscribe("?topics=", None).await;
+    let discovery = |number| {
+        GitHubWakeup::new(
+            "acme/demo".into(),
+            WakeupKind::Discovery,
+            NonZeroU64::new(number),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let ci = GitHubWakeup::new(
+        "acme/other".into(),
+        WakeupKind::Ci,
+        None,
+        NonZeroU64::new(42),
+        Some("0123456789abcdef0123456789abcdef01234567".into()),
+    )
+    .unwrap();
+    hub.publish_wakeup(discovery(7));
+    hub.publish_wakeup(ci);
+    let event = sample_heartbeat("ev-1", "acme/demo", "alice", "run", Utc::now());
+    TelemetryIngestionService::new(store.clone())
+        .with_event_hub(hub.clone())
+        .ingest_events(IngestEventsRequest {
+            events: vec![event],
+        })
+        .await
+        .unwrap();
+    hub.publish_wakeup(discovery(8));
+    for (reader, expected) in [
+        (
+            &mut first,
+            r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":7}"#,
+        ),
+        (
+            &mut second,
+            r#"{"v":1,"repo":"acme/other","kind":"ci","pr":42,"head_sha":"0123456789abcdef0123456789abcdef01234567"}"#,
+        ),
+    ] {
+        assert_eq!(
+            reader.next_block().await.unwrap(),
+            format!("event: github.wakeup\ndata: {expected}")
+        );
+    }
+    assert_eq!(
+        first.next_frame().await.unwrap().data,
+        r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":8}"#
+    );
+    drop(first);
+    hub.publish_wakeup(discovery(9));
+    let mut reconnected = subscribe(demo, Some("0")).await;
+    hub.publish_wakeup(discovery(10));
+    let frame = reconnected.next_frame().await.unwrap();
+    assert_eq!(frame.id, None);
+    assert_eq!(
+        frame.data,
+        r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":10}"#
+    );
+
+    let mut replay = subscribe("?topics=events", Some("0")).await;
+    for reader in [&mut dashboard, &mut empty, &mut replay] {
+        let frame = reader.next_frame().await.unwrap();
+        assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        assert_eq!(frame.id.as_deref(), Some("1"));
+    }
+    assert_eq!(store.latest_event_seq().await.unwrap(), 1);
+    server.abort();
 }
 
 #[tokio::test]

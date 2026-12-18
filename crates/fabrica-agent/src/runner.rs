@@ -6089,7 +6089,9 @@ mod tests {
                     Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string())
                 }
                 "docs/adrs/0099-late.md" => Some(
-                    "## Decision summary\n\n* Late decision.\n## Context\nNot a rule.".to_string(),
+                    "<!--\n## Decision summary\n-->\nObsolete\n## Context\n\
+                     ## Decision summary\n\n* Late<!-- note --> decision.\n# Context\nNot a rule."
+                        .to_string(),
                 ),
                 _ => None,
             }

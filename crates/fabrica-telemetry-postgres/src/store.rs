@@ -31,8 +31,13 @@ use fabrica_core::telemetry_api::{
     TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit,
     TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
 };
+use fabrica_core::webhook::{
+    MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
+};
 use serde_json::Value;
-use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
+use sqlx_core::{
+    executor::Executor, query::query, row::Row, transaction::Transaction, types::Json,
+};
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, Postgres};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -584,6 +589,10 @@ fn issue_key_columns(
     Ok((repos, numbers))
 }
 
+fn webhook_error(err: impl fmt::Display) -> TelemetryStoreError {
+    TelemetryStoreError::Query(format!("PostgreSQL webhook delivery: {err}"))
+}
+
 impl TelemetryStore for PostgresTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "postgres"
@@ -819,6 +828,153 @@ impl TelemetryStore for PostgresTelemetryStore {
             })?;
 
             Ok(response)
+        })
+    }
+
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+        Box::pin(async move {
+            let result = query(
+                "INSERT INTO github_webhook_deliveries (app_id, delivery_id, received_at, receipt_json)
+                 VALUES ($1, $2::text::uuid, $3, $4) ON CONFLICT (app_id, delivery_id) DO NOTHING",
+            )
+            .bind(delivery.key.app_id.to_string())
+            .bind(delivery.key.delivery_id.to_string())
+            .bind(delivery.received_at)
+            .bind(Json(delivery.receipt))
+            .execute(&self.pool).await.map_err(webhook_error)?;
+            Ok(if result.rows_affected() == 1 {
+                WebhookInsert::Inserted
+            } else {
+                WebhookInsert::Duplicate
+            })
+        })
+    }
+
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = query(
+                "SELECT app_id, delivery_id::text AS delivery_uuid, received_at, receipt_json, attempts, last_attempt_at
+                 FROM github_webhook_deliveries WHERE completed_at IS NULL
+                   AND (last_attempt_at IS NULL OR last_attempt_at < $1)
+                 ORDER BY received_at, length(app_id), app_id, delivery_id LIMIT $2",
+            )
+            .bind(retry_before)
+            .bind(i64::from(limit.min(MAX_PENDING_WEBHOOKS)))
+            .fetch_all(&self.pool).await.map_err(webhook_error)?;
+            rows.iter()
+                .map(|row| {
+                    let key = WebhookDeliveryKey {
+                        app_id: row
+                            .try_get::<&str, _>("app_id")
+                            .map_err(webhook_error)?
+                            .parse()
+                            .map_err(webhook_error)?,
+                        delivery_id: row
+                            .try_get::<&str, _>("delivery_uuid")
+                            .map_err(webhook_error)?
+                            .parse()
+                            .map_err(webhook_error)?,
+                    };
+                    let Json(receipt) = row
+                        .try_get("receipt_json")
+                        .map_err(|_| webhook_error("invalid normalized receipt"))?;
+                    Ok(PendingWebhook {
+                        delivery: WebhookDelivery {
+                            key,
+                            received_at: row.try_get("received_at").map_err(webhook_error)?,
+                            receipt,
+                        },
+                        attempts: u32::try_from(
+                            row.try_get::<i64, _>("attempts").map_err(webhook_error)?,
+                        )
+                        .map_err(webhook_error)?,
+                        last_attempt_at: row.try_get("last_attempt_at").map_err(webhook_error)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+        Box::pin(async move {
+            query(
+                "SELECT MIN(received_at) FROM github_webhook_deliveries WHERE completed_at IS NULL",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(webhook_error)?
+            .try_get(0)
+            .map_err(webhook_error)
+        })
+    }
+
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let result = query(
+                "UPDATE github_webhook_deliveries SET attempts = attempts + 1, last_attempt_at = $3
+                 WHERE app_id = $1 AND delivery_id = $2::text::uuid AND completed_at IS NULL
+                   AND (last_attempt_at IS NULL OR last_attempt_at < $3)",
+            )
+            .bind(key.app_id.to_string())
+            .bind(key.delivery_id.to_string())
+            .bind(attempted_at)
+            .execute(&self.pool)
+            .await
+            .map_err(webhook_error)?;
+            if result.rows_affected() != 1 {
+                return Err(webhook_error("attempt not recorded"));
+            }
+            Ok(())
+        })
+    }
+
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let result = query(
+                "UPDATE github_webhook_deliveries SET completed_at = $4, receipt_json = NULL
+                 WHERE app_id = $1 AND delivery_id = $2::text::uuid AND last_attempt_at = $3 AND completed_at IS NULL",
+            )
+            .bind(key.app_id.to_string())
+            .bind(key.delivery_id.to_string())
+            .bind(attempted_at)
+            .bind(completed_at)
+            .execute(&self.pool).await.map_err(webhook_error)?;
+            if result.rows_affected() != 1 {
+                return Err(webhook_error("attempt no longer pending"));
+            }
+            Ok(())
+        })
+    }
+
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let result = query("DELETE FROM github_webhook_deliveries WHERE completed_at < $1")
+                .bind(completed_before)
+                .execute(&self.pool)
+                .await
+                .map_err(webhook_error)?;
+            usize::try_from(result.rows_affected()).map_err(webhook_error)
         })
     }
 

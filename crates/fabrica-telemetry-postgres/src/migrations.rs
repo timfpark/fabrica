@@ -66,10 +66,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0010_refresh_fleet_escalations",
         sql: include_str!("../migrations/0010_refresh_fleet_escalations.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_github_webhook_deliveries",
+        sql: include_str!("../migrations/0011_github_webhook_deliveries.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 10;
+pub const LATEST_SCHEMA_VERSION: u32 = 11;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
