@@ -30,6 +30,7 @@ use fabrica_core::telemetry_api::{
     TimelineEntrySource, TopologyEdgeKind, TopologyLoopKind, WorkflowLoopCycleItem,
     WorkflowTransitionItem,
 };
+use fabrica_core::webhook::GitHubWakeup;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -105,6 +106,7 @@ impl Modify for SecurityAddon {
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
+            GitHubWakeup,
             HealthResponse,
             HostProfile,
             IngestEventsRequest,
@@ -160,7 +162,7 @@ impl Modify for SecurityAddon {
         (name = "locks", description = "Backlog lock acquisition, contention, staleness, and wait/hold distributions"),
         (name = "reviews", description = "Peer review effectiveness grouped by author and reviewer models"),
         (name = "baselines", description = "Rolling pre-merge and post-merge command and CI duration baselines"),
-        (name = "stream", description = "Live Server-Sent Events (SSE) stream with Last-Event-ID replay")
+        (name = "stream", description = "Server-Sent Events (SSE) with bounded dashboard replay or live-only GitHub wakeups")
     )
 )]
 pub struct TelemetryApiDoc;

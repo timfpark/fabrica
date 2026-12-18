@@ -90,13 +90,19 @@ GitHub snapshots are fallback evidence. When a native transition has the same re
 
 ## SSE Reconnect and Resync Semantics
 
-`GET /v1/stream/events` supports `Last-Event-ID` reconnection with bounded `telemetry.event` replay (`--stream-replay-window`, default `1,000`):
+`GET /v1/stream/events` defaults to `fleet,lifecycle,events` when `topics` is omitted or empty. These dashboard topics support `Last-Event-ID` reconnection with bounded `telemetry.event` replay (`--stream-replay-window`, default `1,000`):
 
 * **Initial watermark seeding and resync head advancement:** On initial connections without `Last-Event-ID` (and on `invalid_last_event_id` resync frames), `spawn_sse_stream` queries `TelemetryStore::latest_event_seq()` (`0` when empty) to seed the connection's sequence watermark so idle `stream.heartbeat` frames and `seq: None` reconciler `lifecycle.updated` / `fleet.updated` frames carry an accurate SSE `id:` without replaying pre-connect `telemetry.event` rows on subsequent reconnects. Likewise, `replay_window_exceeded` and `stream_lagged` resync frames query `TelemetryStore::latest_event_seq()` to advance the SSE `id:` watermark and `replay_cutoff_seq` monotonically to the persisted store head (falling back to `latest_seen` or the pre-lag watermark on store error) while preserving the client's original or pre-lag sequence in the JSON `last_event_id` payload.
 * **`topics=events` only:** Replays missed persisted `telemetry.event` frames within the replay window without emitting `stream.resync_required`, suppressing duplicate live broadcasts at or below `replay_cutoff_seq`.
 * **`fleet` or `lifecycle` subscribed (alone or combined with `events`):** Because `fleet.updated` and `lifecycle.updated` are live projection notifications (including `GitHubTimelineReconciler` updates carrying `seq: None` without a corresponding `telemetry_events` row), any valid `Last-Event-ID` reconnect within the replay window replays any subscribed `telemetry.event` frames up to `max_seq` and then emits `stream.resync_required` (`reason: "projection_topic_reconnect"`, `last_event_id: <after_seq>`, `id: <max_seq>`) so clients refresh their REST projections without silently missing state changes across short disconnects.
 * **`fleet_publish_failed`:** If the retry also fails, matching Fleet subscribers must refresh their scoped REST snapshot. The hub scopes the signal to affected agents, or the whole repository if it cannot read the escalation changes. Other topics and repositories continue normally. The next successful watch republishes affected views even if they match the previous broadcast, because a REST refresh may have shown an intermediate state.
 * **Canonical `stream.resync_required` reasons:** `invalid_last_event_id`, `replay_window_exceeded`, `replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, and `fleet_publish_failed`.
+
+### Private GitHub wakeups
+
+The [standalone `wakeups` topic](../../docs/operations.md#private-repository-wakeups) carries only the [ADR 0024](../../docs/adrs/0024-github-app-webhooks.md) `GitHubWakeup` hint. Call `TelemetryEventHub::publish_wakeup` with the normalized hint **only after a new receipt commits**, never on duplicate or rollback. Publishing does not wait for subscribers or create a telemetry record.
+
+Each subscribed repository has a bounded broadcast channel in the same process (default 1,024 entries), released when its last listener disconnects. A burst cannot evict dashboard events or cause another repository to lag. Connections start at the live tail, ignore `Last-Event-ID` and never consult the replay store. Neither `github.wakeup` nor the 15-second heartbeat carries a sequence or SSE `id`. On lag, `stream.resync_required` reports `stream_lagged` with `replay_window: 0`; refresh from GitHub rather than replaying hints.
 
 ## Analytical Query Strategy and Performance Revisit Trigger
 
