@@ -4,8 +4,9 @@ use crate::draft::{DraftChange, MAX_MERGEABILITY_RETRIES};
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalCheckError, LocalGateOutcome, PrReclaim, StageAttemptOutcome,
+    LocalCheckError, LocalGateOutcome, PrReclaim,
 };
+use crate::stage_runtime::StageAttemptOutcome;
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
@@ -692,7 +693,9 @@ impl IssueAgentRunner {
 
                         drop(setup);
                         let attempt = self
-                            .run_stage_with_retries(&fb_req, &mut issue_budget)
+                            .stages()
+                            .attempts(&fb_req, &mut issue_budget)
+                            .run()
                             .await;
                         let post_run = self.stage_phase(&fb_corr, "post_run");
                         let fb_output = match attempt {
@@ -705,7 +708,7 @@ impl IssueAgentRunner {
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 let detail = format!(
-                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                    "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                 );
                                 return self
                                     .escalate_pr_to_human(
@@ -1509,7 +1512,9 @@ impl IssueAgentRunner {
 
                         drop(setup);
                         let attempt = self
-                            .run_stage_with_retries(&ci_req, &mut issue_budget)
+                            .stages()
+                            .attempts(&ci_req, &mut issue_budget)
+                            .run()
                             .await;
                         let post_run = self.stage_phase(&ci_corr, "post_run");
                         let ci_fix_out = match attempt {
@@ -1528,7 +1533,7 @@ impl IssueAgentRunner {
                                         Stage::CiFix,
                                         "budget_exceeded",
                                         &format!(
-                                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                         ),
                                         &issue_budget,
                                         &failed_checks,
@@ -2330,7 +2335,9 @@ impl IssueAgentRunner {
 
                     drop(sync);
                     let attempt = self
-                        .run_stage_with_retries(&cr_req, &mut issue_budget)
+                        .stages()
+                        .attempts(&cr_req, &mut issue_budget)
+                        .run()
                         .await;
                     sync = self.stage_phase(&sync_corr, "post_run");
                     let cr_out = match attempt {
@@ -2351,7 +2358,7 @@ impl IssueAgentRunner {
                                     Stage::ConflictResolution,
                                     "budget_exceeded",
                                     &format!(
-                                        "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                        "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                     ),
                                     &issue_budget,
                                 )

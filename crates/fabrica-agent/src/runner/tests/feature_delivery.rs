@@ -1,6 +1,114 @@
 use super::*;
 use crate::runner::delivery::{Mode, descriptor, run};
 
+async fn run_unpublished_issue(
+    config: FabricaConfig,
+    stages: Arc<FakeStageRunner>,
+    clock: Arc<FakeRuntime>,
+    telemetry: Arc<RecordingTelemetry>,
+) -> CycleOutcome {
+    let git = FakeGitWorkspace::new();
+    let issue = base_issue(11, &["agent-alpha"], &[]);
+    let runner = make_runner(
+        config,
+        FakeGitHub::new(FakeGitHubState {
+            issues: HashMap::from([(11, issue.clone())]),
+            ..Default::default()
+        }),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        stages,
+        FakeLocalChecks::new(vec![]),
+        clock.clone(),
+        telemetry,
+    )
+    .with_transient_retry_base_delay(Duration::from_secs(2));
+    let outcome = runner
+        .execute_claimed_issue(issue, vec![], clock.now_utc())
+        .await
+        .unwrap();
+    assert_eq!(git.live_worktree_count(), 0);
+    assert!(git.pushed_branches.lock().unwrap().is_empty());
+    outcome
+}
+
+#[tokio::test]
+async fn delivery_stops_retries_on_shutdown_or_spent_budget_and_releases_checkout() {
+    for (shutdown, cost) in [(true, 1.0), (false, 1.5), (false, 2.0)] {
+        let clock = if shutdown {
+            FakeRuntime::shutting_down_after(1)
+        } else {
+            FakeRuntime::new()
+        };
+        let telemetry = RecordingTelemetry::new();
+        let mut config = FabricaConfig::default();
+        config.limits.max_credits_per_issue = Some(1.5);
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, budget| {
+            budget.record_invocation(req.stage, Some(cost));
+            Ok(stage_result(StageOutcome::TransientError, cost))
+        })]);
+        let outcome =
+            run_unpublished_issue(config, stages.clone(), clock.clone(), telemetry.clone()).await;
+        if shutdown {
+            assert_eq!(outcome, CycleOutcome::Shutdown);
+            assert_eq!(*clock.sleeps.lock().unwrap(), [Duration::from_secs(2)]);
+        } else {
+            assert!(
+                matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "budget_exceeded")
+            );
+            assert!(clock.sleeps.lock().unwrap().is_empty());
+        }
+        assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
+        let records = telemetry.events();
+        let phases: Vec<_> = records
+            .iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED)
+            .map(|e| {
+                assert_eq!(e.fields[event_fields::DURATION_MS], 0);
+                e.fields[event_fields::PHASE].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(phases, ["setup", "post_run"]);
+    }
+}
+
+#[tokio::test]
+async fn delivery_never_retries_a_writer_timeout_or_publishes_late_success() {
+    for late_success in [false, true] {
+        let clock = FakeRuntime::new();
+        let stages = ready_and_impl_stage_runner();
+        let mut implementation = stages.queue.lock().unwrap().pop_back().unwrap();
+        let shutdown = clock.clone();
+        stages
+            .queue
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |cfg, req, budget| {
+                if late_success {
+                    shutdown.trigger_shutdown();
+                    implementation(cfg, req, budget)
+                } else {
+                    Ok(stage_result(StageOutcome::Timeout, 0.0))
+                }
+            }));
+        let outcome = run_unpublished_issue(
+            FabricaConfig::default(),
+            stages.clone(),
+            clock,
+            RecordingTelemetry::new(),
+        )
+        .await;
+        if late_success {
+            assert_eq!(outcome, CycleOutcome::Shutdown);
+        } else {
+            assert!(
+                matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "timeout")
+            );
+        }
+        assert_eq!(stages.invoked_stages.lock().unwrap().len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn once_claims_one_issue_and_returns_after_publication() {
     let github = FakeGitHub::new(FakeGitHubState {

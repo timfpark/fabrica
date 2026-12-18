@@ -1,29 +1,28 @@
+use super::planning::{PlanningSnapshot, SplitPlanner, emit, fingerprint};
 use super::{
     AgentError, AgentIssue, AgentPortError, BacklogMutation, BacklogMutationStatus, CommentEntry,
     CycleOutcome, IssueAgentRunner, IssueCreditBudget, LABEL_NEEDS_CLARIFICATION,
-    LABEL_NEEDS_HUMAN, MarkerActor, MarkerEntityType, OutputValidationContext, PromptContext,
-    ReasoningStage, StageAttemptOutcome, StageOutput, StageRunRequest,
+    LABEL_NEEDS_HUMAN, MarkerActor, MarkerEntityType, PromptContext, ReasoningStage,
 };
-use fabrica_core::agent::{AgentIssueComment, LabelApplication, WorktreeLease};
+use fabrica_core::agent::{AgentIssueComment, LabelApplication};
 use fabrica_core::config::DecompositionMode;
-use fabrica_core::copilot::PlanningCreditError;
+use fabrica_core::copilot::BoxFuture;
 use fabrica_core::decomposition::{
-    DecompositionCritiqueOutput, DecompositionInput, DecompositionOutput, DecompositionPlanner,
-    DecompositionProposal, DecompositionRequest, DecompositionStop as Stop, DecompositionVerdict,
-    DeliverySurface, ParentDisposition, TriggerSource,
+    DecompositionInput, DecompositionOutput, DecompositionPlanner, DecompositionProposal,
+    DecompositionRequest, DecompositionStop as Stop, DecompositionVerdict, DeliverySurface,
+    ParentDisposition, TriggerSource,
 };
 use fabrica_core::marker::{
     ActorUserType, KnownMarkerKind, MarkerSurface, MarkerVerificationContext, TrustedActorPolicy,
     extract_verified_markers, format_decomposition_marker,
 };
-use fabrica_core::output::{FindingSeverity, ReadinessOutput, ReadinessVerdict};
+use fabrica_core::output::{ReadinessOutput, ReadinessVerdict};
 use fabrica_core::prompt::AdrSummaryEntry;
 use fabrica_core::telemetry::{
     DecompositionEvent as Event, DecompositionFailure as Failure, DecompositionSkip as Skip,
-    redact_json_value, sha256_hex,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 mod commands;
@@ -62,10 +61,6 @@ fn comment_actor(comment: &AgentIssueComment) -> MarkerActor {
     actor
 }
 
-pub(super) fn fingerprint(text: &str) -> String {
-    sha256_hex(text.as_bytes())[..12].to_owned()
-}
-
 fn issue_hash(issue: &AgentIssue) -> String {
     fingerprint(&format!(
         "{}\n{}",
@@ -101,13 +96,7 @@ impl IssueAgentRunner {
     }
 
     fn emit_decomposition(&self, issue: u64, event: &Event<'_>) {
-        let record = event.record(
-            &self.base_corr(),
-            issue,
-            self.ports.runtime.now_utc(),
-            &self.ports.redactor.read().expect("redactor lock"),
-        );
-        self.ports.telemetry.emit(record);
+        emit(&self.stages(), &self.base_corr(), issue, event);
     }
 
     fn report_backlog_error(&self, number: u64, trigger: TriggerSource, error: &AgentPortError) {
@@ -388,22 +377,50 @@ impl IssueAgentRunner {
     }
 }
 
-/// Only the read-only calls below are visible to the planner.
-pub(super) struct PlanningRuntime<'a>(&'a IssueAgentRunner);
+/// Delivery's read-only adapter owns evidence collection, revalidation and the lease.
+struct PlanningRuntime<'a>(&'a IssueAgentRunner);
 
-pub(super) struct Prepared {
-    pub request: DecompositionRequest,
-    pub prompt: PromptContext,
-    pub issue_hash: String,
-    pub adr_hash: String,
-    pub depth: u32,
-    pub worktree: Box<dyn WorktreeLease>,
+struct Prepared {
+    snapshot: PlanningSnapshot,
     comments: Vec<AgentIssueComment>,
     application: Option<LabelApplication>,
 }
 
+impl DecompositionPlanner for PlanningRuntime<'_> {
+    fn plan<'a>(
+        &'a self,
+        input: DecompositionInput<'a>,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<DecompositionProposal, Stop>> {
+        Box::pin(async move {
+            let mut prepared = self.prepare(input, budget).await?;
+            let runner = self.0;
+            budget.start_decomposition();
+            let planner = SplitPlanner {
+                stages: runner.stages(),
+                correlation: runner.issue_corr(input.issue.number, None),
+                host_profile: &runner.ctx.host_profile,
+                copilot_home: runner.ctx.copilot_home.as_deref(),
+                overrides: &|stage| runner.prompt_overrides(stage),
+            };
+            let result = planner.draft_split(&mut prepared.snapshot, budget).await;
+            let verified = if matches!(result, Err(Stop::Cancelled)) {
+                Err(Stop::Cancelled)
+            } else {
+                self.verify(input, &prepared).await
+            };
+            let _ = prepared.snapshot.worktree.cleanup();
+            if runner.ports.runtime.is_shutdown() {
+                return Err(Stop::Cancelled);
+            }
+            verified?;
+            result
+        })
+    }
+}
+
 impl PlanningRuntime<'_> {
-    pub(super) async fn prepare(
+    async fn prepare(
         &self,
         input: DecompositionInput<'_>,
         budget: &IssueCreditBudget,
@@ -419,7 +436,7 @@ impl PlanningRuntime<'_> {
         let number = issue.number;
         let repo = &runner.ctx.repo;
         let config = &runner.config.decomposition;
-        if self.cancelled() {
+        if runner.ports.runtime.is_shutdown() {
             return Err(Stop::Cancelled);
         }
         if config.mode == DecompositionMode::Off
@@ -526,38 +543,28 @@ impl PlanningRuntime<'_> {
             seed_subtasks: request.seed_subtasks.clone(),
             ..Default::default()
         };
-        runner.emit_decomposition(
-            number,
-            &Event::Started {
-                trigger_source: trigger,
-                delivery_surface: request.delivery_surface,
-                depth,
-                model: runner.config.resolved_model(ReasoningStage::Decomposition),
-            },
-        );
         Ok(Prepared {
-            request,
-            prompt,
-            issue_hash: issue_hash(issue),
-            adr_hash,
-            depth,
+            snapshot: PlanningSnapshot {
+                request,
+                prompt,
+                issue_hash: issue_hash(issue),
+                adr_hash,
+                depth,
+                worktree,
+            },
             comments,
             application,
-            worktree,
         })
     }
 
-    pub(super) async fn verify(
-        &self,
-        input: DecompositionInput<'_>,
-        prepared: &Prepared,
-    ) -> Result<(), Stop> {
+    async fn verify(&self, input: DecompositionInput<'_>, prepared: &Prepared) -> Result<(), Stop> {
         let runner = self.0;
         let issue = input.issue;
         let number = issue.number;
         let repo = &runner.ctx.repo;
         let trigger = input.trigger_source;
-        if self.cancelled() {
+        let snapshot = &prepared.snapshot;
+        if runner.ports.runtime.is_shutdown() {
             return Err(Stop::Cancelled);
         }
         let live = runner.ports.github.get_issue_uncached(repo, number).await?;
@@ -567,10 +574,10 @@ impl PlanningRuntime<'_> {
             return Err(Stop::Stale);
         }
         match runner
-            .check_split_history(&live, &comments, trigger, &prepared.adr_hash)
+            .check_split_history(&live, &comments, trigger, &snapshot.adr_hash)
             .await
         {
-            Ok(depth) if depth == prepared.depth => {}
+            Ok(depth) if depth == snapshot.depth => {}
             Ok(_) | Err(Stop::Skip(..)) => return Err(Stop::Stale),
             Err(stop) => return Err(stop),
         }
@@ -579,15 +586,15 @@ impl PlanningRuntime<'_> {
             .backlog
             .prerequisite_edges(repo, &runner.ctx.backlog_target)
             .await?
-            != prepared.request.backlog_snapshot
+            != snapshot.request.backlog_snapshot
             || runner
                 .ports
                 .git
                 .remote_branch_sha(&runner.ctx.default_branch)?
                 .as_deref()
-                != Some(prepared.worktree.base_sha())
-            || runner.governing_adr_hash(input.subsystems, &prepared.prompt.relevant_adrs)?
-                != prepared.adr_hash
+                != Some(snapshot.worktree.base_sha())
+            || runner.governing_adr_hash(input.subsystems, &snapshot.prompt.relevant_adrs)?
+                != snapshot.adr_hash
             || (trigger == TriggerSource::ManualLabel
                 && runner.authorized_application(number).await? != prepared.application)
         {
@@ -745,70 +752,6 @@ impl IssueAgentRunner {
         history.count = ids.len();
         history
     }
-
-    async fn planning_stage(
-        &self,
-        stage: ReasoningStage,
-        prompt: &PromptContext,
-        validation_ctx: OutputValidationContext,
-        worktree: &dyn WorktreeLease,
-        budget: &mut IssueCreditBudget,
-    ) -> Result<(StageOutput, u64), Stop> {
-        let mut correlation = self.issue_corr(prompt.issue_number, None);
-        correlation.stage = Some(stage.into());
-        correlation.base_sha = Some(worktree.base_sha().into());
-        correlation.head_sha.clone_from(&correlation.base_sha);
-        let req = StageRunRequest {
-            stage,
-            workdir: worktree.path().to_owned(),
-            base_sha: worktree.base_sha().into(),
-            rendered_prompt: self
-                .render_prompt_with_telemetry(stage, prompt, &correlation)
-                .map_err(|e| Stop::Failure(Failure::SchemaInvalid, e.to_string()))?,
-            correlation,
-            validation_ctx,
-            host_profile: self.ctx.host_profile.clone(),
-            copilot_home: self.ctx.copilot_home.clone(),
-            timeout_override: None,
-        };
-        let attempt = self.run_stage_with_retries(&req, budget).await;
-        let credits = budget.planning_credits(stage, self.config.decomposition.max_credits);
-        match attempt {
-            StageAttemptOutcome::Cancelled => Err(Stop::Cancelled),
-            StageAttemptOutcome::BudgetExceeded { .. } => Err(Stop::Failure(
-                Failure::CreditExceeded,
-                "Issue credit budget exceeded.".into(),
-            )),
-            _ if credits == Err(PlanningCreditError::Exceeded) => Err(Stop::Failure(
-                Failure::CreditExceeded,
-                PlanningCreditError::Exceeded.to_string(),
-            )),
-            StageAttemptOutcome::Failed {
-                reason_code,
-                detail,
-            } => {
-                if credits.is_err()
-                    && (reason_code == "credit_exceeded" || detail.starts_with("credit_exceeded:"))
-                {
-                    return Err(Stop::Failure(Failure::CreditExceeded, detail));
-                }
-                let failure = if reason_code == "timeout" {
-                    Failure::Timeout
-                } else if detail.contains("cycle detected") {
-                    Failure::CycleDetected
-                } else {
-                    Failure::SchemaInvalid
-                };
-                Err(Stop::Failure(failure, detail))
-            }
-            StageAttemptOutcome::Completed(result) => result
-                .parsed_output
-                .map(|parsed| (parsed.output, result.duration_ms))
-                .ok_or_else(|| {
-                    Stop::Failure(Failure::SchemaInvalid, format!("Missing {stage} output"))
-                }),
-        }
-    }
 }
 
 fn check_issue(issue: &AgentIssue, live: &AgentIssue, trigger: TriggerSource) -> Result<(), Stop> {
@@ -829,125 +772,6 @@ fn check_issue(issue: &AgentIssue, live: &AgentIssue, trigger: TriggerSource) ->
         return Err(Stop::Stale);
     }
     Ok(())
-}
-
-impl PlanningRuntime<'_> {
-    pub(super) fn cancelled(&self) -> bool {
-        self.0.ports.runtime.is_shutdown()
-    }
-
-    pub(super) async fn draft(
-        &self,
-        prepared: &Prepared,
-        budget: &mut IssueCreditBudget,
-    ) -> Result<DecompositionOutput, Stop> {
-        let validation = OutputValidationContext {
-            decomposition: Some(prepared.request.clone()),
-            ..Default::default()
-        };
-        let (output, _) = self
-            .run(ReasoningStage::Decomposition, prepared, validation, budget)
-            .await?;
-        let StageOutput::Decomposition(plan) = output else {
-            return Err(Stop::Failure(
-                Failure::SchemaInvalid,
-                "Expected a decomposition plan.".into(),
-            ));
-        };
-        serde_json::from_value(self.redact_output(&json!(plan)))
-            .map_err(|_| Stop::Failure(Failure::SchemaInvalid, "Invalid redacted plan.".into()))
-    }
-
-    pub(super) async fn critique(
-        &self,
-        prepared: &Prepared,
-        targets: &BTreeSet<String>,
-        budget: &mut IssueCreditBudget,
-    ) -> Result<(DecompositionCritiqueOutput, u64), Stop> {
-        let validation = OutputValidationContext {
-            critique_targets: targets.clone(),
-            ..Default::default()
-        };
-        let (output, duration) = self
-            .run(
-                ReasoningStage::DecompositionCritique,
-                prepared,
-                validation,
-                budget,
-            )
-            .await?;
-        let StageOutput::DecompositionCritique(critique) = output else {
-            return Err(Stop::Failure(
-                Failure::SchemaInvalid,
-                "Expected a decomposition critique.".into(),
-            ));
-        };
-        let critique =
-            serde_json::from_value(self.redact_output(&json!(critique))).map_err(|_| {
-                Stop::Failure(Failure::SchemaInvalid, "Invalid redacted critique.".into())
-            })?;
-        Ok((critique, duration))
-    }
-
-    // Scrub individual fields before validation and hashing, never serialized JSON syntax.
-    fn redact_output(&self, value: &serde_json::Value) -> serde_json::Value {
-        redact_json_value(value, &self.0.ports.redactor.read().expect("redactor lock"))
-    }
-
-    async fn run(
-        &self,
-        stage: ReasoningStage,
-        prepared: &Prepared,
-        validation: OutputValidationContext,
-        budget: &mut IssueCreditBudget,
-    ) -> Result<(StageOutput, u64), Stop> {
-        let result = self
-            .0
-            .planning_stage(
-                stage,
-                &prepared.prompt,
-                validation,
-                prepared.worktree.as_ref(),
-                budget,
-            )
-            .await;
-        if self.cancelled() {
-            return Err(Stop::Cancelled);
-        }
-        result.map_err(|stop| match stop {
-            Stop::Failure(reason, detail) => Stop::Failure(reason, self.0.redact(&detail)),
-            other => other,
-        })
-    }
-
-    pub(super) fn record_critique(
-        &self,
-        proposal: &DecompositionProposal,
-        critique: &DecompositionCritiqueOutput,
-        round: u32,
-        duration_ms: u64,
-    ) {
-        let blocking = critique
-            .findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::Blocking)
-            .count();
-        self.0.emit_decomposition(
-            proposal.issue_number,
-            &Event::CritiqueCompleted {
-                proposal_id: &proposal.id,
-                round,
-                critique_model: self
-                    .0
-                    .config
-                    .resolved_model(ReasoningStage::DecompositionCritique),
-                verdict: critique.verdict,
-                blocking_findings: blocking,
-                non_blocking_findings: critique.findings.len() - blocking,
-                duration_ms,
-            },
-        );
-    }
 }
 
 fn verify_release(status: &BacklogMutationStatus) -> Result<(), AgentPortError> {
