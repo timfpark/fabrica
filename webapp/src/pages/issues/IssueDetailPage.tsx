@@ -110,6 +110,41 @@ async function fetchIssueTimeline(
   }
 }
 
+function StageUsageCell({
+  total,
+  measured,
+  invocations,
+  unit,
+}: {
+  total: number;
+  measured: number | undefined;
+  invocations: number;
+  unit: "credits" | "tokens";
+}) {
+  if (measured === 0) {
+    return <td className={dataTableClasses.numeric}>Unavailable</td>;
+  }
+  return (
+    <td
+      className={dataTableClasses.numeric}
+      title={unit === "tokens" ? `${formatCount(total)} tokens` : undefined}
+    >
+      {unit === "credits" ? formatAiCredits(total) : formatCompactTokens(total)}
+      {measured !== invocations && (
+        <>
+          {" "}
+          <br />
+          <small className={styles["muted"]}>
+            {measured === undefined
+              ? "(coverage unknown)"
+              : `(${formatCount(measured)}/${formatCount(invocations)} measured)`}
+          </small>
+        </>
+      )}
+    </td>
+  );
+}
+
 export function IssueDetailPage() {
   const { issueNumber: rawIssueNumber } = useParams();
   const {
@@ -616,7 +651,10 @@ export function IssueDetailPage() {
                       AI Credits
                     </th>
                     <th scope="col" className={dataTableClasses.numeric}>
-                      Tokens (in / out)
+                      Input Tokens
+                    </th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      Output Tokens
                     </th>
                   </tr>
                 </thead>
@@ -654,15 +692,24 @@ export function IssueDetailPage() {
                       <td className={dataTableClasses.numeric}>
                         {formatDurationMs(item.total_duration_ms)}
                       </td>
-                      <td className={dataTableClasses.numeric}>
-                        {formatAiCredits(item.total_ai_credits)}
-                      </td>
-                      <td
-                        className={dataTableClasses.numeric}
-                        title={`${formatCount(item.total_input_tokens)} input / ${formatCount(item.total_output_tokens)} output tokens`}
-                      >
-                        {`${formatCompactTokens(item.total_input_tokens)} / ${formatCompactTokens(item.total_output_tokens)}`}
-                      </td>
+                      <StageUsageCell
+                        unit="credits"
+                        total={item.total_ai_credits}
+                        measured={item.measured_ai_credits}
+                        invocations={item.invocations}
+                      />
+                      <StageUsageCell
+                        unit="tokens"
+                        total={item.total_input_tokens}
+                        measured={item.measured_input_tokens}
+                        invocations={item.invocations}
+                      />
+                      <StageUsageCell
+                        unit="tokens"
+                        total={item.total_output_tokens}
+                        measured={item.measured_output_tokens}
+                        invocations={item.invocations}
+                      />
                     </tr>
                   ))}
                 </tbody>

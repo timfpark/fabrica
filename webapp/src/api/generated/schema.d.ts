@@ -966,6 +966,21 @@ export interface components {
             context_tier?: string | null;
             /** Format: int64 */
             invocations: number;
+            /**
+             * Format: int64
+             * @description Invocations with measured AI credits, including zero.
+             */
+            measured_ai_credits?: number;
+            /**
+             * Format: int64
+             * @description Invocations with a measured input token count, including zero.
+             */
+            measured_input_tokens?: number;
+            /**
+             * Format: int64
+             * @description Invocations with a measured output token count, including zero.
+             */
+            measured_output_tokens?: number;
             model?: string | null;
             reasoning_effort?: string | null;
             stage: components["schemas"]["StageId"];

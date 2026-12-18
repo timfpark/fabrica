@@ -318,18 +318,9 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .get("ai_credits")
             .or_else(|| rec.fields.get("credits"))
             .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        let input_tokens = rec
-            .fields
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = rec
-            .fields
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let input_tokens = rec.fields.get("input_tokens").and_then(Value::as_u64);
+        let output_tokens = rec.fields.get("output_tokens").and_then(Value::as_u64);
 
         let entry =
             by_key
@@ -343,15 +334,27 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
                         invocations: 0,
                         total_duration_ms: 0,
                         total_ai_credits: 0.0,
+                        measured_ai_credits: 0,
                         total_input_tokens: 0,
+                        measured_input_tokens: 0,
                         total_output_tokens: 0,
+                        measured_output_tokens: 0,
                     }
                 });
         entry.invocations = entry.invocations.saturating_add(1);
         entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
-        entry.total_ai_credits += ai_credits;
-        entry.total_input_tokens = entry.total_input_tokens.saturating_add(input_tokens);
-        entry.total_output_tokens = entry.total_output_tokens.saturating_add(output_tokens);
+        if let Some(credits) = ai_credits {
+            entry.total_ai_credits += credits;
+            entry.measured_ai_credits = entry.measured_ai_credits.saturating_add(1);
+        }
+        if let Some(tokens) = input_tokens {
+            entry.total_input_tokens = entry.total_input_tokens.saturating_add(tokens);
+            entry.measured_input_tokens = entry.measured_input_tokens.saturating_add(1);
+        }
+        if let Some(tokens) = output_tokens {
+            entry.total_output_tokens = entry.total_output_tokens.saturating_add(tokens);
+            entry.measured_output_tokens = entry.measured_output_tokens.saturating_add(1);
+        }
     }
 
     by_key.into_values().collect()
@@ -708,6 +711,51 @@ mod tests {
             .await
             .unwrap();
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn stage_breakdown_counts_valid_usage_independently_per_group() {
+        let completion = |id, fields: Value| {
+            make_runner_event(
+                id,
+                "octo/demo",
+                42,
+                "trace-42",
+                "agent-a",
+                Some(Stage::Implementation),
+                events::COPILOT_COMPLETED,
+                dt(8, 30),
+                fields.as_object().unwrap().clone(),
+            )
+        };
+        let rows = build_stage_breakdown(&[
+            completion(
+                "a",
+                json!({"credits": 1.5, "input_tokens": 0, "output_tokens": 9}),
+            ),
+            completion(
+                "b",
+                json!({"ai_credits": 0, "credits": 2, "input_tokens": null, "output_tokens": 0}),
+            ),
+            completion("c", json!({"ai_credits": null, "output_tokens": 4})),
+            completion(
+                "d",
+                json!({"model": "other", "ai_credits": -1, "input_tokens": -2, "output_tokens": "3"}),
+            ),
+            completion("e", json!({"model": "other"})),
+        ]);
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["invocations"], 3);
+        assert_eq!(rows[0]["total_ai_credits"], 1.5);
+        assert_eq!(rows[0]["measured_ai_credits"], 2);
+        assert_eq!(rows[0]["total_input_tokens"], 0);
+        assert_eq!(rows[0]["measured_input_tokens"], 1);
+        assert_eq!(rows[0]["total_output_tokens"], 13);
+        assert_eq!(rows[0]["measured_output_tokens"], 3);
+        assert_eq!(rows[1]["invocations"], 2);
+        assert_eq!(rows[1]["measured_ai_credits"], 0);
+        assert_eq!(rows[1]["measured_input_tokens"], 0);
+        assert_eq!(rows[1]["measured_output_tokens"], 0);
     }
 
     #[test]

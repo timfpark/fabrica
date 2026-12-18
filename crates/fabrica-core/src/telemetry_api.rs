@@ -1704,8 +1704,17 @@ pub struct StageBreakdownItem {
     pub invocations: u64,
     pub total_duration_ms: u64,
     pub total_ai_credits: f64,
+    /// Invocations with measured AI credits, including zero.
+    #[serde(default)]
+    pub measured_ai_credits: u64,
     pub total_input_tokens: u64,
+    /// Invocations with a measured input token count, including zero.
+    #[serde(default)]
+    pub measured_input_tokens: u64,
     pub total_output_tokens: u64,
+    /// Invocations with a measured output token count, including zero.
+    #[serde(default)]
+    pub measured_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
