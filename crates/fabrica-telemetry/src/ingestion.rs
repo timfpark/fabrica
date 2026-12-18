@@ -234,6 +234,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     /// When the underlying [`TelemetryStore`] sets `projections_applied = true` (as atomic
     /// transactional adapters such as SQLite and PostgreSQL do), post-ingest re-projection
     /// is skipped and `updated_fleet_states` identifies which committed snapshots to publish.
+    /// Fleet notification failures after successful projection do not change the ingest result.
     ///
     /// For non-transactional stores (`projections_applied = false`), if projection fails
     /// after raw events are persisted, the affected `event_id`s are retained in a bounded
@@ -341,7 +342,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
 
         if let Some(hub) = &self.event_hub {
-            changes.publish(self.store.as_ref(), hub).await?;
+            changes.publish(self.store.as_ref(), hub).await;
         }
         Ok(IngestResponse {
             accepted: stored.response.accepted,
@@ -366,7 +367,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         self.project_accepted_events(&refs, &empty_seqs, &mut changes)
             .await?;
         if let Some(hub) = &self.event_hub {
-            changes.publish(self.store.as_ref(), hub).await?;
+            changes.publish(self.store.as_ref(), hub).await;
         }
         let mut pending = self
             .pending_projection_ids
@@ -2156,6 +2157,7 @@ mod tests {
                     fleet_updates.push((seq, view));
                 }
                 StreamNotification::LifecycleUpdated { .. } => {}
+                StreamNotification::FleetResyncRequired { .. } => panic!("unexpected Fleet resync"),
             }
         }
         assert_eq!(telemetry_count, 4);
