@@ -1,12 +1,15 @@
 //! ADR 0011 planning contracts, prerequisite validation and human split decisions.
 
+use crate::agent::{AgentIssue, AgentPortError};
 use crate::backlog::detect_prerequisite_cycles;
 use crate::config::DecompositionConfig;
+use crate::copilot::{BoxFuture, IssueCreditBudget};
 use crate::marker::{
     ByteSpan, proposal_parent, strip_non_executable_markdown, strip_up_to_three_spaces,
 };
-use crate::output::FindingSeverity;
+use crate::output::{FindingSeverity, ReadinessOutput};
 use crate::stage::ReasoningStage;
+use crate::telemetry::{DecompositionFailure, DecompositionSkip};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +26,61 @@ pub enum TriggerSource {
 pub enum DeliverySurface {
     ParentIssueComment,
     GroomingProposalBundle,
+}
+
+/// A caller's pinned issue and trigger. The planner obtains policy and the
+/// prerequisite graph from trusted sources, not from the issue or model.
+#[derive(Clone, Copy)]
+pub struct DecompositionInput<'a> {
+    pub issue: &'a AgentIssue,
+    pub subsystems: &'a [String],
+    pub trigger_source: TriggerSource,
+    pub delivery_surface: DeliverySurface,
+    pub seed: Option<&'a ReadinessOutput>,
+}
+
+pub trait DecompositionPlanner: Send + Sync {
+    fn plan<'a>(
+        &'a self,
+        input: DecompositionInput<'a>,
+        budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<DecompositionProposal, DecompositionStop>>;
+}
+
+/// A redacted, validated candidate, not authorization to publish or apply it.
+#[derive(Debug)]
+pub struct DecompositionProposal {
+    pub id: String,
+    pub hash: String,
+    pub issue_number: u64,
+    pub issue_hash: String,
+    pub adr_hash: String,
+    pub backlog_hash: String,
+    pub base_sha: String,
+    pub depth: u32,
+    pub trigger_source: TriggerSource,
+    pub delivery_surface: DeliverySurface,
+    /// Canonical JSON covered by the existing ADR 0011 marker hash.
+    pub payload: String,
+    pub plan: DecompositionOutput,
+    pub critique: Option<DecompositionCritiqueOutput>,
+}
+
+#[derive(Debug)]
+pub enum DecompositionStop {
+    Cancelled,
+    Stale,
+    Port(AgentPortError),
+    Closed { completed: bool },
+    Skip(DecompositionSkip, String),
+    Failure(DecompositionFailure, String),
+    Clarify(String),
+}
+
+impl From<AgentPortError> for DecompositionStop {
+    fn from(error: AgentPortError) -> Self {
+        Self::Port(error)
+    }
 }
 
 #[derive(Debug, Clone)]
