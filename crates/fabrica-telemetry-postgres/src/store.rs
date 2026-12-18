@@ -25,13 +25,13 @@ use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, GitHubTimelineBatch, GitHubTimelineTarget,
-    IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
-    UnitTopologyProjection,
+    EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch,
+    GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -978,6 +978,34 @@ impl TelemetryStore for PostgresTelemetryStore {
                     })
                 })
                 .collect()
+        })
+    }
+
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+        Box::pin(async move {
+            let error = |e| TelemetryStoreError::Query(format!("GitHub sweep checkpoint: {e}"));
+            let row = query(
+                "INSERT INTO github_sweeps (repo, since_at, last_synced_at) VALUES ($1, $2, $3)
+                 ON CONFLICT (repo) DO UPDATE SET
+                   since_at = CASE WHEN excluded.last_synced_at > COALESCE(github_sweeps.last_synced_at, '-infinity')
+                                   THEN excluded.since_at ELSE github_sweeps.since_at END,
+                   last_synced_at = GREATEST(excluded.last_synced_at, github_sweeps.last_synced_at)
+                 RETURNING since_at, last_synced_at",
+            )
+            .bind(repo)
+            .bind(checkpoint.since)
+            .bind(checkpoint.last_synced_at)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(error)?;
+            Ok(GitHubSweepCheckpoint {
+                since: row.try_get("since_at").map_err(error)?,
+                last_synced_at: row.try_get("last_synced_at").map_err(error)?,
+            })
         })
     }
 

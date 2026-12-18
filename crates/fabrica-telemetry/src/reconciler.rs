@@ -9,11 +9,11 @@ use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
 use fabrica_core::telemetry_api::{
-    ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
-    GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    TimelineDecompositionInput, UnitTopologyProjection, decompose_issue_timeline,
+    ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubSweepCheckpoint,
+    GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, RepoSyncStatus,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineDecompositionInput, UnitTopologyProjection, decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -117,8 +117,9 @@ enum EtagKey {
 }
 
 struct SweepCheckpoint {
-    since: DateTime<Utc>,
+    boundary: GitHubSweepCheckpoint,
     etag: Option<String>,
+    failed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -136,13 +137,13 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     client: Arc<C>,
     config: ReconcilerConfig,
     redactor: SecretRedactor,
+    diagnostic_sink: Box<dyn Fn(Value) + Send + Sync>,
     event_hub: Option<TelemetryEventHub>,
     webhooks: drain::WebhookWorker,
     etags: RwLock<HashMap<EtagKey, String>>,
     linkage_retries: RwLock<HashMap<String, HashMap<u64, u8>>>,
     pending_pr_refreshes: RwLock<HashMap<String, BTreeSet<u64>>>,
     excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
-    last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
     sweep_checkpoints: RwLock<BTreeMap<String, SweepCheckpoint>>,
 }
 
@@ -153,13 +154,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             client,
             config,
             redactor: SecretRedactor::new(),
+            diagnostic_sink: Box::new(|record| eprintln!("{record}")),
             event_hub: None,
             webhooks: drain::WebhookWorker::default(),
             etags: RwLock::new(HashMap::new()),
             linkage_retries: RwLock::new(HashMap::new()),
             pending_pr_refreshes: RwLock::new(HashMap::new()),
             excluded_backlog_issues: RwLock::new(HashSet::new()),
-            last_synced_at: RwLock::new(BTreeMap::new()),
             sweep_checkpoints: RwLock::new(BTreeMap::new()),
         }
     }
@@ -182,11 +183,11 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         &self.config
     }
 
-    /// Returns the last successful sync timestamp per configured or reconciled repository
+    /// Returns the last complete REST sweep per configured or reconciled repository
     /// (for `GET /v1/health`).
     pub fn repo_sync_statuses(&self) -> Vec<RepoSyncStatus> {
         let synced = self
-            .last_synced_at
+            .sweep_checkpoints
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut repos: BTreeSet<String> = self
@@ -201,7 +202,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         repos
             .into_iter()
             .map(|repo| RepoSyncStatus {
-                last_synced_at: synced.get(&repo).copied(),
+                last_synced_at: synced.get(&repo).and_then(|s| s.boundary.last_synced_at),
                 repo,
             })
             .collect()
@@ -334,24 +335,17 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         issue_number: Option<u64>,
         err: &ReconcilerError,
     ) {
-        let redacted = self.redactor.redact(&err.to_string());
-        if let Some(issue) = issue_number {
-            eprintln!(
-                "fabrica-telemetry reconciler {operation} failed for {repo}#{issue}: {redacted}"
-            );
-        } else {
-            eprintln!("fabrica-telemetry reconciler {operation} failed for {repo}: {redacted}");
-        }
-    }
-
-    fn record_repo_sync(&self, pass: &ReconcilePassSummary, now: DateTime<Utc>) {
-        if pass.failed_issues > 0 && pass.issues_reconciled == 0 {
-            return;
-        }
-        self.last_synced_at
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(pass.repo.clone(), now);
+        // Adapter errors can contain arbitrary response text, even after token redaction.
+        let reason = match err {
+            ReconcilerError::Store(_) => "store",
+            ReconcilerError::GitHub(GitHubTimelineClientError::RateLimited(_)) => "rate_limit",
+            ReconcilerError::GitHub(GitHubTimelineClientError::Auth(_)) => "auth",
+            ReconcilerError::GitHub(GitHubTimelineClientError::Request(_)) => "request",
+        };
+        (self.diagnostic_sink)(json!({
+            "event":"telemetry.reconciliation_failed", "level":"warn", "operation":operation,
+            "repo":self.redactor.redact(repo), "issue":issue_number, "reason":reason,
+        }));
     }
 
     fn is_backlog_issue_snapshot(&self, snapshot: &GitHubIssueSnapshot) -> bool {
@@ -415,9 +409,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             *remaining -= 1;
             if *remaining == 0 {
                 pending.remove(&issue_number);
-                eprintln!(
-                    "fabrica-telemetry reconciler exhausted PR linkage retries for {repo}#{issue_number}"
-                );
+                (self.diagnostic_sink)(json!({
+                    "event":"telemetry.linkage_retries_exhausted", "level":"warn",
+                    "repo":self.redactor.redact(repo), "issue":issue_number,
+                }));
             }
         }
     }
@@ -430,6 +425,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
         let _guard = self.webhooks.lock_repo(repo).await;
+        self.active_pass(repo, now).await
+    }
+
+    async fn active_pass(
+        &self,
+        repo: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ReconcilePassSummary, ReconcilerError> {
         let query = IssuesQuery {
             range: TimeRangeQuery {
                 repo: Some(repo.to_owned()),
@@ -572,7 +575,6 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         {
             pending.retain(|pr| !refreshed.contains(pr));
         }
-        self.record_repo_sync(&summary, now);
         Ok(summary)
     }
 
@@ -676,25 +678,78 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         Ok((inserted, complete))
     }
 
-    /// Sweeps recently updated GitHub issues for `repo` since `since` using conditional
-    /// `ETag` polling and reconciles each returned issue.
+    /// Sweeps recently updated GitHub issues. The initial `since` is pinned before
+    /// requesting the first page; restarts resume from the durable boundary.
     pub async fn reconcile_sweep(
         &self,
         repo: &str,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePassSummary, ReconcilerError> {
-        let _guard = self.webhooks.lock_repo(repo).await;
-        // Pin the initial lookback before any fallible work so it cannot slide past a failed issue.
-        let cached_etag = self
+        self.sweep_pass(repo, since, now, false).await
+    }
+
+    async fn begin_sweep(
+        &self,
+        repo: &str,
+        since: DateTime<Utc>,
+    ) -> Result<(DateTime<Utc>, Option<String>), TelemetryStoreError> {
+        if let Some(state) = self
             .sweep_checkpoints
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(repo.to_owned())
-            .or_insert(SweepCheckpoint { since, etag: None })
-            .etag
-            .clone();
+            .get_mut(repo)
+        {
+            // A cancellation or early return must restore ordinary active polling.
+            state.failed = true;
+            return Ok((state.boundary.since, state.etag.take()));
+        }
+        let boundary = self
+            .store
+            .checkpoint_github_sweep(
+                repo,
+                GitHubSweepCheckpoint {
+                    since,
+                    last_synced_at: None,
+                },
+            )
+            .await?;
+        self.sweep_checkpoints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                repo.into(),
+                SweepCheckpoint {
+                    boundary,
+                    etag: None,
+                    failed: true,
+                },
+            );
+        Ok((boundary.since, None))
+    }
 
+    async fn sweep_pass(
+        &self,
+        repo: &str,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+        include_active: bool,
+    ) -> Result<ReconcilePassSummary, ReconcilerError> {
+        let _guard = self.webhooks.lock_repo(repo).await;
+        let checkpoint = self.begin_sweep(repo, since).await;
+        let active_complete = if include_active {
+            match self.active_pass(repo, now).await {
+                Ok(summary) => summary.failed_issues == 0,
+                Err(err) if is_pass_abort_error(&err) => return Err(err),
+                Err(err) => {
+                    self.log_reconcile_error("active_pass", repo, None, &err);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let (since, cached_etag) = checkpoint?;
         let response = self
             .client
             .list_recently_updated_issues(repo, since, cached_etag.as_deref())
@@ -707,6 +762,12 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         let etag = match response {
             ConditionalResponse::NotModified => {
+                if cached_etag.is_none() {
+                    return Err(GitHubTimelineClientError::Request(
+                        "uncached sweep returned 304".into(),
+                    )
+                    .into());
+                }
                 summary.not_modified = true;
                 cached_etag
             }
@@ -779,18 +840,30 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         };
 
-        if summary.failed_issues == 0 {
-            let checkpoint = SweepCheckpoint {
-                since: now - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS),
-                etag,
-            };
+        if active_complete && summary.failed_issues == 0 {
+            let boundary = self
+                .store
+                .checkpoint_github_sweep(
+                    repo,
+                    GitHubSweepCheckpoint {
+                        since: now - ChronoDuration::seconds(SWEEP_OVERLAP_SECONDS),
+                        last_synced_at: Some(now),
+                    },
+                )
+                .await?;
             self.sweep_checkpoints
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(repo.to_owned(), checkpoint);
+                .insert(
+                    repo.to_owned(),
+                    SweepCheckpoint {
+                        boundary,
+                        etag,
+                        failed: false,
+                    },
+                );
         }
 
-        self.record_repo_sync(&summary, now);
         Ok(summary)
     }
 
@@ -1258,32 +1331,61 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     }
 
     async fn run_polls(&self) {
-        let mut active_tick = tokio::time::interval(self.config.active_poll_interval);
+        let start = tokio::time::Instant::now();
+        let mut active_tick = tokio::time::interval_at(start, self.config.active_poll_interval);
         active_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut after = None;
 
-        let mut sweep_tick = tokio::time::interval(self.config.sweep_interval);
+        let mut sweep_tick = tokio::time::interval_at(start, self.config.sweep_interval);
         sweep_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            tokio::select! {
-                biased;
-                _ = active_tick.tick() => {
-                    match self.repair_batch(Utc::now(), after.take()).await {
-                        Ok(next) => after = next,
-                        Err(err) => self.log_reconcile_error("repair_queue", "*", None, &err),
-                    }
-                    self.poll_repositories(true).await;
+            // Consume coincident deadlines together, including the initial ticks.
+            let (active, sweep) = std::future::poll_fn(|cx| {
+                let active = active_tick.poll_tick(cx).is_ready();
+                let sweep = sweep_tick.poll_tick(cx).is_ready();
+                if active || sweep {
+                    std::task::Poll::Ready((active, sweep))
+                } else {
+                    std::task::Poll::Pending
                 }
-                _ = sweep_tick.tick() => {
-                    self.poll_repositories(false).await;
+            })
+            .await;
+            let now = Utc::now();
+            if active {
+                self.report_processing(now).await;
+                match self.repair_batch(now, after.take()).await {
+                    Ok(next) => after = next,
+                    Err(err) => self.log_reconcile_error("repair_queue", "*", None, &err),
                 }
             }
+            self.poll_repositories(active, sweep, now).await;
         }
     }
 
-    async fn poll_repositories(&self, active: bool) {
-        let now = Utc::now();
+    fn defer_active(&self, repo: &str, now: DateTime<Utc>) -> bool {
+        let status = self.webhook_status(repo);
+        !status.failed
+            && status.last_received_at.is_some_and(|received| {
+                (now - received)
+                    .to_std()
+                    .is_ok_and(|age| age < self.config.sweep_interval)
+            })
+            && self
+                .sweep_checkpoints
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(repo)
+                .is_some_and(|s| !s.failed)
+            && self
+                .linkage_retries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(repo)
+                .is_none_or(HashMap::is_empty)
+    }
+
+    async fn poll_repositories(&self, active: bool, sweep: bool, now: DateTime<Utc>) {
         let repos = match self.discover_target_repos().await {
             Ok(repos) => repos,
             Err(err) => {
@@ -1292,32 +1394,34 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             }
         };
         for repo in &repos {
-            if active {
-                if let Err(err) = self.reconcile_active_issues(repo, now).await {
-                    self.log_reconcile_error("active_pass", repo, None, &err);
-                }
+            let run_active = if self.defer_active(repo, now) {
+                sweep
             } else {
-                let since = self.compute_sweep_since(repo, now);
-                if let Err(err) = self.reconcile_sweep(repo, since, now).await {
+                active
+            };
+            if sweep {
+                let since = self.initial_sweep_since(now);
+                if let Err(err) = self.sweep_pass(repo, since, now, run_active).await {
                     self.log_reconcile_error("sweep_pass", repo, None, &err);
                 }
+            } else if run_active && let Err(err) = self.reconcile_active_issues(repo, now).await {
+                self.log_reconcile_error("active_pass", repo, None, &err);
+            }
+        }
+        if sweep {
+            for status in self.repo_sync_statuses() {
+                (self.diagnostic_sink)(json!({
+                    "event":"telemetry.rest_sweep", "repo":self.redactor.redact(&status.repo),
+                    "last_synced_at":status.last_synced_at,
+                }));
             }
         }
     }
 
-    fn compute_sweep_since(&self, repo: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-        if let Some(checkpoint) = self
-            .sweep_checkpoints
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(repo)
-        {
-            checkpoint.since
-        } else {
-            let lookback = ChronoDuration::from_std(self.config.sweep_lookback)
-                .unwrap_or_else(|_| ChronoDuration::seconds(3600));
-            now - lookback
-        }
+    fn initial_sweep_since(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let lookback = ChronoDuration::from_std(self.config.sweep_lookback)
+            .unwrap_or_else(|_| ChronoDuration::seconds(3600));
+        now - lookback
     }
 }
 

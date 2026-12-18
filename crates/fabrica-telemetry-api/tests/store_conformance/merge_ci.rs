@@ -125,7 +125,7 @@ async fn merge_ci_upgrade_and_restart() {
     let path = dir.path().join("ci.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        init_sqlite_schema(&conn, 13);
+        init_sqlite_schema(&conn, 14);
         conn.execute_batch(OLD_EVENTS).unwrap();
     }
     let key = MergeKey {
@@ -158,7 +158,7 @@ async fn merge_ci_upgrade_and_restart() {
         std::slice::from_ref(&key)
     );
     if let Some(env) = IsolatedPostgresSchema::empty(1).await {
-        init_postgres_schema(env.store.pool(), 13).await;
+        init_postgres_schema(env.store.pool(), 14).await;
         env.store.pool().execute(OLD_EVENTS).await.unwrap();
         env.store.migrate().await.unwrap();
         assert_eq!(env.store.due_merge_ci(&[], at).await.unwrap(), [key]);
