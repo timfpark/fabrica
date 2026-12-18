@@ -6,8 +6,8 @@ use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
     DEFAULT_THROUGHPUT_WINDOW_DAYS, DurationDistribution, EventWorkItemFilter,
     ExecutionDiagnostics, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
-    TelemetryStore, TelemetryStoreError, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
+    IssuesQuery, KpisSummaryResponse, PhaseBreakdownSummary, RepoConwipCapacity, TelemetryStore,
+    TelemetryStoreError, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
     TimelineDecompositionInput, build_throughput_series, compute_duration_distribution,
     compute_fleet_liveness, decompose_issue_timeline, default_throughput_bucket,
     validate_throughput_bucket_count,
@@ -780,25 +780,8 @@ pub(crate) async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
     query: &IssuesQuery,
 ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
     let mut all = Vec::new();
-    let mut cursor: Option<String> = None;
-
-    loop {
-        let page = store
-            .list_issue_lifecycles(
-                query,
-                &PaginationQuery {
-                    limit: Some(LIFECYCLE_PAGE_SIZE),
-                    cursor: cursor.clone(),
-                },
-            )
-            .await?;
-        all.extend(page.issues);
-        match page.next_cursor {
-            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-            _ => break,
-        }
-    }
-
+    crate::issues::for_each_issue_lifecycle(store, query, LIFECYCLE_PAGE_SIZE, |lc| all.push(lc))
+        .await?;
     Ok(all)
 }
 
