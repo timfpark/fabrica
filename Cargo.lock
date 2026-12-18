@@ -576,6 +576,7 @@ dependencies = [
  "fabrica-git",
  "fabrica-github",
  "fabrica-observability",
+ "fabrica-stage-decomposition",
  "semver",
  "serde",
  "serde_json",
@@ -583,6 +584,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "fabrica-stage-decomposition"
+version = "0.1.0"
+dependencies = [
+ "fabrica-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

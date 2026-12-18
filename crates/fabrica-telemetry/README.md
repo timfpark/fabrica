@@ -42,6 +42,8 @@ estimated_reading_time: 1
 * `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay, [snapshot recovery](#sse-reconnect-and-resync-semantics), and periodic `stream.heartbeat` keep-alives.
 * `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and SSE component schemas per ADR 0009.
 
+The [ingestion](./src/ingestion/tests.rs), [reconciliation](./src/reconciler/tests.rs) and [SSE](./src/stream/tests.rs) unit tests and their private helpers live in each module's `tests.rs` file.
+
 ## Ingest rejection diagnostics
 
 `POST /v1/ingest/{events,metrics,ndjson}` returns `200 OK` with `accepted`, `duplicates` and `rejected` for processed batches, including partially rejected ones.

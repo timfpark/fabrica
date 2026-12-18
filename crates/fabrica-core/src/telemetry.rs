@@ -509,7 +509,7 @@ pub fn bound_command_for_log(command: &str, max_bytes: usize) -> String {
 
 // ---------- Copilot CLI `--usage-output-file` parser ----------
 
-const NANO_AIU_PER_CREDIT: f64 = 1_000_000_000.0;
+pub(crate) const NANO_AIU_PER_CREDIT: f64 = 1_000_000_000.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CopilotUsage {

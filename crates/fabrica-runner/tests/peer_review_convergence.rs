@@ -1199,6 +1199,7 @@ fn build_agent_runner_with_branch(
             InstantLockRuntime,
         )),
         git: Arc::new(GitWorkspaceAdapter::new(clone_dir, wt_mgr)),
+        decomposition_planner: Arc::new(fabrica_stage_decomposition::SplitPlanner),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),

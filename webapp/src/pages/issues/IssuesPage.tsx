@@ -240,6 +240,8 @@ export function IssuesPage() {
   const requestSeqRef = useRef<number>(0);
   const appliedSnapshotSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
+  const outstandingTimerRef = useRef<number | undefined>(undefined);
+  const outstandingRequestRef = useRef<{ pending: boolean } | null>(null);
 
   const applyFirstPage = useCallback(
     (
@@ -279,7 +281,7 @@ export function IssuesPage() {
     [],
   );
 
-  const loadIssues = useCallback((): Promise<void> => {
+  const loadFirstPage = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
     const targetKey = currentScopeKey;
@@ -307,6 +309,31 @@ export function IssuesPage() {
     applyFirstPage,
   ]);
 
+  const loadIssues = useCallback(async (): Promise<void> => {
+    if (escalationFilter === null) {
+      return loadFirstPage();
+    }
+
+    // A shell refresh or retry also covers any burst still in its 250 ms window.
+    window.clearTimeout(outstandingTimerRef.current);
+    outstandingTimerRef.current = undefined;
+    if (outstandingRequestRef.current !== null) {
+      outstandingRequestRef.current.pending = true;
+      return;
+    }
+
+    const request = { pending: false };
+    outstandingRequestRef.current = request;
+    do {
+      request.pending = false;
+      await loadFirstPage();
+      if (outstandingRequestRef.current !== request) {
+        return;
+      }
+    } while (request.pending);
+    outstandingRequestRef.current = null;
+  }, [escalationFilter, loadFirstPage]);
+
   useEffect(() => {
     activeRef.current = true;
     currentScopeKeyRef.current = currentScopeKey;
@@ -315,6 +342,9 @@ export function IssuesPage() {
       activeRef.current = false;
       requestSeqRef.current += 1;
       appliedSnapshotSeqRef.current += 1;
+      outstandingRequestRef.current = null;
+      window.clearTimeout(outstandingTimerRef.current);
+      outstandingTimerRef.current = undefined;
     };
   }, [currentScopeKey, loadIssues]);
 
@@ -331,8 +361,7 @@ export function IssuesPage() {
     if (escalationFilter !== null) {
       // Neither an individual trigger nor a lifecycle frame proves membership.
       // Coalesce bursts and re-query even for issues outside the visible page.
-      let timer: number | undefined;
-      const unsubscribe = subscribeToStream((frame) => {
+      return subscribeToStream((frame) => {
         const repo =
           frame.type === SSE_EVENT_LIFECYCLE_UPDATED
             ? frame.data.lifecycle.repo
@@ -343,19 +372,15 @@ export function IssuesPage() {
         if (
           repo === null ||
           (filters.repo !== null && repo !== filters.repo) ||
-          timer !== undefined
+          outstandingTimerRef.current !== undefined ||
+          outstandingRequestRef.current?.pending
         ) {
           return;
         }
-        timer = window.setTimeout(() => {
-          timer = undefined;
+        outstandingTimerRef.current = window.setTimeout(() => {
           void loadIssues();
         }, 250);
       });
-      return () => {
-        unsubscribe();
-        window.clearTimeout(timer);
-      };
     }
     const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
