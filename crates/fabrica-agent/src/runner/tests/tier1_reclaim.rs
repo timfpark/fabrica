@@ -155,6 +155,253 @@ async fn reclaim_authored(state: FakeGitHubState, expected: Option<(&str, u64)>)
 }
 
 #[tokio::test]
+async fn review_ci_tracks_external_contexts_only_on_the_current_head() {
+    let mut state = authored_state();
+    let pr = &mut state.open_prs[0];
+    pr.is_draft = true;
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    let head = pr.head_sha.clone();
+    let build = make_check(1, "Build", "completed", Some("success"), None);
+    let lint = make_check(2, "Lint", "queued", None, None);
+    let local = make_check(3, "fabrica/local-check", "completed", Some("success"), None);
+    state.check_runs_sequence.insert(
+        head.clone(),
+        VecDeque::from([
+            vec![],
+            vec![local],
+            vec![build.clone(), lint],
+            vec![build.clone()],
+        ]),
+    );
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    for _ in 0..4 {
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(github.0.lock().unwrap().draft_transitions, []);
+    }
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::CI_RUN_COMPLETED)
+    );
+    let replacement = "b".repeat(40);
+    {
+        let mut state = github.0.lock().unwrap();
+        state.open_prs[0].head_sha = replacement.clone();
+        state.check_runs.insert(replacement, vec![build]);
+    }
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().draft_transitions, [(95, false)]);
+}
+
+#[tokio::test]
+async fn review_ci_syncs_a_conflicting_revision_between_two_green_heads() {
+    let mut state = authored_state();
+    let pr = &mut state.open_prs[0];
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    pr.is_draft = true;
+    let first = pr.head_sha.clone();
+    let conflict = "b".repeat(40);
+    let synced = "c".repeat(40);
+    state.check_runs.insert(first, green_ci());
+    state.check_runs.insert(synced.clone(), green_ci());
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+    git.merge_results
+        .lock()
+        .unwrap()
+        .push_back(MergeOriginMainResult::MergedCleanly {
+            new_head_sha: synced.clone(),
+        });
+    *git.head_shas.lock().unwrap() = VecDeque::from([
+        conflict.clone(),
+        synced.clone(),
+        synced.clone(),
+        synced.clone(),
+    ]);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    *git.remote.lock().unwrap() = Some(github.clone());
+    runner.ports.git = git.clone();
+    runner.ports.local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, [(95, false)]);
+        state.open_prs[0].head_sha = conflict.clone();
+        state.open_prs[0].is_draft = true;
+        state
+            .pr_mergeable
+            .insert(95, (Some(false), Some("dirty".into()), None));
+    }
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 12,
+            pr_number: 95,
+            head_sha: synced.clone(),
+        }
+    );
+    assert_eq!(git.merge_origin_main_calls.load(Ordering::SeqCst), 1);
+    {
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, [(95, false)]);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("type=sync"))
+        );
+        assert!(
+            !state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("type=ci_fix"))
+        );
+        assert_eq!(state.open_prs[0].head_sha, synced);
+    }
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        github.0.lock().unwrap().draft_transitions,
+        [(95, false), (95, false)]
+    );
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::CI_RUN_COMPLETED && e.head_sha.as_ref() == Some(&conflict))
+    );
+}
+
+#[tokio::test]
+async fn review_ci_unavailable_on_a_behind_pr_waits_across_polls_until_timeout() {
+    let mut state = authored_state();
+    state.human_owner = Some("owner".into());
+    let pr = &mut state.open_prs[0];
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert(pr.head_sha.clone(), green_ci());
+    state
+        .pr_mergeable
+        .insert(95, (Some(true), Some("behind".into()), None));
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+    let clock = FakeRuntime::new();
+    runner.ports.runtime = clock.clone();
+    runner.config.reconciliation.ci = Some(fabrica_core::config::ReviewCiPolicy::None);
+    runner.config.polling.ci_timeout_seconds = 60;
+
+    for _ in 0..2 {
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        *clock.now.lock().unwrap() += TimeDelta::seconds(30);
+    }
+    assert_eq!(github.0.lock().unwrap().pr_reviews_calls, 0);
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "ci_timeout".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn review_ci_clarification_hold_interrupts_the_wait_on_the_same_head() {
+    let mut state = authored_state();
+    let pr = &mut state.open_prs[0];
+    pr.labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert(
+        pr.head_sha.clone(),
+        vec![make_check(1, "Build", "in_progress", None, None)],
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = author_runner(&github, &RecordingTelemetry::new());
+    let clock = FakeRuntime::new();
+    runner.ports.runtime = clock.clone();
+    runner.config.polling.ci_timeout_seconds = 60;
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    github.0.lock().unwrap().open_prs[0]
+        .labels
+        .push(LABEL_NEEDS_CLARIFICATION.into());
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().check_runs_calls.len(), 1);
+    *clock.now.lock().unwrap() += TimeDelta::seconds(90);
+    github.0.lock().unwrap().open_prs[0]
+        .labels
+        .retain(|label| label != LABEL_NEEDS_CLARIFICATION);
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+}
+
+#[tokio::test]
+async fn review_ci_missing_on_clean_draft_expires_without_spending_a_fix() {
+    let mut state = authored_state();
+    state.human_owner = Some("owner".into());
+    state.open_prs[0].is_draft = true;
+    state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+    state
+        .pr_mergeable
+        .insert(95, (Some(true), Some("clean".into()), None));
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+    let clock = FakeRuntime::new();
+    runner.ports.runtime = clock.clone();
+    runner.config.polling.ci_timeout_seconds = 60;
+    for _ in 0..2 {
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        *clock.now.lock().unwrap() += TimeDelta::seconds(30);
+    }
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 12,
+            reason_code: "ci_timeout".into()
+        }
+    );
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, []);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("reconciliation.ci"))
+        );
+        assert!(
+            !state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("fabrica:attempt"))
+        );
+        // The operator can rerun CI and requeue the same head before the next poll.
+        let head = state.open_prs[0].head_sha.clone();
+        state
+            .check_runs
+            .insert(head, vec![make_check(1, "Build", "queued", None, None)]);
+        state.open_prs[0].labels = vec![LABEL_NEEDS_REVIEW.into()];
+        state.issues.get_mut(&12).unwrap().labels.clear();
+    }
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        telemetry
+            .events()
+            .iter()
+            .filter(|e| e.event == events::CI_REVIEW_WAIT)
+            .count(),
+        2
+    );
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::CI_RUN_COMPLETED && e.fields["outcome"] == "passed")
+    );
+}
+
+#[tokio::test]
 async fn tier1c_reuses_draft_checks_and_rechecks_a_new_human_hold_before_promotion() {
     let mut state = authored_state();
     state
@@ -163,6 +410,7 @@ async fn tier1c_reuses_draft_checks_and_rechecks_a_new_human_hold_before_promoti
     for pr in &mut state.open_prs {
         pr.is_draft = true;
         pr.labels.push(LABEL_NEEDS_REVIEW.into());
+        state.check_runs.insert(pr.head_sha.clone(), green_ci());
     }
     state.labels_during_ci = Some((
         96,
@@ -189,6 +437,7 @@ async fn tier1c_does_not_promote_a_draft_retargeted_during_ci() {
     let mut state = authored_state();
     state.open_prs[0].is_draft = true;
     state.open_prs[0].labels.push(LABEL_NEEDS_REVIEW.into());
+    state.check_runs.insert("a".repeat(40), green_ci());
     state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
     let github = FakeGitHub::new(state);
     let mut runner = author_runner(&github, &RecordingTelemetry::new());

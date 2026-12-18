@@ -338,7 +338,7 @@ impl IssueAgentRunner {
     ) -> Result<ReviewRun, AgentError> {
         let half = Duration::from_secs(self.config.polling.review_claim_timeout_seconds) / 2;
         // One live check covers both launch and any renewal already due after setup.
-        let age = match self.check_review_freshness(pr, false, progress).await? {
+        let age = match self.check_review_freshness(pr, true, progress).await? {
             ControlFlow::Break(stale) => return Ok(ReviewRun::Stale(stale)),
             ControlFlow::Continue(live) => live.claim_age,
         };
@@ -386,7 +386,7 @@ impl IssueAgentRunner {
                 return Ok(ReviewRun::Attempt(outcome));
             }
             if let ControlFlow::Break(stale) =
-                self.check_review_freshness(pr, false, progress).await?
+                self.check_review_freshness(pr, true, progress).await?
             {
                 return Ok(ReviewRun::Stale(stale));
             }

@@ -192,7 +192,7 @@ impl SetupDecisions {
     }
 }
 
-fn required_contexts(yaml: &str) -> Result<Option<Vec<String>>, &'static str> {
+pub(crate) fn required_contexts(yaml: &str) -> Result<Option<Vec<String>>, &'static str> {
     let mut notes = yaml.lines().filter_map(|line| line.strip_prefix(CI_NOTE));
     let Some(note) = notes.next() else {
         return Ok(None);

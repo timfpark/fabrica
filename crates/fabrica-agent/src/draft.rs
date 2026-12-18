@@ -4,8 +4,8 @@ use fabrica_core::agent::{
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, AuthoredPrDecision, CheckRunInfo, CiChecksSummary, ForegroundReason,
-    is_pr_mergeability_unknown, needs_pre_review_sync, summarize_check_runs,
+    AgentPullRequestDetail, AuthoredPrDecision, CheckRunInfo, CiCheckStatus, CiChecksSummary,
+    CiReadMode, ForegroundReason, is_pr_mergeability_unknown, needs_pre_review_sync,
 };
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, events};
 use serde_json::{Map, json};
@@ -26,6 +26,7 @@ static UNSUPPORTED_REPOS: LazyLock<Mutex<HashSet<String>>> =
 
 pub(crate) enum DraftChange {
     CiPassed,
+    CiNotRequired,
     Stage5Rework,
     Stage5PushNoCiWait,
     Stage6Entry,
@@ -84,13 +85,17 @@ impl IssueAgentRunner {
         if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
             return Ok(None);
         }
-        let checks = self.get_ci_checks(&pr.head_sha).await?;
-        let summary = summarize_check_runs(&checks);
+        let checks = self
+            .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
+            .await?;
+        let summary = self.head_ci(&pr.head_sha, &checks);
         let mut decision = self.authored_pr_decision(pr, &pr.head_sha, &summary);
-        if !matches!(
-            decision,
-            AuthoredPrDecision::Hold(_) | AuthoredPrDecision::Foreground(_)
-        ) {
+        if summary.status != CiCheckStatus::Unavailable
+            && !matches!(
+                decision,
+                AuthoredPrDecision::Hold(_) | AuthoredPrDecision::Foreground(_)
+            )
+        {
             let promote = decision == AuthoredPrDecision::EligibleForPromotion;
             let Some(mut live) = self
                 .review_head(pr.number, &pr.head_sha, &pr.head_ref, issue, promote)
@@ -110,8 +115,12 @@ impl IssueAgentRunner {
                 }
                 let mut corr = self.pr_corr(Some(issue), pr.number, None);
                 corr.head_sha = Some(live.pr.head_sha.clone());
-                self.change_draft_state(&mut live.pr, DraftChange::CiPassed, &corr)
-                    .await?;
+                let reason = if summary.status == CiCheckStatus::NotRequired {
+                    DraftChange::CiNotRequired
+                } else {
+                    DraftChange::CiPassed
+                };
+                self.change_draft_state(&mut live.pr, reason, &corr).await?;
             }
         }
         Ok(Some(QueueObservation {
@@ -163,6 +172,7 @@ impl IssueAgentRunner {
     ) -> Result<(), AgentError> {
         let (draft, reason) = match change {
             DraftChange::CiPassed => (false, "ci_passed"),
+            DraftChange::CiNotRequired => (false, "ci_not_required"),
             DraftChange::Stage5Rework => (true, "stage5_rework"),
             DraftChange::Stage5PushNoCiWait if self.config.review.wait_for_ci => return Ok(()),
             DraftChange::Stage5PushNoCiWait => (false, "stage5_push_no_ci_wait"),

@@ -19,7 +19,7 @@ use fabrica_core::attempt::{
 };
 use fabrica_core::backlog::{BacklogMutation, DependencySource, WorkGraphCapabilities};
 use fabrica_core::config::{
-    CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
+    CiContext, CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
     ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiChecksSummary, CiReadMode,
@@ -29,7 +29,7 @@ use fabrica_core::convergence::{
     find_timed_out_pr_assignees, is_check_completed, is_current_peer_pr_candidate,
     is_interrupted_peer_review, is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
     needs_pre_review_sync, offline_blocking_bot_review_wait_since, review_ci_ready,
-    summarize_check_runs,
+    summarize_check_runs, summarize_head_ci,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -327,6 +327,8 @@ pub struct IssueAgentRunner {
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
     poll_write_permission_cache: Mutex<BTreeMap<String, bool>>,
     observed_split_approvals: BTreeMap<u64, String>,
+    observed_ci: Mutex<BTreeMap<String, BTreeSet<CiContext>>>,
+    ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
@@ -344,6 +346,8 @@ impl IssueAgentRunner {
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
             poll_write_permission_cache: Mutex::new(BTreeMap::new()),
             observed_split_approvals: BTreeMap::new(),
+            observed_ci: Mutex::default(),
+            ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
@@ -987,6 +991,21 @@ impl IssueAgentRunner {
         hb.active_issue_count = active_count;
         self.heartbeat.update(hb);
         let open_prs = self.ports.github.list_open_prs(&self.ctx.repo).await?;
+        let heads: BTreeSet<_> = open_prs.iter().map(|pr| pr.head_sha.as_str()).collect();
+        let observed = self
+            .observed_ci
+            .get_mut()
+            .expect("CI observations poisoned");
+        self.ci_waits.retain(|number, (head, _)| {
+            open_prs.iter().any(|pr| {
+                pr.number == *number
+                    && *head == pr.head_sha
+                    && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+                    && authored_pr_hold(pr, &self.ctx.agent_login, &self.ctx.default_branch)
+                        .is_none()
+            })
+        });
+        observed.retain(|head, _| heads.contains(head.as_str()));
         let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
         let mut tier1a_skipped_prs = BTreeSet::new();
@@ -1193,12 +1212,15 @@ impl IssueAgentRunner {
                         )
                     } else {
                         let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
-                        let summary = summarize_check_runs(&checks);
+                        let summary = self.head_ci(&linked_pr.head_sha, &checks);
                         let decision =
                             self.authored_pr_decision(linked_pr, &linked_pr.head_sha, &summary);
                         (checks, summary, decision)
                     };
 
+                if decision != AuthoredPrDecision::WaitForCi {
+                    self.ci_waits.remove(&linked_pr.number);
+                }
                 match decision {
                     AuthoredPrDecision::Foreground(_) => {}
                     AuthoredPrDecision::WaitForPeer => {
@@ -1215,6 +1237,14 @@ impl IssueAgentRunner {
                             return Ok(outcome);
                         }
                         break;
+                    }
+                    AuthoredPrDecision::WaitForCi if self.config.review.wait_for_ci => {
+                        let now = self.ports.runtime.now_utc();
+                        let since = self.start_ci_wait(linked_pr, issue_number, &ci_summary, now);
+                        // Queue observation already routed known conflicts to BaseSync.
+                        if !self.ci_expired(since, now) {
+                            break;
+                        }
                     }
                     AuthoredPrDecision::Hold(_)
                     | AuthoredPrDecision::WaitForCi
@@ -1234,21 +1264,32 @@ impl IssueAgentRunner {
                     .github
                     .get_pr_uncached(&self.ctx.repo, linked_pr.number)
                     .await?;
-                if !self.can_advance_owned_pr(&live_detail.pr)
-                    || (decision == AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
-                        && (!live_detail
-                            .pr
-                            .head_sha
-                            .eq_ignore_ascii_case(&linked_pr.head_sha)
-                            || !needs_pre_review_sync(&live_detail, self.config.merge.mode)))
-                    || !self
-                        .pr_links_issue_verified(&live_detail.pr, issue_number, None)
-                        .await
+                if !self.can_advance_owned_pr(&live_detail.pr) {
+                    self.ci_waits.remove(&linked_pr.number);
+                    continue;
+                }
+                if !self
+                    .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                    .await
                 {
                     continue;
                 }
-                if needs_pre_review_sync(&live_detail, self.config.merge.mode)
-                    && self.review_in_progress(&live_detail.pr).await?
+                let needs_sync = needs_pre_review_sync(&live_detail, self.config.merge.mode);
+                if matches!(
+                    decision,
+                    AuthoredPrDecision::WaitForCi
+                        | AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
+                ) && (!live_detail
+                    .pr
+                    .head_sha
+                    .eq_ignore_ascii_case(&linked_pr.head_sha)
+                    || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]))
+                {
+                    continue;
+                }
+                if (decision == AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
+                    && !needs_sync)
+                    || (needs_sync && self.review_in_progress(&live_detail.pr).await?)
                 {
                     continue;
                 }
@@ -1277,12 +1318,16 @@ impl IssueAgentRunner {
                     self.emit_pr_reclaim(&corr, live_detail.pr.number, &claim, None);
                     None
                 };
-                return Box::pin(self.execute_stage5_convergence(
+                let outcome = Box::pin(self.execute_stage5_convergence(
                     live_issue,
                     live_detail,
                     pending_claim,
                 ))
-                .await;
+                .await?;
+                if matches!(outcome, CycleOutcome::Escalated { .. }) {
+                    self.ci_waits.remove(&linked_pr.number);
+                }
+                return Ok(outcome);
             }
         }
 
@@ -2223,7 +2268,7 @@ impl IssueAgentRunner {
         }
 
         let live_checks = self.get_ci_checks(&live_detail.pr.head_sha).await?;
-        let live_ci_summary = summarize_check_runs(&live_checks);
+        let live_ci_summary = self.head_ci(&live_detail.pr.head_sha, &live_checks);
         if live_ci_summary.has_any_failure
             || !review_ci_ready(&live_ci_summary, self.config.review.wait_for_ci)
         {
@@ -2418,24 +2463,92 @@ impl IssueAgentRunner {
         }
     }
 
+    pub(crate) fn head_ci(&self, head: &str, checks: &[CheckRunInfo]) -> CiChecksSummary {
+        let mut observed = self.observed_ci.lock().expect("CI observations poisoned");
+        summarize_head_ci(
+            checks,
+            &self.config.reconciliation,
+            observed.entry(head.into()).or_default(),
+        )
+    }
+
+    fn start_ci_wait(
+        &mut self,
+        pr: &AgentPullRequest,
+        issue: u64,
+        ci: &CiChecksSummary,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        if let Some(since) = self.ci_wait_start(pr) {
+            return since;
+        }
+        self.ci_waits.insert(pr.number, (pr.head_sha.clone(), now));
+        let mut corr = self.pr_corr(Some(issue), pr.number, None);
+        corr.head_sha = Some(self.redact(&pr.head_sha));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::CI_REVIEW_WAIT,
+            &corr,
+            now,
+            Map::from_iter([
+                ("status".into(), json!(ci.status)),
+                ("check_count".into(), json!(ci.total_checks)),
+                (
+                    "timeout_seconds".into(),
+                    json!(self.config.polling.ci_timeout_seconds),
+                ),
+            ]),
+        ));
+        now
+    }
+
+    pub(crate) fn ci_expired(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        now.signed_duration_since(since)
+            .to_std()
+            .is_ok_and(|elapsed| {
+                elapsed >= Duration::from_secs(self.config.polling.ci_timeout_seconds)
+            })
+    }
+
+    pub(crate) fn ci_wait_start(&self, pr: &AgentPullRequest) -> Option<DateTime<Utc>> {
+        self.ci_waits
+            .get(&pr.number)
+            .filter(|(head, _)| *head == pr.head_sha)
+            .map(|(_, since)| *since)
+    }
+
     /// Return the same evidence for queue timing, or `None` if CI blocks review.
     pub(crate) async fn peer_review_checks(
         &self,
         head: &str,
     ) -> Result<Option<Vec<CheckRunInfo>>, AgentPortError> {
-        let wait = self.config.review.wait_for_ci;
-        let checks = if wait {
-            self.get_ci_checks(head).await?
-        } else {
-            Vec::new()
-        };
-        Ok(review_ci_ready(&summarize_check_runs(&checks), wait).then_some(checks))
+        if !self.config.review.wait_for_ci {
+            return Ok(Some(Vec::new()));
+        }
+        let checks = self.read_ci_checks(head, CiReadMode::Uncached).await?;
+        Ok(review_ci_ready(&self.head_ci(head, &checks), true).then_some(checks))
     }
 
     pub(crate) async fn get_ci_checks(
         &self,
         git_ref: &str,
     ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
+        self.read_ci_checks(git_ref, CiReadMode::Poll).await
+    }
+
+    pub(crate) async fn read_ci_checks(
+        &self,
+        git_ref: &str,
+        mode: CiReadMode,
+    ) -> Result<Vec<CheckRunInfo>, AgentPortError> {
+        let policy = &self.config.reconciliation;
+        let mode = if (policy.ci.is_some() || !policy.required_names.is_empty())
+            && git_ref != self.ctx.default_branch
+        {
+            CiReadMode::RequireComplete
+        } else {
+            mode
+        };
         let checks = self
             .ports
             .github
@@ -2443,7 +2556,7 @@ impl IssueAgentRunner {
                 &self.ctx.repo,
                 git_ref,
                 self.config.checks.include_commit_statuses,
-                CiReadMode::Poll,
+                mode,
             )
             .await?;
         Ok(filter_external_ci_checks(&checks)
@@ -9147,6 +9260,10 @@ mod tests {
         }
     }
 
+    fn green_ci() -> Vec<CheckRunInfo> {
+        vec![make_check(1, "CI", "completed", Some("success"), None)]
+    }
+
     fn make_pr(
         number: u64,
         issue_number: u64,
@@ -9310,6 +9427,7 @@ mod tests {
         let github = FakeGitHub::new(FakeGitHubState {
             draft_unsupported: true,
             issues: HashMap::from([(10, base_issue(10, &[], &[]))]),
+            check_runs: HashMap::from([(pr.head_sha.clone(), green_ci())]),
             open_prs: vec![pr],
             ..Default::default()
         });
@@ -9597,10 +9715,10 @@ mod tests {
             let claim_sha = sha.clone();
             let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
                 assert_eq!(req.stage, Stage::Review);
-                // Tier 2 reused the selection snapshot for telemetry.
+                // Tier 2 reused the selection snapshot for telemetry; Stage 4 checked at launch.
                 assert_eq!(
                     claim_github.0.lock().unwrap().check_runs_calls,
-                    std::slice::from_ref(&claim_sha)
+                    [claim_sha.clone(), claim_sha.clone()]
                 );
                 Ok(ok_stage_result(
                     StageOutput::Review(ReviewOutput {
@@ -9658,7 +9776,7 @@ mod tests {
             // Stage 4 independently verifies CI immediately before submission.
             assert_eq!(
                 github.0.lock().unwrap().check_runs_calls,
-                [sha.clone(), sha.clone()]
+                [sha.clone(), sha.clone(), sha.clone()]
             );
 
             let ci_events: Vec<_> = telemetry
@@ -9809,8 +9927,8 @@ mod tests {
             );
         }
 
-        // 3. When only fabrica/* Check Runs exist, Tier 2 falls back to PR created_at (14:00:00Z)
-        //    for work.claimed queue_wait_ms (3_600_010 ms with 10ms claim jitter) and omits ci.run.completed.
+        // 3. Runner-only evidence is missing by default. Explicit no-CI policy permits
+        // review with queue timing from PR creation but no synthetic CI interval.
         {
             let sha = "e".repeat(40);
             let mut gh_state = FakeGitHubState::default();
@@ -9871,6 +9989,14 @@ mod tests {
                 telemetry.clone(),
             );
 
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            assert!(
+                !telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::WORK_CLAIMED)
+            );
+            runner.config.reconciliation.ci = Some(fabrica_core::config::ReviewCiPolicy::None);
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
                 outcome,
@@ -11236,6 +11362,7 @@ mod tests {
             &[LABEL_NEEDS_REVIEW],
             &["agent-alpha"],
         )];
+        gh_state.check_runs.insert(sha_head.clone(), green_ci());
         gh_state.pr_reviews.insert(
             70,
             vec![PrReview {
@@ -12366,6 +12493,7 @@ mod tests {
             &[],
         );
         gh_state.open_prs = vec![pr.clone()];
+        gh_state.check_runs.insert(sha_2.clone(), green_ci());
         gh_state.pr_reviews.insert(
             86,
             vec![PrReview {
@@ -13048,7 +13176,7 @@ mod tests {
         };
         state.check_runs_sequence.insert(
             sha.clone(),
-            VecDeque::from([vec![managed.clone()], vec![managed, pending]]),
+            VecDeque::from([green_ci(), green_ci(), vec![managed, pending]]),
         );
         let github = FakeGitHub::new(state);
         let mut runner = make_runner(
@@ -13109,6 +13237,7 @@ mod tests {
             ..Default::default()
         };
         // Keep the original head through Tier 1a and launch, then change it before submission.
+        gh_state.check_runs.insert(sha_old.clone(), green_ci());
         gh_state.pr_head_sha_on_get.insert(
             60,
             VecDeque::from([sha_old.clone(), sha_old.clone(), sha_new.clone()]),
@@ -13182,6 +13311,7 @@ mod tests {
             &["agent-alpha"],
         )];
         // Already 1 prior review_failure by a trusted peer on sha_old; with max_review_failures=2 this triggers escalation!
+        gh_b.check_runs.insert(sha_old.clone(), green_ci());
         gh_b.pr_conversation_comments.insert(
             61,
             vec![PrConversationComment {
@@ -24512,6 +24642,7 @@ mod tests {
             &[LABEL_NEEDS_REVIEW],
             &[invalid_agent],
         )];
+        gh_state.check_runs.insert(sha, green_ci());
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
         let telemetry = RecordingTelemetry::new();
@@ -27757,6 +27888,7 @@ mod tests {
             &[],
         )];
         gh_state.comment_author = Some("agent-carlos[bot]".to_string());
+        gh_state.check_runs.insert(sha_head.clone(), green_ci());
         gh_state.pr_conversation_comments.insert(
             162,
             vec![
@@ -27886,6 +28018,7 @@ mod tests {
         pr.body = "Summary\n\nCloses #42\n<!-- fabrica:trace v=1 issue=42 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->".to_string();
         gh_state.open_prs = vec![pr];
         gh_state.comment_author = Some("agent-beatriz[bot]".to_string());
+        gh_state.check_runs.insert(sha_head.clone(), green_ci());
         gh_state.pr_conversation_comments.insert(
             188,
             vec![

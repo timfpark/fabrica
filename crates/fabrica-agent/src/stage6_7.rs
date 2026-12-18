@@ -19,7 +19,7 @@ use fabrica_core::completion::{
 };
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CiCheckKind, CiReadMode, PrReview, PrReviewThread,
+    AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrReview, PrReviewThread,
     are_required_approvals_met, build_stage7_followup_review_entries,
     count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
     is_check_passing_conclusion, latest_check_runs_by_name, needs_pre_review_sync,
@@ -328,14 +328,12 @@ impl IssueAgentRunner {
                 .await?;
             return Ok(awaiting_review());
         }
-        let runs = github
-            .get_check_runs(
-                repo,
-                &pr.head_sha,
-                self.config.checks.include_commit_statuses,
-                CiReadMode::Uncached,
-            )
+        let runs = self
+            .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
             .await?;
+        if self.head_ci(&pr.head_sha, &runs).status != CiCheckStatus::Passed {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
         let mut checks = BTreeSet::new();
         for check in latest_check_runs_by_name(&runs) {
             if check.name.trim().is_empty()
