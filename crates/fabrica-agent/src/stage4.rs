@@ -15,9 +15,9 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType, PrConversationComment};
 use fabrica_core::check_run::CheckConclusion;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    DiffLineMap, PeerReviewRoutingDecision, PrReview, PrReviewThread, ReviewClaimMarker,
-    ReviewClaimState, ReviewSubmissionOutcome, ReviewTarget, ValidatedReviewSuggestion,
-    active_changes_requested_reviews, active_pr_assignment_since,
+    AgentPullRequestDetail, DiffLineMap, PeerReviewRoutingDecision, PrReview, PrReviewThread,
+    ReviewClaimMarker, ReviewClaimState, ReviewSubmissionOutcome, ReviewTarget,
+    ValidatedReviewSuggestion, active_changes_requested_reviews, active_pr_assignment_since,
     build_review_submission_with_suggestions, build_review_targets,
     build_stage4_review_context_entries, evaluate_peer_review_routing,
     evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
@@ -267,6 +267,31 @@ impl IssueAgentRunner {
             .filter(|age| *age < timeout))
     }
 
+    fn review_queue_matches(&self, pr: &AgentPullRequest, detail: &AgentPullRequestDetail) -> bool {
+        let live = &detail.pr;
+        !needs_pre_review_sync(detail, self.config.merge.mode)
+            && is_current_peer_pr_candidate(live, &self.ctx.agent_login, &pr.head_sha)
+            && live.number == pr.number
+            && live.author == pr.author
+            && live.base_ref == pr.base_ref
+    }
+
+    async fn remove_needs_review_if_current(
+        &self,
+        pr: &AgentPullRequest,
+    ) -> Result<bool, AgentError> {
+        // The claim has been released. Only the reviewed queue may be cleared.
+        let github = &self.ports.github;
+        let detail = github.get_pr_uncached(&self.ctx.repo, pr.number).await?;
+        if !self.review_queue_matches(pr, &detail) {
+            return Ok(false);
+        }
+        github
+            .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+            .await?;
+        Ok(true)
+    }
+
     async fn check_review_freshness(
         &self,
         pr: &AgentPullRequest,
@@ -278,13 +303,7 @@ impl IssueAgentRunner {
             .github
             .get_pr_uncached(&self.ctx.repo, pr.number)
             .await?;
-        let needs_sync = needs_pre_review_sync(&detail, self.config.merge.mode);
-        let live = detail.pr;
-        if !needs_sync
-            && is_current_peer_pr_candidate(&live, &self.ctx.agent_login, &pr.head_sha)
-            && live.number == pr.number
-            && live.author == pr.author
-            && live.base_ref == pr.base_ref
+        if self.review_queue_matches(pr, &detail)
             && (!check_ci || self.peer_review_checks(&pr.head_sha).await?.is_some())
         {
             let comments = self
@@ -292,7 +311,10 @@ impl IssueAgentRunner {
                 .github
                 .get_pr_conversation_comments(&self.ctx.repo, pr.number)
                 .await?;
-            if let Some(claim_age) = self.review_claim_age(&live, &comments, progress).await? {
+            if let Some(claim_age) = self
+                .review_claim_age(&detail.pr, &comments, progress)
+                .await?
+            {
                 return Ok(ControlFlow::Continue(LiveReview {
                     claim_age,
                     comments,
@@ -303,7 +325,7 @@ impl IssueAgentRunner {
         Ok(ControlFlow::Break(CycleOutcome::PeerReviewDiscardedStale {
             pr_number: pr.number,
             reviewed_head_sha: pr.head_sha.clone(),
-            live_head_sha: live.head_sha,
+            live_head_sha: detail.pr.head_sha,
         }))
     }
 
@@ -863,13 +885,7 @@ impl IssueAgentRunner {
         // 7. Update `needs-review` per ADR 0002 & ADR 0003.
         let required_approvals = self.config.review.required_approvals;
         let (approvals_count, needs_review_removed) = match review_output.verdict {
-            ReviewVerdict::RequestChanges => {
-                self.ports
-                    .github
-                    .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
-                    .await?;
-                (0usize, true)
-            }
+            ReviewVerdict::RequestChanges => (0, self.remove_needs_review_if_current(pr).await?),
             ReviewVerdict::Approve if let Some(result) = substitution => result?,
             ReviewVerdict::Approve => {
                 let reviews = self
@@ -884,13 +900,7 @@ impl IssueAgentRunner {
                     required_approvals,
                     &reviews,
                 );
-                if met {
-                    self.ports
-                        .github
-                        .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
-                        .await?;
-                }
-                (count, met)
+                (count, met && self.remove_needs_review_if_current(pr).await?)
             }
         };
 

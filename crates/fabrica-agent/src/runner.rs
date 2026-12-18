@@ -4644,6 +4644,7 @@ mod tests {
         write_permission_users: HashSet<String>,
         permission_checks: Vec<String>,
         after_gate_publication: Option<fn(&mut FakeGitHubState)>,
+        after_review_publication: Option<fn(&mut FakeGitHubState)>,
         created_issues: Vec<CreatedIssueRecord>,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
@@ -5421,6 +5422,14 @@ mod tests {
                             change(&mut state);
                         }
                         (456, state.human_gate_publish_error)
+                    }
+                    fabrica_core::check_run::CheckGate::PeerReview
+                        if request.conclusion.is_some() =>
+                    {
+                        if let Some(change) = state.after_review_publication.take() {
+                            change(&mut state);
+                        }
+                        (123, None)
                     }
                     _ => (123, None),
                 };
