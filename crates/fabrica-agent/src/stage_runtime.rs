@@ -67,6 +67,20 @@ impl<'a> StageRuntime<'a> {
             .redact(text)
     }
 
+    pub fn emit_issue_budget_exceeded(&self, corr: &CorrelationContext, spent: f64, limit: f64) {
+        let mut fields = Map::new();
+        fields.insert("scope".to_string(), json!("issue"));
+        fields.insert("credits_used".to_string(), json!(spent));
+        fields.insert("credit_limit".to_string(), json!(limit));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BUDGET_EXCEEDED,
+            corr,
+            self.clock.now_utc(),
+            fields,
+        ));
+    }
+
     pub fn render_prompt(
         &self,
         stage: ReasoningStage,
@@ -165,8 +179,9 @@ impl StageAttempts<'_> {
                 });
             }
         };
+        // The port already reports its own budget errors and flagged overages.
         if res.issue_budget_exceeded || self.budget.is_exceeded() {
-            return Break(self.budget_exceeded());
+            return Break(self.budget_exceeded(res.issue_budget_exceeded));
         }
         if let Err(error) = self.planning_credits() {
             if error == PlanningCreditError::Exceeded {
@@ -226,7 +241,7 @@ impl StageAttempts<'_> {
             .limit()
             .is_some_and(|limit| self.budget.spent() >= limit)
         {
-            return Break(self.budget_exceeded());
+            return Break(self.budget_exceeded(false));
         }
         Continue(())
     }
@@ -245,11 +260,14 @@ impl StageAttempts<'_> {
         }
     }
 
-    fn budget_exceeded(&self) -> StageAttemptOutcome {
-        StageAttemptOutcome::BudgetExceeded {
-            spent: self.budget.spent(),
-            limit: self.budget.limit().unwrap_or(0.0),
+    fn budget_exceeded(&self, reported_by_port: bool) -> StageAttemptOutcome {
+        let spent = self.budget.spent();
+        let limit = self.budget.limit().unwrap_or(0.0);
+        if !reported_by_port {
+            self.runtime
+                .emit_issue_budget_exceeded(&self.request.correlation, spent, limit);
         }
+        StageAttemptOutcome::BudgetExceeded { spent, limit }
     }
 }
 

@@ -32,6 +32,19 @@ async fn run_unpublished_issue(
     outcome
 }
 
+fn assert_issue_budget_event(records: &[LogRecord], stage: Stage, spent: f64, limit: f64) {
+    let mut exceeded = records
+        .iter()
+        .filter(|e| e.event == events::BUDGET_EXCEEDED);
+    let event = exceeded.next().expect("issue budget event");
+    assert_eq!(event.stage, Some(stage.into()));
+    assert_eq!(event.issue_number, Some(11));
+    assert_eq!(event.fields["scope"], "issue");
+    assert_eq!(event.fields["credits_used"], spent);
+    assert_eq!(event.fields["credit_limit"], limit);
+    assert!(exceeded.next().is_none());
+}
+
 #[tokio::test]
 async fn delivery_stops_retries_on_shutdown_or_spent_budget_and_releases_checkout() {
     for (shutdown, cost) in [(true, 1.0), (false, 1.5), (false, 2.0)] {
@@ -49,17 +62,19 @@ async fn delivery_stops_retries_on_shutdown_or_spent_budget_and_releases_checkou
         })]);
         let outcome =
             run_unpublished_issue(config, stages.clone(), clock.clone(), telemetry.clone()).await;
+        let records = telemetry.events();
         if shutdown {
             assert_eq!(outcome, CycleOutcome::Shutdown);
             assert_eq!(*clock.sleeps.lock().unwrap(), [Duration::from_secs(2)]);
+            assert!(!records.iter().any(|e| e.event == events::BUDGET_EXCEEDED));
         } else {
             assert!(
                 matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "budget_exceeded")
             );
             assert!(clock.sleeps.lock().unwrap().is_empty());
+            assert_issue_budget_event(&records, Stage::Readiness, cost, 1.5);
         }
         assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
-        let records = telemetry.events();
         let phases: Vec<_> = records
             .iter()
             .filter(|e| e.event == events::STAGE_COMPLETED)
@@ -70,6 +85,55 @@ async fn delivery_stops_retries_on_shutdown_or_spent_budget_and_releases_checkou
             .collect();
         assert_eq!(phases, ["setup", "post_run"]);
     }
+}
+
+#[tokio::test]
+async fn delivery_reports_implementation_budget_stop_when_readiness_uses_last_credit() {
+    let mut config = FabricaConfig::default();
+    config.limits.max_credits_per_issue = Some(1.0);
+    let stages = ready_and_impl_stage_runner();
+    let telemetry = RecordingTelemetry::new();
+    let outcome = run_unpublished_issue(
+        config,
+        stages.clone(),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    )
+    .await;
+
+    assert!(
+        matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "budget_exceeded")
+    );
+    assert_eq!(
+        *stages.invoked_stages.lock().unwrap(),
+        [(Stage::Readiness.into(), None)]
+    );
+    assert_issue_budget_event(&telemetry.events(), Stage::Implementation, 1.0, 1.0);
+}
+
+#[tokio::test]
+async fn delivery_does_not_repeat_an_overage_reported_by_the_stage_port() {
+    let mut config = FabricaConfig::default();
+    config.limits.max_credits_per_issue = Some(1.0);
+    let telemetry = RecordingTelemetry::new();
+    let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+        budget.record_invocation(req.stage, Some(2.0));
+        Ok(StageRunResult {
+            issue_budget_exceeded: true,
+            ..stage_result(StageOutcome::TransientError, 2.0)
+        })
+    })]);
+    let outcome =
+        run_unpublished_issue(config, stages, FakeRuntime::new(), telemetry.clone()).await;
+    assert!(
+        matches!(outcome, CycleOutcome::Escalated { reason_code, .. } if reason_code == "budget_exceeded")
+    );
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::BUDGET_EXCEEDED)
+    );
 }
 
 #[tokio::test]

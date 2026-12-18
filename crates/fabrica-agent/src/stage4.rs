@@ -664,7 +664,6 @@ impl IssueAgentRunner {
         let review_output: ReviewOutput = match stage_attempt {
             StageAttemptOutcome::Cancelled => return Ok(CycleOutcome::Shutdown),
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                self.emit_budget_exceeded(corr, "issue", spent, limit);
                 return self
                     .handle_stage4_terminal_failure(
                         pr,

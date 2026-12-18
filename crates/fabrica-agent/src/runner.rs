@@ -3400,7 +3400,6 @@ impl IssueAgentRunner {
             match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                    self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
                     return Ok(LocalGateOutcome::Escalated {
                         stage: Stage::CiFix,
                         reason_code: "budget_exceeded".to_string(),
@@ -4049,26 +4048,6 @@ impl IssueAgentRunner {
             level,
             events::CI_RUN_COMPLETED,
             &record_corr,
-            self.ports.runtime.now_utc(),
-            fields,
-        ));
-    }
-
-    pub(crate) fn emit_budget_exceeded(
-        &self,
-        corr: &CorrelationContext,
-        scope: &str,
-        credits_used: f64,
-        credit_limit: f64,
-    ) {
-        let mut fields = Map::new();
-        fields.insert("scope".to_string(), json!(scope));
-        fields.insert("credits_used".to_string(), json!(credits_used));
-        fields.insert("credit_limit".to_string(), json!(credit_limit));
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::BUDGET_EXCEEDED,
-            corr,
             self.ports.runtime.now_utc(),
             fields,
         ));

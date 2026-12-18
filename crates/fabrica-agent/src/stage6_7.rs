@@ -1033,7 +1033,6 @@ impl IssueAgentRunner {
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
-                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,

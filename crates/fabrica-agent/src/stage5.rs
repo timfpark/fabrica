@@ -215,7 +215,8 @@ impl IssueAgentRunner {
         if let Some(limit) = issue_budget.limit()
             && issue_budget.spent() >= limit
         {
-            self.emit_budget_exceeded(&base_corr, "issue", issue_budget.spent(), limit);
+            self.stages()
+                .emit_issue_budget_exceeded(&base_corr, issue_budget.spent(), limit);
             drop(initial_setup);
             return self
                 .escalate_pr_to_human(
@@ -704,7 +705,6 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                                self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 let detail = format!(
@@ -1523,7 +1523,6 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                                self.emit_budget_exceeded(&ci_corr, "issue", spent, limit);
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 return self
@@ -2348,7 +2347,6 @@ impl IssueAgentRunner {
                         }
                         StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                             let _ = self.ports.git.abort_merge(worktree.path());
-                            self.emit_budget_exceeded(&sync_corr, "issue", spent, limit);
                             let _ = worktree.cleanup();
                             drop(sync);
                             return self
