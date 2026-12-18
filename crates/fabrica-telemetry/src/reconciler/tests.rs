@@ -1225,7 +1225,7 @@ async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: 
         ReconcilerConfig::for_repos([repo, other]),
     );
     let sweep = async |repo: &str, now| {
-        let since = reconciler.compute_sweep_since(repo, now);
+        let since = reconciler.initial_sweep_since(now);
         reconciler.reconcile_sweep(repo, since, now).await.unwrap()
     };
     if let Some(now) = previous {
@@ -1247,6 +1247,7 @@ async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: 
     let now = dt("2026-12-11T10:30:00Z");
     let partial = sweep(repo, now).await;
     assert_eq!(partial.failed_issues, 1);
+    assert_eq!(reconciler.repo_sync_statuses()[0].last_synced_at, previous);
     assert_eq!(partial.issues_reconciled, 1);
     assert!(store.get_issue_lifecycle(repo, 30).await.unwrap().is_none());
     assert!(store.get_issue_lifecycle(repo, 31).await.unwrap().is_some());
@@ -1650,10 +1651,7 @@ async fn active_and_sweep_isolate_per_issue_errors_and_abort_on_rate_limit_or_au
         .unwrap();
     assert_eq!(active_summary.failed_issues, 1);
     assert_eq!(active_summary.issues_reconciled, 1);
-    assert_eq!(
-        reconciler.repo_sync_statuses()[0].last_synced_at,
-        Some(dt("2026-12-11T10:25:00Z"))
-    );
+    assert_eq!(reconciler.repo_sync_statuses()[0].last_synced_at, None);
 
     // Sweep also isolates a per-issue timeline failure and does not cache sweep ETag
     let snap_fail = GitHubIssueSnapshot {

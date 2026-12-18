@@ -22,6 +22,7 @@ pub struct WebhookProcessingStatus {
 #[derive(Default)]
 struct ReceiptStatus {
     last_received_at: Option<DateTime<Utc>>,
+    projection_lag_ms: Option<i64>,
     failed: BTreeSet<WebhookDeliveryKey>,
 }
 
@@ -76,6 +77,30 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 || state.repair_scan_failed
                 || receipts.is_some_and(|r| !r.failed.is_empty())
                 || state.failed_repairs.iter().any(|(name, _)| name == repo),
+        }
+    }
+
+    pub(super) async fn report_processing(&self, now: DateTime<Utc>) {
+        match self.store.oldest_pending_webhook().await {
+            Ok(oldest) => {
+                let state = self.webhooks.processing.lock().unwrap();
+                if state.repos.is_empty() && oldest.is_none() {
+                    return;
+                }
+                (self.diagnostic_sink)(serde_json::json!({
+                    "event": "telemetry.webhook_queue",
+                    "oldest_pending_age_ms": oldest.map(|t| (now - t).num_milliseconds().max(0)),
+                }));
+                for (repo, receipts) in &state.repos {
+                    (self.diagnostic_sink)(serde_json::json!({
+                        "event": "telemetry.webhook_processing",
+                        "repo": self.redactor.redact(repo),
+                        "projection_lag_ms": receipts.projection_lag_ms,
+                        "failed_receipts": receipts.failed.len(),
+                    }));
+                }
+            }
+            Err(err) => self.log_reconcile_error("webhook_age", "*", None, &err.into()),
         }
     }
 
@@ -147,11 +172,16 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             state.latest_attempt_at = state.latest_attempt_at.max(at);
             let status = state.repos.entry(repo.clone()).or_default();
             status.last_received_at = status.last_received_at.max(Some(delivery.received_at));
-            if let Err(err) = result {
-                status.failed.insert(delivery.key);
-                self.log_reconcile_error("webhook_projection", repo, None, &err);
-            } else {
-                status.failed.remove(&delivery.key);
+            match result {
+                Err(err) => {
+                    status.failed.insert(delivery.key);
+                    self.log_reconcile_error("webhook_projection", repo, None, &err);
+                }
+                Ok(completed) => {
+                    status.failed.remove(&delivery.key);
+                    status.projection_lag_ms =
+                        Some((completed - delivery.received_at).num_milliseconds().max(0));
+                }
             }
         }
         Ok(full && progressed)
@@ -161,17 +191,18 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         &self,
         delivery: &WebhookDelivery,
         at: DateTime<Utc>,
-    ) -> Result<(), ReconcilerError> {
+    ) -> Result<DateTime<Utc>, ReconcilerError> {
         let projected = self.project_webhook(delivery, at).await?;
         for target in projected.repairs {
             self.store
                 .set_timeline_repair(&delivery.receipt.wakeup.repo, target, true)
                 .await?;
         }
+        let completed = Utc::now().max(at);
         self.store
-            .complete_webhook(delivery.key, at, Utc::now().max(at))
+            .complete_webhook(delivery.key, at, completed)
             .await?;
-        Ok(())
+        Ok(completed)
     }
 
     pub(super) async fn repair_batch(
