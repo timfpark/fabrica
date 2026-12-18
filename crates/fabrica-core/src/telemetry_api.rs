@@ -3267,6 +3267,13 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
+/// REST backfill boundary. An initial pinned lookback is not a successful sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitHubSweepCheckpoint {
+    pub since: DateTime<Utc>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
 /// Primary-key `(repo, issue_number)` tuple for `issue_lifecycles` lookups.
 pub type IssueLifecycleKey = (String, u64);
 
@@ -3347,6 +3354,14 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         metrics: &'a [MetricRecord],
     ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+
+    /// Pin the first lookback or return the existing checkpoint. Only a completed
+    /// REST sweep (`last_synced_at` set) may advance the stored boundary.
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>>;
 
     /// Commit a normalized delivery once. A duplicate never changes the existing row.
     fn insert_webhook(
@@ -3811,6 +3826,17 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded checkpoint_github_sweep [$($except)*] {
+            fn checkpoint_github_sweep<'a>(
+                &'a $self,
+                repo: &'a str,
+                checkpoint: $crate::telemetry_api::GitHubSweepCheckpoint,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<$crate::telemetry_api::GitHubSweepCheckpoint, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.checkpoint_github_sweep(repo, checkpoint)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded insert_webhook [$($except)*] {
             fn insert_webhook(
                 &$self,
@@ -4485,6 +4511,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except checkpoint_github_sweep $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except insert_webhook $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4616,6 +4645,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded schema_version [schema_version $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded checkpoint_github_sweep [checkpoint_github_sweep $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8879,6 +8909,14 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn checkpoint_github_sweep<'a>(
+                &'a self,
+                _: &'a str,
+                checkpoint: GitHubSweepCheckpoint,
+            ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+                Box::pin(ready(Ok(checkpoint)))
+            }
+
             fn insert_webhook(
                 &self,
                 _: WebhookDelivery,

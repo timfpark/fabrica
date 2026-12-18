@@ -78,10 +78,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0013_timeline_repairs",
         sql: include_str!("../migrations/0013_timeline_repairs.sql"),
     },
+    Migration {
+        version: 14,
+        name: "0014_github_sweeps",
+        sql: include_str!("../migrations/0014_github_sweeps.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 13;
+pub const LATEST_SCHEMA_VERSION: u32 = 14;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.
