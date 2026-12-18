@@ -868,6 +868,36 @@ function fitCycleTrack(
     });
 }
 
+function localRetryStage(
+  bars: readonly PhaseGanttBar[],
+  startMs: number,
+  endMs: number,
+): string | null {
+  let best: { stage: string; startMs: number; overlapMs: number } | null = null;
+  for (const bar of bars) {
+    if (bar.bucket !== "active_agent_execution" || bar.stage === null) continue;
+
+    const overlapMs =
+      Math.min(endMs, bar.endMs) - Math.max(startMs, bar.startMs);
+    if (startMs === endMs) {
+      if (startMs < bar.startMs || startMs >= bar.endMs) continue;
+    } else if (overlapMs <= 0) {
+      continue;
+    }
+
+    if (
+      best === null ||
+      overlapMs > best.overlapMs ||
+      (overlapMs === best.overlapMs &&
+        (bar.startMs < best.startMs ||
+          (bar.startMs === best.startMs && bar.stage < best.stage)))
+    ) {
+      best = { stage: bar.stage, startMs: bar.startMs, overlapMs };
+    }
+  }
+  return best?.stage ?? null;
+}
+
 function layoutCycles(
   bars: readonly PhaseGanttBar[],
   records: ReadonlyMap<string, LoopCycle>,
@@ -958,12 +988,9 @@ function layoutCycles(
       for (const agent of bar.agents) agents.add(agent);
     }
     // Nested retries return to the local_checks gate, not a runner stage.
-    if (members.length === 0 && record?.return_node === "local_checks") {
-      for (const bar of bars) {
-        if (bar.stage && bar.startMs < endMs && bar.endMs > startMs) {
-          stages.add(bar.stage);
-        }
-      }
+    if (members.length === 0 && loopId === "local_check_retry") {
+      const stage = localRetryStage(bars, startMs, endMs);
+      if (stage !== null) stages.add(stage);
     }
     if (stages.size === 0 && record?.return_node) {
       stages.add(record.return_node);

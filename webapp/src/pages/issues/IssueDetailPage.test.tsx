@@ -403,7 +403,9 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     fireEvent.mouseLeave(bar);
     expect(matches()).toHaveLength(0);
     fireEvent.focus(retry);
-    expect(inspector).toHaveTextContent("Stage 5 · Feedback");
+    expect(
+      within(inspector).getByText("Stages: Stage 5 · Feedback"),
+    ).toBeInTheDocument();
     expect(inspector).toHaveTextContent("retry-agent");
     const retryMatches = [
       expect.stringContaining("retry.started"),
