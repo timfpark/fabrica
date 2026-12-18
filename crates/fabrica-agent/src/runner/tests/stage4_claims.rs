@@ -221,21 +221,93 @@ async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
     }
 }
 
+fn record_release_warnings(runner: &mut IssueAgentRunner) -> Arc<RecordingTelemetry> {
+    let telemetry = RecordingTelemetry::new();
+    runner.ports.telemetry = telemetry.clone();
+    runner
+        .ports
+        .redactor
+        .write()
+        .unwrap()
+        .register_str("synthetic-private-value");
+    telemetry
+}
+
+fn assert_release_warnings(telemetry: &RecordingTelemetry, expected: &[&str]) {
+    let events = telemetry.events();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|e| e.event == "review.claim_release_failed")
+        .collect();
+    assert_eq!(warnings.len(), expected.len());
+    for (warning, mechanism) in warnings.iter().zip(expected) {
+        assert_eq!(warning.level, LogLevel::Warn);
+        assert_eq!(warning.pr_number, Some(60));
+        assert_eq!(warning.head_sha, Some("a".repeat(40)));
+        assert_eq!(warning.fields["mechanism"], *mechanism);
+        assert_eq!(
+            warning.fields["error"],
+            format!("GitHub operation failed: {mechanism} denied: [REDACTED]")
+        );
+        assert!(
+            !serde_json::to_string(warning)
+                .unwrap()
+                .contains("synthetic-private-value")
+        );
+    }
+}
+
 #[tokio::test]
 async fn tier2_failed_release_preserves_verification_error() {
     let github = FakeGitHub::new(FakeGitHubState {
         comment_author: Some("alpha[bot]".into()),
         get_pr_errors: VecDeque::from([None, Some("PR unavailable".into())]),
-        review_release_error: Some("release denied".into()),
+        review_release_error: Some("comment denied: synthetic-private-value".into()),
         ..stage4_final_check_state()
     });
     let mut runner = reviewer(&github, "alpha[bot]");
+    let telemetry = record_release_warnings(&mut runner);
     assert!(matches!(
         runner.run_once().await,
         Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == "PR unavailable"
     ));
+    assert_release_warnings(&telemetry, &["comment"]);
     let state = github.0.lock().unwrap();
     assert!(state.pr_labels_at_review_release.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage4_failed_unassignment_preserves_submission_and_still_releases_renewal() {
+    for fail_comment in [false, true] {
+        let (github, mut runner, _) = long_review("alpha", true);
+        let telemetry = record_release_warnings(&mut runner);
+        {
+            let mut state = github.0.lock().unwrap();
+            state.remove_assignees_error = Some("unassign denied: synthetic-private-value".into());
+            if fail_comment {
+                state.review_release_error = Some("comment denied: synthetic-private-value".into());
+            }
+        }
+        assert!(matches!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted { pr_number: 60, .. }
+        ));
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.open_prs[0].assignees, ["alpha"]);
+        if fail_comment {
+            assert_release_warnings(&telemetry, &["unassign", "comment"]);
+        } else {
+            assert_release_warnings(&telemetry, &["unassign"]);
+            assert!(
+                state
+                    .posted_comments
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("state=released")
+            );
+        }
+    }
 }
 
 fn long_review(owner: &str, repair: bool) -> (Arc<FakeGitHub>, IssueAgentRunner, Arc<LongReview>) {
