@@ -53,6 +53,7 @@ The [ingestion](./src/ingestion/tests.rs), [reconciliation](./src/reconciler/tes
 
 `POST /v1/ingest/{events,metrics,ndjson}` returns `200 OK` with `accepted`, `duplicates` and `rejected` for processed batches, including partially rejected ones.
 Each server instance writes a `telemetry.ingest_rejected` JSON warning to stderr on the first rejection per endpoint, then at most once every 60 seconds.
+If the stderr write fails, the server still returns the original ingest response.
 The next eligible rejection includes suppressed counts; idle endpoints do not flush. NDJSON lines count only under `ndjson`.
 The `reasons` object contains only nonzero counts for `deserialization`, `unsupported_schema_version`, `empty_required_field`, `non_finite_value`, `payload_too_large` or `store_rejected` (unattributed storage rejections). Warnings never include record contents or parser errors.
 
