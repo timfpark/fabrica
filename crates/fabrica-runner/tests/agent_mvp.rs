@@ -31,6 +31,9 @@ use tokio::sync::watch;
 
 #[path = "support/delivery.rs"]
 mod delivery;
+#[cfg(unix)]
+#[path = "support/reconciliation.rs"]
+mod reconciliation;
 
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
@@ -165,6 +168,8 @@ struct MockGitHubApiState {
     created_pr: Option<Value>,
     pr_labels: Vec<String>,
     posted_comments: Vec<(u64, String)>,
+    #[cfg(unix)]
+    rehearsal: Option<reconciliation::Draft>,
 }
 
 struct MockGitHubApiExecutor {
@@ -176,7 +181,9 @@ impl MockGitHubApiExecutor {
         let now_rfc2822 = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
         GhCommandOutput {
             status_code: i32::from(code >= 400),
-            stdout: format!("HTTP/2.0 {code} {reason}\r\nDate: {now_rfc2822}\r\n\r\n{body}"),
+            stdout: format!(
+                "HTTP/2.0 {code} {reason}\r\nDate: {now_rfc2822}\r\nX-RateLimit-Remaining: 4999\r\n\r\n{body}"
+            ),
             stderr: String::new(),
         }
     }
@@ -199,6 +206,10 @@ impl GhExecutor for MockGitHubApiExecutor {
         });
 
         let mut guard = self.state.lock().unwrap();
+        #[cfg(unix)]
+        if let Some(draft) = &mut guard.rehearsal {
+            return std::future::ready(draft.respond(method, endpoint, input_json.as_ref()));
+        }
         let resp = match (method, endpoint) {
             ("GET", "/versions") => Self::http(200, "OK", r#"["2022-11-28"]"#),
             ("GET", ep) if ep.ends_with("/rules/branches/main?per_page=100") => {
@@ -791,6 +802,31 @@ fn mvp_runner(
     Arc<Mutex<MockGitHubApiState>>,
     SharedBuffer,
 ) {
+    mvp_runner_with(
+        origin,
+        clone,
+        wt_base,
+        fake_copilot,
+        cli_overrides,
+        shutdown_rx,
+        |_, _| {},
+    )
+}
+
+#[cfg(unix)]
+fn mvp_runner_with(
+    origin: &Path,
+    clone: &Path,
+    wt_base: &Path,
+    fake_copilot: &Path,
+    cli_overrides: CliOverrides,
+    shutdown_rx: watch::Receiver<bool>,
+    configure: impl FnOnce(&mut RunnerPorts, &Arc<Mutex<MockGitHubApiState>>),
+) -> (
+    IssueAgentRunner,
+    Arc<Mutex<MockGitHubApiState>>,
+    SharedBuffer,
+) {
     let mut api_state = MockGitHubApiState {
         origin: origin.to_owned(),
         pr_author: "agent-alpha",
@@ -874,10 +910,10 @@ fn mvp_runner(
         cli_overrides,
         env_overrides: EnvOverrides::default(),
     };
-    let ports = RunnerPorts {
+    let mut ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
         backlog: Arc::new(GitHubBacklogAdapter::with_runtime(
-            gh_client,
+            gh_client.clone(),
             logger.clone(),
             metrics.clone(),
             "agent-alpha",
@@ -898,8 +934,9 @@ fn mvp_runner(
         redactor: shared_redactor,
     };
 
+    configure(&mut ports, &shared_api_state);
     (
-        IssueAgentRunner::new(config, ctx, ports),
+        IssueAgentRunner::new(config, ctx, ports).with_observation(gh_client),
         shared_api_state,
         log_buf,
     )

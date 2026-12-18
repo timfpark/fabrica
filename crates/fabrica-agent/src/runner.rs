@@ -1531,7 +1531,8 @@ impl IssueAgentRunner {
             let issue_num = self
                 .resolve_pr_issue_number(live_pr, Some(Stage::Review))
                 .await;
-            let corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
+            let mut corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
+            corr.head_sha = Some(live_pr.head_sha.clone());
             self.emit_tier2_review_claim(&corr, live_pr.number, queue_wait_ms);
             self.emit_tier2_ci_run_completed(
                 &corr,
