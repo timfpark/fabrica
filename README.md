@@ -101,7 +101,7 @@ Fabrica implements the full seven-stage [ADR 0002](./docs/adrs/0002-issue-agent-
 | Stage 4 | Peer code review                        | Runs read-only cross-model review at exact `headRefOid` with `origin/main` `scoped_guides`, posting `commit_id`-pinned reviews.                |
 | Stage 5 | PR convergence loop                     | Addresses review threads (5a), attributes/fixes CI failures (5b), syncs `origin/main` conflicts (5c), and escalates on exhausted limits.       |
 | Stage 6 | Merge, human gate, and backlog complete | Enforces `merge.require_human_paths` / `require-human-merge` gates; otherwise merges, closes issue, and unblocks backlog prerequisites.        |
-| Stage 7 | Follow-up discovery and cleanup         | Runs read-only `followup` session to file `needs-triage` follow-ups, emits `issue.completed`, and removes local worktrees and branches.        |
+| Stage 7 | Follow-up discovery and cleanup         | Read-only discovery normally proposes nothing. The runner files warranted `needs-triage` issues, emits `issue.completed`, and cleans up.       |
 
 ## Contributing and development
 
