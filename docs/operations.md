@@ -805,9 +805,39 @@ jq 'select(.event == "issue.completed" and .repo == "example-org/example-repo"
        followup_filing_outcome, followup_issues_filed, followup_issue_numbers}' runner.ndjson
 ```
 
-For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. A valid empty response is a measured zero, even if an internal lookup failed without signaling it to the runner. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
+For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. Count only verified distinct proposals after deduplication, before issue creation. Empty and fully covered results are measured zeros. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
 
 Compare proposals with `followup_issues_filed` and the child numbers in `followup_issue_numbers`. For `followup_filing_outcome: partial` or `failed`, inspect `followup.failed` on the same `issue_trace_id`. Do not replay sessions or file test issues.
+
+### Checking Stage 7 discovery
+
+No onboarding changes, new permissions or settings are needed. After merge the
+runner uses its existing Issues and Pull requests access to list open work,
+including drafts, held, prioritized and `needs-triage` items. It skips the
+Backlog Issue and completed pair. The lookup allows 15 seconds and three
+uncached pages of 100 items, without retries. The existing read-only session
+gets every number and title. The runner adjusts the per-body cap from 512
+down to 128 UTF-8 bytes to fit the space left after merge evidence, marking
+omissions and skipping discovery if the complete index still cannot fit.
+It may use up to five targeted read-only views to clarify plausible matches
+if read access is provisioned. It compares triggers, causes and fixes, not
+keywords. Only `open_work_check: distinct` permits filing.
+
+On the next normal delivery, compare `followup.discovery` counts and redacted
+summary with `gh issue list --state open --limit 300` and
+`gh pr list --state open --limit 300` in the repository. Check
+`issue.completed.followup_issue_numbers` against the new `needs-triage` issues.
+The snapshot is not a lock against simultaneous filings. Measure overlap among
+new filings on subsequent deliveries, tracking skipped comparisons separately;
+do not replay merges or bulk-edit old tickets.
+
+For `followup.failed` with `open_work_unavailable`, check access, pagination and
+`gh api rate_limit`. For `open_work_incomplete`, compare the reported bytes with
+`prompts.budgets.total_prompt_bytes`: the index never displaces merge evidence.
+Both skip discovery without posting a comment. For `open_work_unverified`,
+inspect the cited work manually; independently verified proposals can still
+be filed. A skipped discovery emits `issue.completed` with
+`outcome: completed_followup_skipped`, not a successful no-match result.
 
 ### Releasing a paired hold
 

@@ -1750,6 +1750,42 @@ impl<E: GhExecutor> GhClient<E> {
         Ok((issues_only, resp))
     }
 
+    /// The repository issues collection also includes open PRs, including drafts.
+    pub(crate) async fn followup_open_work(&self, repo: &str) -> Result<Vec<GhIssue>, GhError> {
+        let limit = self.max_pagination_pages.min(3);
+        let mut endpoint = format!("/repos/{repo}/issues?state=open&per_page=100");
+        let mut work = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..limit {
+            let response = self
+                .request("GET", &endpoint, None, false, RequestPolicy::SingleAttempt)
+                .await?;
+            let page: Vec<GhIssue> = serde_json::from_str(&response.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+            if response.status_code != 200
+                || page.len() > 100
+                || page.iter().any(|item| {
+                    !item.state.eq_ignore_ascii_case("open") || !seen.insert(item.number)
+                })
+            {
+                return Err(GhError::Pagination("inconsistent open work page".into()));
+            }
+            work.extend(page);
+            let Some(link) = response.link else {
+                return Ok(work);
+            };
+            let Some(next) = parse_next_link_endpoint(&link, &self.api_base_url)
+                .map_err(|e| GhError::Pagination(self.redact(&e.to_string())))?
+            else {
+                return Ok(work);
+            };
+            endpoint = next;
+        }
+        Err(GhError::Pagination(format!(
+            "open work exceeds the {limit}-page limit"
+        )))
+    }
+
     pub(crate) async fn list_decomposition_candidates(
         &self,
         repo: &str,
@@ -6585,6 +6621,62 @@ X-RateLimit-Remaining: 4990\r\n\
     fn check_client(responses: Vec<GhCommandOutput>) -> GhClient<MockGhExecutor> {
         GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
             .without_sleep()
+    }
+
+    #[tokio::test]
+    async fn followup_reads_unfiltered_open_issues_and_draft_prs_across_pages() {
+        let client = check_client(vec![
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/issues?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+                r#"[{"number":8,"title":"Meter","state":"open","body":"Lost on restart","labels":[{"name":"needs-human"}]},
+                    {"number":7,"title":"Queue","state":"open","body":"Already prioritized"}]"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"number":6,"title":"Persist","state":"open","body":"Store before exit","pull_request":{},"draft":true}]"#,
+            ),
+        ]);
+        let work = client.followup_open_work("example/demo").await.unwrap();
+        assert_eq!(work.len(), 3);
+        assert_eq!(work[0].labels[0].name, "needs-human");
+        assert_eq!(work[1].number, 7);
+        assert!(work[2].pull_request.is_some());
+        assert_eq!(work[2].body.as_deref(), Some("Store before exit"));
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].args[4],
+            "/repos/example/demo/issues?state=open&per_page=100"
+        );
+        assert!(calls.iter().all(|call| call.args[3] == "GET"));
+    }
+
+    #[tokio::test]
+    async fn followup_never_returns_partial_or_rate_limited_results() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/demo/issues?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":8,"title":"Meter","state":"open","body":"Lost on restart"}]"#,
+        );
+        let capped = check_client(vec![first.clone()]).with_max_pagination_pages(1);
+        assert!(matches!(
+            capped.followup_open_work("example/demo").await,
+            Err(GhError::Pagination(_))
+        ));
+        let limited = check_client(vec![
+            first,
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 429 Too Many Requests\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+        ]);
+        assert!(matches!(
+            limited.followup_open_work("example/demo").await,
+            Err(GhError::ApiStatus {
+                status_code: 429,
+                ..
+            })
+        ));
     }
 
     fn existing_run() -> GhCommandOutput {

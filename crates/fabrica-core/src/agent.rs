@@ -1593,6 +1593,12 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
     ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
 
+    /// Fresh, unfiltered open issues and PRs (including drafts). Never return a partial list.
+    fn followup_open_work<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>>;
+
     fn get_issue_uncached<'a>(
         &'a self,
         repo: &'a str,

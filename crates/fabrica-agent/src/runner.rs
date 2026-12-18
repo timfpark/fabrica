@@ -3946,7 +3946,7 @@ impl IssueAgentRunner {
             .map_err(|e| AgentError::Prompt(e.to_string()))
     }
 
-    fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
+    pub(crate) fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
         self.ports
             .git
             .load_prompt_overrides(&self.config.prompts.dir, stage)
@@ -4542,6 +4542,7 @@ mod tests {
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
+    mod stage7_open_work;
     mod tier1_reclaim;
     mod wakeup;
 
@@ -4725,6 +4726,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
         links: Vec<IssueLinkMutation>,
@@ -4947,6 +4949,20 @@ mod tests {
                     return Err(AgentPortError::GitHub(error));
                 }
                 Ok(state.open_prs.clone())
+            })
+        }
+
+        fn followup_open_work<'a>(
+            &'a self,
+            _repo: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .followup_work
+                    .take()
+                    .unwrap_or_else(|| Ok(vec![]))
             })
         }
 
@@ -6218,6 +6234,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        origin_files: HashMap<String, String>,
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
@@ -6247,6 +6264,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                origin_files: HashMap::new(),
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
@@ -6319,6 +6337,9 @@ mod tests {
         }
 
         fn read_origin_main_file(&self, relative_path: &str) -> Option<String> {
+            if let Some(file) = self.origin_files.get(relative_path) {
+                return Some(file.clone());
+            }
             match relative_path {
                 "AGENTS.md" => Some("Synthetic AGENTS guide".to_string()),
                 "docs/adrs/README.md" => Some(
@@ -8117,6 +8138,12 @@ mod tests {
             r: &'a str,
         ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
             self.inner.list_open_prs(r)
+        }
+        fn followup_open_work<'a>(
+            &'a self,
+            r: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            self.inner.followup_open_work(r)
         }
         fn get_issue_uncached<'a>(
             &'a self,
@@ -20383,6 +20410,7 @@ mod tests {
     #[tokio::test]
     async fn stage6_and_stage7_merge_close_issue_complete_backlog_and_file_triage_followups() {
         let stranded = FollowupProposal {
+            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
             category: FollowupCategory::Bug,
             title: "Resume approved PRs after CI finishes".into(),
             rationale: "Approval during pending CI leaves the PR off both queues after CI passes."
@@ -20393,6 +20421,7 @@ mod tests {
             source_refs: vec!["PR #101 review:1, queue selection".into()],
         };
         let lock_rule = FollowupProposal {
+            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
             category: FollowupCategory::Conventions,
             title: "Require a lease recheck in the backlog editing guide".into(),
             rationale: "Two edits following the guide overwrote newer rows after lease expiry."

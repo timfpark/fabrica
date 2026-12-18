@@ -667,6 +667,7 @@ mod tests {
             ),
         ] {
             let proposal = FollowupProposal {
+                open_work_check: crate::output::OpenWorkCheck::Distinct,
                 category: FollowupCategory::Bug,
                 title: "Repair the helper".into(),
                 rationale: "Found during review.".into(),
@@ -692,6 +693,7 @@ mod tests {
     #[test]
     fn format_followup_issue_body_includes_category_backlinks_and_triage_notice() {
         let proposal = FollowupProposal {
+            open_work_check: crate::output::OpenWorkCheck::Distinct,
             category: FollowupCategory::Conventions,
             title: "Document Stage 6 reserved-path rules in AGENTS.md".to_string(),
             rationale: "Peer review surfaced missing guidance on reserved paths.".to_string(),

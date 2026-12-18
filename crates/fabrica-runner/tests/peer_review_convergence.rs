@@ -815,6 +815,21 @@ impl GhExecutor for MultiAgentMockGh {
             return Ok(http_ok(json!({ "check_runs": runs })));
         }
 
+        if method == "GET" && endpoint.ends_with("/issues?state=open&per_page=100") {
+            let mut work = vec![json!({
+                "number": 401, "state": "open", "title": "Update examples",
+                "body": "Refresh the feature guide examples.", "pull_request": {}, "draft": true
+            })];
+            for (number, (title, body, ..)) in &st.issues {
+                if !st.closed_issues.contains(number) {
+                    work.push(json!({
+                        "number": number, "state": "open", "title": title, "body": body
+                    }));
+                }
+            }
+            return Ok(http_ok(Value::Array(work)));
+        }
+
         // Assigned open issues list
         if method == "GET" && endpoint.contains("/issues?state=open&assignee=") {
             let assignee = endpoint
@@ -1383,8 +1398,10 @@ elif grep -q 'stage (`conflict_resolution`)' "$PROMPT_FILE"; then
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"conflict_resolution\",\"summary\":\"Kept both functions\",\"status\":\"resolved\",\"resolved_files\":[{\"path\":\"src/lib.rs\",\"resolution_summary\":\"Preserved both functions\"}],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
+  grep -q 'issue #13 .*Dependent story' "$PROMPT_FILE"
+  grep -q 'PR #401 .*Refresh the feature guide examples' "$PROMPT_FILE"
   cat <<'EOF'
-{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"Identified one conventions update from peer review.\",\"proposals\":[{\"category\":\"conventions\",\"title\":\"Document feature return-value invariant in src/AGENTS.md\",\"rationale\":\"Peer review flagged undocumented return-value convention.\",\"subsystems\":[\"agent\",\"docs\"],\"body_markdown\":\"## Context\\n\\nDocument the feature() invariant in src/AGENTS.md.\",\"source_refs\":[\"PR #100 review thread PRRT_1_0\"]}]}\n```\n<!-- fabrica:output:end -->"}}
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"PR #401 covers examples, not the return-value convention.\",\"proposals\":[{\"open_work_check\":\"distinct\",\"category\":\"conventions\",\"title\":\"Document feature return-value invariant in src/AGENTS.md\",\"rationale\":\"Peer review flagged undocumented return-value convention.\",\"subsystems\":[\"agent\",\"docs\"],\"body_markdown\":\"## Context\\n\\nDocument the feature() invariant in src/AGENTS.md.\",\"source_refs\":[\"PR #100 review thread PRRT_1_0\"]}]}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 else
   exit 1
