@@ -184,6 +184,91 @@ async fn retired_update_allows_distinct_work_but_not_merge_reentry_on_same_head(
 }
 
 #[tokio::test]
+async fn retired_merge_allows_base_update_but_requires_new_head_for_merge_reentry() {
+    for operation in [DeliveryOperation::AutoMerge, DeliveryOperation::MergeQueue] {
+        let gh = github();
+        let mut first = runner(&gh, RecordingTelemetry::new());
+        let merge = DeliveryTarget {
+            operation,
+            ..target()
+        };
+        record(&mut first, &merge, DeliveryPhase::Intent).await;
+        retire_and_clean_up(&mut first, &merge).await;
+
+        let update = DeliveryTarget {
+            operation: DeliveryOperation::Update,
+            target_sha: "c".repeat(40),
+            ..merge
+        };
+        let mut resumed = runner_at(&gh, RecordingTelemetry::new(), update.target_sha.clone());
+        record(&mut resumed, &update, DeliveryPhase::Intent).await;
+        retire_and_clean_up(&mut resumed, &update).await;
+
+        let mut retry = DeliveryTarget {
+            operation,
+            ..update
+        };
+        assert!(
+            resumed
+                .record_delivery(&retry.checkpoint(DeliveryPhase::Intent))
+                .await
+                .is_err()
+        );
+        retry.head_sha = "d".repeat(40);
+        gh.0.lock().unwrap().open_prs[0]
+            .head_sha
+            .clone_from(&retry.head_sha);
+        record(&mut resumed, &retry, DeliveryPhase::Intent).await;
+    }
+}
+
+#[tokio::test]
+async fn done_merge_blocks_new_delivery_even_on_a_new_head() {
+    let gh = github();
+    let mut runner = runner(&gh, RecordingTelemetry::new());
+    let merge = target();
+    for phase in [
+        DeliveryPhase::Intent,
+        DeliveryPhase::Followup,
+        DeliveryPhase::Done,
+    ] {
+        record(&mut runner, &merge, phase).await;
+    }
+    assert!(
+        !runner
+            .reconcile_delivery_index(&merge)
+            .await
+            .unwrap()
+            .indexed
+    );
+
+    let head_sha = "d".repeat(40);
+    gh.0.lock().unwrap().open_prs[0]
+        .head_sha
+        .clone_from(&head_sha);
+    for operation in [
+        DeliveryOperation::Update,
+        DeliveryOperation::AutoMerge,
+        DeliveryOperation::MergeQueue,
+    ] {
+        let next = DeliveryTarget {
+            head_sha: head_sha.clone(),
+            operation,
+            ..target()
+        };
+        assert!(
+            runner
+                .record_delivery(&next.checkpoint(DeliveryPhase::Intent))
+                .await
+                .is_err()
+        );
+    }
+    let state = gh.0.lock().unwrap();
+    assert_eq!(state.added_labels.len(), 1);
+    assert_eq!(state.posted_comments.len(), 3);
+}
+
+#[tokio::test]
 async fn crash_after_intent_repairs_only_the_index_then_finishes_once() {
     let gh = github();
     let t = target();
