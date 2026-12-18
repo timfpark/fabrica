@@ -1,0 +1,39 @@
+# Standalone host proxy, not a dashboard site. Supply a trusted full chain and key.
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 2s
+			read_body 4s
+			write 9s
+			idle 15s
+		}
+	}
+}
+
+https://{$HOOK_HOST:hooks.example.org} {
+	bind {$HOOK_BIND:127.0.0.1}
+	tls {$HOOK_CHAIN} {$HOOK_KEY}
+
+	@delivery {
+		method POST
+		expression `{http.request.uri} == "/v1/webhooks/github"`
+	}
+	handle @delivery {
+		request_body {
+			max_size 1048576
+		}
+		reverse_proxy 127.0.0.1:{$FABRICA_TELEMETRY_PORT:8080} {
+			unhealthy_request_count 16
+			transport http {
+				max_conns_per_host 16
+				dial_timeout 1s
+				response_header_timeout 8s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
