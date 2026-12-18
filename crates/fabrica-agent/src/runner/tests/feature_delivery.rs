@@ -1,0 +1,194 @@
+use super::*;
+use crate::runner::delivery::{Mode, descriptor, run};
+
+#[tokio::test]
+async fn once_claims_one_issue_and_returns_after_publication() {
+    let github = FakeGitHub::new(FakeGitHubState {
+        issues: HashMap::from([(11, base_issue(11, &[], &[]))]),
+        ..Default::default()
+    });
+    let backlog = FakeBacklog::new(
+        BacklogScanSnapshot {
+            eligible_items: vec![EligibleBacklogItem {
+                issue_number: 11,
+                subsystems: vec!["agent".into()],
+            }],
+            ..Default::default()
+        },
+        vec![],
+    );
+    let stages = ready_and_impl_stage_runner();
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        backlog.clone(),
+        FakeGitWorkspace::new(),
+        stages.clone(),
+        FakeLocalChecks::new(vec![gate_result(true, 0, "passed")]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+
+    let summary = run(&mut runner, Mode::Once).await.unwrap();
+    assert_eq!(summary.cycles_executed, 1);
+    assert!(matches!(
+        summary.last_outcome,
+        CycleOutcome::PrOpened {
+            issue_number: 11,
+            pr_number: 100,
+            ..
+        }
+    ));
+    assert_eq!(github.0.lock().unwrap().created_prs.len(), 1);
+    assert_eq!(
+        *backlog.recorded_mutations.lock().unwrap(),
+        [
+            BacklogMutation::claim(11, "agent-alpha"),
+            BacklogMutation::pr_opened(11, "agent-alpha", 100)
+        ]
+    );
+    assert_eq!(
+        *stages.invoked_stages.lock().unwrap(),
+        [
+            (Stage::Readiness.into(), None),
+            (Stage::Implementation.into(), None)
+        ]
+    );
+    let topology = descriptor();
+    let events = telemetry.events();
+    assert!(events.iter().any(|e| e.event == events::PR_OPENED));
+    for event in events {
+        assert_eq!(event.workflow, topology.workflow_id);
+        if event.stage.is_some() {
+            assert!(topology.nodes.iter().any(|n| n.stage_id == event.stage));
+        }
+    }
+}
+
+#[tokio::test]
+async fn continuous_reselects_after_queueing_then_sleeps_only_when_idle() {
+    let head = "a".repeat(40);
+    let github = FakeGitHub::new(FakeGitHubState {
+        issues: HashMap::from([(12, base_issue(12, &["agent-alpha"], &[]))]),
+        open_prs: vec![make_pr(95, 12, "agent-alpha", &head, &[], &[])],
+        check_runs: HashMap::from([(head, green_ci())]),
+        ..Default::default()
+    });
+    let git = FakeGitWorkspace::new();
+    let runtime = FakeRuntime::shutting_down_after(1);
+    let heartbeat = Arc::new(RecordingHeartbeat::default());
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        runtime.clone(),
+        RecordingTelemetry::new(),
+    )
+    .with_heartbeat(heartbeat.clone());
+
+    let summary = run(&mut runner, Mode::Continuous).await.unwrap();
+    assert_eq!(summary.cycles_executed, 2);
+    assert_eq!(summary.last_outcome, CycleOutcome::Shutdown);
+    assert_eq!(heartbeat.snapshot().state, RunnerState::Draining);
+    assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *runtime.sleeps.lock().unwrap(),
+        [Duration::from_secs(
+            runner.config().polling.interval_seconds
+        )]
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.added_labels, [(95, vec![LABEL_NEEDS_REVIEW.into()])]);
+    assert_eq!(state.check_runs_calls.len(), 3);
+    assert_eq!(state.merge_pr_attempts, 0);
+}
+
+#[tokio::test]
+async fn restart_respects_human_hold_then_resumes_owned_pr_before_peer_work() {
+    let head = "b".repeat(40);
+    let github = FakeGitHub::new(FakeGitHubState {
+        issues: HashMap::from([(12, base_issue(12, &[], &[LABEL_NEEDS_HUMAN]))]),
+        open_prs: vec![make_pr(95, 12, "agent-alpha", &head, &[], &[])],
+        check_runs: HashMap::from([(head.clone(), green_ci())]),
+        ..Default::default()
+    });
+    let author = || {
+        make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+    };
+    let blocked = run(&mut author(), Mode::Once).await.unwrap();
+    assert_eq!(blocked.last_outcome, CycleOutcome::Idle);
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.added_labels, []);
+        assert_eq!(state.pr_reviews_calls, 0);
+        state.issues.get_mut(&12).unwrap().labels.clear();
+        let peer = "c".repeat(40);
+        state.open_prs.push(make_pr(
+            96,
+            13,
+            "agent-beta",
+            &peer,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        ));
+        state.check_runs.insert(peer, green_ci());
+    }
+    let resumed = run(&mut author(), Mode::Once).await.unwrap();
+    assert_eq!(
+        resumed.last_outcome,
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 12,
+            pr_number: 95,
+            head_sha: head
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.added_labels, [(95, vec![LABEL_NEEDS_REVIEW.into()])]);
+    assert_eq!(state.submitted_reviews, []);
+}
+
+#[tokio::test]
+async fn update_mode_samples_startup_baseline_and_exits_before_idle_sleep() {
+    let before = "d".repeat(40);
+    let after = "e".repeat(40);
+    let git = FakeGitWorkspace::new();
+    *git.origin_main_shas.lock().unwrap() =
+        VecDeque::from([Ok(Some(before.clone())), Ok(Some(after.clone()))]);
+    let runtime = FakeRuntime::shutting_down_after(1);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        FakeGitHub::new(FakeGitHubState::default()),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        runtime.clone(),
+        RecordingTelemetry::new(),
+    );
+    let summary = run(&mut runner, Mode::UntilMainUpdate { baseline_sha: None })
+        .await
+        .unwrap();
+    assert_eq!(summary.cycles_executed, 1);
+    assert_eq!(
+        summary.last_outcome,
+        CycleOutcome::UpdateAvailable {
+            baseline_sha: before,
+            remote_sha: after
+        }
+    );
+    assert_eq!(git.refresh_config_calls.load(Ordering::SeqCst), 1);
+    assert!(runtime.sleeps.lock().unwrap().is_empty());
+}
