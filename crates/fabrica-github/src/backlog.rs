@@ -407,13 +407,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             self.corr_for(Some(mutation.issue_number())),
         )
         .with_dependency_source(self.dependency_source);
-        // Unlike an eligibility scan, cycle validation includes prerequisites of owned rows.
-        let mut issues = Vec::new();
-        for (_, row) in doc.valid_rows() {
-            issues.push(row.issue_number);
-            issues.extend_from_slice(&row.prerequisites);
-        }
-        resolver.prefetch_issue_states(&issues).await?;
+        resolver.prefetch_for_backlog(&doc).await?;
         Ok(doc.verify_acyclic(&resolver.same_repo_native_edges()).err())
     }
 
