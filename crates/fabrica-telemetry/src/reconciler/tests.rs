@@ -815,7 +815,10 @@ async fn reconciled_snapshots_do_not_resolve_a_recurrence_after_the_native_event
             "timeline",
         );
         if let Some(pr) = pr {
-            reconciler.reconcile_escalation_pr(repo, pr).await.unwrap();
+            reconciler
+                .reconcile_escalation_pr(repo, pr, None)
+                .await
+                .unwrap();
         }
         for _ in 0..2 {
             reconciler
@@ -1204,6 +1207,160 @@ async fn active_poll_discovers_participants_and_skips_terminal_issues() {
         .await
         .unwrap();
     assert_eq!(second.issues_reconciled, 0);
+}
+
+#[tokio::test]
+async fn delayed_pr_blockers_refresh_only_current_terminal_links() {
+    use crate::issues::IssuesQueryService;
+    use crate::stream::StreamNotification;
+    use fabrica_core::telemetry_api::PhaseBucket;
+
+    let repo = "octo/demo";
+    let now = dt("2026-12-11T11:05:00Z");
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let hub = TelemetryEventHub::new();
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::clone(&client),
+        ReconcilerConfig::default(),
+    )
+    .with_event_hub(hub.clone());
+    let poll = || reconciler.reconcile_active_issues(repo, now);
+    let issues = IssuesQueryService::new(Arc::clone(&store));
+    let timeline = || issues.get_issue_timeline(repo, 61, now);
+    let pr = merged_pr_snapshot();
+    for issue in [61, 62] {
+        client.set_issue_snapshot(
+            repo,
+            GitHubIssueSnapshot {
+                state: "closed".into(),
+                closed_at: pr.merged_at,
+                ..open_snapshot(issue)
+            },
+            "closed",
+        );
+        store
+            .ingest_events(&[make_runner_event(
+                events::ESCALATION_TRIGGERED,
+                "agent",
+                None,
+                issue,
+                Some(pr.number),
+                pr.created_at,
+                Map::new(),
+            )])
+            .await
+            .unwrap();
+    }
+    // The second issue moved to another PR after the original escalation.
+    store
+        .ingest_events(&[make_runner_event(
+            events::PR_OPENED,
+            "agent",
+            None,
+            62,
+            Some(224),
+            pr.created_at + ChronoDuration::minutes(1),
+            Map::new(),
+        )])
+        .await
+        .unwrap();
+    client.set_pr_snapshot(repo, pr.clone(), "merged");
+    client.set_pr_snapshot(
+        repo,
+        GitHubPrSnapshot {
+            number: 224,
+            ..pr.clone()
+        },
+        "other",
+    );
+    client.set_timeline_error(
+        repo,
+        pr.number,
+        GitHubTimelineClientError::Request("temporary".into()),
+    );
+    let first = poll().await.unwrap();
+    assert_eq!((first.failed_issues, first.issues_reconciled), (1, 2));
+    let initial = timeline().await.unwrap().unwrap().summary;
+    assert_eq!(initial.status, IssueLifecycleStatus::Merged);
+    assert!(initial.closed_at.is_some());
+    assert_eq!(initial.human_wait_ms, 0);
+    let other = store.get_issue_lifecycle(repo, 62).await.unwrap().unwrap();
+    assert_eq!(other.pr_number, Some(224));
+
+    let mut rx = hub.subscribe();
+    client.state.lock().unwrap().timeline_errors.clear();
+    let label = |id: &str, action: &str, minute| StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "pr".into(),
+        entity_number: pr.number,
+        github_event_id: id.into(),
+        event_type: action.into(),
+        actor: None,
+        label_name: Some("needs-human".into()),
+        pr_number: Some(pr.number),
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: pr.created_at + ChronoDuration::minutes(minute),
+    };
+    // At the same instant "10" precedes "2" lexically, leaving the blocker cleared.
+    let mut rows = vec![
+        label("2", "unlabeled", 15),
+        label("10", "labeled", 15),
+        label("1", "labeled", 10),
+    ];
+    client.set_timeline(repo, pr.number, rows.clone(), "recovered");
+    let recovered = poll().await.unwrap();
+    assert_eq!(
+        (recovered.failed_issues, recovered.issues_reconciled),
+        (0, 1)
+    );
+    let corrected = timeline().await.unwrap().unwrap();
+    let wait: u64 = corrected
+        .phase_spans
+        .iter()
+        .filter(|span| span.bucket == PhaseBucket::HumanWait)
+        .map(|span| span.duration_ms)
+        .sum();
+    assert_eq!(wait, 300_000);
+    assert_eq!(corrected.summary.human_wait_ms, wait);
+    assert!(
+        matches!(rx.try_recv().unwrap(), StreamNotification::LifecycleUpdated { lifecycle, .. } if lifecycle == corrected.summary)
+    );
+    assert_eq!(
+        store.get_issue_lifecycle(repo, 62).await.unwrap().unwrap(),
+        other
+    );
+
+    assert_eq!(poll().await.unwrap().issues_reconciled, 0, "304");
+    rows.reverse();
+    client.set_timeline(repo, pr.number, rows.clone(), "replay");
+    assert_eq!(
+        poll().await.unwrap().issues_reconciled,
+        0,
+        "identical facts"
+    );
+    let mut unrelated = label("3", "labeled", 70);
+    unrelated.label_name = Some("documentation".into());
+    rows.push(unrelated);
+    client.set_timeline(repo, pr.number, rows.clone(), "unrelated");
+    assert_eq!(poll().await.unwrap().issues_reconciled, 0);
+
+    // A corrected timestamp updates an existing key without inserting a row.
+    rows[0].occurred_at += ChronoDuration::minutes(2);
+    client.set_timeline(repo, pr.number, rows, "correction");
+    store.fail_next_lifecycle_upsert("transient write failure");
+    assert_eq!(poll().await.unwrap().failed_issues, 1);
+    assert!(rx.is_empty());
+    assert_eq!(poll().await.unwrap().issues_reconciled, 1);
+    assert_eq!(
+        timeline().await.unwrap().unwrap().summary.human_wait_ms,
+        180_000
+    );
+    assert_eq!(poll().await.unwrap().issues_reconciled, 0);
+    assert_eq!(client.issue_snapshot_calls(repo, 61), 1);
+    assert_eq!(client.issue_snapshot_calls(repo, 62), 1);
 }
 
 #[tokio::test]

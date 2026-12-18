@@ -192,7 +192,8 @@ impl Escalation {
     }
 }
 
-pub(crate) fn blocker(label: &str) -> Option<&'static str> {
+/// Canonical label for a human-wait blocker on an issue or PR.
+pub fn blocker(label: &str) -> Option<&'static str> {
     [LABEL_NEEDS_HUMAN, LABEL_NEEDS_CLARIFICATION]
         .into_iter()
         .find(|name| name.eq_ignore_ascii_case(label))
