@@ -6,8 +6,8 @@ use fabrica_core::telemetry::LogRecord;
 use fabrica_core::telemetry_api::{
     IssueLifecycleSummary, MAX_TOPOLOGY_UNITS, ObservedWorkflow, TelemetryStoreError,
     TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
-    TopologyStatus, UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
-    WorkflowTransitionItem,
+    TopologyStatus, TopologyWrite, UnitTopologyProjection, WorkflowLoopCycleItem,
+    WorkflowStageExecutionRecord, WorkflowTransitionItem,
 };
 use rusqlite::{Connection, Transaction, params, params_from_iter, types::Value};
 
@@ -36,20 +36,45 @@ pub(crate) fn replace(
     conn: &mut Connection,
     unit: &UnitTopologyProjection,
     lifecycle: Option<&IssueLifecycleSummary>,
-) -> Result<(), TelemetryStoreError> {
+    mode: TopologyWrite,
+) -> Result<bool, TelemetryStoreError> {
     if let Some(summary) = lifecycle {
         unit.validate_lifecycle(summary)?;
     }
     let tx = conn.transaction().map_err(db_error)?;
     let workflow = unit.workflow.as_str();
     let issue = opt_u64_to_i64(unit.issue_number, "issue_number")?;
-    tx.execute(
-        "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
+    let sql = match mode {
+        TopologyWrite::Live => "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
             has_runner_telemetry = excluded.has_runner_telemetry, has_rows = excluded.has_rows",
-        params![unit.repo, workflow, unit.unit_key, issue, unit.has_runner_telemetry, unit.has_rows()],
-    ).map_err(db_error)?;
+        TopologyWrite::Backfill(_) => "UPDATE workflow_units SET has_runner_telemetry = ?5, has_rows = ?6
+         WHERE repo = ?1 AND workflow = ?2 AND unit_key = ?3 AND issue_number IS ?4
+           AND has_runner_telemetry IS NULL",
+    };
+    let changed = tx
+        .execute(
+            sql,
+            params![
+                unit.repo,
+                workflow,
+                unit.unit_key,
+                issue,
+                unit.has_runner_telemetry,
+                unit.has_rows()
+            ],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    if let (TopologyWrite::Backfill(previous), Some(summary)) = (mode, lifecycle)
+        && crate::store::read_lifecycle(&tx, &summary.repo, summary.issue_number)?.as_ref()
+            != previous.as_deref()
+    {
+        return Ok(false);
+    }
     for table in [
         "workflow_stage_executions",
         "workflow_transitions",
@@ -95,23 +120,32 @@ pub(crate) fn replace(
     if let Some(summary) = lifecycle {
         upsert_lifecycle(&tx, summary)?;
     }
-    tx.commit().map_err(db_error)
+    tx.commit().map_err(db_error)?;
+    Ok(true)
 }
 
 pub(crate) fn backfill(
     conn: &Connection,
-    repo: Option<&str>,
+    repos: &[String],
+    after: Option<&TopologyBackfillUnit>,
     limit: usize,
 ) -> Result<Vec<TopologyBackfillUnit>, TelemetryStoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT repo, workflow, unit_key, issue_number FROM workflow_units
-         WHERE has_runner_telemetry IS NULL AND (?1 IS NULL OR repo = ?1)
-         ORDER BY workflow, repo, unit_key LIMIT ?2",
+         WHERE has_runner_telemetry IS NULL AND (?1 = '[]' OR repo IN (SELECT value FROM json_each(?1)))
+           AND (workflow, repo, unit_key) > (?2, ?3, ?4)
+         ORDER BY workflow, repo, unit_key LIMIT ?5",
         )
         .map_err(db_error)?;
     let mut rows = stmt
-        .query(params![repo, i64::try_from(limit).unwrap_or(i64::MAX)])
+        .query(params![
+            serde_json::to_string(repos).map_err(db_error)?,
+            after.map_or("", |a| a.workflow.as_str()),
+            after.map_or("", |a| &a.repo),
+            after.map_or("", |a| &a.unit_key),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])
         .map_err(db_error)?;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {

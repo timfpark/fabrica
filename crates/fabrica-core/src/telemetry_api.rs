@@ -3325,6 +3325,14 @@ pub struct TopologyBackfillUnit {
     pub issue_number: Option<u64>,
 }
 
+/// Historical writers must still own a pending unit and the lifecycle snapshot
+/// used for attribution (including its absence for an event-only trace).
+#[derive(Debug)]
+pub enum TopologyWrite {
+    Live,
+    Backfill(Option<Box<IssueLifecycleSummary>>),
+}
+
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 ///
@@ -3540,7 +3548,22 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            self.write_unit_topology_projection(projection, lifecycle, TopologyWrite::Live)
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// Check the write condition and replace the unit in one transaction.
+    /// Return false without changes if a historical writer lost the race.
+    fn write_unit_topology_projection<'a>(
+        &'a self,
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>>;
 
     /// Count distinct observed units per workflow in the requested scope.
     fn list_observed_workflows<'a>(
@@ -3561,6 +3584,21 @@ pub trait TelemetryStore: Send + Sync {
     fn list_topology_backfill_units<'a>(
         &'a self,
         repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let repos = repo.map(str::to_owned);
+            self.topology_backfill_batch(repos.as_slice(), None, limit)
+                .await
+        })
+    }
+
+    /// Same pending selector, strictly after `(workflow, repo, unit_key)`.
+    /// An empty allowlist includes all repositories.
+    fn topology_backfill_batch<'a>(
+        &'a self,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
@@ -4174,6 +4212,19 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded write_unit_topology_projection [$($except)*] {
+            fn write_unit_topology_projection<'a>(
+                &'a $self,
+                projection: &'a $crate::telemetry_api::UnitTopologyProjection,
+                lifecycle: ::core::option::Option<&'a $crate::telemetry_api::IssueLifecycleSummary>,
+                mode: $crate::telemetry_api::TopologyWrite,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<bool, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.write_unit_topology_projection(projection, lifecycle, mode)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_observed_workflows [$($except)*] {
             fn list_observed_workflows<'a>(
                 &'a $self,
@@ -4224,6 +4275,25 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.list_topology_backfill_units(repo, limit)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded topology_backfill_batch [$($except)*] {
+            fn topology_backfill_batch<'a>(
+                &'a $self,
+                repos: &'a [::std::string::String],
+                after: ::core::option::Option<&'a $crate::telemetry_api::TopologyBackfillUnit>,
+                limit: usize,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::TopologyBackfillUnit>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.topology_backfill_batch(repos, after, limit)
             }
         });
 
@@ -4583,6 +4653,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except replace_unit_topology_projection $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except write_unit_topology_projection $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_observed_workflows $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4590,6 +4663,9 @@ macro_rules! delegate_telemetry_store {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except list_topology_backfill_units $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except topology_backfill_batch $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except get_issue_github_timeline $($rest:ident)*) => {
@@ -4669,9 +4745,11 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_events [get_issue_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_workflow_run_events [get_workflow_run_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded replace_unit_topology_projection [replace_unit_topology_projection $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded write_unit_topology_projection [write_unit_topology_projection $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_observed_workflows [list_observed_workflows $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded query_topology_projections [query_topology_projections $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_topology_backfill_units [list_topology_backfill_units $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded topology_backfill_batch [topology_backfill_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_pr_issue_candidates [list_pr_issue_candidates $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_github_work_events [list_github_work_events $($rest:ident)*] { $($item:tt)* }) => {};
@@ -8971,12 +9049,13 @@ mod tests {
                 Box::pin(ready(Ok(Vec::new())))
             }
 
-            fn replace_unit_topology_projection<'a>(
+            fn write_unit_topology_projection<'a>(
                 &'a self,
                 _: &'a UnitTopologyProjection,
                 _: Option<&'a IssueLifecycleSummary>,
-            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-                Box::pin(ready(Ok(())))
+                _: TopologyWrite,
+            ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+                Box::pin(ready(Ok(true)))
             }
 
             fn list_observed_workflows<'a>(
@@ -8994,9 +9073,10 @@ mod tests {
                 Box::pin(ready(Ok(TopologyProjectionPage::default())))
             }
 
-            fn list_topology_backfill_units<'a>(
+            fn topology_backfill_batch<'a>(
                 &'a self,
-                _: Option<&'a str>,
+                _: &'a [String],
+                _: Option<&'a TopologyBackfillUnit>,
                 _: usize,
             ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
                 Box::pin(ready(Ok(Vec::new())))

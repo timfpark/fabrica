@@ -30,6 +30,7 @@ estimated_reading_time: 1
 * Exposes `fabrica-telemetry-api healthcheck` for exec-form container health checks and `fabrica-telemetry-api openapi` to emit the deterministic OpenAPI 3.1.0 specification committed at `crates/fabrica-telemetry-api/openapi.json`.
 * Serves [scoped escalation summaries](../fabrica-telemetry/README.md#work-level-escalations) on the authenticated Fleet snapshot and `fleet.updated` stream using the same OpenAPI schema.
 * Hosts `tests/store_conformance.rs`, including ADR 0017 topology and [work-level escalation](../fabrica-telemetry/README.md#work-level-escalations) parity checks against the in-memory reference, SQLite, and PostgreSQL (when `FABRICA_TEST_POSTGRES_URL` is set), plus SQLite restart, fresh-schema and upgrade tests.
+  * Topology backfill checks cover mixed issue and run pages, empty projections, repository isolation, stale writes and resuming after a SQLite restart.
   * `store_conformance/webhooks.rs` checks ADR 0024 receipt races, retries and retention across the same stores, plus SQL upgrade, rollback, stored fields and worker restart after commit, fact writes and lifecycle publication.
   * The same suite checks repository-scoped sweep checkpoints and compares HTTP backfill after a failed page and SQLite restart with uninterrupted polling.
   * The same suite compares repaired issue and PR histories and Fleet escalations with REST-only evidence, including equal-time label cycles, closure and reopening, duplicate deliveries and a transition at the refresh boundary.

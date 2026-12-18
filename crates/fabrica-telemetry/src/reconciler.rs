@@ -10,7 +10,8 @@ use fabrica_core::telemetry_api::{
     GitHubTimelineBatch, GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget,
     IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, RepoSyncStatus,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineDecompositionInput, UnitTopologyProjection, decompose_issue_timeline,
+    TimeRangeQuery, TimelineDecompositionInput, TimelinePhaseBreakdown, UnitTopologyProjection,
+    decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+mod backfill;
 mod drain;
 pub use drain::WebhookProcessingStatus;
 mod projection;
@@ -51,6 +53,8 @@ pub struct ReconcilerConfig {
     pub active_poll_interval: Duration,
     pub sweep_interval: Duration,
     pub sweep_lookback: Duration,
+    /// Pending historical units per active tick across all repositories. Zero disables backfill.
+    pub topology_backfill_limit: usize,
     pub reconciler_agent: String,
     pub backlog_label: String,
 }
@@ -62,6 +66,7 @@ impl Default for ReconcilerConfig {
             active_poll_interval: Duration::from_secs(DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS),
             sweep_interval: Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECONDS),
             sweep_lookback: Duration::from_secs(DEFAULT_SWEEP_LOOKBACK_SECONDS),
+            topology_backfill_limit: 100,
             reconciler_agent: DEFAULT_RECONCILER_AGENT.to_string(),
             backlog_label: DEFAULT_BACKLOG_LABEL.to_string(),
         }
@@ -74,6 +79,17 @@ impl ReconcilerConfig {
             repos: repos.into_iter().map(Into::into).collect(),
             ..Self::default()
         }
+    }
+
+    fn allowlist(&self) -> Vec<String> {
+        self.repos
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -211,16 +227,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     /// explicit allowlist. Otherwise, repositories are dynamically discovered from
     /// fleet state, issue lifecycles, participants, and original escalation targets.
     pub async fn discover_target_repos(&self) -> Result<Vec<String>, TelemetryStoreError> {
-        let allowlist: BTreeSet<String> = self
-            .config
-            .repos
-            .iter()
-            .map(|r| r.trim())
-            .filter(|r| !r.is_empty())
-            .map(ToString::to_string)
-            .collect();
+        let allowlist = self.config.allowlist();
         if !allowlist.is_empty() {
-            return Ok(allowlist.into_iter().collect());
+            return Ok(allowlist);
         }
 
         let mut discovered = BTreeSet::new();
@@ -1250,6 +1259,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let mut active_tick = tokio::time::interval_at(start, self.config.active_poll_interval);
         active_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut after = None;
+        let mut topology_after = None;
 
         let mut sweep_tick = tokio::time::interval_at(start, self.config.sweep_interval);
         sweep_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1272,6 +1282,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 match self.repair_batch(now, after.take()).await {
                     Ok(next) => after = next,
                     Err(err) => self.log_reconcile_error("repair_queue", "*", None, &err),
+                }
+                match self.backfill_topology(now, topology_after.as_ref()).await {
+                    Ok(next) => topology_after = next,
+                    Err(err) => self.log_reconcile_error("topology_queue", "*", None, &err.into()),
                 }
             }
             self.poll_repositories(active, sweep, now).await;
@@ -1618,7 +1632,7 @@ pub(crate) fn materialize_issue_projection(
     .unwrap_or(now);
 
     let decomposition_created_at = issue_created_at.unwrap_or(now);
-    let breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
+    let mut breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
         issue_created_at: decomposition_created_at,
         triage_completed_at,
         merged_at,
@@ -1706,7 +1720,7 @@ pub(crate) fn materialize_issue_projection(
         intra_phase_loop_ms: breakdown.intra_phase_loop_ms,
         backward_loop_cycles: breakdown.backward_loop_cycles,
         intra_phase_loop_cycles: breakdown.intra_phase_loop_cycles,
-        loop_breakdown: breakdown.loop_breakdown,
+        loop_breakdown: std::mem::take(&mut breakdown.loop_breakdown),
         review_rounds,
         escalation_count,
         total_ai_credits,
@@ -1714,7 +1728,15 @@ pub(crate) fn materialize_issue_projection(
         total_output_tokens,
         updated_at,
     };
-    let topology = UnitTopologyProjection {
+    let topology = issue_topology(&lifecycle, breakdown);
+    (lifecycle, topology)
+}
+
+fn issue_topology(
+    lifecycle: &IssueLifecycleSummary,
+    breakdown: TimelinePhaseBreakdown,
+) -> UnitTopologyProjection {
+    UnitTopologyProjection {
         repo: lifecycle.repo.clone(),
         workflow: lifecycle.workflow.clone(),
         unit_key: lifecycle.issue_trace_id.clone(),
@@ -1723,8 +1745,7 @@ pub(crate) fn materialize_issue_projection(
         stage_executions: breakdown.stage_executions,
         transitions: breakdown.transitions,
         loop_cycles: breakdown.loop_cycles,
-    };
-    (lifecycle, topology)
+    }
 }
 
 fn resolve_closed_at(

@@ -30,7 +30,7 @@ use fabrica_core::telemetry_api::{
     IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
     TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, UnitTopologyProjection,
+    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -1407,12 +1407,13 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
-    fn replace_unit_topology_projection<'a>(
+    fn write_unit_topology_projection<'a>(
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(topology::replace(&self.pool, projection, lifecycle))
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(topology::replace(&self.pool, projection, lifecycle, mode))
     }
 
     fn list_observed_workflows<'a>(
@@ -1430,12 +1431,13 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(topology::page(&self.pool, query, unit_limit))
     }
 
-    fn list_topology_backfill_units<'a>(
+    fn topology_backfill_batch<'a>(
         &'a self,
-        repo: Option<&'a str>,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
-        Box::pin(topology::backfill(&self.pool, repo, limit))
+        Box::pin(topology::backfill(&self.pool, repos, after, limit))
     }
 
     fn get_issue_github_timeline<'a>(
