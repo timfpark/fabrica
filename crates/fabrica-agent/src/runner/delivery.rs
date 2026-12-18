@@ -48,6 +48,7 @@ pub async fn run(
             CycleOutcome::Shutdown | CycleOutcome::UpdateAvailable { .. } => break outcome,
             CycleOutcome::Idle => true,
             CycleOutcome::DecompositionProposed { .. }
+            | CycleOutcome::DecompositionMaterialized { .. }
             | CycleOutcome::ReadinessBounced { .. }
             | CycleOutcome::PrOpened { .. }
             | CycleOutcome::PeerReviewSubmitted { .. }

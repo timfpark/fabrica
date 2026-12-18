@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 mod commands;
+mod materialize;
 
 pub(super) const LABEL: &str = "needs-decomposition";
 const AWAITING_APPROVAL: &str = "Decomposition proposed; awaiting human approval";
@@ -60,6 +61,12 @@ fn comment_actor(comment: &AgentIssueComment) -> MarkerActor {
     let mut actor = MarkerActor::new(&comment.author);
     actor.user_type = comment.author_user_type;
     actor
+}
+
+fn issue_actor(issue: &AgentIssue) -> MarkerActor {
+    let mut author = MarkerActor::new(issue.author.as_ref().map_or("", |a| a.login.as_str()));
+    author.user_type = issue.author_user_type;
+    author
 }
 
 pub(super) fn fingerprint(text: &str) -> String {
@@ -606,51 +613,15 @@ impl IssueAgentRunner {
         adr_hash: &str,
     ) -> Result<u32, Stop> {
         let number = issue.number;
-        let corr = self.issue_corr(number, None);
-        let mut author = MarkerActor::new(issue.author.as_ref().map_or("", |a| a.login.as_str()));
-        author.user_type = issue.author_user_type;
         let policy = self
             .resolve_trusted_actor_policy_for_actors(
                 comments
                     .iter()
                     .filter(|c| c.body.contains("fabrica:decomposition"))
-                    .map(comment_actor)
-                    .chain(
-                        issue
-                            .body
-                            .contains("fabrica:lineage")
-                            .then(|| author.clone()),
-                    ),
+                    .map(comment_actor),
             )
             .await;
-        let body = extract_verified_markers(
-            &issue.body,
-            MarkerSurface::IssueBody,
-            &MarkerVerificationContext::for_issue_body(&author, number),
-            &policy,
-        );
-        self.emit_marker_rejections(
-            &corr,
-            MarkerEntityType::Issue,
-            Some(number),
-            None,
-            Some(&author.login),
-            &body.rejections,
-        );
-        let lineage = body
-            .markers
-            .iter()
-            .filter(|m| m.known_kind == KnownMarkerKind::Lineage)
-            .filter_map(|m| m.field("depth"))
-            .map(|depth| depth.parse::<u32>().unwrap_or(u32::MAX))
-            .max()
-            .unwrap_or(0);
-        let native = self
-            .ports
-            .github
-            .get_parent_chain(&self.ctx.repo, number)
-            .await?;
-        let depth = lineage.max(u32::try_from(native.len()).unwrap_or(u32::MAX));
+        let (depth, _) = self.split_ancestry(issue).await?;
         if depth >= self.config.decomposition.max_depth {
             return Err(Stop::Skip(
                 Skip::MaxDepthExceeded,
@@ -679,6 +650,58 @@ impl IssueAgentRunner {
             ));
         }
         Ok(depth)
+    }
+
+    async fn split_ancestry(&self, issue: &AgentIssue) -> Result<(u32, u64), AgentPortError> {
+        let number = issue.number;
+        let author = issue_actor(issue);
+        let policy = self
+            .resolve_trusted_actor_policy_for_actors(
+                issue
+                    .body
+                    .contains("fabrica:lineage")
+                    .then(|| author.clone()),
+            )
+            .await;
+        let body = extract_verified_markers(
+            &issue.body,
+            MarkerSurface::IssueBody,
+            &MarkerVerificationContext::for_issue_body(&author, number),
+            &policy,
+        );
+        self.emit_marker_rejections(
+            &self.issue_corr(number, None),
+            MarkerEntityType::Issue,
+            Some(number),
+            None,
+            Some(&author.login),
+            &body.rejections,
+        );
+        let native = self
+            .ports
+            .github
+            .get_parent_chain(&self.ctx.repo, number)
+            .await?;
+        let mut depth = u32::try_from(native.len()).unwrap_or(u32::MAX);
+        let mut root = native.last().copied().unwrap_or(number);
+        for marker in body
+            .markers
+            .iter()
+            .filter(|m| m.known_kind == KnownMarkerKind::Lineage)
+        {
+            let lineage = marker
+                .field("depth")
+                .expect("verified depth")
+                .parse()
+                .unwrap_or(u32::MAX);
+            if lineage >= depth {
+                depth = lineage;
+                root = marker.field("root").expect("verified root")[1..]
+                    .parse()
+                    .expect("verified issue number");
+            }
+        }
+        Ok((depth, root))
     }
 
     fn split_history<'a>(
