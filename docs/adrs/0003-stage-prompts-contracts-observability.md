@@ -460,27 +460,28 @@ Every stage payload MUST include three common envelope fields:
 
    If conflict resolution changes a PR-visible identifier (for example, an ADR number), Stage 5c can return a replacement `pr_title` (string), `pr_summary_bullets` (array of strings), or both. Each field is optional in schema version 1; omitted, `null`, or empty values leave that part unchanged. After a successful push, the runner redacts credentials, updates the requested metadata, and notes the changed fields in the `sync` comment. Summary bullets replace only `## Summary`, preserving `## Validation`, `Closes #<n>`, and trace markers.
 
-7. Stage 7 (`followup`):
+7. Stage 7 (`followup`): A clean merge should normally return this result:
 
    ```json
    {
      "schema_version": 1,
      "stage": "followup",
-     "summary": "Identified one deferred follow-up story and one repository guide update from review discussion.",
-     "proposals": [
-       {
-         "category": "feature | bug | tech_debt | conventions",
-         "title": "Add configurable OTLP batch flush interval",
-         "rationale": "Deferred during PR review to keep initial harness focused.",
-         "subsystems": ["agent", "config"],
-         "body_markdown": "## Context\n\n...",
-         "source_refs": ["PR #42 review comment on metrics.ts"]
-       }
-     ]
+     "summary": "No material follow-up remains after merge.",
+     "proposals": []
    }
    ```
 
-   Semantic invariant: `proposals` contains between `0` and `5` items (additional items are rejected by schema validation to prevent backlog noise). Proposals with `category: "conventions"` close the repository instruction-learning loop by proposing concrete updates to `AGENTS.md`, subdirectory guides, `.github/instructions/`, or `.fabrica/prompts/<stage>.append.md` whenever human or peer review feedback surfaced an undocumented repository standard or recurring mistake. The runner appends backlinks to the completed parent issue and merged PR, applies `needs-triage`, and assigns the resolved human owner per [ADR 0002](./0002-issue-agent-lifecycle.md).
+   Schema v1 accepts `0..=5` proposals. This is a safety bound, not a quota. The immutable example stays empty in appended, replaced and repair prompts. The [ADR 0002](./0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) evidence rule guides selection, not schema validation. A deferred note alone is insufficient, including for `conventions` or a follow-up of a follow-up.
+
+   For each independent root cause that qualifies, include one object in `proposals`:
+
+   * `category`: `feature`, `bug`, `tech_debt` or `conventions`.
+   * `title` and `rationale`: strings naming the work and explaining the trigger and material consequence, or the consequential commitment explicitly deferred and still unmet.
+   * `subsystems`: array of affected subsystem names.
+   * `body_markdown`: self-contained string explaining what completing the work would change. For `conventions`, name the guide or prompt and the failure the change would prevent.
+   * `source_refs`: array of strings citing the merged code or review evidence, including evidence that deferred work remains outstanding.
+
+   Only the runner creates issues. It adds backlinks to the completed parent issue and merged PR, applies `needs-triage`, and assigns the resolved human owner. An empty result needs no issue writes and proceeds to normal cleanup.
 
 #### Verdict and status to runner action mapping
 

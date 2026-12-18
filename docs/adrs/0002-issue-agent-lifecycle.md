@@ -307,7 +307,9 @@ The runner verifies that the linked issue closed via `Closes #<n>` (closing it e
 
 #### Stage 7: Follow-up discovery and cleanup
 
-After merging, the runner invokes a fresh Copilot CLI session (`followup` model) over the closed issue, merged PR diff, review threads, and conflict notes to identify consequential deferred work, discovered edge cases, follow-up stories that were intentionally scoped out, or convention and instruction improvements (for example, updates to `AGENTS.md`, subdirectory guides, or `.fabrica/prompts/<stage>.append.md` when human or peer code review surfaced an undocumented repository standard).
+After merging, the runner invokes a fresh read-only Copilot CLI session (`followup` model) over the closed issue, merged PR diff and review discussion. A clean merge should normally produce `proposals: []`. Stage 7 is not a second general review. A deferred note alone does not warrant a ticket.
+
+Propose work only if the merged code or review shows a concrete trigger with material consequences for users, operations or correctness, or if evidence shows that an explicitly deferred, consequential commitment remains unmet. Cite the source and explain what would change. Apply the same test to convention changes and follow-ups of follow-ups. Omit hypothetical hardening, adjacent cleanup, stylistic or minor documentation polish and low-impact consistency work. Group symptoms, call sites and tests by root cause; keep independent problems separate. The [ADR 0003](./0003-stage-prompts-contracts-observability.md) limit of five is a safety bound, not a target.
 
 For each warranted follow-up (constrained to genuine deliverables rather than trivial nits), the runner creates a new GitHub Issue referencing the completed issue and PR, applies the `needs-triage` label, and assigns the resolved human owner (the completed parent issue's creator, or the timeline fallback if agent-authored). Issue Agents never insert un-triaged issues directly into the prioritized Backlog Issue table; humans review triaged stories and place them in priority order.
 
