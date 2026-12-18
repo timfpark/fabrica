@@ -1463,9 +1463,25 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
+
         let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
+        // Only the child opens the script for writing. A concurrent test's fork can
+        // otherwise inherit the writer until exec and cause ETXTBSY on Linux.
+        let mut writer = std::process::Command::new("tee")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success(), "failed to write {path:?}");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -2940,6 +2956,23 @@ exit 0
             )
             .await
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_fake_copilots_reach_dirty_worktree_checks() {
+        let mut runs = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            runs.spawn(run_with_dirty_worktree(
+                Stage::Implementation,
+                json!({"status": "completed"}),
+            ));
+        }
+        while let Some(run) = runs.join_next().await {
+            let result = run.unwrap();
+            assert_eq!(result.outcome, StageOutcome::ContractViolation);
+            assert!(result.detail.unwrap().contains("uncommitted or untracked"));
+        }
     }
 
     #[cfg(unix)]
