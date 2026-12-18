@@ -12,9 +12,7 @@ use fabrica_core::governance::{
     CODEOWNERS_CANONICAL_PATH, CODEOWNERS_SHADOWED_PATHS, DEFAULT_BRANCH_RULESET_NAME,
     RepositoryRule, RulesetAudit, RulesetPayload,
 };
-use fabrica_core::init::onboard::{
-    CONFIG, SetupFiles, audit_onboarding_rules, merged_policy, setup_paths,
-};
+use fabrica_core::init::onboard::{CONFIG, SetupFiles, merged_policy, setup_paths};
 use fabrica_core::init::{InitActionStatus, InitItemReport};
 use serde::Deserialize;
 use serde_json::json;
@@ -402,39 +400,25 @@ impl RepositorySetup {
             .get_branch_rules(repo, branch)
             .await
             .map_err(|err| rules_read_error(&err))?;
-        let (mut audit, plan) = audit_onboarding_rules(&policy, &rules)?;
-        target.audit_merge_method(policy.config.merge.strategy, &mut audit);
-        if plan.is_some() {
-            for summary in gh
-                .list_repo_rulesets(repo, true)
-                .await
-                .map_err(|err| rules_read_error(&err))?
-            {
-                if summary.name != DEFAULT_BRANCH_RULESET_NAME {
-                    if summary.target != "branch" {
-                        continue;
-                    }
-                    let detail = gh
-                        .get_repo_ruleset(repo, summary.id)
-                        .await
-                        .map_err(|err| rules_read_error(&err))?;
-                    if detail
-                        .conditions
-                        .and_then(|c| c.ref_name)
-                        .is_some_and(|refs| !refs.covers_default_branch(branch))
-                    {
-                        continue;
-                    }
+        let mut audit = if rules.is_empty() {
+            RulesetAudit::default()
+        } else {
+            policy.audit_rules(&rules)
+        };
+        let mut plan = None;
+        if rules.is_empty() || !audit.errors.is_empty() {
+            if let Some(guidance) = upgrade_guidance(gh, repo, branch, &rules).await {
+                if rules.is_empty() {
+                    audit = policy.audit_rules(&rules);
                 }
-                audit.errors.push(format!(
-                    "{} Ruleset {:?} ({}): enforcement={}, no active default-branch protection; review its scope and activate compatible rules manually",
-                    summary.source_type, summary.name, summary.id, summary.enforcement
-                ));
-            }
-            if target.permissions.as_ref().and_then(|p| p.admin) == Some(false) {
+                audit.details.extend(guidance);
+            } else if target.permissions.as_ref().and_then(|p| p.admin) == Some(false) {
                 audit.errors.push(ADMIN.into());
+            } else if target.allows(policy.config.merge.strategy) {
+                plan = Some(policy.creation_plan()?);
             }
         }
+        target.audit_merge_method(policy.config.merge.strategy, &mut audit);
         self.check_target(gh, repo, target).await?;
         Ok(Governance { audit, plan })
     }
@@ -478,6 +462,113 @@ impl RepositorySetup {
     }
 }
 
+/// Only a successful inventory with neither effective rules nor a possible conflict
+/// permits offering creation. Never turn partial visibility into a replacement recipe.
+async fn upgrade_guidance(
+    gh: &GhClient<impl GhExecutor>,
+    repo: &str,
+    branch: &str,
+    effective: &[RepositoryRule],
+) -> Option<Vec<String>> {
+    let summaries = match gh.list_repo_rulesets(repo, true).await {
+        Ok(summaries) => summaries,
+        Err(err) => return Some(vec![rules_read_error(&err).into()]),
+    };
+    let mut guidance = Vec::new();
+    let mut canonical = None;
+    let mut ambiguous = false;
+    for summary in summaries {
+        let named = summary.name == DEFAULT_BRANCH_RULESET_NAME;
+        if !named && summary.target != "branch" {
+            continue;
+        }
+        let admin = match summary.source_type.as_str() {
+            "Repository" => "repository administrator",
+            "Organization" => "organization administrator",
+            "Enterprise" => "enterprise administrator",
+            _ => "repository administrator (confirm the policy owner)",
+        };
+        let label = format!(
+            "{} Ruleset {:?} (ID {}, enforcement={}): {admin}",
+            summary.source_type, summary.name, summary.id, summary.enforcement
+        );
+        let Ok(detail) = gh.get_repo_ruleset(repo, summary.id).await else {
+            guidance.push(format!("{label} must inspect unreadable policy and restore read access before planning changes"));
+            ambiguous = true;
+            continue;
+        };
+        if detail.summary != summary {
+            guidance.push(format!(
+                "{label} must recheck policy; identity or enforcement changed during inspection"
+            ));
+            ambiguous = true;
+            continue;
+        }
+        let Some(refs) = detail.conditions.as_ref().and_then(|c| c.ref_name.as_ref()) else {
+            guidance.push(format!("{label} must verify unknown branch scope manually"));
+            ambiguous = true;
+            continue;
+        };
+        let covers = refs.covers_default_branch(branch);
+        if !covers && !named {
+            continue;
+        }
+        if summary.target != "branch" || !covers {
+            guidance.push(format!(
+                "{label} must reconcile the name and default-branch target manually"
+            ));
+            ambiguous = true;
+        } else if summary.enforcement != "active" {
+            guidance.push(format!("{label} must compare configured controls with the effective gaps below and activate only after review"));
+            ambiguous |= named;
+        } else if named
+            && summary.source_type == "Repository"
+            && refs.include == ["~DEFAULT_BRANCH"]
+            && refs.exclude.is_empty()
+        {
+            if canonical.replace(summary.id).is_some() {
+                guidance.push(format!("{label} must resolve ambiguous duplicate names"));
+                ambiguous = true;
+            } else if effective.is_empty()
+                || !detail.rules.iter().all(|rule| effective.contains(rule))
+            {
+                guidance.push(format!(
+                    "{label} must reconcile active scope with inconsistent effective rules"
+                ));
+                ambiguous = true;
+            } else {
+                let bypass = if detail.bypass_actors.is_some() {
+                    "preserve all bypass settings"
+                } else {
+                    "bypass settings hidden; verify with ruleset write access"
+                };
+                guidance.push(format!("{label}; {bypass}"));
+            }
+        } else {
+            guidance.push(format!("{label} must review this custom or inherited policy manually; preserve existing controls"));
+            ambiguous |= named;
+        }
+        let controls = detail.control_summary();
+        if !controls.is_empty() {
+            guidance.push(format!("  Configured controls: {controls}"));
+        }
+    }
+    if guidance.is_empty() && effective.is_empty() {
+        return None;
+    }
+    if let Some(id) = canonical
+        && !ambiguous
+    {
+        guidance.push(format!(
+            "Administrator change plan: in Settings > Rules > Rulesets, edit only {DEFAULT_BRANCH_RULESET_NAME} (ID {id}) in place. Apply only missing effective controls below; resolve conflicts separately."
+        ));
+    } else {
+        guidance.push("Manual review: repository administrator, confirm the default-branch scope and resolve any ambiguous policy with its owner in Settings > Rules > Rulesets.".into());
+    }
+    guidance.push("Preserve stronger approvals, checks and their sources, bypass policy, inherited and unrelated rules. Do not replace a Ruleset.".into());
+    Some(guidance)
+}
+
 impl OnboardingTarget {
     pub fn audit_merge_method(
         &self,
@@ -486,7 +577,7 @@ impl OnboardingTarget {
     ) {
         if !self.allows(strategy) {
             audit.errors.push(format!(
-                "Repository settings disallow merge.strategy: {}",
+                "Repository settings disallow merge.strategy: {}; ask the repository administrator to confirm permitted methods and review a compatible strategy in the setup PR",
                 json!(strategy)
             ));
         }
@@ -495,13 +586,13 @@ impl OnboardingTarget {
 
 const ADMIN: &str =
     "use a human repository administrator with administration: write to activate the Ruleset";
-const PLAN: &str = "Rulesets: unavailable - upgrade to GitHub Pro, Team or Enterprise for private repository Rulesets";
+const PLAN: &str = "Rulesets: unavailable - ask the repository administrator to upgrade to GitHub Pro, Team or Enterprise for private repository Rulesets";
 
 pub fn rules_read_error(err: &GhError) -> &'static str {
     match err.ruleset_forbidden() {
         Some(RulesetForbidden::PlanRestriction) => PLAN,
         _ => {
-            "Rulesets: pending - access unknown; check plan support and contents: read access for repository and inherited Rulesets"
+            "Rulesets: pending - access unknown; ask the repository or organization administrator to check plan support and restore contents: read access for repository and inherited Rulesets"
         }
     }
 }
