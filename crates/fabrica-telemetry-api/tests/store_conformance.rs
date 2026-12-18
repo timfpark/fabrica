@@ -3743,6 +3743,7 @@ async fn run_atomic_projection_conformance_suite<S: TelemetryStore + 'static>(st
                 fleet_updates.push((seq, view));
             }
             StreamNotification::LifecycleUpdated { .. } => {}
+            StreamNotification::FleetResyncRequired { .. } => panic!("unexpected Fleet resync"),
         }
     }
     assert!(last_hb_seq.is_some());
@@ -5175,6 +5176,140 @@ async fn fleet_escalations(store: Arc<dyn TelemetryStore>) {
     assert_eq!(agents[0]["escalation"]["state"], "resolved");
     assert_eq!(agents[0]["escalation"]["resolved_at"], json!(now));
     assert_eq!(agents[1]["escalation"]["event_id"], "transfer");
+}
+
+#[tokio::test]
+async fn fleet_read_retry_preserves_sqlite_commit_and_original_counts() {
+    use fabrica_core::escalations::FleetEscalations;
+    use fabrica_core::telemetry_api::{IngestEventsOutcome, IngestResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FaultyStore {
+        inner: SqliteTelemetryStore,
+        writes: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl TelemetryStore for FaultyStore {
+        fabrica_core::delegate_telemetry_store!(
+            self => self.inner, except: [ingest_events, list_fleet_escalations]
+        );
+
+        fn ingest_events<'a>(
+            &'a self,
+            events: &'a [LogRecord],
+        ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.ingest_events(events)
+        }
+
+        fn list_fleet_escalations<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<FleetEscalations, TelemetryStoreError>> {
+            // The watch succeeds; only the first committed snapshot fails.
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Box::pin(async { Err(TelemetryStoreError::Query("read failed".into())) });
+            }
+            self.inner.list_fleet_escalations(repo, agent)
+        }
+    }
+
+    let store = Arc::new(FaultyStore {
+        inner: SqliteTelemetryStore::open_in_memory().unwrap(),
+        writes: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+    });
+    let hub = TelemetryEventHub::new();
+    let mut rx = hub.subscribe();
+    let service = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+    let now = Utc::now();
+    let repo = "test/fleet";
+    let state = make_fleet_state(repo, "a", "run", RunnerState::Idle, None, now);
+    store.upsert_fleet_state(&state).await.unwrap();
+    let trigger = make_event(
+        "trigger",
+        events::ESCALATION_TRIGGERED,
+        repo,
+        "a",
+        now,
+        Some(1),
+        None,
+    );
+    let mut invalid = trigger.clone();
+    invalid.event_id.clear();
+    let request = IngestEventsRequest {
+        events: vec![trigger.clone(), trigger, invalid],
+    };
+    assert_eq!(
+        service.ingest_events(request.clone()).await.unwrap(),
+        IngestResponse {
+            accepted: 1,
+            duplicates: 1,
+            rejected: 1
+        }
+    );
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamNotification::TelemetryEvent(_))
+    ));
+    let StreamNotification::FleetUpdated { view, .. } = rx.try_recv().unwrap() else {
+        panic!("expected committed escalation");
+    };
+    assert_eq!(view.escalation.unwrap().event_id, "trigger");
+    assert_eq!(
+        service.ingest_events(request).await.unwrap(),
+        IngestResponse {
+            accepted: 0,
+            duplicates: 2,
+            rejected: 1
+        }
+    );
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn fleet_ingest_commit_failure_rolls_back_without_notifying() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    let store = Arc::new(SqliteTelemetryStore::open(&path).unwrap());
+    // Fail at COMMIT, after the event and its projections have been written.
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE deferred_check (id INTEGER REFERENCES telemetry_events(seq) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER INSERT ON telemetry_events
+         BEGIN INSERT INTO deferred_check VALUES (-1); END;"
+    ).unwrap();
+    let hub = TelemetryEventHub::new();
+    let rx = hub.subscribe();
+    let service = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+    let event = make_event(
+        "trigger",
+        events::ESCALATION_TRIGGERED,
+        "test/fleet",
+        "a",
+        Utc::now(),
+        Some(1),
+        None,
+    );
+    let error = service
+        .ingest_events(IngestEventsRequest {
+            events: vec![event],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TelemetryStoreError::Query(msg) if msg.contains("failed committing")));
+    assert_eq!(store.latest_event_seq().await.unwrap(), 0);
+    assert!(
+        store
+            .list_fleet_escalations(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rx.is_empty());
 }
 
 #[tokio::test]

@@ -3849,7 +3849,7 @@
       },
       "StreamResyncRequiredEvent": {
         "type": "object",
-        "description": "SSE `stream.resync_required` payload signaling that the client must execute a full REST\nsnapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an\ninvalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live\nprojection topics (`fleet` or `lifecycle`).",
+        "description": "SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or\nlive delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.",
         "required": [
           "reason",
           "replay_window"
@@ -3864,7 +3864,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,\n`replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`)."
+            "description": "Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,\n`replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`)."
           },
           "replay_window": {
             "type": "integer",

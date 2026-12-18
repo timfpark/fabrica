@@ -4,8 +4,8 @@ use self::dismissal::SubstituteApproval;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    StageAttemptOutcome, StageRetries,
 };
+use crate::stage_runtime::StageAttemptOutcome;
 use fabrica_core::agent::{
     AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, OwnershipVerification,
     StageRunRequest, extract_subsystems_from_issue_body, format_escalation_comment,
@@ -349,7 +349,7 @@ impl IssueAgentRunner {
             delay = half;
         }
 
-        let mut retries = StageRetries::default();
+        let mut attempts = self.stages().attempts(req, budget);
         let mut renewal_timer = std::pin::pin!(tokio::time::sleep(delay));
         loop {
             // Keep the same renewal deadline across attempts and backoff. Join
@@ -357,7 +357,7 @@ impl IssueAgentRunner {
             let (done, mut finished) = tokio::sync::oneshot::channel();
             let (attempt, renewal) = tokio::join!(
                 async {
-                    let result = self.run_stage_attempt(req, budget, &mut retries).await;
+                    let result = attempts.attempt().await;
                     let _ = done.send(());
                     result
                 },
@@ -382,9 +382,10 @@ impl IssueAgentRunner {
             if let Some(stale) = renewal? {
                 return Ok(ReviewRun::Stale(stale));
             }
-            if let ControlFlow::Break(outcome) = attempt {
-                return Ok(ReviewRun::Attempt(outcome));
-            }
+            attempts = match attempt {
+                ControlFlow::Break(outcome) => return Ok(ReviewRun::Attempt(outcome)),
+                ControlFlow::Continue(next) => next,
+            };
             if let ControlFlow::Break(stale) =
                 self.check_review_freshness(pr, true, progress).await?
             {
@@ -663,7 +664,6 @@ impl IssueAgentRunner {
         let review_output: ReviewOutput = match stage_attempt {
             StageAttemptOutcome::Cancelled => return Ok(CycleOutcome::Shutdown),
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                self.emit_budget_exceeded(corr, "issue", spent, limit);
                 return self
                     .handle_stage4_terminal_failure(
                         pr,
@@ -671,7 +671,7 @@ impl IssueAgentRunner {
                         progress,
                         "budget_exceeded",
                         &format!(
-                            "Cumulative issue AI credit budget exceeded during Stage 4 review ({spent:.2} > {limit:.2})."
+                            "Cumulative issue AI credit budget reached during Stage 4 review ({spent:.2} / {limit:.2})."
                         ),
                         stage_credits,
                     )
