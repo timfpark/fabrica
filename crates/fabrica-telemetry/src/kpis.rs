@@ -1,3 +1,4 @@
+use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::{LogRecord, events};
@@ -25,13 +26,6 @@ const KPI_EVENT_NAMES: &[&str] = &[
     events::BACKLOG_ROW_MALFORMED,
     events::BACKLOG_PREREQUISITE_ANOMALY,
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum MergedPrKey {
-    Issue(String, u64),
-    Pr(String, u64),
-    Event(String),
-}
 
 /// Read-only analytical query service for `GET /v1/kpis/summary` per ADR 0007 Sections 5–6
 /// and ADR 0008 View 3.
@@ -86,9 +80,9 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         };
         let lifecycles = collect_all_issue_lifecycles(&*self.store, &lifecycle_query).await?;
 
-        let mut merged_keys: BTreeSet<MergedPrKey> = BTreeSet::new();
+        let mut merged_keys = MergedPrs::default();
         let mut runner_merges = RunnerMergeIndex::default();
-        let mut human_merged_keys: BTreeSet<MergedPrKey> = BTreeSet::new();
+        let mut human_merged_keys = BTreeSet::new();
         let mut pending_human_merged_candidates: Vec<(MergedPrKey, &IssueLifecycleSummary)> =
             Vec::new();
         let mut escalations_by_reason: BTreeMap<String, u64> = BTreeMap::new();
@@ -116,15 +110,13 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                     *escalations_by_reason.entry(reason).or_insert(0) += 1;
                 }
                 events::PR_MERGED => {
-                    let key =
-                        merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
-                    merged_keys.insert(key.clone());
+                    let key = MergedPrKey::from_event(rec);
+                    merged_keys.record(key.clone(), rec.pr_number);
                     runner_merges.record(rec, key);
                 }
                 events::PR_MERGED_RECONCILED => {
-                    let key =
-                        merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
-                    merged_keys.insert(key.clone());
+                    let key = MergedPrKey::from_event(rec);
+                    merged_keys.record(key.clone(), rec.pr_number);
                     human_merged_keys.insert(key);
                 }
                 events::BACKLOG_ROW_MALFORMED => {
@@ -206,7 +198,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             }
 
             let key = MergedPrKey::Issue(lc.repo.clone(), lc.issue_number);
-            merged_keys.insert(key.clone());
+            merged_keys.record(key.clone(), lc.pr_number);
             if lc.handoff_at.is_some() {
                 human_merged_keys.insert(key);
             } else if !runner_merges.contains_lifecycle(lc, &key)
@@ -321,8 +313,8 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             total_tokens = lifecycle_tokens_fallback;
         }
 
-        let merged_prs = merged_keys.len() as u64;
-        let human_merged_prs = human_merged_keys.len() as u64;
+        let human_merged_prs = merged_keys.count_subset(human_merged_keys);
+        let merged_prs = merged_keys.count();
         #[allow(clippy::cast_precision_loss)]
         let (credits_per_merge, tokens_per_merge) = if merged_prs > 0 {
             let denom = merged_prs as f64;
@@ -455,7 +447,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             let mut runner_merges = RunnerMergeIndex::default();
             for stored in &runner_merge_events {
                 let rec = &stored.record;
-                let key = merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
+                let key = MergedPrKey::from_event(rec);
                 runner_merges.record(rec, key);
             }
 
@@ -964,7 +956,7 @@ async fn resolve_pending_human_merges<S: TelemetryStore + ?Sized>(
         .await?;
     for stored in &extra_runner_merges {
         let rec = &stored.record;
-        let key = merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
+        let key = MergedPrKey::from_event(rec);
         runner_merges.record(rec, key);
     }
 
@@ -996,21 +988,6 @@ fn is_human_merger(merged_by: Option<&str>, owner_agent: Option<&str>) -> bool {
 
 fn normalize_filter(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn merged_pr_key(
-    repo: &str,
-    issue_number: Option<u64>,
-    pr_number: Option<u64>,
-    event_id: &str,
-) -> MergedPrKey {
-    if let Some(issue) = issue_number {
-        MergedPrKey::Issue(repo.to_string(), issue)
-    } else if let Some(pr) = pr_number {
-        MergedPrKey::Pr(repo.to_string(), pr)
-    } else {
-        MergedPrKey::Event(event_id.to_string())
-    }
 }
 
 fn timestamp_in_range(
@@ -1983,6 +1960,53 @@ mod tests {
             + pb.human_wait_ms.mean_ms.unwrap()
             + pb.unattributed_gap_ms.mean_ms.unwrap();
         assert!((seven_bucket_mean_sum - 900_000.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn pr_only_reconciled_merges_preserve_distinct_issue_and_event_keys() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+        let reconciled = |id, issue, pr| {
+            make_event(
+                id,
+                "octo/alpha",
+                "reconciler",
+                events::PR_MERGED_RECONCILED,
+                issue,
+                pr,
+                now,
+                Map::new(),
+            )
+        };
+        store
+            .ingest_events(&[
+                reconciled("pr-only", None, Some(101)),
+                reconciled("issue-1", Some(1), Some(101)),
+                reconciled("issue-2", Some(2), Some(101)),
+                reconciled("unmatched", None, Some(102)),
+                reconciled("event-only", None, None),
+                // Only the runner event connects these two human merge records.
+                reconciled("pr-103", None, Some(103)),
+                reconciled("issue-3", Some(3), None),
+                make_event(
+                    "runner-3",
+                    "octo/alpha",
+                    "author[bot]",
+                    events::PR_MERGED,
+                    Some(3),
+                    Some(103),
+                    now,
+                    Map::new(),
+                ),
+            ])
+            .await
+            .unwrap();
+        let summary = KpisQueryService::new(store)
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(summary.merged_prs, 5);
+        assert_eq!(summary.human_merged_prs, 5);
     }
 
     #[tokio::test]

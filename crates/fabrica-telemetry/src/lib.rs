@@ -7,6 +7,7 @@ pub mod ingestion;
 pub mod issues;
 pub mod kpis;
 pub mod locks;
+mod merges;
 pub mod openapi;
 pub mod reconciler;
 pub mod reviews;
