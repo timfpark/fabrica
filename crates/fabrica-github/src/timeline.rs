@@ -848,6 +848,15 @@ struct ApiTimelineEvent {
 }
 
 impl ApiTimelineEvent {
+    fn is_unprojected_pr_activity(&self) -> bool {
+        let kind = self.event.as_deref().unwrap_or_default().trim();
+        matches!(kind, "line-commented" | "commit-commented")
+            || (kind.eq_ignore_ascii_case("reviewed")
+                && self.state.as_deref().is_some_and(|state| {
+                    state.eq_ignore_ascii_case("dismissed") || state.eq_ignore_ascii_case("pending")
+                }))
+    }
+
     fn missing_pr_repository(&self) -> bool {
         self.source
             .as_ref()
@@ -1366,6 +1375,11 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                     let mut reviews = HashSet::new();
                     let mut complete_events = true;
                     for raw in items {
+                        if matches!(target, GitHubTimelineTarget::Pr(_))
+                            && raw.is_unprojected_pr_activity()
+                        {
+                            continue;
+                        }
                         complete_events &= raw.has_transition_evidence();
                         let provenance = raw
                             .cross_referenced_pr(repo)
@@ -1657,6 +1671,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pr_comment_groups_and_non_submission_states_preserve_coverage_and_etag() {
+        let base_url = spawn_mock_server(|_| {
+            let body = r#"[
+                {"event":"line-commented","comments":[{"created_at":"2026-12-11T09:00:00Z"}]},
+                {"event":"commit-commented","comments":[{"created_at":"2026-12-11T09:10:00Z"}]},
+                {"event":"reviewed","id":1,"user":{"login":"peer"},"state":"dismissed","submitted_at":"2026-12-11T09:20:00Z"},
+                {"event":"reviewed","id":2,"user":{"login":"peer"},"state":"PENDING","submitted_at":null},
+                {"event":"closed","id":3,"created_at":"2026-12-11T10:00:00Z"}
+            ]"#;
+            format!("HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nETag: \"fresh\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeline"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let target = GitHubTimelineTarget::Pr(7);
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_timeline("octo/demo", target, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected PR timeline")
+        };
+        assert_eq!(value.events.len(), 1);
+        assert_eq!(value.events[0].event_type, "closed");
+        assert_eq!(value.coverage.map(|c| c.target), Some(target));
+        assert_eq!(etag.as_deref(), Some("\"fresh\""));
+    }
+
+    #[tokio::test]
     async fn missing_submission_evidence_never_falls_back_to_generic_event_fields() {
         let base_url = spawn_mock_server(|_| {
             let body = r#"[
@@ -1665,9 +1711,10 @@ mod tests {
                 {"event":"reviewed","id":2,"user":{"login":"peer"},"state":"APPROVED","created_at":"2026-12-11T10:00:00Z"},
                 {"event":"reviewed","id":3,"actor":{"login":"other"},"state":"APPROVED","submitted_at":"2026-12-11T10:00:00Z"},
                 {"event":"reviewed","id":4,"user":{"login":"peer"},"state_reason":"approved","submitted_at":"2026-12-11T10:00:00Z"},
-                {"event":"reviewed","id":5,"user":{"login":"peer"},"state":"PENDING","submitted_at":"2026-12-11T10:00:00Z"}
+                {"event":"reviewed","id":5,"user":{"login":"peer"},"state":"PENDING","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":6,"user":{"login":"peer"},"state":"UNKNOWN","submitted_at":"2026-12-11T10:00:00Z"}
             ]"#;
-            format!("HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            format!("HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nETag: \"invalid\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
         }).await;
         let client = HttpGitHubTimelineClient::from_read_only_token(
             SecretString::new("github_pat_readonly_timeline"),
@@ -1675,7 +1722,7 @@ mod tests {
         )
         .unwrap()
         .with_api_base_url(base_url);
-        let ConditionalResponse::Modified { value, .. } = client
+        let ConditionalResponse::Modified { value, etag } = client
             .fetch_timeline("octo/demo", GitHubTimelineTarget::Pr(7), None)
             .await
             .unwrap()
@@ -1684,6 +1731,7 @@ mod tests {
         };
         assert_eq!(value.events, []);
         assert!(value.coverage.is_none());
+        assert!(etag.is_none());
     }
 
     #[tokio::test]
