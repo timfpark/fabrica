@@ -2312,11 +2312,12 @@ fn post_escalation_requeue_ms(
             && e.issue_trace_id == first.issue_trace_id
     }) {
         let trigger = ev.event == events::ESCALATION_TRIGGERED;
-        // Older first claims may lack a target type; never infer a reclaim.
-        let reclaim = is_issue_claim(ev)
-            && ev.fields.get("tier").and_then(serde_json::Value::as_u64) == Some(3)
-            && ev.fields.contains_key("target_type");
-        if !trigger && !reclaim {
+        // Older first claims may lack a target type; never infer a resume or reclaim.
+        let tier = ev.fields.get("tier").and_then(serde_json::Value::as_u64);
+        let claim = matches!(tier, Some(1 | 3))
+            && ev.fields.contains_key("target_type")
+            && is_issue_claim(ev);
+        if !trigger && !claim {
             continue;
         }
         // Consume tied removals before a trigger: they cannot prove a later release.
@@ -2336,20 +2337,23 @@ fn post_escalation_requeue_ms(
             }
         }
         if trigger {
-            if let Some(value) = ev.fields.get("label") {
-                let Some(label) = value.as_str().and_then(blocker) else {
-                    continue;
-                };
-                blockers.insert(label);
-            }
+            let Some(label) = ev
+                .fields
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .and_then(blocker)
+            else {
+                continue;
+            };
+            blockers.insert(label);
             escalated = true;
             continue;
         }
 
-        // A claim consumes the episode even if the release is missing or reversed.
+        // Both tiers consume the episode, but only a Tier 3 reclaim earns requeue time.
         blockers.clear();
         escalated = false;
-        if let Some(start) = released_at.take() {
+        if let (Some(3), Some(start)) = (tier, released_at.take()) {
             let end = ev.ts.timestamp_millis();
             let from = gaps.partition_point(|gap| gap.end_ms <= start);
             for gap in gaps[from..].iter().take_while(|gap| gap.start_ms < end) {
@@ -4866,6 +4870,111 @@ mod tests {
             .runner_events
             .retain(|e| e.event != events::ESCALATION_TRIGGERED);
         assert_eq!(b.spans, decompose_issue_timeline(&baseline).spans);
+    }
+
+    #[test]
+    fn requeue_tier_one_issue_resume_consumes_pending_or_released_escalation() {
+        let mut resume = issue_claim(40);
+        resume.fields["tier"] = json!(1);
+        let mut input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(120)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                issue_claim(10),
+                requeue_event(
+                    20,
+                    events::ESCALATION_TRIGGERED,
+                    json!({"label": "needs-human"}),
+                ),
+                resume,
+                issue_claim(80),
+            ],
+            github_events: vec![gh_label_event(
+                "release",
+                42,
+                "unlabeled",
+                "needs-human",
+                ms_to_dt(30),
+            )],
+        };
+        for resume_at in [40, 25] {
+            input.runner_events[2].ts = ms_to_dt(resume_at);
+            assert_eq!(
+                decompose_issue_timeline(&input).post_escalation_requeue_ms,
+                0
+            );
+        }
+
+        input.runner_events[2].ts = ms_to_dt(40);
+        input.runner_events.extend([
+            requeue_event(
+                90,
+                events::ESCALATION_TRIGGERED,
+                json!({"label": "needs-clarification"}),
+            ),
+            requeue_event(
+                105,
+                events::WORK_CLAIMED,
+                json!({"tier": 1, "target_type": "pr", "target_number": 77}),
+            ),
+            issue_claim(120),
+        ]);
+        input.github_events.push(gh_label_event(
+            "second-release",
+            42,
+            "unlabeled",
+            "needs-clarification",
+            ms_to_dt(100),
+        ));
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            20
+        );
+    }
+
+    #[test]
+    fn requeue_requires_a_recognized_trigger_label_even_with_a_github_blocker() {
+        let mut input = TimelineDecompositionInput {
+            issue_created_at: ms_to_dt(0),
+            triage_completed_at: None,
+            merged_at: Some(ms_to_dt(80)),
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                issue_claim(10),
+                requeue_event(20, events::ESCALATION_TRIGGERED, json!({})),
+                requeue_event(
+                    25,
+                    events::ESCALATION_TRIGGERED,
+                    json!({"label": "needs-triage"}),
+                ),
+                issue_claim(80),
+            ],
+            github_events: vec![
+                gh_label_event("hold", 42, "labeled", "needs-human", ms_to_dt(15)),
+                gh_label_event("release", 42, "unlabeled", "needs-human", ms_to_dt(30)),
+            ],
+        };
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            0
+        );
+
+        input.runner_events.extend([
+            requeue_event(
+                16,
+                events::ESCALATION_TRIGGERED,
+                json!({"label": "needs-human"}),
+            ),
+            requeue_event(35, events::ESCALATION_TRIGGERED, json!({})),
+        ]);
+        assert_eq!(
+            decompose_issue_timeline(&input).post_escalation_requeue_ms,
+            50
+        );
     }
 
     #[test]
