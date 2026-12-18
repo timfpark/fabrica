@@ -250,12 +250,11 @@ pub fn is_check_failing_conclusion(conclusion: Option<&str>) -> bool {
 }
 
 pub fn is_fabrica_managed_check(check: &CheckRunInfo) -> bool {
-    check.kind == CiCheckKind::CheckRun
-        && check
-            .name
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("fabrica/")
+    check.kind == CiCheckKind::CheckRun && is_fabrica_check_name(&check.name)
+}
+
+pub fn is_fabrica_check_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("fabrica/")
 }
 
 pub fn filter_external_ci_checks(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
