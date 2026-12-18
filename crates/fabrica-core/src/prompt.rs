@@ -536,34 +536,32 @@ pub fn immutable_output_contract(stage: impl Into<ReasoningStage>) -> String {
 }"#
         }
         Delivery(Stage::Followup) => {
-            r###"{
+            r#"{
   "schema_version": 1,
   "stage": "followup",
-  "summary": "Concise <= 500 char summary of follow-up discovery.",
-  "proposals": [
-    {
-      "category": "feature | bug | tech_debt | conventions",
-      "open_work_check": "distinct | covered | unverified",
-      "title": "Concise issue title",
-      "rationale": "Why this follow-up is valuable.",
-      "subsystems": ["agent"],
-      "body_markdown": "## Context\n\nDetailed proposal body.",
-      "source_refs": ["PR #1 review comment"]
-    }
-  ]
-}"###
+  "summary": "No material follow-up remains after merge.",
+  "proposals": []
+}"#
         }
     };
 
-    let verification = if stage == Delivery(Stage::Review) {
-        "Include `verification` only when required prior finding targets are supplied; otherwise omit it or use null.\n\n"
-    } else if stage == Delivery(Stage::Followup) {
-        "Only `distinct` authorizes filing. Never infer a missing comparison during repair; use `unverified`.\n\n"
-    } else {
-        ""
+    let guidance = match stage {
+        Delivery(Stage::Review) => {
+            "Include `verification` only when required prior finding targets are supplied; otherwise omit it or use null.\n\n"
+        }
+        Delivery(Stage::Followup) => {
+            "Default to `proposals: []` for a clean merge. The limit is 5, not a target.\n\n\
+             Each warranted proposal is an object with `category` (`feature`, `bug`, `tech_debt`, or `conventions`), \
+             `open_work_check` (`distinct`, `covered`, or `unverified`), \
+             `title` (string), `rationale` (string explaining the material impact), `subsystems` (array of strings), \
+             `body_markdown` (self-contained string describing what would change), and `source_refs` \
+             (array of strings citing code or review evidence).\n\n\
+             Only `distinct` authorizes filing. Never infer a missing comparison during repair; use `unverified`.\n\n"
+        }
+        _ => "",
     };
     format!(
-        "## Output Contract (Immutable)\n\n{verification}\
+        "## Output Contract (Immutable)\n\n{guidance}\
          End your final assistant response with a SINGLE valid JSON object matching \
          `schema_version: 1` and `stage: \"{stage}\"` (`summary` must be non-empty and \
          <= 500 characters), enclosed verbatim between the sentinel comments below:\n\n\
@@ -2191,6 +2189,54 @@ mod tests {
             max_attempts: Some(2),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn followup_renders_a_valid_empty_default_even_with_overrides() {
+        use crate::output::{
+            OutputValidationContext, StageOutput, parse_and_validate_stage_output,
+        };
+
+        let stage = Stage::Followup;
+        let render = |replace_template| {
+            render_stage_prompt(
+                stage,
+                &sample_context(),
+                &PromptOverrides {
+                    replace_template,
+                    stage_append: Some("Local appendix".into()),
+                    ..Default::default()
+                },
+                &PromptBudgetsConfig::default(),
+            )
+            .unwrap()
+            .content
+        };
+        let builtin = render(None);
+        assert!(builtin.contains("clean merge should normally produce `proposals: []`"));
+        assert!(builtin.contains("concrete trigger and a material impact"));
+        assert!(builtin.contains("one root cause"));
+        assert!(builtin.contains("<untrusted_review_threads>"));
+
+        let custom = render(Some("Custom {{stage}}".into()));
+        assert!(custom.contains("Custom followup\n\nLocal appendix"));
+        let contract = immutable_output_contract(stage);
+        for prompt in [builtin, custom, render_repair_prompt(stage, "bad", &[])] {
+            assert!(prompt.ends_with(&contract));
+        }
+        let (guidance, example) = contract.split_once(OUTPUT_START_SENTINEL).unwrap();
+        assert!(guidance.contains("source_refs"));
+        assert!(guidance.contains("conventions"));
+        assert!(guidance.contains("open_work_check"));
+        assert!(guidance.contains("Never infer a missing comparison during repair"));
+        assert!(example.contains("\"proposals\": []"));
+        let parsed =
+            parse_and_validate_stage_output(stage, &contract, &OutputValidationContext::default())
+                .unwrap();
+        let StageOutput::Followup(out) = parsed.output else {
+            panic!("expected followup output");
+        };
+        assert_eq!(out.proposals, []);
     }
 
     #[test]
