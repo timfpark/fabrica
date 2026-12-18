@@ -1335,7 +1335,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         assert!(calls.lines().all(preview_read));
 
-        let text = run(&mut cmd, "y\nyes\nlater\n", true);
+        let text = run(&mut cmd, "y\nyes\nskip\nlater\n", true);
         assert!(text.contains("no repository file changes needed"), "{text}");
         let updated = fs::read_to_string(&labels).unwrap();
         let created: Value = serde_json::from_str(updated.strip_prefix(existing).unwrap()).unwrap();
@@ -1348,7 +1348,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             })
         );
 
-        let text = run(&mut cmd, "y\nlater\n", true);
+        let text = run(&mut cmd, "y\nskip\nlater\n", true);
         assert!(
             text.contains("preserve label: needs-decomposition"),
             "{text}"
