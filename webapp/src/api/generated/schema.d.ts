@@ -322,8 +322,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).
-         *     Bearer tokens do not authenticate this operation. Disabled in the production binary.
+         * Receive a signed delivery for the configured shared GitHub App.
+         * @description Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).
+         *     Bearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.
          */
         post: operations["github_webhook_handler"];
         delete?: never;
@@ -2370,7 +2371,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Receiver disabled */
+            /** @description Receiver disabled or paused */
             404: {
                 headers: {
                     [name: string]: unknown;

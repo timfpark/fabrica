@@ -75,6 +75,10 @@ impl GitHubWebhookReceiver {
         *self.counts.lock().unwrap()
     }
 
+    pub(crate) fn repositories(&self) -> impl Iterator<Item = &String> {
+        self.repositories.values()
+    }
+
     async fn receive(
         &self,
         state: &ApiState,
@@ -177,12 +181,15 @@ enum Failure {
     Unavailable(&'static str),
 }
 
-/// Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).
-/// Bearer tokens do not authenticate this operation. Disabled in the production binary.
+/// Receive a signed delivery for the configured shared GitHub App.
+///
+/// Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).
+/// Bearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.
 #[utoipa::path(
     post,
     path = "/v1/webhooks/github",
     tag = "webhooks",
+    security(("github_webhook_hmac" = [])),
     params(
         ("X-Hub-Signature-256" = String, Header, description = "sha256= followed by the 64 hex digits of the HMAC-SHA256"),
         ("X-GitHub-Delivery" = String, Header, description = "Hyphenated delivery UUID"),
@@ -195,7 +202,7 @@ enum Failure {
         (status = 400, description = "Invalid delivery, event or body", body = ApiErrorResponse),
         (status = 401, description = "Missing or invalid signature", body = ApiErrorResponse),
         (status = 403, description = "Installation or repository not allowed", body = ApiErrorResponse),
-        (status = 404, description = "Receiver disabled", body = ApiErrorResponse),
+        (status = 404, description = "Receiver disabled or paused", body = ApiErrorResponse),
         (status = 413, description = "Delivery exceeds 1 MiB", body = ApiErrorResponse),
         (status = 415, description = "Unencoded JSON required", body = ApiErrorResponse),
         (status = 503, description = "Overloaded, timed out or commit not confirmed", body = ApiErrorResponse),

@@ -398,6 +398,21 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 |----------|-----------------------------------|
 | `--json` | Emit machine-readable JSON output |
 
+## Telemetry API webhook configuration
+
+`fabrica-telemetry-api` serves `POST /v1/webhooks/github` only when configured for one shared read-only GitHub App. Supply the first three settings together. Flags take precedence over environment variables. Neither polling nor `--migrate-only` needs these settings.
+
+| Flag                    | Environment variable                    | Value                                                                                                                                   |
+| ----------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `--webhook-app-id`      | `FABRICA_TELEMETRY_WEBHOOK_APP_ID`      | Positive numeric App ID, not the installation or client ID                                                                              |
+| `--webhook-secret-file` | `FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE` | Read-only mount of an owner-only, single-line UTF-8 secret file (one final LF or CRLF is removed)                                       |
+| `--webhook-repo`        | `FABRICA_TELEMETRY_WEBHOOK_REPOS`       | `INSTALLATION_ID:REPOSITORY_ID:OWNER/NAME` with positive IDs and exact canonical name. Repeat the flag or separate entries with commas. |
+| `--webhook-paused`      | `FABRICA_TELEMETRY_WEBHOOK_PAUSED`      | With full configuration, return `404` while continuing recovery (default `false`)                                                       |
+
+Use a persistent SQLite file or PostgreSQL with migrations through `0014`. Provide `FABRICA_GITHUB_READ_APP_ID` matching the webhook App and `FABRICA_GITHUB_READ_APP_KEY_FILE`, or a dedicated `FABRICA_GITHUB_READ_TOKEN` without the App pair. The polling-only `GH_TOKEN` fallback cannot enable delivery. For a custom REST endpoint, `--github-api-base-url` overrides the reconciler's GitHub API base URL. Use only a trusted HTTPS origin or loopback HTTP for testing; the reconciler sends GitHub credentials there.
+
+Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [activation, verification and rollback](./operations.md#optional-shared-app-webhook).
+
 ## Environment variables
 
 | Variable                           | Description                                                                                                     |

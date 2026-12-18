@@ -83,6 +83,10 @@ fn spawn_api_server(
     .env_remove("FABRICA_TELEMETRY_READ_TOKEN")
     .env_remove("FABRICA_TELEMETRY_UI_ENABLED")
     .env_remove("FABRICA_TELEMETRY_REPOS")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_APP_ID")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_REPOS")
+    .env_remove("FABRICA_TELEMETRY_WEBHOOK_PAUSED")
     .env_remove("FABRICA_GITHUB_READ_APP_ID")
     .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
     .env_remove("FABRICA_GITHUB_READ_TOKEN")
@@ -163,6 +167,14 @@ fn openapi_json_is_fresh_byte_for_byte() {
 
     let parsed: serde_json::Value = serde_json::from_str(&committed).expect("valid JSON");
     assert_eq!(parsed["openapi"], "3.1.0");
+    assert_eq!(
+        parsed["paths"]["/v1/webhooks/github"]["post"]["security"],
+        serde_json::json!([{"github_webhook_hmac": []}])
+    );
+    assert_eq!(
+        parsed["components"]["securitySchemes"]["github_webhook_hmac"]["name"],
+        "X-Hub-Signature-256"
+    );
     let schemas = &parsed["components"]["schemas"];
     assert_eq!(
         schemas["FleetUpdatedEvent"]["properties"]["agent"]["$ref"],
@@ -181,6 +193,82 @@ fn openapi_json_is_fresh_byte_for_byte() {
         schemas["FleetEscalationSummary"]["properties"]["checks"]["items"]["$ref"],
         "#/components/schemas/EscalationCheck"
     );
+}
+
+#[test]
+fn incomplete_webhook_configuration_fails_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    let path = secret.path().to_str().unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let check = |args: &[&str], env: &[(&str, &str)], expected: &str| {
+        let output = Command::new(bin_path())
+            .env_clear()
+            .envs(env.iter().copied())
+            .env("FABRICA_TELEMETRY_DATABASE_URL", tmp.path().join("test.db"))
+            .arg("--bind")
+            .arg(occupied.local_addr().unwrap().to_string())
+            .args(["--webhook-app-id", "7"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(!stderr.contains("listening") && !stderr.contains("synthetic-private"));
+        assert!(stderr.contains(expected), "missing {expected}");
+    };
+    let args = [
+        "--webhook-secret-file",
+        path,
+        "--webhook-repo",
+        "11:22:demo/widget",
+    ];
+    let token = [("FABRICA_GITHUB_READ_TOKEN", "ghs_synthetic-private")];
+    check(&[], &token, "--webhook-secret-file");
+    check(&args[..2], &token, "--webhook-repo");
+    check(&args, &token, "secret");
+    std::fs::write(path, "synthetic-private-hook").unwrap();
+    check(&args, &[], "read-only");
+    check(&args, &[("GH_TOKEN", "ghs_synthetic-private")], "read-only");
+    check(
+        &args,
+        &[
+            token[0],
+            ("FABRICA_TELEMETRY_READ_TOKEN", "synthetic-private-hook"),
+        ],
+        "bearer",
+    );
+    check(
+        &args,
+        &[
+            ("FABRICA_GITHUB_READ_APP_ID", "7"),
+            ("FABRICA_GITHUB_READ_APP_KEY_FILE", path),
+        ],
+        "key",
+    );
+    check(
+        &args,
+        &[
+            ("FABRICA_GITHUB_READ_APP_ID", "8"),
+            ("FABRICA_GITHUB_READ_APP_KEY_FILE", path),
+        ],
+        "App ID",
+    );
+    for extra in [
+        ["--webhook-repo", "0:22:demo/widget"],
+        ["--webhook-repo", "11:22:demo/other"],
+        ["--webhook-repo", "12:23:demo/widget"],
+        ["--webhook-repo", "12:22:demo/other"],
+        ["--webhook-repo", "11:23:other/repo"],
+        ["--webhook-repo", "12:23:demo/other"],
+        ["--webhook-repo", "11:23:demo/.."],
+        ["--repos", "demo/other"],
+        ["--database-url", ":memory:"],
+    ] {
+        check(&[args.as_slice(), &extra].concat(), &token, "webhook");
+    }
+    std::fs::remove_file(path).unwrap();
+    check(&args, &token, "secret");
 }
 
 #[test]
