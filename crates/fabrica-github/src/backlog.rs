@@ -8,12 +8,13 @@ use fabrica_core::agent::{
     extract_pr_linked_issues_without_trace, pr_links_issue,
 };
 use fabrica_core::backlog::{
-    BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, CompletePatchOptions,
-    ConflictPrecondition, DependencySource, LiveIssueState, ParentDisposition, PatchedBacklog,
-    PrerequisiteStateEvaluation, RowMalformedReason, SyncDependenciesReport,
-    SyncDependenciesSummary, SyncDependencyEdgeReport, SyncDependencyStatus, VerificationOutcome,
-    evaluate_live_prerequisite_state, format_agent_owner_cell, is_stale_unblocked,
-    parse_backlog_document, patch_backlog_body_with_complete_options, should_unblock_on_complete,
+    BacklogDocument, BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit,
+    CompletePatchOptions, ConflictPrecondition, DependencySource, LiveIssueState,
+    ParentDisposition, PatchedBacklog, PrerequisiteStateEvaluation, RowMalformedReason,
+    SyncDependenciesReport, SyncDependenciesSummary, SyncDependencyEdgeReport,
+    SyncDependencyStatus, VerificationOutcome, evaluate_live_prerequisite_state,
+    format_agent_owner_cell, is_stale_unblocked, parse_backlog_document,
+    patch_backlog_body_with_complete_options, should_unblock_on_complete,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::marker::TrustedActorPolicy;
@@ -1425,7 +1426,6 @@ pub struct SyncDependenciesOutcome {
 /// Defaults to dry-run (`apply == false`), reporting missing edges as
 /// [`SyncDependencyStatus::WouldCreate`]. When `apply == true`, creates only missing valid
 /// non-cyclic edges via [`GhClient::add_blocked_by`].
-#[allow(clippy::too_many_lines)]
 pub async fn sync_backlog_dependencies<E: GhExecutor>(
     gh: &GhClient<E>,
     repo: &str,
@@ -1487,12 +1487,40 @@ pub async fn sync_backlog_dependencies<E: GhExecutor>(
         }
     };
 
-    let malformed_rows_skipped = doc
-        .rows
-        .iter()
-        .filter(|row| row.as_malformed().is_some())
-        .count();
+    let mut edges = match plan_dependency_edges(gh, repo, &doc).await {
+        Ok(edges) => edges,
+        Err(err) => {
+            return error_outcome(
+                format!("failed to hydrate issue states and blockedBy relationships: {err}"),
+                false,
+            );
+        }
+    };
+    if apply {
+        apply_dependency_edges(gh, repo, &mut edges).await;
+    }
+    let summary = SyncDependenciesSummary::from_edges(&edges);
+    SyncDependenciesOutcome {
+        report: SyncDependenciesReport {
+            ok: summary.failed == 0,
+            dry_run,
+            repo: repo.to_string(),
+            backlog_issue: Some(backlog_issue_number),
+            malformed_rows_skipped: doc.malformed_rows().count(),
+            edges,
+            summary,
+            error: None,
+        },
+        capability_unsupported: false,
+    }
+}
 
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn plan_dependency_edges(
+    gh: &GhClient<impl GhExecutor>,
+    repo: &str,
+    doc: &BacklogDocument,
+) -> Result<Vec<SyncDependencyEdgeReport>, GhError> {
     let mut seen_edges: HashSet<(u64, u64)> = HashSet::new();
     let mut candidate_edges: Vec<(u64, u64)> = Vec::new();
     let mut all_issue_numbers: BTreeSet<u64> = BTreeSet::new();
@@ -1507,32 +1535,8 @@ pub async fn sync_backlog_dependencies<E: GhExecutor>(
         }
     }
 
-    if candidate_edges.is_empty() {
-        return SyncDependenciesOutcome {
-            report: SyncDependenciesReport {
-                ok: true,
-                dry_run,
-                repo: repo.to_string(),
-                backlog_issue: Some(backlog_issue_number),
-                malformed_rows_skipped,
-                edges: Vec::new(),
-                summary: SyncDependenciesSummary::default(),
-                error: None,
-            },
-            capability_unsupported: false,
-        };
-    }
-
     let numbers_vec: Vec<u64> = all_issue_numbers.into_iter().collect();
-    let hydrated = match gh.get_issue_states_batch(repo, &numbers_vec, true).await {
-        Ok(map) => map,
-        Err(err) => {
-            return error_outcome(
-                format!("failed to hydrate issue states and blockedBy relationships: {err}"),
-                false,
-            );
-        }
-    };
+    let hydrated = gh.get_issue_states_batch(repo, &numbers_vec, true).await?;
 
     let mut existing_native_edges: HashSet<(u64, u64)> = HashSet::new();
     let mut unified_graph: HashMap<u64, BTreeSet<u64>> = HashMap::new();
@@ -1568,9 +1572,7 @@ pub async fn sync_backlog_dependencies<E: GhExecutor>(
         }
     }
 
-    let mut blocker_ids: HashMap<u64, u64> = HashMap::new();
     let mut edges = Vec::with_capacity(candidate_edges.len());
-    let mut ok = true;
 
     for (target, blocker) in candidate_edges {
         if target == blocker {
@@ -1647,96 +1649,69 @@ pub async fn sync_backlog_dependencies<E: GhExecutor>(
             continue;
         }
 
-        if dry_run {
-            edges.push(SyncDependencyEdgeReport {
-                issue_number: target,
-                prerequisite_number: blocker,
-                status: SyncDependencyStatus::WouldCreate,
-                message: "would create native blocked_by link".to_string(),
-            });
+        edges.push(SyncDependencyEdgeReport {
+            issue_number: target,
+            prerequisite_number: blocker,
+            status: SyncDependencyStatus::WouldCreate,
+            message: "would create native blocked_by link".to_string(),
+        });
+    }
+    Ok(edges)
+}
+
+pub(crate) async fn apply_dependency_edges(
+    gh: &GhClient<impl GhExecutor>,
+    repo: &str,
+    edges: &mut [SyncDependencyEdgeReport],
+) {
+    let mut blocker_ids = HashMap::new();
+    for edge in edges {
+        if edge.status != SyncDependencyStatus::WouldCreate {
             continue;
         }
-
+        let (target, blocker) = (edge.issue_number, edge.prerequisite_number);
         let blocker_db_id = if let Some(&cached_id) = blocker_ids.get(&blocker) {
             cached_id
         } else {
-            match gh.get_issue(repo, blocker).await {
-                Ok(issue) => {
-                    if let Some(id) = issue.id {
-                        blocker_ids.insert(blocker, id);
-                        id
-                    } else {
-                        ok = false;
-                        edges.push(SyncDependencyEdgeReport {
-                            issue_number: target,
-                            prerequisite_number: blocker,
-                            status: SyncDependencyStatus::Failed,
-                            message: format!(
-                                "prerequisite issue #{blocker} response did not include numeric database id"
-                            ),
-                        });
-                        continue;
-                    }
+            match gh.get_issue_uncached(repo, blocker).await {
+                Ok((issue, _))
+                    if issue.number == blocker
+                        && issue.pull_request.is_none()
+                        && let Some(id) = issue.id.filter(|id| *id > 0) =>
+                {
+                    blocker_ids.insert(blocker, id);
+                    id
+                }
+                Ok(_) => {
+                    edge.status = SyncDependencyStatus::Failed;
+                    edge.message = format!(
+                        "prerequisite issue #{blocker} response did not match an issue with a numeric database id"
+                    );
+                    continue;
                 }
                 Err(err) => {
-                    ok = false;
-                    edges.push(SyncDependencyEdgeReport {
-                        issue_number: target,
-                        prerequisite_number: blocker,
-                        status: SyncDependencyStatus::Failed,
-                        message: format!(
-                            "failed to resolve database id for prerequisite #{blocker}: {err}"
-                        ),
-                    });
+                    edge.status = SyncDependencyStatus::Failed;
+                    edge.message =
+                        format!("failed to resolve database id for prerequisite #{blocker}: {err}");
                     continue;
                 }
             }
         };
 
-        match gh.add_blocked_by(repo, target, blocker_db_id).await {
-            Ok(true) => {
-                existing_native_edges.insert((target, blocker));
-                edges.push(SyncDependencyEdgeReport {
-                    issue_number: target,
-                    prerequisite_number: blocker,
-                    status: SyncDependencyStatus::Created,
-                    message: "created native blocked_by link".to_string(),
-                });
-            }
-            Ok(false) => {
-                existing_native_edges.insert((target, blocker));
-                edges.push(SyncDependencyEdgeReport {
-                    issue_number: target,
-                    prerequisite_number: blocker,
-                    status: SyncDependencyStatus::AlreadyExists,
-                    message: "native blocked_by link already exists".to_string(),
-                });
-            }
-            Err(err) => {
-                ok = false;
-                edges.push(SyncDependencyEdgeReport {
-                    issue_number: target,
-                    prerequisite_number: blocker,
-                    status: SyncDependencyStatus::Failed,
-                    message: format!("failed to create native blocked_by link: {err}"),
-                });
-            }
-        }
-    }
-
-    let summary = SyncDependenciesSummary::from_edges(&edges);
-    SyncDependenciesOutcome {
-        report: SyncDependenciesReport {
-            ok,
-            dry_run,
-            repo: repo.to_string(),
-            backlog_issue: Some(backlog_issue_number),
-            malformed_rows_skipped,
-            edges,
-            summary,
-            error: None,
-        },
-        capability_unsupported: false,
+        (edge.status, edge.message) = match gh.add_blocked_by(repo, target, blocker_db_id).await {
+            Ok(true) => (
+                SyncDependencyStatus::Created,
+                "created native blocked_by link".into(),
+            ),
+            Ok(false) => (
+                SyncDependencyStatus::AlreadyExists,
+                "native blocked_by link already exists".into(),
+            ),
+            Err(err) => (
+                SyncDependencyStatus::Failed,
+                format!("failed to create native blocked_by link: {err}"),
+            ),
+        };
     }
 }
 

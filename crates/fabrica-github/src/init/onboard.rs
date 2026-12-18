@@ -1,13 +1,17 @@
 //! Reviewable setup via the Git database. Never check out a branch or read the operator's index.
 
 use super::{OnboardingTarget, onboarding_target, preview_setup, provision_setup};
+use crate::backlog::{apply_dependency_edges, plan_dependency_edges};
 use crate::gh::{
     CreateGitRefResult, GhClient, GhError, GhExecutor, GhPullRequest, RulesetForbidden,
     url_encode_query_component,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fabrica_core::attempt::is_valid_sha40;
-use fabrica_core::config::BacklogConfig;
+use fabrica_core::backlog::{
+    DependencySource, SyncDependencyEdgeReport, SyncDependencyStatus, parse_backlog_document,
+};
+use fabrica_core::config::{BacklogBackend, BacklogConfig};
 use fabrica_core::governance::{
     CODEOWNERS_CANONICAL_PATH, CODEOWNERS_SHADOWED_PATHS, DEFAULT_BRANCH_RULESET_NAME,
     RepositoryRule, RulesetAudit, RulesetPayload,
@@ -25,6 +29,223 @@ const READ: &str =
     "cannot inspect repository setup; check contents and pull requests read permissions";
 const CONFLICT: &str = "inspect conflicting work on fabrica/onboard; no branch will be overwritten";
 const CHANGED: &str = "operator, target or setup changed since preview; review again";
+const DEPENDENCIES_CHANGED: &str =
+    "Backlog or dependency plan changed since preview; no links written";
+
+#[derive(PartialEq, Eq)]
+pub struct DependencyPlan<'a> {
+    repo: &'a str,
+    backlog: &'a BacklogConfig,
+    number: u64,
+    issue_id: Option<u64>,
+    body: String,
+    malformed: Vec<String>,
+    edges: Vec<SyncDependencyEdgeReport>,
+}
+
+impl<'a> DependencyPlan<'a> {
+    pub async fn preview(
+        gh: &GhClient<impl GhExecutor>,
+        repo: &'a str,
+        backlog: &'a BacklogConfig,
+        setup: &[InitItemReport],
+    ) -> Result<Option<Self>, &'static str> {
+        if backlog.backend != BacklogBackend::Issue
+            || backlog.dependency_source == DependencySource::Table
+        {
+            return Ok(None);
+        }
+        let item = setup
+            .iter()
+            .find(|item| item.category == "backlog_issue")
+            .ok_or(DEPENDENCIES_CHANGED)?;
+        if item.status == InitActionStatus::WouldCreate {
+            return Ok(None);
+        }
+        let number = gh
+            .discover_backlog_issue(repo, backlog.issue, &backlog.label)
+            .await
+            .map_err(
+                |_| "cannot identify the configured Backlog Issue; check Issues read access",
+            )?;
+        if item.target != format!("#{number}") {
+            return Err(DEPENDENCIES_CHANGED);
+        }
+        Self::read(gh, repo, backlog, number).await.map(Some)
+    }
+
+    async fn read(
+        gh: &GhClient<impl GhExecutor>,
+        repo: &'a str,
+        backlog: &'a BacklogConfig,
+        number: u64,
+    ) -> Result<Self, &'static str> {
+        let (issue, _) = gh
+            .get_issue_uncached(repo, number)
+            .await
+            .map_err(|_| "cannot preview Backlog dependencies; check Issues read access")?;
+        if issue.number != number
+            || issue.pull_request.is_some()
+            || !issue.state.eq_ignore_ascii_case("open")
+        {
+            return Err(DEPENDENCIES_CHANGED);
+        }
+        let body = issue.body.unwrap_or_default();
+        let doc = parse_backlog_document(&body, Some(repo)).map_err(
+            |_| "cannot preview dependencies; repair the Backlog table under the Backlog lock",
+        )?;
+        let malformed = doc
+            .malformed_rows()
+            .map(|(row, invalid)| {
+                let reference = invalid
+                    .parsed_issue_number
+                    .map_or_else(String::new, |n| format!(" #{n}"));
+                format!(
+                    "line {}{reference}: {}",
+                    row.raw.line_number,
+                    invalid.reason.reason_code()
+                )
+            })
+            .collect();
+        let edges = plan_dependency_edges(gh, repo, &doc).await.map_err(
+            |_| "cannot read issue states and blocked_by links; check Issues read access",
+        )?;
+        Ok(Self {
+            repo,
+            backlog,
+            number,
+            issue_id: issue.id,
+            body,
+            malformed,
+            edges,
+        })
+    }
+
+    pub fn preview_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Dependency backfill for {}#{} (issue <- prerequisite):",
+            self.repo, self.number
+        )];
+        lines.extend(
+            self.malformed
+                .iter()
+                .map(|reason| format!("  [SKIPPED] {reason}")),
+        );
+        for edge in &self.edges {
+            lines.push(format!(
+                "  [{}] #{} <- #{}: {}",
+                edge.status.badge(),
+                edge.issue_number,
+                edge.prerequisite_number,
+                edge.message
+            ));
+        }
+        if self.has_skipped() {
+            lines.push(
+                "  Backfill incomplete: review skipped entries; they will not be migrated.".into(),
+            );
+        }
+        if !self.has_missing() {
+            lines.push("  No missing valid links; no dependency writes needed.".into());
+        }
+        lines
+    }
+
+    pub fn has_missing(&self) -> bool {
+        self.edges
+            .iter()
+            .any(|e| e.status == SyncDependencyStatus::WouldCreate)
+    }
+
+    pub fn native_required(&self) -> bool {
+        self.backlog.dependency_source == DependencySource::Native
+    }
+
+    pub fn has_skipped(&self) -> bool {
+        !self.malformed.is_empty()
+            || self
+                .edges
+                .iter()
+                .any(|e| e.status == SyncDependencyStatus::Skipped)
+    }
+
+    pub async fn apply(
+        mut self,
+        gh: &GhClient<impl GhExecutor>,
+        mut report: impl FnMut(String),
+    ) -> Result<(), &'static str> {
+        let (repo, backlog) = (self.repo, self.backlog);
+        if !gh
+            .probe_work_graph_capabilities(repo)
+            .await
+            .map_err(|_| "cannot recheck blocked_by; check Issues read access")?
+            .blocked_by
+            || gh
+                .discover_backlog_issue(repo, backlog.issue, &backlog.label)
+                .await
+                .map_err(|_| "cannot recheck the configured Backlog Issue")?
+                != self.number
+            || !gh
+                .is_issue_pinned(repo, self.number)
+                .await
+                .map_err(|_| "cannot recheck the Backlog pin")?
+            || Self::read(gh, repo, backlog, self.number).await? != self
+        {
+            return Err(DEPENDENCIES_CHANGED);
+        }
+
+        // Never execute a new scan under old consent. Verify even after a partial write.
+        apply_dependency_edges(gh, repo, &mut self.edges).await;
+        let targets: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|e| e.status != SyncDependencyStatus::Skipped)
+            .map(|e| e.issue_number)
+            .collect();
+        let readback = gh.get_issue_states_batch(repo, &targets, true).await;
+        let mut incomplete = false;
+        for edge in self.edges {
+            if edge.status == SyncDependencyStatus::Skipped {
+                continue;
+            }
+            let (target, blocker) = (edge.issue_number, edge.prerequisite_number);
+            let visible = readback
+                .as_ref()
+                .ok()
+                .and_then(|map| map.get(&target))
+                .and_then(|issue| issue.blocked_by.as_ref())
+                .is_some_and(|snapshot| {
+                    snapshot.nodes.iter().any(|node| {
+                        node.number == blocker
+                            && node
+                                .repo_name_with_owner
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                    })
+                });
+            let status = if edge.status == SyncDependencyStatus::Failed {
+                "FAILED"
+            } else if visible {
+                "VERIFIED"
+            } else {
+                "UNVERIFIED"
+            };
+            incomplete |= !visible || edge.status == SyncDependencyStatus::Failed;
+            report(format!("  [{status}] #{target} <- #{blocker}"));
+        }
+        if readback.is_err() {
+            return Err(
+                "cannot verify dependency writes; check Issues read access and inspect the reported links before retrying",
+            );
+        }
+        if incomplete {
+            return Err(
+                "dependency backfill incomplete; check Issues write and read access. Existing changes are not rolled back",
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 struct Object {
