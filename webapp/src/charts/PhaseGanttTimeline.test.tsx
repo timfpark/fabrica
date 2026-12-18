@@ -133,8 +133,8 @@ function makeRetry(cycle: number, start: string, end = start): LoopCycle {
     loop_id: "local_check_retry",
     loop_kind: "intra_phase",
     cycle_number: cycle,
-    trigger_node: "feedback",
-    return_node: "feedback",
+    trigger_node: "local_checks",
+    return_node: "local_checks",
     started_at: start,
     ended_at: end,
     wall_clock_ms: duration,
@@ -197,6 +197,47 @@ describe("computePhaseGanttLayout", () => {
         durationMs: span.duration_ms,
       });
     }
+  });
+
+  it("breaks equal retry overlaps by earliest execution start, then stage name", () => {
+    const loopSpans = makeLoopSpans();
+    const ci = loopSpans[4]!;
+    const conflict = loopSpans[5]!;
+    const retry = makeRetry(1, ci.start_at, conflict.end_at);
+    const stages = (spans: PhaseSpan[]) =>
+      computePhaseGanttLayout(spans, [], { loopCycles: [retry] }).cycles.find(
+        (cycle) => cycle.loopId === "local_check_retry",
+      )?.stages;
+
+    expect(stages([{ ...ci, stage: "feedback" }, conflict])).toEqual([
+      "feedback",
+    ]);
+    expect(stages([{ ...ci, stage: "feedback" }, ci])).toEqual(["ci_fix"]);
+  });
+
+  it("uses half-open execution bounds for point retries and never borrows a neighboring stage", () => {
+    const spans = makeLoopSpans().slice(3, 6);
+    const wait = spans[0]!;
+    const ci = spans[1]!;
+    const conflict = spans[2]!;
+    const layout = computePhaseGanttLayout(spans, [], {
+      loopCycles: [
+        makeRetry(1, wait.start_at, wait.end_at),
+        makeRetry(2, ci.start_at),
+        makeRetry(3, conflict.start_at),
+        makeRetry(4, conflict.end_at),
+      ],
+    });
+    expect(
+      layout.cycles
+        .filter((cycle) => cycle.loopId === "local_check_retry")
+        .map((cycle) => cycle.stages),
+    ).toEqual([
+      ["local_checks"],
+      ["ci_fix"],
+      ["conflict_resolution"],
+      ["local_checks"],
+    ]);
   });
 
   it("keeps nested retries clickable on a compressed feedback span without moving its bracket", () => {
@@ -878,12 +919,36 @@ describe("computePhaseGanttLayout", () => {
 });
 
 describe("PhaseGanttTimeline component", () => {
+  it("shows only CI Fix when it covers most of a record-only retry", () => {
+    const spans = makeLoopSpans();
+    const feedback: PhaseSpan = {
+      ...spans[3]!,
+      bucket: "active_agent_execution",
+    };
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={[feedback, spans[4]!]}
+        loopCycles={[
+          makeRetry(1, "2026-12-10T09:34:55Z", "2026-12-10T09:35:35Z"),
+        ]}
+      />,
+    );
+    fireEvent.focus(screen.getByRole("button", { name: /^Intra-phase retry/ }));
+    expect(
+      within(screen.getByTestId("phase-gantt-inspector")).getByText(
+        "Stages: Stage 5 · CI Fix",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("keeps pinned cycle timing when revealing leading and trailing minor gaps", () => {
     const onChange = vi.fn<(selection: PhaseGanttSelection | null) => void>();
     const record: LoopCycle = {
       ...makeRetry(1, "2026-12-10T09:00:00Z", "2026-12-10T09:01:00Z"),
       loop_id: "review_feedback",
       loop_kind: "backward",
+      trigger_node: "review",
+      return_node: "feedback",
       active_duration_ms: 40_000,
     };
     const feedback = {
