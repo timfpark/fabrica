@@ -129,6 +129,74 @@ async fn tier2_bot_verification_errors_release_original_head_once() {
     }
 }
 
+fn assert_native_claim_released_once(state: &FakeGitHubState) {
+    let pr = &state.open_prs[0];
+    assert_eq!(pr.assignees.len(), 0);
+    assert_eq!(
+        state.timelines[&pr.number]
+            .iter()
+            .map(|event| (event.event_type, event.assignee.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (AssignmentEventType::Assigned, "alpha"),
+            (AssignmentEventType::Unassigned, "alpha"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tier2_native_skips_changed_head_before_timeline_and_continues_scanning() {
+    let mut state = stage4_final_check_state();
+    let candidate = &state.open_prs[0];
+    let number = candidate.number;
+    let original = candidate.head_sha.clone();
+    let replacement = "b".repeat(40);
+    let next = "c".repeat(40);
+    state.pr_head_sha_on_get.insert(
+        number,
+        VecDeque::from([original.clone(), replacement.clone()]),
+    );
+    state.open_prs.push(make_pr(
+        61,
+        13,
+        "agent-gamma",
+        &next,
+        &[LABEL_NEEDS_REVIEW],
+        &[],
+    ));
+    state.check_runs.insert(original.clone(), green_ci());
+    for head in [&replacement, &next] {
+        state.check_runs.insert(
+            head.clone(),
+            vec![make_check(2, "CI", "in_progress", None, None)],
+        );
+    }
+    // A stale claim must not depend on the assignment timeline being available.
+    state.assignment_timeline_error = Some("timeline unavailable".into());
+    let github = FakeGitHub::new(state);
+    let mut runner = reviewer(&github, "alpha");
+    runner.config.review.wait_for_ci = true;
+    let telemetry = RecordingTelemetry::new();
+    runner.ports.telemetry = telemetry.clone();
+    let stages = FakeStageRunner::new(vec![]);
+    runner.ports.stage_runner = stages.clone();
+
+    let outcome = runner.run_once().await;
+    assert!(matches!(outcome, Ok(CycleOutcome::Idle)), "{outcome:?}");
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.check_runs_calls, [original, next]);
+    assert_eq!(state.open_prs[0].head_sha, replacement);
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+    assert_native_claim_released_once(&state);
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 0);
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::WORK_CLAIMED)
+    );
+}
+
 #[tokio::test]
 async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
     for fail_pr_read in [true, false] {
@@ -147,18 +215,7 @@ async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
             Err(AgentError::Port(AgentPortError::GitHub(detail))) if detail == expected
         ));
         let state = github.0.lock().unwrap();
-        let pr = &state.open_prs[0];
-        assert_eq!(pr.assignees.len(), 0);
-        assert_eq!(
-            state.timelines[&pr.number]
-                .iter()
-                .map(|event| (event.event_type, event.assignee.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (AssignmentEventType::Assigned, "alpha"),
-                (AssignmentEventType::Unassigned, "alpha"),
-            ]
-        );
+        assert_native_claim_released_once(&state);
         assert_eq!(state.pr_conversation_calls, 1);
         assert_eq!(state.posted_comments.len(), 0);
     }

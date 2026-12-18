@@ -1384,19 +1384,13 @@ impl IssueAgentRunner {
                 )
                 .await?;
             let live_pr = &verified_detail.pr;
-            if needs_pre_review_sync(&verified_detail, self.config.merge.mode) {
+            if !is_current_peer_pr_candidate(live_pr, &self.ctx.agent_login, &candidate_pr.head_sha)
+                || needs_pre_review_sync(&verified_detail, self.config.merge.mode)
+            {
                 self.release_peer_review_claim(candidate_pr).await?;
                 continue;
             }
             if is_bot {
-                if !is_current_peer_pr_candidate(
-                    live_pr,
-                    &self.ctx.agent_login,
-                    &candidate_pr.head_sha,
-                ) {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
-                }
                 let comments = self
                     .read_for_tier2_claim(
                         candidate_pr,
@@ -1438,15 +1432,6 @@ impl IssueAgentRunner {
                         continue;
                     }
                     OwnershipVerification::NotAssigned => continue,
-                }
-
-                if !is_interrupted_peer_review(live_pr, &self.ctx.agent_login)
-                    || !live_pr
-                        .head_sha
-                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
-                {
-                    self.release_peer_review_claim(candidate_pr).await?;
-                    continue;
                 }
             }
 
