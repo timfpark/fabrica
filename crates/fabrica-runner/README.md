@@ -32,6 +32,7 @@ estimated_reading_time: 1
 * `fabrica init`: Idempotently provisions ADR 0002 labels, the configured backlog, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml`. Preview and apply use local backlog settings only when the checkout's origin matches the target repository.
   * `--print-ruleset` emits the configured `fabrica-default-branch` recipe without side effects. `--provision-ruleset` adds operator-only creation or replacement, including dry-run planning and per-item failure reporting.
 * `fabrica pool`: Manages per-agent GitHub App identity pools and the shared read-only context App (`roster`, `provision`, `status`, `mint`, `env`) per ADR 0006.
+  * `pool provision` accepts [paired webhook flags](../../docs/cli.md#fabrica-pool) for a new shared read-only App. The secret file is an operator output, not a runner setting. Neither onboarding nor runner startup requires a receiver.
 * `fabrica backlog`: Backlog inspection and ADR 0019 work-graph migration helpers (`sync-dependencies [--apply]`).
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.
 

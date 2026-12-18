@@ -250,6 +250,22 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 2. **Manual alternative:** Register one shared GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json), install it on participating repositories, and supply `FABRICA_GITHUB_READ_APP_ID` + mode-`0400` `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
 3. For small setups without a read-only GitHub App, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
 
+### Optional shared App webhook
+
+Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
+
+**New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
+
+```bash
+fabrica pool provision --readonly-only --dry-run \
+  --webhook-url https://receiver.example/v1/webhooks/github \
+  --webhook-secret-file "$HOME/.config/fabrica/receiver/github.key"
+```
+
+Mount the generated `0600` file read-only at the receiver, not in runner containers. Never put it in arguments, `pool.json`, `pool env` or repository configuration. Restrict the receiver to the intended installations and repositories. For additional installations or repeat provisioning, omit both [webhook flags](./cli.md#fabrica-pool); Fabrica reuses the App without changing delivery.
+
+**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Reactivate delivery, check **Advanced > Recent Deliveries** and verify that the receiver accepted a signed delivery. Reconcile any gap from GitHub.
+
 ## 5. Multi-agent container deployment and egress sandboxing
 
 [deploy/compose.example.yml](../deploy/compose.example.yml) provides a reference 1:1 container-per-identity pool template built on [deploy/Dockerfile](../deploy/Dockerfile):

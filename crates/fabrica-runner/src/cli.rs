@@ -297,6 +297,14 @@ pub struct PoolProvisionArgs {
     #[arg(long)]
     pub skip_readonly: bool,
 
+    /// HTTPS delivery URL for a new shared read-only App (requires --webhook-secret-file).
+    #[arg(long)]
+    pub webhook_url: Option<String>,
+
+    /// New absolute output path outside Git for the generated mode-0600 webhook secret.
+    #[arg(long)]
+    pub webhook_secret_file: Option<PathBuf>,
+
     /// Register GitHub Apps under an organization instead of your personal account.
     #[arg(long)]
     pub org: Option<String>,

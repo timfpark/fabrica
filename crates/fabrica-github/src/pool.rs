@@ -10,10 +10,10 @@ use fabrica_core::pool::{
     DEFAULT_GITHUB_WEB_BASE_URL, GitHubAppManifest, PoolAppRecord, PoolAppStatus, PoolError,
     PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionAppPlan, ProvisionPlan,
     ProvisionPlanRequest, READ_ONLY_APP_SLUG_KEY, SPANISH_ROSTER, app_installation_url,
-    build_agent_app_manifest, build_provision_plan, build_read_only_app_manifest,
-    format_provision_dry_run, manifest_creation_action_url, pool_json_path,
-    render_manifest_error_html, render_manifest_start_html, sanitize_slug_segment,
-    validate_github_api_base_url, validate_repo_slug,
+    build_agent_app_manifest, build_provision_plan, format_provision_dry_run,
+    manifest_creation_action_url, pool_json_path, render_manifest_error_html,
+    render_manifest_start_html, sanitize_slug_segment, validate_github_api_base_url,
+    validate_repo_slug,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use rand::RngCore;
@@ -54,6 +54,11 @@ pub enum PoolServiceError {
 
     #[error("{0}")]
     Registration(&'static str),
+
+    #[error(
+        "{0}; disable the webhook in GitHub App settings until repaired; do not re-register the App"
+    )]
+    WebhookSetup(Box<PoolServiceError>),
 
     #[error("loopback manifest server error: {0}")]
     LoopbackServer(String),
@@ -406,6 +411,8 @@ pub struct ProvisionOptions {
     pub name: Option<String>,
     pub readonly_only: bool,
     pub skip_readonly: bool,
+    pub webhook_url: Option<String>,
+    pub webhook_secret_file: Option<PathBuf>,
     pub dry_run: bool,
     pub open_browser: bool,
     pub skip_install_wait: bool,
@@ -429,6 +436,8 @@ impl ProvisionOptions {
             name: None,
             readonly_only: false,
             skip_readonly: false,
+            webhook_url: None,
+            webhook_secret_file: None,
             dry_run: false,
             open_browser: false,
             skip_install_wait: false,
@@ -449,6 +458,7 @@ pub struct ManifestConversionResult {
     pub name: String,
     pub pem: SecretString,
     pub html_url: String,
+    webhook_secret: Option<SecretString>,
 }
 
 impl ManifestConversionResult {
@@ -481,7 +491,7 @@ pub struct ProvisionOutcome {
     pub skipped_read_only: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ManifestConversionResponse {
     #[serde(default)]
     id: Option<u64>,
@@ -495,6 +505,7 @@ struct ManifestConversionResponse {
     html_url: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    webhook_secret: Option<serde_json::Value>,
 }
 
 /// Ephemeral `127.0.0.1` loopback HTTP server executing one GitHub App Manifest registration.
@@ -530,7 +541,7 @@ impl ManifestLoopbackSession {
     /// unauthenticated, redirects the browser tab to the App installation page, and shuts down.
     pub async fn wait_for_conversion(
         self,
-        redactor: &SecretRedactor,
+        redactor: &mut SecretRedactor,
     ) -> Result<(ManifestConversionResult, String), PoolServiceError> {
         let deadline = tokio::time::Instant::now() + self.callback_timeout;
 
@@ -807,7 +818,7 @@ pub async fn exchange_manifest_code_with_base_url(
     api_base_url: &str,
     app_name: &str,
     code: &str,
-    redactor: &SecretRedactor,
+    redactor: &mut SecretRedactor,
 ) -> Result<ManifestConversionResult, PoolServiceError> {
     let mut url = url::Url::parse(api_base_url.trim_end_matches('/')).map_err(|e| {
         PoolServiceError::ManifestConversion {
@@ -858,20 +869,22 @@ pub async fn exchange_manifest_code_with_base_url(
             message: redactor.redact(&e.to_string()),
         })?;
 
-    let parsed: Option<ManifestConversionResponse> = serde_json::from_str(&text).ok();
+    let mut parsed: Option<ManifestConversionResponse> = serde_json::from_str(&text).ok();
+    let webhook_secret = match parsed.as_mut().and_then(|body| body.webhook_secret.take()) {
+        Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
+            let secret = SecretString::new(raw);
+            redactor.register(&secret);
+            Some(secret)
+        }
+        _ => None,
+    };
 
     if !(200..300).contains(&status) {
+        // An unparseable or message-less response can still contain credentials.
         let detail = parsed
             .and_then(|p| p.message)
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    format!("HTTP {status}")
-                } else {
-                    trimmed.to_string()
-                }
-            });
+            .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(PoolServiceError::ManifestConversion {
             status,
             message: redactor.redact(&detail),
@@ -921,6 +934,7 @@ pub async fn exchange_manifest_code_with_base_url(
         name,
         pem: SecretString::new(pem_raw),
         html_url,
+        webhook_secret,
     })
 }
 
@@ -1247,6 +1261,8 @@ where
             name: opts.name.as_deref(),
             readonly_only: opts.readonly_only,
             skip_readonly: opts.skip_readonly,
+            webhook_url: opts.webhook_url.as_deref(),
+            webhook_secret_file: opts.webhook_secret_file.as_deref(),
         },
         &pool,
         |key_file| Path::new(key_file).exists(),
@@ -1260,6 +1276,16 @@ where
     )
     .map_err(PoolServiceError::Registration)?;
 
+    let webhook_output = if let (Some(hook), Some(app)) = (&plan.webhook, &plan.read_only_app) {
+        registration::check_available(opts, app).map_err(PoolServiceError::Registration)?;
+        Some(
+            registration::WebhookOutput::prepare(&hook.secret_file, opts, &pool)
+                .map_err(PoolServiceError::Registration)?,
+        )
+    } else {
+        None
+    };
+
     if opts.dry_run {
         let _ = write!(output, "{}", format_provision_dry_run(&plan));
         return Ok(ProvisionOutcome {
@@ -1272,6 +1298,7 @@ where
         });
     }
 
+    let redactor = &mut redactor.clone();
     let mut summary_parts = Vec::new();
     if !plan.agents.is_empty() {
         summary_parts.push(format!("{} Fabrica agent App(s)", plan.agents.len()));
@@ -1409,7 +1436,7 @@ where
                 &opts.api_base_url,
                 &opts.web_base_url,
                 opts.callback_timeout,
-                build_read_only_app_manifest,
+                |name, repo, redirect| plan.read_only_manifest(name, repo, redirect),
             )
             .await?;
 
@@ -1437,9 +1464,25 @@ where
             }
             on_start_url(&start_url);
 
-            let (converted, _) = session.wait_for_conversion(redactor).await?;
+            let setup_error = |err| {
+                if plan.webhook.is_some() {
+                    PoolServiceError::WebhookSetup(Box::new(err))
+                } else {
+                    err
+                }
+            };
+            let (mut converted, _) = session
+                .wait_for_conversion(redactor)
+                .await
+                .map_err(setup_error)?;
+            let secret = converted.webhook_secret.take();
+            // Retain the one-shot App registration even when the webhook needs manual repair.
             let (_, rec) = registration::store_registration(opts, ro_plan, converted)
-                .map_err(PoolServiceError::Registration)?;
+                .map_err(PoolServiceError::Registration)
+                .map_err(setup_error)?;
+            if let Some(destination) = webhook_output {
+                destination.save(secret.as_ref()).map_err(setup_error)?;
+            }
             registered_read_only = true;
 
             let _ = writeln!(
@@ -1491,6 +1534,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabrica_core::pool::build_read_only_app_manifest;
 
     fn generate_test_rsa_pem(path: &Path) {
         let output = std::process::Command::new("openssl")
@@ -2231,14 +2275,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manifest_errors_never_echo_webhook_credentials() {
+        let secret = uuid::Uuid::new_v4().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_requests(
+            listener,
+            vec![
+                (
+                    "POST /app-manifests/code/conversions ",
+                    422,
+                    serde_json::json!({
+                        "webhook_secret": secret, "message": format!("rejected {secret}")
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /app-manifests/code/conversions ",
+                    500,
+                    format!("invalid response {secret}"),
+                ),
+            ],
+        ));
+        for status in [422, 500] {
+            let err = exchange_manifest_code_with_base_url(
+                &base,
+                "readonly",
+                "code",
+                &mut SecretRedactor::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(&status.to_string()));
+            assert!(!format!("{err:?} {err}").contains(&secret));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn loopback_server_serves_manifest_html_rejects_csrf_mismatch_and_exchanges_unauthenticated()
      {
         let pem = generate_test_rsa_pem_string();
+        let secret = uuid::Uuid::new_v4().to_string();
         let conversion_body = serde_json::json!({
             "id": 30001,
             "slug": "acme-agent-alejandro",
             "name": "acme-agent-alejandro",
             "pem": pem,
+            "webhook_secret": secret,
             "html_url": "https://github.com/apps/acme-agent-alejandro"
         })
         .to_string();
@@ -2282,9 +2366,10 @@ mod tests {
         let start_url = session.start_url().to_string();
         let callback_url = session.callback_url().to_string();
         let state = session.state().to_string();
-        let redactor = SecretRedactor::new();
+        let mut redactor = SecretRedactor::new();
 
-        let wait_handle = tokio::spawn(async move { session.wait_for_conversion(&redactor).await });
+        let wait_handle =
+            tokio::spawn(async move { session.wait_for_conversion(&mut redactor).await });
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -2334,6 +2419,7 @@ mod tests {
 
         let (converted, install_url) = wait_handle.await.unwrap().unwrap();
         api_server.await.unwrap();
+        assert!(!format!("{converted:?}").contains(&secret));
         assert_eq!(converted.id, 30001);
         assert_eq!(converted.slug, "acme-agent-alejandro");
         assert_eq!(
@@ -2369,6 +2455,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 302);
+    }
+
+    #[tokio::test]
+    async fn provision_webhook_retains_app_even_if_secret_is_missing_or_destination_races() {
+        use fabrica_core::pool::{PoolEnvFormat, format_pool_env};
+
+        for (missing, race) in [(false, false), (true, false), (false, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut pool = write_onboarding_pool(tmp.path());
+            pool.read_only_app = None;
+            save_pool_file(tmp.path(), &pool).unwrap();
+            let file = tmp.path().join("webhook.key");
+            let secret = uuid::Uuid::new_v4().to_string();
+            let conversion = serde_json::json!({
+                "id": 901, "slug": "acme-agent-readonly", "pem": generate_test_rsa_pem_string(),
+                "webhook_secret": (!missing).then_some(&secret)
+            });
+            let mut responses = vec![(
+                "POST /app-manifests/hook/conversions ",
+                201,
+                conversion.to_string(),
+            )];
+            if !missing && !race {
+                responses.push(("GET /repos/acme/demo/installation ", 200,
+                    r#"{"id":799,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#.to_string()));
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut opts = ProvisionOptions::new("acme/demo", tmp.path());
+            opts.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+            opts.readonly_only = true;
+            opts.webhook_url = Some("https://receiver.example/hook".into());
+            opts.webhook_secret_file = Some(file.clone());
+            opts.callback_timeout = Duration::from_secs(5);
+            opts.skip_install_wait = true;
+            let server = tokio::spawn(serve_requests(listener, responses));
+            let mut out = Vec::new();
+            let result =
+                provision_pool_with_hook(&opts, &SecretRedactor::new(), &mut out, |start| {
+                    if race {
+                        std::fs::write(&file, "keep").unwrap();
+                    }
+                    tokio::spawn(drive_loopback_callback(start.to_string(), "hook"));
+                })
+                .await;
+            let saved = load_pool_file(tmp.path(), "acme/demo").unwrap();
+            assert_eq!(saved.read_only_app.as_ref().unwrap().app_id, "901");
+            let env = format_pool_env(&saved, &opts.repo, None, PoolEnvFormat::Dotenv, true, None)
+                .unwrap();
+            let json = std::fs::read_to_string(tmp.path().join("pool.json")).unwrap();
+            let output = String::from_utf8(out).unwrap();
+            assert!(!format!("{opts:?}{result:?}{output}{env}{json}").contains(&secret));
+            if missing || race {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("disable the webhook")
+                );
+                if race {
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+                } else {
+                    assert!(!file.exists());
+                }
+            } else {
+                assert!(result.unwrap().registered_read_only);
+                assert!(std::fs::read(&file).unwrap() == secret.as_bytes());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                }
+            }
+            opts.webhook_secret_file = Some(tmp.path().join("other.key"));
+            let err =
+                provision_pool_with_hook(&opts, &SecretRedactor::new(), &mut Vec::new(), |_| {
+                    panic!("must not re-register an existing App");
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("App settings"));
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("pool.json")).unwrap(),
+                json
+            );
+            assert!(!tmp.path().join("other.key").exists());
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

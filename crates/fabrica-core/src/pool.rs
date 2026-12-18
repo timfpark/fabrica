@@ -217,6 +217,11 @@ pub enum PoolError {
     #[error("invalid GitHub API base URL: {0}")]
     InvalidGitHubApiBaseUrl(String),
 
+    #[error(
+        "invalid --webhook-url: use an HTTPS URL with a host and no credentials, query or fragment"
+    )]
+    InvalidWebhookUrl,
+
     #[error("invalid telemetry API URL: {0}")]
     InvalidTelemetryApiUrl(String),
 
@@ -484,6 +489,15 @@ pub struct ProvisionPlanRequest<'a> {
     pub name: Option<&'a str>,
     pub readonly_only: bool,
     pub skip_readonly: bool,
+    pub webhook_url: Option<&'a str>,
+    pub webhook_secret_file: Option<&'a Path>,
+}
+
+/// Registration settings for a new shared context App, never the generated secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOnlyWebhook {
+    pub url: String,
+    pub secret_file: PathBuf,
 }
 
 /// Planned GitHub App entry within a [`ProvisionPlan`].
@@ -516,6 +530,8 @@ pub struct ProvisionPlan {
     pub agents: Vec<ProvisionAppPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only_app: Option<ProvisionAppPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<ReadOnlyWebhook>,
 }
 
 fn is_valid_repo_segment(segment: &str) -> bool {
@@ -873,6 +889,78 @@ pub fn build_read_only_app_manifest(
     }
 }
 
+const WEBHOOK_EVENTS: [&str; 7] = [
+    "issues",
+    "issue_comment",
+    "pull_request",
+    "pull_request_review",
+    "check_run",
+    "check_suite",
+    "workflow_run",
+];
+
+impl ProvisionPlan {
+    /// Keep the manifest exchange redirect independent of the persistent webhook.
+    pub fn read_only_manifest(&self, name: &str, repo: &str, redirect: &str) -> GitHubAppManifest {
+        let mut manifest = build_read_only_app_manifest(name, repo, redirect);
+        if let Some(hook) = &self.webhook {
+            manifest.hook_attributes = AppManifestHookAttributes {
+                active: true,
+                url: hook.url.clone(),
+            };
+            manifest.default_events = WEBHOOK_EVENTS.map(str::to_owned).into();
+        }
+        manifest
+    }
+}
+
+fn plan_webhook(
+    req: &ProvisionPlanRequest<'_>,
+    pool: &PoolFile,
+) -> Result<Option<ReadOnlyWebhook>, PoolError> {
+    let (raw, file) = match (req.webhook_url, req.webhook_secret_file) {
+        (None, None) => return Ok(None),
+        (Some(url), Some(file)) => (url, file),
+        _ => {
+            return Err(PoolError::ConflictingFlags(
+                "provide --webhook-url and --webhook-secret-file together".into(),
+            ));
+        }
+    };
+    if req.skip_readonly
+        || req
+            .name
+            .is_some_and(|name| sanitize_slug_segment(name) == READ_ONLY_APP_SLUG_KEY)
+    {
+        return Err(PoolError::ConflictingFlags(
+            "webhooks require the shared read-only App; cannot use --skip-readonly or --name readonly".into(),
+        ));
+    }
+    if pool.read_only_app.is_some() {
+        return Err(PoolError::ConflictingFlags(
+            "the shared read-only App already exists; configure or rotate its webhook in GitHub App settings".into(),
+        ));
+    }
+    let (scheme, rest) = raw.split_once("://").ok_or(PoolError::InvalidWebhookUrl)?;
+    if !scheme.eq_ignore_ascii_case("https")
+        || rest.starts_with('/')
+        || rest
+            .split('/')
+            .next()
+            .is_some_and(|host| host.contains('@'))
+        || raw.contains('\\')
+        || raw.contains(char::is_whitespace)
+        || raw.contains(char::is_control)
+        || validate_github_api_base_url(raw).is_err()
+    {
+        return Err(PoolError::InvalidWebhookUrl);
+    }
+    Ok(Some(ReadOnlyWebhook {
+        url: raw.to_owned(),
+        secret_file: file.to_path_buf(),
+    }))
+}
+
 /// Returns human-readable browser identity guidance for App creation and installation.
 pub fn describe_browser_identity(repo: &str, org: Option<&str>) -> String {
     if let Some(org_name) = org.filter(|o| !o.trim().is_empty()) {
@@ -1019,6 +1107,7 @@ where
     }
 
     validate_repo_slug(req.repo)?;
+    let webhook = plan_webhook(req, existing_pool)?;
     let normalized_org = req.org.map(str::trim).filter(|o| !o.is_empty());
     let prefix = derive_prefix(req.repo, normalized_org, req.per_repo, req.prefix)?;
 
@@ -1092,6 +1181,7 @@ where
         browser_identity_hint: describe_browser_identity(req.repo, normalized_org),
         agents,
         read_only_app,
+        webhook,
     })
 }
 
@@ -1178,6 +1268,13 @@ pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
             "[dry-run] Read-only App permissions:   {}",
             format_manifest_permissions(true)
         );
+        if plan.webhook.is_some() {
+            let _ = writeln!(
+                out,
+                "[dry-run] Read-only App webhook: HTTPS; events: {}",
+                WEBHOOK_EVENTS.join(", ")
+            );
+        }
     }
     out
 }
@@ -1729,6 +1826,8 @@ mod tests {
             "http://127.0.0.1:4321/callback",
         );
         assert!(!write.public);
+        assert!(!write.hook_attributes.active);
+        assert_eq!(write.default_events, Vec::<String>::new());
         assert_eq!(
             write
                 .default_permissions
@@ -1767,6 +1866,8 @@ mod tests {
             "http://127.0.0.1:4321/callback",
         );
         assert!(!ro.public);
+        assert!(!ro.hook_attributes.active);
+        assert_eq!(ro.default_events, Vec::<String>::new());
         assert_eq!(ro.default_permissions.len(), 7);
         assert_eq!(ro.default_permissions["statuses"], "read");
         crate::diagnostics::validate_read_only_app_permissions(&ro.default_permissions).unwrap();
@@ -2247,6 +2348,8 @@ mod tests {
                 name: None,
                 readonly_only: false,
                 skip_readonly: false,
+                webhook_url: None,
+                webhook_secret_file: None,
             },
             &pool,
             |p| p == "/keys/alejandro.pem",
@@ -2281,11 +2384,53 @@ mod tests {
                 name: None,
                 readonly_only: true,
                 skip_readonly: true,
+                webhook_url: None,
+                webhook_secret_file: None,
             },
             &pool,
             |_| false,
         );
         assert!(matches!(conflict, Err(PoolError::ConflictingFlags(_))));
+    }
+
+    #[test]
+    fn webhook_plan_only_changes_the_read_only_hook_and_events() {
+        let repo = "acme/demo";
+        let callback = "http://127.0.0.1:4321/callback";
+        let url = "https://receiver.example/hook";
+        let req = ProvisionPlanRequest {
+            repo,
+            org: None,
+            per_repo: false,
+            prefix: None,
+            pool_dir: Path::new("/keys"),
+            count: Some(1),
+            name: None,
+            readonly_only: false,
+            skip_readonly: false,
+            webhook_url: Some(url),
+            webhook_secret_file: Some(Path::new("/keys/hook.key")),
+        };
+        let plan = build_provision_plan(&req, &PoolFile::empty(repo), |_| false).unwrap();
+        let mut expected = build_read_only_app_manifest("readonly", repo, callback);
+        expected.hook_attributes.active = true;
+        expected.hook_attributes.url = url.to_owned();
+        expected.default_events = [
+            "issues",
+            "issue_comment",
+            "pull_request",
+            "pull_request_review",
+            "check_run",
+            "check_suite",
+            "workflow_run",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert_eq!(
+            plan.read_only_manifest("readonly", repo, callback),
+            expected
+        );
+        assert!(!format_provision_dry_run(&plan).contains("hook.key"));
     }
 
     #[test]
@@ -2313,6 +2458,8 @@ mod tests {
                     name: None,
                     readonly_only,
                     skip_readonly,
+                    webhook_url: None,
+                    webhook_secret_file: None,
                 },
                 &PoolFile::empty(repo),
                 |_| false,
