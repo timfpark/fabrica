@@ -453,6 +453,8 @@ pub struct PoolAppStatus {
     pub statuses_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub administration_write: Option<bool>,
     pub ok: bool,
     pub detail: String,
 }
@@ -1300,7 +1302,10 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
     for agent in report.agents.iter().chain(&report.read_only_app) {
         let mark = if !agent.ok {
             "FAIL"
-        } else if agent.statuses_read == Some(false) || agent.checks_write == Some(false) {
+        } else if agent.statuses_read == Some(false)
+            || agent.checks_write == Some(false)
+            || agent.administration_write == Some(true)
+        {
             "WARN"
         } else {
             "PASS"
@@ -1683,6 +1688,37 @@ pub fn format_pool_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_status_warns_for_administration_write_unless_verification_failed() {
+        let mut report: PoolStatusReport = serde_json::from_value(serde_json::json!({
+            "repo": "acme/demo",
+            "pool_dir": "pool",
+            "ok": true,
+            "agents": [{
+                "name": "Alejandro",
+                "slug": "alejandro",
+                "app_id": "20001",
+                "bot_login": "acme-agent-alejandro[bot]",
+                "statuses_read": true,
+                "checks_write": true,
+                "administration_write": true,
+                "ok": true,
+                "detail": "installed"
+            }]
+        }))
+        .unwrap();
+
+        assert!(format_pool_status_text(&report).contains("  [WARN] Alejandro"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["agents"][0]["administration_write"],
+            true
+        );
+
+        report.agents[0].ok = false;
+        report.ok = false;
+        assert!(format_pool_status_text(&report).contains("  [FAIL] Alejandro"));
+    }
 
     #[test]
     fn spanish_roster_has_26_alternating_a_to_z_entries() {

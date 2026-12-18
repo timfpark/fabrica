@@ -115,6 +115,7 @@ async fn check_app_status(
             installation_id: None,
             statuses_read: None,
             checks_write: None,
+            administration_write: None,
             ok: false,
             detail: format!("private key missing at {}", record.key_file),
         };
@@ -138,6 +139,7 @@ async fn check_app_status(
                 installation_id: None,
                 statuses_read: None,
                 checks_write: None,
+                administration_write: None,
                 ok: false,
                 detail: format!("GET /app failed: {err}"),
             };
@@ -180,6 +182,7 @@ async fn check_app_status(
         installation_id: None,
         statuses_read: None,
         checks_write: None,
+        administration_write: admin_warning.map(|_| true),
         ok: installation.is_ok(),
         detail: String::new(),
     };
@@ -2101,6 +2104,7 @@ mod tests {
         assert_eq!(report.agents[0].installation_id, Some(501));
         assert_eq!(report.agents[0].statuses_read, Some(true));
         assert_eq!(report.agents[0].checks_write, Some(true));
+        assert_eq!(report.agents[0].administration_write, Some(true));
         assert!(report.agents[0].detail.contains("checks: write granted"));
         assert!(report.agents[0].detail.contains("statuses: read"));
         assert!(report.agents[0].detail.contains("[WARN]"));
@@ -2167,6 +2171,7 @@ mod tests {
         let agent = &report.agents[0];
         assert!(!agent.ok);
         assert_eq!(agent.checks_write, Some(false));
+        assert_eq!(agent.administration_write, Some(true));
         assert!(agent.detail.contains("checks: write missing"));
         assert!(agent.detail.contains("[WARN]"));
         assert!(agent.detail.contains("administration: write"));

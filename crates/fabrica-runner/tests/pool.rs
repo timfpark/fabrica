@@ -434,17 +434,19 @@ eval "$EXPORTS"
 }
 
 fn mock_pool_status() -> (String, thread::JoinHandle<()>) {
+    mock_pool_status_with_agent(
+        r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+    )
+}
+
+fn mock_pool_status_with_agent(installation: &'static str) -> (String, thread::JoinHandle<()>) {
     spawn_mock_github(vec![
         (
             "GET /app ",
             200,
             r#"{"id":20001,"slug":"acme-agent-alejandro","name":"acme-agent-alejandro"}"#,
         ),
-        (
-            "GET /repos/acme/demo/installation ",
-            200,
-            r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
-        ),
+        ("GET /repos/acme/demo/installation ", 200, installation),
         (
             "GET /app ",
             200,
@@ -458,8 +460,10 @@ fn mock_pool_status() -> (String, thread::JoinHandle<()>) {
     ])
 }
 
-#[test]
-fn pool_status_respects_commit_status_polling_in_explicit_config() {
+fn run_pool_status_with_config(
+    policy: &str,
+    mock: impl Fn() -> (String, thread::JoinHandle<()>),
+) -> (String, Value) {
     let dir = tempdir().unwrap();
     let agent_key = dir.path().join("alejandro.pem");
     let ro_key = dir.path().join("readonly.pem");
@@ -468,8 +472,9 @@ fn pool_status_respects_commit_status_polling_in_explicit_config() {
     write_legacy_pool_json(dir.path(), &agent_key, &ro_key);
 
     let config = dir.path().join("policy.yml");
+    std::fs::write(&config, policy).unwrap();
     let run = |args: &[&str]| {
-        let (base_url, server) = mock_pool_status();
+        let (base_url, server) = mock();
         let output = fabrica_bin()
             .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
             .arg(dir.path())
@@ -483,36 +488,58 @@ fn pool_status_respects_commit_status_polling_in_explicit_config() {
         server.join().unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
+    (run(&[]), serde_json::from_str(&run(&["--json"])).unwrap())
+}
 
+#[test]
+fn pool_status_respects_commit_status_polling_in_explicit_config() {
     // Isolate Commit Status diagnostics from the missing Checks grant.
     let policy = "version: 1\nchecks:\n  github_check_runs:\n    mode: off\n";
-    std::fs::write(&config, policy).unwrap();
-    let text = run(&[]);
+    let (text, report) = run_pool_status_with_config(policy, mock_pool_status);
     assert_eq!(text.matches("[WARN]").count(), 2);
     assert_eq!(text.matches("statuses: read missing").count(), 2);
-    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
     for app in [&report["agents"][0], &report["read_only_app"]] {
         assert_eq!(app["statuses_read"], false);
     }
 
-    std::fs::write(
-        &config,
-        format!("{policy}  include_commit_statuses: false\n"),
-    )
-    .unwrap();
-    let text = run(&[]);
+    let policy = format!("{policy}  include_commit_statuses: false\n");
+    let (text, report) = run_pool_status_with_config(&policy, mock_pool_status);
     assert_eq!(text.matches("[PASS]").count(), 2, "{text}");
     assert!(!text.contains("[WARN]"));
     assert!(!text.contains("statuses: read"));
     assert!(!text.contains("/permissions"));
-    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
     for app in [&report["agents"][0], &report["read_only_app"]] {
         assert!(app.get("statuses_read").is_none());
         assert!(app.get("checks_write").is_none());
+        assert!(app.get("administration_write").is_none());
         let detail = app["detail"].as_str().unwrap();
         assert!(detail.contains("Commit Status polling disabled"));
         assert!(!detail.contains("statuses: read"));
     }
+}
+
+#[test]
+fn pool_status_warns_for_administration_write_with_optional_checks_disabled() {
+    let policy = "version: 1\nchecks:\n  include_commit_statuses: false\n  github_check_runs:\n    mode: off\n";
+    let (text, report) = run_pool_status_with_config(policy, || {
+        mock_pool_status_with_agent(
+            r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","administration":"write"}}"#,
+        )
+    });
+
+    assert!(text.contains("  [WARN] Alejandro"), "{text}");
+    assert!(!text.contains("[PASS] Alejandro"));
+    assert!(text.contains("remove administration: write"));
+    let agent = &report["agents"][0];
+    assert_eq!(agent["ok"], true);
+    assert_eq!(agent["administration_write"], true);
+    assert!(agent.get("statuses_read").is_none());
+    assert!(agent.get("checks_write").is_none());
+    assert!(
+        report["read_only_app"]
+            .get("administration_write")
+            .is_none()
+    );
 }
 
 #[test]
