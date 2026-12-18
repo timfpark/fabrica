@@ -141,8 +141,15 @@ fabrica run --log-format pretty
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                                                     |
 | `--once`                  | Execute a single poll/execution cycle and exit                                                                                                                  |
+| `--wakeup-url <origin>`   | Subscribe to private idle wakeups at an operator-supplied HTTPS origin. Ignored with `--once`                                                                   |
 | `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
+
+#### Idle discovery wakeups
+
+Polling is the default. To opt in, inject `FABRICA_TELEMETRY_READ_TOKEN` through the runner's secret environment and run `fabrica run --wakeup-url https://telemetry.example.org`. Use a bare HTTPS origin, optionally with a port, without credentials, paths, queries or fragments. The runner never takes this destination from repository settings or `FABRICA_TELEMETRY_API_URL`. Use a dedicated telemetry read bearer, not an ingest or GitHub token. It grants API-wide read access and is redacted and removed from stage and local check environments.
+
+The outbound [private stream](./operations.md#private-repository-wakeups) needs no inbound runner port. While idle, a live `discovery` or `ci` hint for this repository or a stream refresh can trigger one staggered extra Stage 1 poll per `polling.interval_seconds` (default `60`). Even a failed attempt spends that allowance without postponing the scheduled poll. The runner rereads GitHub and applies normal selection and claim checks. Hints never interrupt work, CI waits, locks or backoff. An unavailable, incompatible or unauthorized server leaves ordinary polling active. Omit the flag to disable the subscription; no token is then required.
 
 #### Background PR observation
 
@@ -400,6 +407,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `COPILOT_GITHUB_TOKEN`             | Headless Copilot Requests PAT decoupled from `GH_TOKEN` (provisions an ephemeral per-stage `COPILOT_HOME`)      |
 | `FABRICA_TELEMETRY_API_URL`        | Base URL of `fabrica-telemetry-api` for batched HTTP event/metric shipping and live runner heartbeats           |
 | `FABRICA_TELEMETRY_INGEST_TOKEN`   | Bearer token authenticating runner telemetry ingestion requests to `FABRICA_TELEMETRY_API_URL`                  |
+| `FABRICA_TELEMETRY_READ_TOKEN`     | Separate read bearer for [idle discovery wakeups](#idle-discovery-wakeups) with `fabrica run --wakeup-url`      |
 | `FABRICA_TELEMETRY_SPOOL_DIR`      | Override directory for bounded per-`(repo, agent)` on-shutdown NDJSON telemetry spool files                     |
 | `FABRICA_INSTANCE_LOCK_DIR`        | Override directory for same-host `(repo, agent)` advisory instance lock files                                   |
 | `FABRICA_RUNNER_LEASE_ENABLED`     | Override `locks.runner_lease_enabled` (`true` or `false`); disable only for isolated single-host testing        |

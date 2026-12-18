@@ -7,6 +7,7 @@ use url::form_urlencoded;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const REDACTED: &str = "[REDACTED]";
+pub const TELEMETRY_READ_TOKEN_ENV: &str = "FABRICA_TELEMETRY_READ_TOKEN";
 
 /// Wrapper type enforcing ADR 0003 / ADR 0005 secret hygiene:
 /// redacted `Debug`, intentionally no `Display`, and memory zeroized on drop.
@@ -212,7 +213,7 @@ impl SecretRedactor {
             "OTEL_EXPORTER_OTLP_HEADERS",
             "FABRICA_GITHUB_READ_TOKEN",
             "FABRICA_TELEMETRY_INGEST_TOKEN",
-            "FABRICA_TELEMETRY_READ_TOKEN",
+            TELEMETRY_READ_TOKEN_ENV,
         ];
 
         for var in STANDARD_VARS {
