@@ -298,8 +298,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded
-         *     `Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.
+         * Streams dashboard events with bounded replay or private, live-only GitHub wakeups.
+         * @description `topics=wakeups` requires an explicitly configured read bearer even on loopback.
+         *     The repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`
+         *     without an SSE id; `Last-Event-ID` is ignored for this topic.
          */
         get: operations["stream_events_handler"];
         put?: never;
@@ -594,6 +596,18 @@ export interface components {
         /** @description SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes. */
         FleetUpdatedEvent: {
             agent: components["schemas"]["FleetAgentView"];
+        };
+        /** @description Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence. */
+        GitHubWakeup: {
+            head_sha?: string;
+            /** Format: int64 */
+            issue?: number;
+            kind: components["schemas"]["WakeupKind"];
+            /** Format: int64 */
+            pr?: number;
+            repo: string;
+            /** Format: int32 */
+            v: number;
         };
         HealthResponse: {
             repo_sync: components["schemas"]["RepoSyncStatus"][];
@@ -1060,6 +1074,8 @@ export interface components {
          * @enum {string}
          */
         TopologyLoopKind: "backward" | "intra_phase";
+        /** @enum {string} */
+        WakeupKind: "discovery" | "ci";
         /**
          * @description Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.
          *
@@ -2177,23 +2193,23 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.
+                 * @description Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.
                  * @example fleet,lifecycle,events
                  */
                 topics?: string;
                 /**
-                 * @description Optional `owner/name` repository filter. Omit to stream across all repositories.
+                 * @description Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.
                  * @example octo/demo
                  */
                 repo?: string;
                 /**
-                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @description Optional dashboard agent login filter. Not allowed for `wakeups`.
                  * @example octo-agent-alejandro[bot]
                  */
                 agent?: string;
             };
             header?: {
-                /** @description Last received SSE event sequence number for bounded reconnection replay */
+                /** @description Last received telemetry sequence for bounded dashboard replay; ignored for wakeups */
                 "Last-Event-ID"?: number | null;
             };
             path?: never;
@@ -2201,7 +2217,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames */
+            /** @description Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required. */
             200: {
                 headers: {
                     [name: string]: unknown;

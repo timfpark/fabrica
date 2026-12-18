@@ -14,6 +14,7 @@ fn parses_topics_with_defaults_and_rejects_unknown() {
             fleet: true,
             lifecycle: false,
             events: true,
+            wakeups: false,
         }
     );
     assert_eq!(
@@ -22,6 +23,7 @@ fn parses_topics_with_defaults_and_rejects_unknown() {
             fleet: false,
             lifecycle: true,
             events: false,
+            wakeups: false,
         }
     );
     assert!(StreamTopics::all().has_projection_topics());
@@ -1685,6 +1687,159 @@ async fn sse_endpoint_enforces_read_auth_and_validates_topics() {
     let body = to_bytes(bad_topics.into_body(), usize::MAX).await.unwrap();
     let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(err.error, "invalid_query");
+}
+
+#[tokio::test]
+async fn wakeups_require_explicit_read_auth_and_one_unfiltered_repository() {
+    use crate::http::{
+        NoopRepoSyncStatusProvider, TelemetryAuthConfig, TelemetryServerConfig,
+        build_telemetry_router,
+    };
+    use crate::test_support::InMemoryTelemetryStore;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use tower::ServiceExt;
+
+    let router = |ingest: Option<&str>, read: Option<&str>, allow_insecure_no_auth| {
+        let auth = TelemetryAuthConfig {
+            ingest_token: ingest.map(SecretString::new),
+            read_token: read.map(SecretString::new),
+            allow_insecure_no_auth,
+        }
+        .resolve("127.0.0.1:8080".parse().unwrap())
+        .unwrap();
+        build_telemetry_router(
+            Arc::new(InMemoryTelemetryStore::new()),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                auth,
+                ..Default::default()
+            },
+        )
+    };
+    let request = |query: &str, bearer: Option<&str>| {
+        let mut req = Request::builder().uri(format!("/v1/stream/events?{query}"));
+        if let Some(token) = bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    let valid = "topics=wakeups&repo=acme%2Fdemo";
+    let app = router(Some("ingest"), Some("read"), false);
+    for token in [None, Some("wrong"), Some("ingest")] {
+        let response = app.clone().oneshot(request(valid, token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for (local, token) in [
+        (router(None, None, false), None),
+        (router(Some("ingest"), None, true), Some("ingest")),
+        (router(Some("ingest"), None, false), Some("ingest")),
+    ] {
+        let dashboard = local
+            .clone()
+            .oneshot(request("topics=", token))
+            .await
+            .unwrap();
+        assert_eq!(dashboard.status(), StatusCode::OK);
+        let response = local.oneshot(request(valid, token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for query in [
+        "topics=wakeups",
+        "topics=wakeups&repo=",
+        "topics=wakeups&repo=demo",
+        "topics=wakeups&repo=acme/*",
+        "topics=wakeups&repo=acme/demo,acme/other",
+        "topics=wakeups&repo=acme/demo&repo=acme/other",
+        "topics=wakeups&repo=acme/demo&agent=",
+        "topics=wakeups&repo=acme/demo&agent=alice",
+        "topics=wakeups,events&repo=acme/demo",
+        "topics=fleet,wakeups&repo=acme/demo",
+        "topics=wakeups&topics=lifecycle&repo=acme/demo",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(query, Some("read")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    let response = app.oneshot(request(valid, Some("read"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn wakeup_lag_is_local_and_reconnect_starts_at_the_live_tail() {
+    use axum::response::{IntoResponse, Sse};
+    use fabrica_core::webhook::{GitHubWakeup, WakeupKind};
+    use std::num::NonZeroU64;
+
+    let hub = TelemetryEventHub::with_capacity(2);
+    let (shutdown, signal) = watch::channel(false);
+    let subscribe = |repo: &str| {
+        let stream = hub.spawn_wakeup_stream(
+            repo.to_owned(),
+            Duration::from_millis(50),
+            Some(signal.clone()),
+        );
+        SseFrameReader::new(Sse::new(stream).into_response().into_body())
+    };
+    let publish = |issue| {
+        hub.publish_wakeup(
+            GitHubWakeup::new(
+                "acme/demo".into(),
+                WakeupKind::Discovery,
+                NonZeroU64::new(issue),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    };
+    let mut dashboard = hub.subscribe();
+    let mut other = subscribe("acme/other");
+    publish(1);
+    let mut slow = subscribe("acme/demo");
+    for issue in 2..=5 {
+        publish(issue);
+    }
+    let lag = slow.next_frame().await.unwrap();
+    assert_eq!(lag.event.as_deref(), Some(SSE_EVENT_STREAM_RESYNC_REQUIRED));
+    assert_eq!(lag.id, None);
+    assert_eq!(lag.data, r#"{"reason":"stream_lagged","replay_window":0}"#);
+    drop(slow);
+    publish(6);
+    let mut fresh = subscribe("acme/demo");
+    publish(7);
+    let live = fresh.next_frame().await.unwrap();
+    assert_eq!(
+        live.data,
+        r#"{"v":1,"repo":"acme/demo","kind":"discovery","issue":7}"#
+    );
+    assert!(matches!(
+        dashboard.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    for reader in [&mut other, &mut fresh] {
+        let heartbeat = reader.next_frame().await.unwrap();
+        assert_eq!(heartbeat.event.as_deref(), Some(SSE_EVENT_STREAM_HEARTBEAT));
+        assert_eq!(heartbeat.id, None);
+        assert_eq!(
+            serde_json::from_str::<StreamHeartbeatEvent>(&heartbeat.data)
+                .unwrap()
+                .last_seq,
+            None
+        );
+    }
+    shutdown.send(true).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), fresh.next_frame())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -515,7 +515,8 @@ fn cli_render_prompt_fixture_is_local_and_matches_budgeted_review_renderer() {
     );
     write(
         "docs/adrs/0099-last.md",
-        "## Decision summary\nCited decision\n## Context\nNot included",
+        "~~~md\n## Decision summary\nExample\n~~~\n\
+         ## Decision summary\nCited<!-- note --> decision\n# Context\nNot included",
     );
     let cap = index.len() + 55;
     write(

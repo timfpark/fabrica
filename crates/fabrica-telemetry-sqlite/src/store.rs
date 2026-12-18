@@ -25,6 +25,9 @@ use fabrica_core::telemetry_api::{
     TopologyProjectionPage, TopologyQuery, UnitTopologyProjection, derive_issue_participant,
     normalize_issue_lifecycle_statuses,
 };
+use fabrica_core::webhook::{
+    MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
+};
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
 use serde_json::{Map, Value as JsonValue};
@@ -1155,6 +1158,10 @@ pub(crate) fn upsert_lifecycle(
     crate::escalations::refresh(conn, &s.repo, Some(issue_i64), None)
 }
 
+fn webhook_error(err: impl std::fmt::Display) -> TelemetryStoreError {
+    TelemetryStoreError::Query(format!("SQLite webhook delivery: {err}"))
+}
+
 impl TelemetryStore for SqliteTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
@@ -1360,6 +1367,137 @@ impl TelemetryStore for SqliteTelemetryStore {
             })
             .await
         })
+    }
+
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "INSERT INTO github_webhook_deliveries (app_id, delivery_id, received_at, receipt_json)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (app_id, delivery_id) DO NOTHING",
+                params![
+                    delivery.key.app_id.to_string(),
+                    delivery.key.delivery_id.to_string(),
+                    format_ts(delivery.received_at),
+                    serde_json::to_string(&delivery.receipt).map_err(webhook_error)?,
+                ],
+            ).map_err(webhook_error)?;
+            Ok(if changed == 1 { WebhookInsert::Inserted } else { WebhookInsert::Duplicate })
+        }))
+    }
+
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT app_id, delivery_id, received_at, receipt_json, attempts, last_attempt_at
+                 FROM github_webhook_deliveries WHERE completed_at IS NULL
+                   AND (last_attempt_at IS NULL OR last_attempt_at < ?1)
+                 ORDER BY received_at, length(app_id), app_id, delivery_id LIMIT ?2",
+            ).map_err(webhook_error)?;
+            let mut rows = stmt
+                .query(params![
+                    format_ts(retry_before),
+                    limit.min(MAX_PENDING_WEBHOOKS)
+                ])
+                .map_err(webhook_error)?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next().map_err(webhook_error)? {
+                let key = WebhookDeliveryKey {
+                    app_id: get_col::<String>(row, "app_id")?
+                        .parse()
+                        .map_err(webhook_error)?,
+                    delivery_id: get_col::<String>(row, "delivery_id")?
+                        .parse()
+                        .map_err(webhook_error)?,
+                };
+                pending.push(PendingWebhook {
+                    delivery: WebhookDelivery {
+                        key,
+                        received_at: parse_ts(
+                            &get_col::<String>(row, "received_at")?,
+                            "received_at",
+                        )?,
+                        receipt: serde_json::from_str(&get_col::<String>(row, "receipt_json")?)
+                            .map_err(|_| webhook_error("invalid normalized receipt"))?,
+                    },
+                    attempts: get_col(row, "attempts")?,
+                    last_attempt_at: parse_opt_ts(
+                        get_col(row, "last_attempt_at")?,
+                        "last_attempt_at",
+                    )?,
+                });
+            }
+            Ok(pending)
+        }))
+    }
+
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+        Box::pin(self.with_conn(|conn| {
+            let oldest = conn.query_row(
+                "SELECT MIN(received_at) FROM github_webhook_deliveries WHERE completed_at IS NULL",
+                [], |row| row.get(0),
+            ).map_err(webhook_error)?;
+            parse_opt_ts(oldest, "received_at")
+        }))
+    }
+
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE github_webhook_deliveries SET attempts = attempts + 1, last_attempt_at = ?3
+                 WHERE app_id = ?1 AND delivery_id = ?2 AND completed_at IS NULL
+                   AND (last_attempt_at IS NULL OR last_attempt_at < ?3)",
+                params![key.app_id.to_string(), key.delivery_id.to_string(), format_ts(attempted_at)],
+            ).map_err(webhook_error)?;
+            if changed != 1 {
+                return Err(webhook_error("attempt not recorded"));
+            }
+            Ok(())
+        }))
+    }
+
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE github_webhook_deliveries SET completed_at = ?4, receipt_json = NULL
+                 WHERE app_id = ?1 AND delivery_id = ?2 AND last_attempt_at = ?3 AND completed_at IS NULL",
+                params![key.app_id.to_string(), key.delivery_id.to_string(), format_ts(attempted_at), format_ts(completed_at)],
+            ).map_err(webhook_error)?;
+            if changed != 1 {
+                return Err(webhook_error("attempt no longer pending"));
+            }
+            Ok(())
+        }))
+    }
+
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM github_webhook_deliveries WHERE completed_at < ?1",
+                [format_ts(completed_before)],
+            )
+            .map_err(webhook_error)
+        }))
     }
 
     fn apply_github_timeline(
@@ -1803,7 +1941,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                                    )
                                )
                            )
-                         ORDER BY occurred_at ASC, id ASC",
+                         ORDER BY occurred_at ASC, github_event_id ASC, entity_type ASC, entity_number ASC",
                     )
                     .map_err(|err| {
                         TelemetryStoreError::Query(format!(

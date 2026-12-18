@@ -15,9 +15,9 @@ use crate::convergence::{
 };
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
-    ThrashingAlert,
+    ThrashingAlert, dirty_worktree_prefix,
 };
-use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
     ActorUserType, ByteSpan, MarkerActor, TraceVerificationContext, TrustedActorPolicy,
     VerifiedTraceAnchor, extract_local_closing_issues, strip_atx_closing_hashes,
@@ -29,7 +29,7 @@ use crate::output::{
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
-use crate::stage::{ReasoningStage, Stage};
+use crate::stage::{ReasoningStage, Stage, StageId};
 use crate::telemetry::{
     CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile, RepoOwnerType,
 };
@@ -865,38 +865,102 @@ pub fn select_relevant_adrs(
     }
 }
 
-/// Extracts the `## Decision summary` section from an ADR Markdown file (falling back to the
-/// leading content if no explicit `## Decision summary` heading exists).
+/// Extracts the first visible `## Decision summary` up to the next level-one or
+/// level-two heading. Without that section, returns the first 30 source lines.
 pub fn extract_decision_summary(adr_markdown: &str) -> String {
+    let mut in_frontmatter = adr_markdown.lines().next() == Some("---");
+    let mut in_comment = false;
+    let mut fence: Option<MarkdownFence> = None;
     let mut in_summary = false;
-    let mut lines = Vec::new();
+    let mut result = String::new();
 
-    for line in adr_markdown.lines() {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("## Decision summary") {
-            in_summary = true;
-            continue;
+    for (index, mut line) in adr_markdown.lines().enumerate() {
+        // As in tools/check, recognize fences before comments, at any indentation.
+        let literal = if in_frontmatter {
+            in_frontmatter = index == 0 || line != "---";
+            true
+        } else if let Some(open) = fence {
+            if open.is_closed_by(line.trim()) {
+                fence = None;
+            }
+            true
+        } else if in_comment {
+            false
+        } else {
+            fence = MarkdownFence::from_prefix(line.trim_start());
+            fence.is_some()
+        };
+
+        let visible;
+        if !literal && (in_comment || line.contains("<!--")) {
+            visible = strip_adr_comments(line, &mut in_comment);
+            if visible.trim().is_empty() {
+                continue;
+            }
+            line = &visible;
         }
-        if in_summary {
-            if trimmed.starts_with("## ") {
+        if !literal
+            && line
+                .strip_prefix("##")
+                .or_else(|| line.strip_prefix('#'))
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            if in_summary {
                 break;
             }
-            lines.push(line);
+            if line.trim_end().eq_ignore_ascii_case("## Decision summary") {
+                result.clear();
+                in_summary = true;
+                continue;
+            }
+        }
+        if in_summary || index < 30 {
+            result.push_str(line);
+            result.push('\n');
         }
     }
+    result.trim().to_string()
+}
 
-    let extracted = lines.join("\n").trim().to_string();
-    if !extracted.is_empty() {
-        return extracted;
+fn strip_adr_comments(mut line: &str, in_comment: &mut bool) -> String {
+    const PREFIX: &str = "text ";
+
+    if *in_comment {
+        let Some((_, rest)) = line.split_once("-->") else {
+            return String::new();
+        };
+        *in_comment = false;
+        line = rest;
     }
 
-    adr_markdown
-        .lines()
-        .take(30)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    // Force inline parsing so a leading HTML block cannot hide later literal marker examples.
+    let paragraph = format!("{PREFIX}{line}");
+    let mut code = pulldown_cmark::Parser::new(&paragraph)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, pulldown_cmark::Event::Code(_)).then_some(range)
+        })
+        .peekable();
+    let mut visible = String::new();
+    let mut cursor = PREFIX.len();
+    for (start, _) in paragraph.match_indices("<!--") {
+        if start < cursor {
+            continue;
+        }
+        while code.next_if(|range| range.end <= start).is_some() {}
+        if code.peek().is_some_and(|range| range.contains(&start)) {
+            continue;
+        }
+        visible.push_str(&paragraph[cursor..start]);
+        let after = start + "<!--".len();
+        let Some(end) = paragraph[after..].find("-->") else {
+            *in_comment = true;
+            return visible;
+        };
+        cursor = after + end + "-->".len();
+    }
+    visible.push_str(&paragraph[cursor..]);
+    visible
 }
 
 pub(crate) fn normalize_issue_subsystems<'a>(
@@ -1056,18 +1120,19 @@ pub fn format_readiness_too_complex_comment(output: &ReadinessOutput) -> String 
 
 pub fn format_escalation_comment(
     reason_code: &str,
-    stage: Stage,
+    stage: impl Into<StageId>,
     detail: &str,
     local_fix_attempts: u32,
     credits_spent: f64,
     credit_limit: Option<f64>,
 ) -> String {
+    let stage = stage.into();
     let mut out = String::new();
     let _ = writeln!(
         out,
         "## Human Escalation Required (`{LABEL_NEEDS_HUMAN}`)\n"
     );
-    let _ = writeln!(out, "- **Stage:** `{}`", stage.as_str());
+    let _ = writeln!(out, "- **Stage:** `{stage}`");
     let _ = writeln!(out, "- **Reason:** `{reason_code}`");
     if local_fix_attempts > 0 {
         let _ = writeln!(out, "- **Local fix attempts:** {local_fix_attempts}");
@@ -1078,7 +1143,13 @@ pub fn format_escalation_comment(
             "- **Issue AI credits:** {credits_spent:.2} / {limit:.2}"
         );
     }
-    if !detail.trim().is_empty() {
+    if reason_code == StageOutcome::ContractViolation.as_str()
+        && let Ok(reasoning_stage) = stage.as_str().parse()
+        && detail.starts_with(&dirty_worktree_prefix(reasoning_stage))
+    {
+        let fence = "`".repeat(backtick_fence_len(detail));
+        let _ = writeln!(out, "\n### Diagnostics\n\n{fence}\n{detail}\n{fence}");
+    } else if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
     if stage == Stage::Implementation
@@ -2521,6 +2592,85 @@ mod tests {
         );
     }
 
+    fn dirty_worktree_escalation(porcelain: &str) -> (String, String) {
+        use crate::copilot::{
+            GitCommitExpectation, GitWorktreeState, check_git_post_conditions, summarize_git_status,
+        };
+        use crate::secret::SecretRedactor;
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register_str("synthetic-value");
+        let worktree = GitWorktreeState {
+            clean: false,
+            status_summary: summarize_git_status(porcelain, &redactor),
+            head_sha: "a".repeat(40),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        let detail = check_git_post_conditions(
+            Stage::Implementation,
+            &worktree.head_sha,
+            &worktree,
+            GitCommitExpectation::RequireNewCommits,
+        )
+        .unwrap_err();
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            &detail,
+            0,
+            0.0,
+            None,
+        );
+        (detail, comment)
+    }
+
+    #[test]
+    fn escalation_preserves_dirty_worktree_columns_and_literal_filenames() {
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+        let (detail, comment) =
+            dirty_worktree_escalation(" M tracked.rs\nM  staged.rs\n?? [*a*](b)````.md\n");
+        assert!(comment.contains("\n### Diagnostics\n\n`````\n"));
+        assert!(detail.ends_with("worktree:  M tracked.rs; M  staged.rs; ?? [*a*](b)````.md"));
+        let mut events = Parser::new(&comment);
+        assert!(events.any(|event| matches!(event, Event::Start(Tag::CodeBlock(_)))));
+        assert_eq!(
+            events.next(),
+            Some(Event::Text(format!("{detail}\n").into()))
+        );
+        assert_eq!(events.next(), Some(Event::End(TagEnd::CodeBlock)));
+    }
+
+    #[test]
+    fn escalation_fences_the_entire_redacted_truncated_dirty_worktree_detail() {
+        let (detail, comment) = dirty_worktree_escalation(&format!(
+            "?? synthetic-value-{}.rs\n M extra.rs\n",
+            "x".repeat(2500)
+        ));
+        assert!(!comment.contains("synthetic-value"));
+        assert!(comment.contains("?? [REDACTED]-"));
+        assert!(detail.len() <= 2048);
+        assert!(detail.contains(" bytes omitted)"));
+        assert!(detail.ends_with(".rs; ... (1 of 2 omitted)"));
+        assert!(comment.contains(&format!("\n```\n{detail}\n```\n")));
+    }
+
+    #[test]
+    fn escalation_keeps_other_contract_violations_as_markdown() {
+        let comment = format_escalation_comment(
+            "contract_violation",
+            Stage::Implementation,
+            "  No commits ahead of `base_sha`.  ",
+            0,
+            0.0,
+            None,
+        );
+        assert!(comment.contains("\n### Diagnostics\n\nNo commits ahead of `base_sha`.\n\n"));
+    }
+
     #[test]
     fn readiness_comment_formatters_include_structured_details() {
         let clarif = ReadinessOutput {
@@ -2710,6 +2860,55 @@ _No response_
         let adr_md =
             "# Title\n\n## Decision summary\n\n* Rule A\n* Rule B\n\n## Context\n\nMore text\n";
         assert_eq!(extract_decision_summary(adr_md), "* Rule A\n* Rule B");
+    }
+
+    #[test]
+    fn decision_summary_ignores_hidden_and_example_headings() {
+        let adr = "---\n## Decision summary\n---\n\
+                   <!--\n## Decision summary\n```\n-->\nObsolete\n## Context\n\
+                   ````markdown\n```\n## Decision summary\nExample\n````\n\
+                   ~~~\n## Decision summary\n<!--\n~~~~\n\
+                   <!-- note -->## DECISION SUMMARY <!-- draft -->\nCurrent\n";
+        assert_eq!(extract_decision_summary(adr), "Current");
+    }
+
+    #[test]
+    fn decision_summary_preserves_visible_text_and_literal_examples() {
+        let adr = "## Decision summary\n\
+                   Before<!-- one --> and <!-- two -->after\n\
+                   Left<!--\n# Hidden\n--><!-- more -->Right\n\
+                   ### Examples\n<!-- draft -->`<!-- marker -->` and `<!--`\n\
+                   ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+                   Still here\n# Context\nNot included";
+        assert_eq!(
+            extract_decision_summary(adr),
+            "Before and after\nLeft\nRight\n\
+             ### Examples\n`<!-- marker -->` and `<!--`\n\
+             ```md\n# Example\n## Decision summary\n<!-- literal -->\n```\n\
+             Still here"
+        );
+    }
+
+    #[test]
+    fn decision_summary_stops_at_visible_top_level_sections_only() {
+        for boundary in [
+            "# Context",
+            "##\tContext",
+            "<!-- end -->## Decision summary",
+        ] {
+            let adr = format!("## Decision summary\nRule\n  ## Indented\n{boundary}\nMore");
+            assert_eq!(extract_decision_summary(&adr), "Rule\n  ## Indented");
+        }
+    }
+
+    #[test]
+    fn decision_summary_falls_back_to_the_first_thirty_lines_without_comments() {
+        let lines = "Leading text\n".repeat(28);
+        let adr = format!("Title<!-- draft -->\n{lines}Last\nNot included");
+        assert_eq!(
+            extract_decision_summary(&adr),
+            format!("Title\n{lines}Last")
+        );
     }
 
     #[test]

@@ -2161,6 +2161,9 @@ impl IssueAgentRunner {
                 .pr
                 .head_sha
                 .eq_ignore_ascii_case(&linked_pr.head_sha)
+            || !self
+                .pr_links_issue_verified(&live_detail.pr, issue_number, None)
+                .await
         {
             return Ok(None);
         }
@@ -2327,7 +2330,23 @@ impl IssueAgentRunner {
     }
 
     pub(crate) async fn release_known_review_claim(&self, pr: &AgentPullRequest, has_marker: bool) {
-        self.unassign_self_from_issue_if_user(pr.number).await;
+        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(self.redact(&pr.head_sha));
+        let warn_release = |mechanism: &str, err: AgentPortError| {
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                "review.claim_release_failed",
+                &corr,
+                self.ports.runtime.now_utc(),
+                Map::from_iter([
+                    ("mechanism".into(), json!(mechanism)),
+                    ("error".into(), json!(self.redact(&err.to_string()))),
+                ]),
+            ));
+        };
+        if let Err(err) = self.try_unassign_self_if_user(pr.number).await {
+            warn_release("unassign", err);
+        }
         if !has_marker {
             return;
         }
@@ -2336,29 +2355,33 @@ impl IssueAgentRunner {
             sha: pr.head_sha.clone(),
             state: ReviewClaimState::Released,
         };
-        let mut corr = self.pr_corr(None, pr.number, Some(Stage::Review));
-        corr.head_sha = Some(self.redact(&pr.head_sha));
-        if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr) {
-            let _ = self
+        if let Ok(comment) = self.format_review_claim_marker_or_log(&marker, &corr)
+            && let Err(err) = self
                 .ports
                 .github
                 .comment_issue(&self.ctx.repo, pr.number, &comment)
-                .await;
+                .await
+        {
+            warn_release("comment", err);
         }
     }
 
     pub(crate) async fn unassign_self_from_issue_if_user(&self, issue_number: u64) {
+        let _ = self.try_unassign_self_if_user(issue_number).await;
+    }
+
+    async fn try_unassign_self_if_user(&self, issue_number: u64) -> Result<(), AgentPortError> {
         if !self.is_bot_actor() {
-            let _ = self
-                .ports
+            self.ports
                 .github
                 .remove_issue_assignees(
                     &self.ctx.repo,
                     issue_number,
                     std::slice::from_ref(&self.ctx.agent_login),
                 )
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     pub(crate) fn head_ci(&self, head: &str, checks: &[CheckRunInfo]) -> CiChecksSummary {
@@ -4605,6 +4628,7 @@ mod tests {
         posted_comments: Vec<(u64, String)>,
         pr_labels_at_review_release: Option<Vec<String>>,
         review_release_error: Option<String>,
+        remove_assignees_error: Option<String>,
         missing_comment_ids: BTreeSet<u64>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -4819,6 +4843,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if let Some(err) = &guard.remove_assignees_error {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 if let Some(issue) = guard.issues.get_mut(&issue_number) {
                     issue
                         .assignees
@@ -6055,7 +6082,9 @@ mod tests {
                     Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string())
                 }
                 "docs/adrs/0099-late.md" => Some(
-                    "## Decision summary\n\n* Late decision.\n## Context\nNot a rule.".to_string(),
+                    "<!--\n## Decision summary\n-->\nObsolete\n## Context\n\
+                     ## Decision summary\n\n* Late<!-- note --> decision.\n# Context\nNot a rule."
+                        .to_string(),
                 ),
                 _ => None,
             }
@@ -20729,7 +20758,7 @@ mod tests {
             FakeStageRunner::new(vec![]),
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
-            telemetry,
+            telemetry.clone(),
         );
 
         let outcome = runner.run_once().await.unwrap();
@@ -20746,6 +20775,7 @@ mod tests {
             g.merge_pr_attempts, 1,
             "permanent merge failure must not retry"
         );
+        escalation_telemetry::assert_merge_escalation(&g, &telemetry, 72, 75, "pr_merge_failed");
         assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
@@ -21583,6 +21613,7 @@ mod tests {
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
             let mut cfg = FabricaConfig::default();
             cfg.review.draft_pr_lifecycle = draft_pr_lifecycle;
+            let telemetry = RecordingTelemetry::new();
             let mut runner = make_runner(
                 cfg,
                 github.clone(),
@@ -21600,7 +21631,7 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                telemetry.clone(),
             );
             runner.ctx.repo = repo.into();
 
@@ -21619,6 +21650,13 @@ mod tests {
                 assert!(
                     g.merged_prs.is_empty(),
                     "case {label} must not merge Draft PR"
+                );
+                escalation_telemetry::assert_merge_escalation(
+                    &g,
+                    &telemetry,
+                    13,
+                    104,
+                    "pr_still_draft",
                 );
                 assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
                 let pr104 = g.open_prs.iter().find(|p| p.number == 104).unwrap();
@@ -25454,6 +25492,7 @@ mod tests {
             "must never post a malformed release review-claim comment"
         );
         let evs = telemetry.events();
+        assert!(!evs.iter().any(|e| e.event == "review.claim_release_failed"));
         let err_event = evs
             .iter()
             .find(|e| e.event == REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT)

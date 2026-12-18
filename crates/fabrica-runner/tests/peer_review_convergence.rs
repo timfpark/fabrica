@@ -388,7 +388,7 @@ impl GhExecutor for MultiAgentMockGh {
                     "data": {
                         "repository": {
                             "pullRequest": {
-                                "reviewThreads": { "nodes": nodes }
+                                "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": nodes }
                             }
                         }
                     }
@@ -417,6 +417,7 @@ impl GhExecutor for MultiAgentMockGh {
                                 "body": body,
                                 "createdAt": "2026-12-10T21:00:30Z"
                             }));
+                            t["comments"]["totalCount"] = json!(nodes.len());
                         }
                     }
                 }
@@ -703,6 +704,8 @@ impl GhExecutor for MultiAgentMockGh {
                         "path": c["path"],
                         "line": c["line"],
                         "comments": {
+                            "pageInfo": { "hasNextPage": false },
+                            "totalCount": 1,
                             "nodes": [{
                                 "id": format!("PRRC_{review_id}_{idx}"),
                                 "databaseId": review_id * 100 + idx as u64,

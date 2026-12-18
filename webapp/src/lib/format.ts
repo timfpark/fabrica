@@ -109,6 +109,21 @@ export function formatPercent(
   return `${(clamped * 100).toFixed(decimals)}%`;
 }
 
+export function formatLoopLabel(loopId: string): string {
+  switch (loopId) {
+    case "review_feedback":
+      return "Review feedback";
+    case "ci_fix":
+      return "CI repair";
+    case "conflict_resolution":
+      return "Conflict resolution";
+    case "local_check_retry":
+      return "Local check retry";
+    default:
+      return loopId;
+  }
+}
+
 const KNOWN_STAGE_LABELS: Readonly<Record<string, string>> = {
   selection: "Stage 1 · Selection",
   claiming: "Stage 1 · Claiming",

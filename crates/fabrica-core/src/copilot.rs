@@ -1036,6 +1036,13 @@ pub enum GitCommitExpectation {
     DiscardWorktree,
 }
 
+pub(crate) fn dirty_worktree_prefix(stage: ReasoningStage) -> String {
+    format!(
+        "stage '{}' left uncommitted or untracked changes in worktree",
+        stage.as_str()
+    )
+}
+
 /// Verifies ADR 0003 post-exit Git invariants against an inspected [`GitWorktreeState`].
 pub fn check_git_post_conditions(
     stage: impl Into<ReasoningStage>,
@@ -1047,10 +1054,7 @@ pub fn check_git_post_conditions(
     let discard = stage.workspace_mode() == WorkspaceMode::ReadWrite
         && commit_expectation == GitCommitExpectation::DiscardWorktree;
     if !worktree.clean && !discard {
-        let mut detail = format!(
-            "stage '{}' left uncommitted or untracked changes in worktree",
-            stage.as_str()
-        );
+        let mut detail = dirty_worktree_prefix(stage);
         if !worktree.status_summary.is_empty() {
             detail.push_str(": ");
             detail.push_str(&worktree.status_summary);

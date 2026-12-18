@@ -68,6 +68,11 @@ pub enum PromptError {
     IncompleteReviewVerification,
 
     #[error(
+        "actionable feedback requires '{{{{review_threads}}}}' in the feedback template or an appendix"
+    )]
+    MissingFeedbackReviewThreads,
+
+    #[error(
         "{category} budget ({budget}) cannot fit mandatory feedback review_threads IDs and framing (requires {required} bytes)"
     )]
     FeedbackBudgetTooSmall {
@@ -792,6 +797,12 @@ pub fn render_stage_prompt(
         template_body.push_str(strip_frontmatter(stage_app).trim());
     }
 
+    let feedback = stage == Delivery(Stage::Feedback);
+    let has_feedback_threads = feedback && !ctx.review_threads.is_empty();
+    if has_feedback_threads && !template_body.contains("{{review_threads}}") {
+        return Err(PromptError::MissingFeedbackReviewThreads);
+    }
+
     let mut truncations = Vec::new();
     let mut selection = PromptSelection::default();
     let mut vars = build_stage_variables(stage, ctx, budgets, &mut truncations, &mut selection);
@@ -810,7 +821,6 @@ pub fn render_stage_prompt(
     {
         return Err(PromptError::IncompleteReviewVerification);
     }
-    let feedback = stage == Delivery(Stage::Feedback);
     if feedback && vars["review_threads"].len() > budgets.comments_bytes {
         return Err(PromptError::FeedbackBudgetTooSmall {
             category: "comments_bytes",
@@ -854,7 +864,7 @@ pub fn render_stage_prompt(
             if verifying {
                 return Err(PromptError::IncompleteReviewVerification);
             }
-            if feedback && !ctx.review_threads.is_empty() {
+            if has_feedback_threads {
                 return Err(PromptError::FeedbackBudgetTooSmall {
                     category: "total_prompt_bytes",
                     budget: budgets.total_prompt_bytes,
@@ -2695,6 +2705,50 @@ mod tests {
     }
 
     #[test]
+    fn feedback_requires_review_threads_in_the_assembled_template() {
+        let mut ctx = sample_context();
+        ctx.prior_review_history.push(CommentEntry::new(
+            "earlier".into(),
+            true,
+            "Mentioning {{review_threads}} is not interpolation.".into(),
+        ));
+        let overrides = PromptOverrides {
+            replace_template: Some("{{prior_review_history}}".into()),
+            stage_append: Some("---\ntitle: '{{review_threads}}'\n---\nAppendix".into()),
+            ..Default::default()
+        };
+        let error = render_stage_prompt(
+            Stage::Feedback,
+            &ctx,
+            &overrides,
+            &PromptBudgetsConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("{{review_threads}}"), "{error}");
+    }
+
+    #[test]
+    fn feedback_accepts_review_threads_from_either_appendix() {
+        let threads = Some("{{review_threads}}".to_string());
+        for (common_append, stage_append) in [(threads.clone(), None), (None, threads)] {
+            let overrides = PromptOverrides {
+                replace_template: Some("{{prior_review_history}}".into()),
+                common_append,
+                stage_append,
+            };
+            let rendered = render_stage_prompt(
+                Stage::Feedback,
+                &sample_context(),
+                &overrides,
+                &PromptBudgetsConfig::default(),
+            )
+            .unwrap();
+            assert!(rendered.content.contains("[PRRT_1 | unresolved]"));
+        }
+    }
+
+    #[test]
     fn feedback_prior_review_history_is_empty_without_prior_rounds() {
         let rendered = render_stage_prompt(
             Stage::Feedback,
@@ -2711,6 +2765,7 @@ mod tests {
     #[test]
     fn feedback_prior_review_history_clips_oversized_newest_entry_after_escaping() {
         let mut ctx = sample_context();
+        ctx.review_threads.clear();
         ctx.prior_review_history.push(CommentEntry::new(
             "recent".into(),
             true,

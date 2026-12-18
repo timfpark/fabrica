@@ -229,8 +229,8 @@ pub struct RunnerConfig {
 /// Agent pool trust-boundary settings (ADR 0016).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsConfig {
-    /// Explicit GitHub logins (e.g., `octo-agent-alejandro[bot]`) trusted for cross-agent
-    /// Tier 1 markers. Normalized to lowercase ASCII without leading `@` and deduplicated.
+    /// Automated pool logins for cross-agent markers, review routing and exclusion from
+    /// human-only actions. Normalized to lowercase ASCII without leading `@` and deduplicated.
     #[serde(default)]
     pub trusted_logins: Vec<String>,
 }

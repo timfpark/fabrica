@@ -1,10 +1,10 @@
 use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
 use crate::gh::{GraphqlResponse, is_rate_limit_message, read_closing_issues};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use fabrica_core::agent::pr_body_links_issue_authoritatively;
 use fabrica_core::config::parse_trusted_agent_logins_csv;
 use fabrica_core::diagnostics::validate_read_only_token;
-use fabrica_core::http::{parse_next_link_url, requested_per_page};
+use fabrica_core::http::{parse_http_date, parse_next_link_url, requested_per_page};
 use fabrica_core::marker::{
     ActorUserType, CollaboratorPermission, MarkerActor, TraceVerificationContext,
     TrustedActorPolicy,
@@ -12,12 +12,17 @@ use fabrica_core::marker::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
     BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
-    GitHubTimelineClient, GitHubTimelineClientError, LegacyTimelineLink, StoredGitHubTimelineEvent,
+    GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineCoverage, GitHubTimelineTarget,
+    LegacyTimelineLink, StoredGitHubTimelineEvent,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, RETRY_AFTER};
+use fabrica_core::webhook::{ReviewState, TimelineChange};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, DATE, ETAG, HeaderMap, IF_NONE_MATCH, LINK, RETRY_AFTER,
+};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration as StdDuration;
@@ -359,6 +364,11 @@ impl HttpGitHubTimelineClient {
                 return Ok(RawConditionalFetch::NotModified { link });
             }
 
+            let server_date = resp
+                .headers()
+                .get(DATE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date);
             let response_etag = resp
                 .headers()
                 .get(ETAG)
@@ -416,9 +426,18 @@ impl HttpGitHubTimelineClient {
                 return Err(GitHubTimelineClientError::Request(detail));
             }
 
+            if status != StatusCode::OK {
+                return Err(GitHubTimelineClientError::Request(format!(
+                    "expected a complete HTTP 200 response, got {status}"
+                )));
+            }
             let link = link_result?;
             return Ok(RawConditionalFetch::Modified {
-                page: RawPage { body, link },
+                page: RawPage {
+                    body,
+                    link,
+                    server_date,
+                },
                 etag: response_etag,
             });
         }
@@ -453,23 +472,20 @@ impl HttpGitHubTimelineClient {
         repo: &str,
         initial_url: &str,
         etag: Option<&str>,
-    ) -> Result<ConditionalResponse<Vec<T>>, GitHubTimelineClientError>
+    ) -> Result<ConditionalResponse<Paginated<T>>, GitHubTimelineClientError>
     where
         T: serde::de::DeserializeOwned,
     {
         let redactor = self.redactor_snapshot();
         let per_page = requested_per_page(initial_url);
-        let canonical_initial_url = Url::parse(initial_url).map_or_else(
-            |_| initial_url.to_string(),
-            |mut parsed| {
-                parsed.set_fragment(None);
-                parsed.to_string()
-            },
-        );
+        let mut initial = Url::parse(initial_url)
+            .map_err(|e| GitHubTimelineClientError::Request(e.to_string()))?;
+        initial.set_fragment(None);
 
         let mut visited_urls = HashSet::new();
-        visited_urls.insert(canonical_initial_url);
+        visited_urls.insert(initial.to_string());
 
+        let started = Utc::now().trunc_subsecs(0);
         let first = self.get_conditional_raw(repo, initial_url, etag).await?;
         let (first_page, first_etag) = match first {
             RawConditionalPage::NotModified { link } => {
@@ -503,6 +519,10 @@ impl HttpGitHubTimelineClient {
         let mut items: Vec<T> = serde_json::from_str(&first_page.body)
             .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
         let first_page_len = items.len();
+        // Never advance coverage to the last page's time or past the start
+        // of the read. Without the server clock we only have observations.
+        let mut before = first_page.server_date.map(|date| date.min(started));
+        let mut last_page_len = first_page_len;
         let mut next_url = match first_page.link.as_deref() {
             Some(header) => parse_next_link_url(header, &self.api_base_url)
                 .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?,
@@ -521,10 +541,38 @@ impl HttpGitHubTimelineClient {
                 } else {
                     first_etag
                 };
-                return Ok(ConditionalResponse::Modified { value: items, etag });
+                // A full terminal page is ambiguous if the next link was lost.
+                let value = Paginated {
+                    items,
+                    before: before.filter(|_| last_page_len < per_page),
+                };
+                return Ok(ConditionalResponse::Modified { value, etag });
             };
 
-            if !visited_urls.insert(next.clone()) {
+            let mut next_page =
+                Url::parse(&next).map_err(|e| GitHubTimelineClientError::Request(e.to_string()))?;
+            if initial.path().ends_with("/timeline") && next_page.path() != initial.path() {
+                // GitHub may spell the repository as /repositories/{id} in Link.
+                // Keep the original slug rather than trusting an unverified ID.
+                let alias = next_page
+                    .path()
+                    .rsplit_once("/repositories/")
+                    .and_then(|(_, path)| path.split_once("/issues/"));
+                if !alias.is_some_and(|(id, thread)| {
+                    id.parse::<NonZeroU64>().is_ok()
+                        && initial
+                            .path()
+                            .rsplit_once("/issues/")
+                            .is_some_and(|(_, expected)| thread == expected)
+                }) {
+                    return Err(GitHubTimelineClientError::Request(
+                        "pagination link changed the requested timeline".into(),
+                    ));
+                }
+                next_page.set_path(initial.path());
+            }
+            let next = next_page.as_str();
+            if !visited_urls.insert(next.to_owned()) {
                 return Err(GitHubTimelineClientError::Request(redactor.redact(
                     &format!("pagination loop detected: repeated next URL '{next}'"),
                 )));
@@ -539,7 +587,20 @@ impl HttpGitHubTimelineClient {
                 )));
             }
 
-            let page = match self.get_conditional_raw(repo, &next, None).await? {
+            let mut pages = next_page.query_pairs().filter(|(name, _)| name == "page");
+            if pages
+                .next()
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                != Some(page_index + 2)
+                || pages.next().is_some()
+                || requested_per_page(next) != per_page
+                || next_page
+                    .query_pairs()
+                    .any(|(key, _)| !matches!(key.as_ref(), "page" | "per_page"))
+            {
+                before = None;
+            }
+            let page = match self.get_conditional_raw(repo, next, None).await? {
                 RawConditionalPage::NotModified { .. } => {
                     return Err(GitHubTimelineClientError::Request(redactor.redact(
                         &format!(
@@ -551,6 +612,7 @@ impl HttpGitHubTimelineClient {
             };
             let mut page_items: Vec<T> = serde_json::from_str(&page.body)
                 .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+            last_page_len = page_items.len();
             items.append(&mut page_items);
             next_url = match page.link.as_deref() {
                 Some(header) => parse_next_link_url(header, &self.api_base_url).map_err(|e| {
@@ -588,6 +650,12 @@ enum RawConditionalPage {
 struct RawPage {
     body: String,
     link: Option<String>,
+    server_date: Option<DateTime<Utc>>,
+}
+
+struct Paginated<T> {
+    items: Vec<T>,
+    before: Option<DateTime<Utc>>,
 }
 
 fn combine_link_headers(headers: &HeaderMap) -> Result<Option<String>, GitHubTimelineClientError> {
@@ -724,11 +792,18 @@ struct ApiTimelineSourceIssue {
 }
 
 impl ApiTimelineSourceIssue {
-    fn is_same_repo(&self, repo: &str) -> bool {
+    fn repo_name(&self) -> Option<&str> {
         self.repository
-            .as_ref()
-            .and_then(|r| r.full_name.as_deref())
-            .is_none_or(|full| full.trim().eq_ignore_ascii_case(repo.trim()))
+            .as_ref()?
+            .full_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn is_same_repo(&self, repo: &str) -> bool {
+        self.repo_name()
+            .is_some_and(|full| full.eq_ignore_ascii_case(repo.trim()))
     }
 }
 
@@ -754,6 +829,8 @@ struct ApiTimelineEvent {
     event: Option<String>,
     #[serde(default)]
     actor: Option<ApiActor>,
+    user: Option<ApiActor>,
+    state: Option<String>,
     #[serde(default)]
     label: Option<ApiLabel>,
     #[serde(default)]
@@ -771,6 +848,67 @@ struct ApiTimelineEvent {
 }
 
 impl ApiTimelineEvent {
+    fn is_unprojected_pr_activity(&self) -> bool {
+        let kind = self.event.as_deref().unwrap_or_default().trim();
+        matches!(kind, "line-commented" | "commit-commented")
+            || (kind.eq_ignore_ascii_case("reviewed")
+                && self.state.as_deref().is_some_and(|state| {
+                    state.eq_ignore_ascii_case("dismissed") || state.eq_ignore_ascii_case("pending")
+                }))
+    }
+
+    fn missing_pr_repository(&self) -> bool {
+        self.source
+            .as_ref()
+            .and_then(|s| s.issue.as_ref())
+            .is_some_and(|issue| issue.pull_request.is_some() && issue.repo_name().is_none())
+    }
+
+    fn has_transition_evidence(&self) -> bool {
+        let kind = self.event.as_deref().unwrap_or_default().trim();
+        match kind {
+            "labeled" | "unlabeled"
+                if self.label.as_ref().is_none_or(|l| l.name.trim().is_empty()) =>
+            {
+                false
+            }
+            "labeled" | "unlabeled" | "closed" | "reopened" => {
+                self.created_at.is_some()
+                    && (self.id.is_some_and(|id| id > 0)
+                        || self
+                            .node_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty()))
+            }
+            _ => true,
+        }
+    }
+
+    fn submitted_review(self, repo: &str, pr: u64) -> Option<StoredGitHubTimelineEvent> {
+        let state = ReviewState::from_github(self.state.as_deref()?)?;
+        let change = TimelineChange::Reviewed {
+            review_id: NonZeroU64::new(self.id?)?,
+            state,
+        };
+        Some(StoredGitHubTimelineEvent {
+            repo: repo.to_owned(),
+            entity_type: "pr".into(),
+            entity_number: pr,
+            github_event_id: change.stable_id()?,
+            event_type: "reviewed".into(),
+            actor: Some(
+                self.user
+                    .map(|user| user.login)
+                    .filter(|s| !s.trim().is_empty())?,
+            ),
+            label_name: None,
+            pr_number: Some(pr),
+            merge_commit_sha: None,
+            state_reason: Some(state.as_str().into()),
+            occurred_at: self.submitted_at?,
+        })
+    }
+
     fn cross_referenced_pr(&self, repo: &str) -> Option<&ApiTimelineSourceIssue> {
         let issue = self.source.as_ref()?.issue.as_ref()?;
         (self
@@ -788,6 +926,7 @@ impl ApiTimelineEvent {
 struct TimelinePrProvenance {
     closing_issues: Option<Vec<u64>>,
     trace: Option<TimelineTraceProvenance>,
+    missing_trace: bool,
 }
 
 #[derive(Debug)]
@@ -886,6 +1025,9 @@ impl HttpGitHubTimelineClient {
     ) -> Result<HashMap<u64, TimelinePrProvenance>, GitHubTimelineClientError> {
         let mut candidates = BTreeMap::<u64, Vec<&str>>::new();
         for pr in events.iter().filter_map(|ev| ev.cross_referenced_pr(repo)) {
+            if pr.number == issue_number {
+                continue;
+            }
             let traces = candidates.entry(pr.number).or_default();
             if let Some(body) = pr.body.as_deref().filter(|body| body.contains("fabrica:")) {
                 traces.push(body);
@@ -925,6 +1067,7 @@ impl HttpGitHubTimelineClient {
                 number,
                 TimelinePrProvenance {
                     closing_issues,
+                    missing_trace: needs_trace && trace.is_none(),
                     trace,
                 },
             );
@@ -1056,17 +1199,27 @@ impl HttpGitHubTimelineClient {
 
 fn normalize_timeline_event(
     repo: &str,
-    issue_number: u64,
+    target: GitHubTimelineTarget,
     raw: ApiTimelineEvent,
     provenance: Option<&TimelinePrProvenance>,
     backlog_issue: Option<u64>,
     policy: &TrustedActorPolicy,
 ) -> Option<(StoredGitHubTimelineEvent, Option<LegacyTimelineLink>)> {
-    let cross_reference = raw.cross_referenced_pr(repo).map(|pr| pr.number);
-    let event_type = raw.event?.trim().to_string();
+    let event_type = raw.event.as_deref()?.trim().to_string();
     if event_type.is_empty() {
         return None;
     }
+    if event_type.eq_ignore_ascii_case("reviewed") {
+        let GitHubTimelineTarget::Pr(pr) = target else {
+            return None;
+        };
+        return Some((raw.submitted_review(repo, pr)?, None));
+    }
+    let issue_number = target.number();
+    let cross_reference = match target {
+        GitHubTimelineTarget::Issue(_) => raw.cross_referenced_pr(repo).map(|pr| pr.number),
+        GitHubTimelineTarget::Pr(_) => None,
+    };
 
     let occurred_at = raw
         .created_at
@@ -1078,8 +1231,10 @@ fn normalize_timeline_event(
     let source_pr = raw
         .source
         .and_then(|s| s.issue)
-        .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo));
-    let (event_type, pr_number) = if event_type.eq_ignore_ascii_case("connected") {
+        .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo) && i.number != issue_number);
+    let (event_type, pr_number) = if let GitHubTimelineTarget::Pr(pr) = target {
+        (event_type, Some(pr))
+    } else if event_type.eq_ignore_ascii_case("connected") {
         (event_type, source_pr.map(|i| i.number))
     } else if cross_reference.is_some() {
         let verified_pr = source_pr
@@ -1151,7 +1306,11 @@ fn normalize_timeline_event(
     Some((
         StoredGitHubTimelineEvent {
             repo: repo.to_string(),
-            entity_type: "issue".to_string(),
+            entity_type: match target {
+                GitHubTimelineTarget::Issue(_) => "issue",
+                GitHubTimelineTarget::Pr(_) => "pr",
+            }
+            .into(),
             entity_number: issue_number,
             github_event_id,
             event_type,
@@ -1167,15 +1326,21 @@ fn normalize_timeline_event(
 }
 
 impl GitHubTimelineClient for HttpGitHubTimelineClient {
-    fn fetch_issue_timeline<'a>(
+    fn fetch_timeline<'a>(
         &'a self,
         repo: &'a str,
-        issue_number: u64,
+        target: GitHubTimelineTarget,
         etag: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubTimelineBatch>, GitHubTimelineClientError>>
     {
         Box::pin(async move {
             let (owner, name) = validate_repo_slug(repo)?;
+            let issue_number = target.number();
+            if issue_number == 0 {
+                return Err(GitHubTimelineClientError::Request(
+                    "invalid timeline number".into(),
+                ));
+            }
             let url = format!(
                 "{}/repos/{owner}/{name}/issues/{issue_number}/timeline?per_page=100",
                 self.api_base_url.trim_end_matches('/')
@@ -1187,38 +1352,59 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
             {
                 ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
                 ConditionalResponse::Modified { value, etag } => {
+                    let Paginated { items, before } = value;
                     let backlog_issue = self.backlog_issue_for(repo);
-                    let provenance_cache = self
-                        .fetch_pr_provenance(repo, owner, name, issue_number, &value)
-                        .await?;
+                    let provenance_cache = match target {
+                        GitHubTimelineTarget::Issue(_) => {
+                            self.fetch_pr_provenance(repo, owner, name, issue_number, &items)
+                                .await?
+                        }
+                        GitHubTimelineTarget::Pr(_) => HashMap::new(),
+                    };
                     // A REST 304 would prevent retrying unavailable GraphQL connections.
-                    let complete = provenance_cache
-                        .values()
-                        .all(|p| p.closing_issues.is_some());
-                    let etag = etag.filter(|_| complete);
+                    let complete_linkage =
+                        !items.iter().any(ApiTimelineEvent::missing_pr_repository)
+                            && provenance_cache
+                                .values()
+                                .all(|p| p.closing_issues.is_some() && !p.missing_trace);
                     let mut batch = GitHubTimelineBatch {
-                        events: Vec::with_capacity(value.len()),
-                        incomplete_linkage: !complete,
+                        events: Vec::with_capacity(items.len()),
+                        incomplete_linkage: !complete_linkage,
                         ..Default::default()
                     };
-                    for raw in value {
+                    let mut reviews = HashSet::new();
+                    let mut complete_events = true;
+                    for raw in items {
+                        if matches!(target, GitHubTimelineTarget::Pr(_))
+                            && raw.is_unprojected_pr_activity()
+                        {
+                            continue;
+                        }
+                        complete_events &= raw.has_transition_evidence();
                         let provenance = raw
                             .cross_referenced_pr(repo)
                             .and_then(|pr| provenance_cache.get(&pr.number));
 
-                        if let Some((ev, legacy)) = normalize_timeline_event(
+                        let Some((ev, legacy)) = normalize_timeline_event(
                             repo,
-                            issue_number,
+                            target,
                             raw,
                             provenance,
                             backlog_issue,
                             &self.trusted_actor_policy,
-                        ) {
-                            if complete && let Some(link) = legacy {
-                                batch.legacy_links.insert(ev.github_event_id.clone(), link);
-                            }
-                            batch.events.push(ev);
+                        ) else {
+                            complete_events = false;
+                            continue;
+                        };
+                        if ev.event_type == "reviewed"
+                            && !reviews.insert(ev.github_event_id.clone())
+                        {
+                            continue;
                         }
+                        if complete_linkage && let Some(link) = legacy {
+                            batch.legacy_links.insert(ev.github_event_id.clone(), link);
+                        }
+                        batch.events.push(ev);
                     }
                     if !batch.legacy_links.is_empty() {
                         // Duplicates are ambiguous, and a native connection can
@@ -1235,6 +1421,15 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                             .retain(|_, link| !seen.contains(link.github_event_id.as_str()));
                     }
 
+                    let complete = complete_linkage && complete_events;
+                    if complete && backlog_issue != Some(issue_number) {
+                        batch.coverage = before.map(|before| GitHubTimelineCoverage {
+                            repo: repo.to_owned(),
+                            target,
+                            before,
+                        });
+                    }
+                    let etag = etag.filter(|_| complete);
                     Ok(ConditionalResponse::Modified { value: batch, etag })
                 }
             }
@@ -1335,6 +1530,7 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                 ConditionalResponse::Modified { value, etag } => {
                     // GitHub's /issues endpoint includes PRs; filter them out.
                     let issues: Vec<GitHubIssueSnapshot> = value
+                        .items
                         .into_iter()
                         .filter(|item| item.pull_request.is_none())
                         .map(GitHubIssueSnapshot::from)
@@ -1397,6 +1593,206 @@ mod tests {
         });
 
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn refresh_closed_pr_covers_only_history_before_page_one_and_keeps_distinct_reviews() {
+        let base_url = spawn_mock_server(|req| {
+            assert!(req.starts_with("GET /repos/octo/demo/issues/7/timeline?"));
+            if req.contains("if-none-match: \"cached\"") {
+                return "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".into();
+            }
+            assert!(!req.contains("if-none-match:"));
+            let (headers, body) = if req.contains("page=2") {
+                (
+                    "Date: Fri, 11 Dec 2026 11:05:00 GMT\r\n",
+                    r#"[{"event":"reviewed","id":99,"user":{"login":"peer"},"state":"APPROVED","submitted_at":"2026-12-11T09:00:00Z"},
+                        {"event":"reviewed","id":100,"user":{"login":"peer"},"state":"COMMENTED","submitted_at":"2026-12-11T09:00:00Z"},
+                        {"event":"closed","id":101,"created_at":"2026-12-11T10:00:00Z"}]"#,
+                )
+            } else {
+                (
+                    "Date: Fri, 11 Dec 2026 11:00:00 GMT\r\nLink: </repositories/123/issues/7/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+                    r#"[{"event":"reviewed","id":99,"user":{"login":"peer"},"actor":{"login":"other"},"state":"APPROVED","created_at":"2026-12-11T08:00:00Z","submitted_at":"2026-12-11T09:00:00Z","commit_id":"not-a-merge"}]"#,
+                )
+            };
+            format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeline"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let target = GitHubTimelineTarget::Pr(7);
+        let repo = "octo/demo";
+        assert_eq!(
+            client
+                .fetch_timeline(repo, target, Some("\"cached\""))
+                .await
+                .unwrap(),
+            ConditionalResponse::NotModified
+        );
+        let ConditionalResponse::Modified { value, etag } =
+            client.fetch_timeline(repo, target, None).await.unwrap()
+        else {
+            panic!("expected fresh PR timeline")
+        };
+        assert_eq!(etag, None);
+        let coverage = value.coverage.unwrap();
+        assert_eq!(coverage.repo, repo);
+        assert_eq!(coverage.target, target);
+        assert_eq!(
+            coverage.before,
+            "2026-12-11T11:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(value.events.len(), 3);
+        for event in &value.events {
+            assert_eq!(event.entity_type, "pr");
+            assert_eq!(event.entity_number, 7);
+            assert_eq!(event.pr_number, Some(7));
+        }
+        assert_eq!(value.events[2].event_type, "closed");
+        for (event, (id, state)) in value
+            .events
+            .iter()
+            .zip([("99", "approved"), ("100", "commented")])
+        {
+            assert_eq!(event.github_event_id, id);
+            assert_eq!(event.event_type, "reviewed");
+            assert_eq!(
+                event.occurred_at,
+                "2026-12-11T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
+            );
+            assert_eq!(event.actor.as_deref(), Some("peer"));
+            assert_eq!(event.state_reason.as_deref(), Some(state));
+            assert_eq!(event.merge_commit_sha, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn pr_comment_groups_and_non_submission_states_preserve_coverage_and_etag() {
+        let base_url = spawn_mock_server(|_| {
+            let body = r#"[
+                {"event":"line-commented","comments":[{"created_at":"2026-12-11T09:00:00Z"}]},
+                {"event":"commit-commented","comments":[{"created_at":"2026-12-11T09:10:00Z"}]},
+                {"event":"reviewed","id":1,"user":{"login":"peer"},"state":"dismissed","submitted_at":"2026-12-11T09:20:00Z"},
+                {"event":"reviewed","id":2,"user":{"login":"peer"},"state":"PENDING","submitted_at":null},
+                {"event":"closed","id":3,"created_at":"2026-12-11T10:00:00Z"}
+            ]"#;
+            format!("HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nETag: \"fresh\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeline"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let target = GitHubTimelineTarget::Pr(7);
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_timeline("octo/demo", target, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected PR timeline")
+        };
+        assert_eq!(value.events.len(), 1);
+        assert_eq!(value.events[0].event_type, "closed");
+        assert_eq!(value.coverage.map(|c| c.target), Some(target));
+        assert_eq!(etag.as_deref(), Some("\"fresh\""));
+    }
+
+    #[tokio::test]
+    async fn missing_submission_evidence_never_falls_back_to_generic_event_fields() {
+        let base_url = spawn_mock_server(|_| {
+            let body = r#"[
+                {"event":"reviewed","node_id":"node","user":{"login":"peer"},"state":"APPROVED","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":0,"user":{"login":"peer"},"state":"APPROVED","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":2,"user":{"login":"peer"},"state":"APPROVED","created_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":3,"actor":{"login":"other"},"state":"APPROVED","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":4,"user":{"login":"peer"},"state_reason":"approved","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":5,"user":{"login":"peer"},"state":"PENDING","submitted_at":"2026-12-11T10:00:00Z"},
+                {"event":"reviewed","id":6,"user":{"login":"peer"},"state":"UNKNOWN","submitted_at":"2026-12-11T10:00:00Z"}
+            ]"#;
+            format!("HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nETag: \"invalid\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeline"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_timeline("octo/demo", GitHubTimelineTarget::Pr(7), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected timeline")
+        };
+        assert_eq!(value.events, []);
+        assert!(value.coverage.is_none());
+        assert!(etag.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_complete_issue_reads_with_a_time_boundary_authorize_replacement() {
+        let base_url = spawn_mock_server(|req| {
+            let date = "Date: Fri, 11 Dec 2026 11:00:00 GMT\r\n";
+            let (headers, body) = if req.contains("/issues/1/") {
+                (date, "[]")
+            } else if req.contains("/issues/2/") {
+                ("", "[]")
+            } else if req.contains("/issues/3/") {
+                (date, r#"[{"event":"closed","id":1}]"#)
+            } else if req.contains("/issues/4/") {
+                if req.contains("page=3") {
+                    (date, "[]")
+                } else {
+                    ("Date: Fri, 11 Dec 2026 11:00:00 GMT\r\nLink: </repos/octo/demo/issues/4/timeline?per_page=100&page=3>; rel=\"next\"\r\n", "[]")
+                }
+            } else if req.contains("/issues/5/") {
+                (date, r#"[{"event":"cross-referenced","id":1,"created_at":"2026-12-11T10:00:00Z","source":{"issue":{"number":40,"pull_request":{},"body":"Closes #5"}}}]"#)
+            } else if req.contains("/repos/other/demo/") {
+                (date, r#"[{"event":"closed","id":22,"created_at":"2026-12-11T10:00:00Z"}]"#)
+            } else if req.contains("/issues/7/") {
+                ("Date: Fri, 11 Dec 2026 11:00:00 GMT\r\nLink: </repos/other/demo/issues/7/timeline?per_page=100&page=2>; rel=\"next\"\r\n", "[]")
+            } else if req.contains("page=2") {
+                return "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".into();
+            } else {
+                ("Date: Fri, 11 Dec 2026 11:00:00 GMT\r\nLink: </repos/octo/demo/issues/6/timeline?per_page=100&page=2>; rel=\"next\"\r\n", "[]")
+            };
+            format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeline"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+        for issue in 1..=5 {
+            let ConditionalResponse::Modified { value, etag } = client
+                .fetch_issue_timeline("octo/demo", issue, None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected timeline")
+            };
+            assert!(etag.is_none());
+            if issue == 5 {
+                assert!(value.incomplete_linkage);
+                assert_eq!(value.events[0].pr_number, None);
+            }
+            assert_eq!(
+                value.coverage.map(|c| c.target),
+                (issue == 1).then_some(GitHubTimelineTarget::Issue(1))
+            );
+        }
+        for issue in [6, 7] {
+            assert!(matches!(
+                client.fetch_issue_timeline("octo/demo", issue, None).await,
+                Err(GitHubTimelineClientError::Request(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1858,11 +2254,12 @@ mod tests {
                 .unwrap();
                 normalize_timeline_event(
                     "octo/demo",
-                    45,
+                    GitHubTimelineTarget::Issue(45),
                     raw,
                     Some(&TimelinePrProvenance {
                         closing_issues,
                         trace: None,
+                        missing_trace: false,
                     }),
                     None,
                     &TrustedActorPolicy::default(),
@@ -1908,6 +2305,8 @@ mod tests {
             actor: Some(ApiActor {
                 login: "agent-a[bot]".to_string(),
             }),
+            user: None,
+            state: None,
             label: None,
             commit_id: None,
             state_reason: None,
@@ -1929,10 +2328,23 @@ mod tests {
 
         let empty_policy = TrustedActorPolicy::default();
 
+        for (number, repo) in [(45, Some("octo/demo")), (77, None)] {
+            let (event, _) = normalize_timeline_event(
+                "octo/demo",
+                GitHubTimelineTarget::Issue(45),
+                make_raw("connected", number, None, repo, true),
+                None,
+                None,
+                &empty_policy,
+            )
+            .unwrap();
+            assert_eq!(event.pr_number, None);
+        }
+
         // Native `connected` event links the PR even without a body.
         let (connected, _) = normalize_timeline_event(
             "octo/demo",
-            45,
+            GitHubTimelineTarget::Issue(45),
             make_raw("connected", 77, None, Some("octo/demo"), true),
             None,
             None,
@@ -1945,7 +2357,7 @@ mod tests {
         // `cross-referenced` with verified closing keyword promotes to `connected` with `pr_number`.
         let (verified_xref, _) = normalize_timeline_event(
             "octo/demo",
-            45,
+            GitHubTimelineTarget::Issue(45),
             make_raw(
                 "cross-referenced",
                 78,
@@ -1964,7 +2376,7 @@ mod tests {
         // Incidental `cross-referenced` mention does not link `pr_number`.
         let (incidental_xref, _) = normalize_timeline_event(
             "octo/demo",
-            157,
+            GitHubTimelineTarget::Issue(157),
             make_raw(
                 "cross-referenced",
                 223,
@@ -1983,7 +2395,7 @@ mod tests {
         // Cross-repo PR `cross-referenced` does not link a foreign PR number into `octo/demo`.
         let (cross_repo_xref, _) = normalize_timeline_event(
             "octo/demo",
-            45,
+            GitHubTimelineTarget::Issue(45),
             make_raw(
                 "cross-referenced",
                 99,
@@ -2002,7 +2414,7 @@ mod tests {
         // Issue-to-issue `cross-referenced` (not a PR) does not link `pr_number`.
         let (issue_xref, _) = normalize_timeline_event(
             "octo/demo",
-            45,
+            GitHubTimelineTarget::Issue(45),
             make_raw(
                 "cross-referenced",
                 50,
@@ -2501,7 +2913,7 @@ mod tests {
         let base_url = spawn_mock_server(move |req| {
             if req.starts_with("GET /repos/octo/demo/issues/45/timeline") {
                 return format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"new\"\r\nContent-Length: {}\r\n\r\n{timeline}",
+                    "HTTP/1.1 200 OK\r\nDate: Fri, 11 Dec 2026 11:00:00 GMT\r\nConnection: close\r\nETag: \"new\"\r\nContent-Length: {}\r\n\r\n{timeline}",
                     timeline.len()
                 );
             }
@@ -2567,6 +2979,7 @@ mod tests {
                 panic!("expected modified timeline");
             };
             assert_eq!(queries.load(Ordering::SeqCst), 2);
+            assert!(value.coverage.is_none());
             assert_eq!(etag, None, "retry unavailable references on the next poll");
             assert_eq!(value.events[0].pr_number, Some(1), "Markdown fallback");
             assert_eq!(

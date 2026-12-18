@@ -276,7 +276,10 @@ async fn stage6_rechecks_live_evidence_after_gate_publication() {
     }
 }
 
-async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) -> Arc<FakeGitHub> {
+async fn run_gate_failure(
+    mut state: FakeGitHubState,
+    expected: CycleOutcome,
+) -> (Arc<FakeGitHub>, Arc<RecordingTelemetry>) {
     let head = "d".repeat(40);
     state.human_owner = Some("maintainer".into());
     state.write_permission_users.insert("maintainer".into());
@@ -307,6 +310,7 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
     );
     let github = FakeGitHub::new(state);
     let git = FakeGitWorkspace::new();
+    let telemetry = RecordingTelemetry::new();
     let mut config = FabricaConfig::default();
     config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
     let mut runner = make_runner(
@@ -317,7 +321,7 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
         FakeStageRunner::new(vec![]),
         FakeLocalChecks::new(vec![]),
         FakeRuntime::new(),
-        RecordingTelemetry::new(),
+        telemetry.clone(),
     )
     .with_checks_write(true);
     runner
@@ -347,12 +351,12 @@ async fn run_gate_failure(mut state: FakeGitHubState, expected: CycleOutcome) ->
             }));
         }
     }
-    github
+    (github, telemetry)
 }
 
 #[tokio::test]
 async fn stage6_gate_failure_escalates_before_merge_and_resumes_polling() {
-    let github = run_gate_failure(
+    let (github, telemetry) = run_gate_failure(
         FakeGitHubState {
             human_gate_publish_error: Some(503),
             ..Default::default()
@@ -366,11 +370,26 @@ async fn stage6_gate_failure_escalates_before_merge_and_resumes_polling() {
     let state = github.0.lock().unwrap();
     assert_eq!(state.merge_pr_attempts, 0);
     assert_eq!(state.published.len(), 1);
+    let escalation = escalation_telemetry::assert_merge_escalation(
+        &state,
+        &telemetry,
+        13,
+        110,
+        "check_run_publish_failed",
+    );
+    let failure = telemetry
+        .events()
+        .into_iter()
+        .find(|event| event.event == events::CHECK_RUN_PUBLISH_FAILED)
+        .unwrap();
+    assert_eq!(escalation.stage, failure.stage);
+    assert_eq!(escalation.issue_trace_id, failure.issue_trace_id);
+    assert_eq!(escalation.head_sha, failure.head_sha);
 }
 
 #[tokio::test]
 async fn stage6_gate_update_failure_preserves_manual_handoff_and_resumes_polling() {
-    let github = run_gate_failure(
+    let (github, _) = run_gate_failure(
         FakeGitHubState {
             merge_pr_error: Some("HTTP 403: cannot merge without `workflows` permission".into()),
             publish_errors: VecDeque::from([None, Some(503)]),

@@ -16,6 +16,9 @@ use fabrica_core::telemetry_api::{
     TopologyProjectionPage, TopologyQuery, TopologyStatus, UnitTopologyProjection,
     normalize_issue_lifecycle_statuses,
 };
+use fabrica_core::webhook::{
+    MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
+};
 #[cfg(test)]
 use fabrica_core::{TELEMETRY_SCHEMA_VERSION, config::LogLevel, stage::Stage};
 #[cfg(test)]
@@ -85,6 +88,8 @@ impl IndexedUnit {
 
 #[derive(Default)]
 struct StoreState {
+    pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
+    completed_webhooks: BTreeMap<WebhookDeliveryKey, DateTime<Utc>>,
     next_seq: i64,
     event_ids: HashSet<String>,
     events: Vec<StoredTelemetryEvent>,
@@ -279,6 +284,124 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 duplicates,
                 rejected: 0,
             })
+        })
+    }
+
+    fn insert_webhook(
+        &self,
+        delivery: WebhookDelivery,
+    ) -> BoxFuture<'_, Result<WebhookInsert, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if state.completed_webhooks.contains_key(&delivery.key)
+                || state.pending_webhooks.contains_key(&delivery.key)
+            {
+                return Ok(WebhookInsert::Duplicate);
+            }
+            state.pending_webhooks.insert(
+                delivery.key,
+                PendingWebhook {
+                    delivery,
+                    attempts: 0,
+                    last_attempt_at: None,
+                },
+            );
+            Ok(WebhookInsert::Inserted)
+        })
+    }
+
+    fn pending_webhooks(
+        &self,
+        retry_before: DateTime<Utc>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<PendingWebhook>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut rows: Vec<_> = state
+                .pending_webhooks
+                .values()
+                .filter(|row| row.last_attempt_at.is_none_or(|t| t < retry_before))
+                .collect();
+            rows.sort_unstable_by_key(|row| (row.delivery.received_at, row.delivery.key));
+            Ok(rows
+                .into_iter()
+                .take(limit.min(MAX_PENDING_WEBHOOKS) as usize)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn oldest_pending_webhook(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .pending_webhooks
+                .values()
+                .map(|row| row.delivery.received_at)
+                .min())
+        })
+    }
+
+    fn record_webhook_attempt(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let row = state
+                .pending_webhooks
+                .get_mut(&key)
+                .filter(|row| row.last_attempt_at.is_none_or(|t| t < attempted_at))
+                .ok_or_else(|| TelemetryStoreError::Query("webhook attempt not recorded".into()))?;
+            row.attempts = row
+                .attempts
+                .checked_add(1)
+                .ok_or_else(|| TelemetryStoreError::Query("webhook attempt overflow".into()))?;
+            row.last_attempt_at = Some(attempted_at);
+            Ok(())
+        })
+    }
+
+    fn complete_webhook(
+        &self,
+        key: WebhookDeliveryKey,
+        attempted_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if state
+                .pending_webhooks
+                .get(&key)
+                .and_then(|row| row.last_attempt_at)
+                != Some(attempted_at)
+            {
+                return Err(TelemetryStoreError::Query(
+                    "webhook attempt no longer pending".into(),
+                ));
+            }
+            state.pending_webhooks.remove(&key);
+            state.completed_webhooks.insert(key, completed_at);
+            Ok(())
+        })
+    }
+
+    fn expire_webhooks(
+        &self,
+        completed_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let count = state.completed_webhooks.len();
+            state
+                .completed_webhooks
+                .retain(|_, t| *t >= completed_before);
+            Ok(count - state.completed_webhooks.len())
         })
     }
 
@@ -686,7 +809,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 })
                 .cloned()
                 .collect();
-            list.sort_by_key(|e| e.occurred_at);
+            list.sort_by(StoredGitHubTimelineEvent::cmp_replay_order);
             Ok(list)
         })
     }

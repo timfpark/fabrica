@@ -32,9 +32,12 @@ estimated_reading_time: 1
 * `fabrica init`: Idempotently provisions ADR 0002 labels, the configured backlog, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml`. Preview and apply use local backlog settings only when the checkout's origin matches the target repository.
   * `--print-ruleset` emits the configured `fabrica-default-branch` recipe without side effects. `--provision-ruleset` adds operator-only creation or replacement, including dry-run planning and per-item failure reporting.
 * `fabrica pool`: Manages per-agent GitHub App identity pools and the shared read-only context App (`roster`, `provision`, `status`, `mint`, `env`) per ADR 0006.
+  * `pool provision` accepts [paired webhook flags](../../docs/cli.md#fabrica-pool) for a new shared read-only App. The secret file is an operator output, not a runner setting. Neither onboarding nor runner startup requires a receiver.
 * `fabrica backlog`: Backlog inspection and ADR 0019 work-graph migration helpers (`sync-dependencies [--apply]`).
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.
 
 `fabrica doctor` and `fabrica pool status` report `checks: write` for agent Apps and optional `statuses: read` for both agent and shared read-only Apps. Missing grants include an App permissions URL and installation upgrade instructions. `fabrica onboard` guides the [human approval steps](../../docs/operations.md#upgrade-existing-github-app-permissions) and reruns online doctor with fresh access on resume. With `checks.include_commit_statuses: false`, both diagnostic commands report that Commit Status polling is disabled instead of warning about missing `statuses: read`. `fabrica pool status --json` then omits `statuses_read` for both App roles. `checks.github_check_runs.mode` defaults to `auto` (warn); `off` skips the Checks diagnostic, and `enforce` exits `1` for missing `checks: write` or a `GH_TOKEN` runner before startup. Use `fabrica pool status --config <path>` to select a repository policy explicitly.
+
+Regardless of those settings, `fabrica pool status` warns when an agent App has `administration: write`. The agent shows `[WARN]` unless verification failed (`[FAIL]`). The JSON report includes `administration_write: true` only for affected agents.
 
 When `review.draft_pr_lifecycle` is enabled, `fabrica doctor` also warns if local workflows reference `ready_for_review` or `pull_request.draft`, which can duplicate CI runs or skip checks on Draft PRs.
