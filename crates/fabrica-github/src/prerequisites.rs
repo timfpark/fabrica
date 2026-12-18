@@ -127,37 +127,35 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         Ok(())
     }
 
+    fn backlog_issue_numbers(&self, doc: &BacklogDocument) -> BTreeSet<u64> {
+        let table_cycles = if self.dependency_source == DependencySource::Table {
+            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new())
+        } else {
+            BTreeMap::new()
+        };
+        let mut numbers = BTreeSet::new();
+        for (_, row) in doc.valid_rows() {
+            numbers.insert(row.issue_number);
+            let include_prerequisites = match self.dependency_source {
+                // Even an owned row's off-table prerequisite can close a hybrid cycle.
+                DependencySource::Merged => true,
+                DependencySource::Native => false,
+                DependencySource::Table => {
+                    row.owner.is_none() && !table_cycles.contains_key(&row.issue_number)
+                }
+            };
+            if include_prerequisites {
+                numbers.extend(row.prerequisites.iter().copied());
+            }
+        }
+        numbers
+    }
+
     /// Pre-populates the per-poll cache with live GitHub states (and native `blockedBy`
     /// relationships when `dependency_source` is `Merged` or `Native`) for all valid backlog rows
     /// and applicable table prerequisites in batched GraphQL requests.
     pub async fn prefetch_for_backlog(&mut self, doc: &BacklogDocument) -> Result<(), GhError> {
-        let mut numbers = BTreeSet::new();
-        match self.dependency_source {
-            DependencySource::Table => {
-                let cycle_anomalies =
-                    detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                    if valid.owner.is_none() && !cycle_anomalies.contains_key(&valid.issue_number) {
-                        numbers.extend(valid.prerequisites.iter().copied());
-                    }
-                }
-            }
-            DependencySource::Merged => {
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                    if valid.owner.is_none() {
-                        numbers.extend(valid.prerequisites.iter().copied());
-                    }
-                }
-            }
-            DependencySource::Native => {
-                for (_, valid) in doc.valid_rows() {
-                    numbers.insert(valid.issue_number);
-                }
-            }
-        }
-        let list: Vec<u64> = numbers.into_iter().collect();
+        let list: Vec<u64> = self.backlog_issue_numbers(doc).into_iter().collect();
         self.prefetch_issue_states(&list).await
     }
 
@@ -237,14 +235,8 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             doc.prerequisite_edges()
         };
 
-        let mut to_hydrate = BTreeSet::new();
+        let mut to_hydrate = self.backlog_issue_numbers(doc);
         to_hydrate.insert(issue_number);
-        for (_, valid) in doc.valid_rows() {
-            to_hydrate.insert(valid.issue_number);
-            if self.dependency_source == DependencySource::Merged {
-                to_hydrate.extend(valid.prerequisites.iter().copied());
-            }
-        }
         if self.dependency_source == DependencySource::Merged {
             to_hydrate.extend(prerequisites.iter().copied());
         }
@@ -491,23 +483,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         let native_edges = if self.dependency_source == DependencySource::Table {
             BTreeMap::new()
         } else {
-            let mut to_hydrate = BTreeSet::new();
-            for (_, valid) in doc.valid_rows() {
-                if !self.blocked_by_cache.contains_key(&valid.issue_number) {
-                    to_hydrate.insert(valid.issue_number);
-                }
-                if self.dependency_source == DependencySource::Merged && valid.owner.is_none() {
-                    for &prereq in &valid.prerequisites {
-                        if !self.blocked_by_cache.contains_key(&prereq) {
-                            to_hydrate.insert(prereq);
-                        }
-                    }
-                }
-            }
-            if !to_hydrate.is_empty() {
-                let list: Vec<u64> = to_hydrate.into_iter().collect();
-                self.prefetch_issue_states(&list).await?;
-            }
+            self.prefetch_for_backlog(doc).await?;
             self.same_repo_native_edges()
         };
 
@@ -528,7 +504,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         let mut live_anomalies = Vec::new();
 
         for (_, valid) in doc.valid_rows() {
-            // Claimed rows are already owned; skip live prerequisite queries.
+            // Owned rows contribute to the graph but are not claim candidates.
             if valid.owner.is_some() {
                 continue;
             }
@@ -865,7 +841,8 @@ mod tests {
                     "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
                     "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
                     "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
-                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
+                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i999": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
                 }
             }
         });
@@ -883,20 +860,87 @@ mod tests {
             ..Default::default()
         };
 
-        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr);
-        resolver.prefetch_for_backlog(&doc).await.unwrap();
-        let report = resolver.evaluate_backlog(&doc).await.unwrap();
+        for (source, cached, eligible) in [
+            (DependencySource::Merged, 6, vec![10]),
+            (DependencySource::Table, 5, vec![10]),
+            (DependencySource::Native, 3, vec![10, 11]),
+        ] {
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
+                .with_dependency_source(source);
+            resolver.prefetch_for_backlog(&doc).await.unwrap();
+            assert_eq!(resolver.cached_issue_count(), cached);
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
 
-        assert_eq!(report.eligible_issues, vec![10]);
-        assert_eq!(
-            resolver.resolve_issue_state(12).await.unwrap(),
-            LiveIssueState::Closed {
-                state_reason: Some(IssueStateReason::Completed),
+            assert_eq!(report.eligible_issues, eligible);
+            assert_eq!(
+                resolver.resolve_issue_state(12).await.unwrap(),
+                LiveIssueState::Closed {
+                    state_reason: Some(IssueStateReason::Completed),
+                }
+            );
+            let mut batch = calls.lock().unwrap();
+            assert_eq!(batch.len(), 1);
+            batch.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_scan_detects_cycle_through_owned_rows_off_table_prerequisite() {
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(
+            "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Owned | `backlog` | `@agent-alpha` | In progress | #11 |
+| 12 | #12 Unclaimed | `backlog` | | Blocked | #10 |
+",
+            Some(repo),
+        )
+        .unwrap();
+        let empty = json!({
+            "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": []
+        });
+        let body = json!({ "data": { "repository": {
+            "i10": { "__typename": "Issue", "state": "OPEN", "blockedBy": empty },
+            "i11": { "__typename": "Issue", "state": "OPEN", "blockedBy": {
+                "totalCount": 1, "pageInfo": { "hasNextPage": false },
+                "nodes": [{ "number": 12, "state": "OPEN", "repository": { "nameWithOwner": repo } }]
+            }},
+            "i12": { "__typename": "Issue", "state": "OPEN", "blockedBy": empty }
+        }}});
+
+        for prefetch in [false, true] {
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let executor = GraphqlOnlyExecutor {
+                response: ok_http(&body.to_string()),
+                calls: std::sync::Arc::clone(&calls),
+            };
+            let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+            let sink = RecordingSink::new();
+            let mut resolver =
+                PrerequisiteResolver::new(&gh, repo, 1, &sink, CorrelationContext::default());
+            if prefetch {
+                resolver.prefetch_for_backlog(&doc).await.unwrap();
             }
-        );
-        // Claimed row #12's prerequisite #999 is not prefetched; 5 distinct issues cached (#10, #11, #12, #100, #101).
-        assert_eq!(resolver.cached_issue_count(), 5);
-        assert_eq!(calls.lock().unwrap().len(), 1);
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert!(matches!(
+                report.blocked_issues.get(&12),
+                Some(RowEligibilityStatus::BlockedCycle { anomaly })
+                    if anomaly.cycle_path == [10, 11, 12, 10]
+            ));
+            assert_eq!(report.eligible_issues, Vec::<u64>::new());
+            assert!(!report.blocked_issues.contains_key(&10));
+            assert_eq!(report.active_owner_count, 1);
+            assert!(sink.records().iter().any(|r| {
+                r.event == events::BACKLOG_PREREQUISITE_ANOMALY
+                    && r.issue_number == Some(12)
+                    && r.fields["reason_code"] == json!("cyclic_prerequisite")
+                    && r.fields["prerequisite_ref"] == json!("#10")
+                    && r.fields["cycle_path"] == json!([10, 11, 12, 10])
+            }));
+            assert_eq!(calls.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
