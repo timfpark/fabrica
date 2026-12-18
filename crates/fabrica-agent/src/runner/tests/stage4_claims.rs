@@ -95,7 +95,7 @@ async fn tier2_bot_verification_errors_release_original_head_once() {
         let mut state = stage4_final_check_state();
         state.comment_author = Some("alpha[bot]".into());
         let expected = if fail_pr_read {
-            state.pr_get_error = Some("PR unavailable".into());
+            state.get_pr_errors = VecDeque::from([None, Some("PR unavailable".into())]);
             "PR unavailable"
         } else {
             // Tier 1 resume and the Tier 2 eligibility check read comments before acquisition.
@@ -134,7 +134,7 @@ async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
     for fail_pr_read in [true, false] {
         let mut state = stage4_final_check_state();
         let expected = if fail_pr_read {
-            state.pr_get_error = Some("PR unavailable".into());
+            state.get_pr_errors = VecDeque::from([None, Some("PR unavailable".into())]);
             "PR unavailable"
         } else {
             state.assignment_timeline_error = Some("timeline unavailable".into());
@@ -168,7 +168,7 @@ async fn tier2_native_verification_errors_remove_only_own_assignment_once() {
 async fn tier2_failed_release_preserves_verification_error() {
     let github = FakeGitHub::new(FakeGitHubState {
         comment_author: Some("alpha[bot]".into()),
-        pr_get_error: Some("PR unavailable".into()),
+        get_pr_errors: VecDeque::from([None, Some("PR unavailable".into())]),
         review_release_error: Some("release denied".into()),
         ..stage4_final_check_state()
     });
@@ -412,6 +412,7 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
     enum Change {
         Head,
         Draft,
+        Conflict,
         Transfer,
         ReadError,
     }
@@ -420,6 +421,7 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
         for change in [
             Change::Head,
             Change::Draft,
+            Change::Conflict,
             Change::Transfer,
             Change::ReadError,
         ] {
@@ -437,6 +439,9 @@ async fn stage4_rechecks_live_review_before_first_invocation() {
             github.0.lock().unwrap().after_pr_conversation_read = Some(match change {
                 Change::Head => |s| s.open_prs[0].head_sha = "b".repeat(40),
                 Change::Draft => |s| s.open_prs[0].is_draft = true,
+                Change::Conflict => |s| {
+                    s.pr_mergeable.insert(60, (Some(false), None, None));
+                },
                 Change::Transfer if owner == "alpha" => {
                     |s| s.open_prs[0].assignees = vec!["gamma".into()]
                 }
@@ -767,6 +772,33 @@ async fn stage4_draft_transition_stops_renewals_until_ready_again() {
             peer.run_once().await.unwrap(),
             CycleOutcome::PeerReviewSubmitted { .. }
         ));
+    }
+}
+
+#[tokio::test]
+async fn conflict_arriving_during_review_discards_the_result_and_prevents_reclaim() {
+    for owner in ["alpha", "alpha[bot]"] {
+        let (github, mut runner, _) = resumed_review_one_failure_from_limit(owner);
+        runner.config.review.wait_for_ci = false;
+        let gh = github.clone();
+        runner.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+            gh.0.lock()
+                .unwrap()
+                .pr_mergeable
+                .insert(60, (Some(false), Some("dirty".into()), None));
+            Ok(approval())
+        })]);
+        assert!(matches!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewDiscardedStale { .. }
+        ));
+        let comments = github.0.lock().unwrap().posted_comments.clone();
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.posted_comments, comments);
+        assert_eq!(state.submitted_reviews, []);
+        assert_eq!(state.open_prs[0].assignees.len(), 0);
+        assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
     }
 }
 

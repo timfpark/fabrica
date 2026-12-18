@@ -22,7 +22,7 @@ use fabrica_core::convergence::{
     build_stage4_review_context_entries, evaluate_peer_review_routing,
     evaluate_post_approval_needs_review, find_timed_out_pr_assignees,
     format_review_escalation_comment, format_review_failure_comment, is_current_peer_pr_candidate,
-    parse_diff_commentable_lines,
+    needs_pre_review_sync, parse_diff_commentable_lines,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -278,8 +278,10 @@ impl IssueAgentRunner {
             .github
             .get_pr_uncached(&self.ctx.repo, pr.number)
             .await?;
+        let needs_sync = needs_pre_review_sync(&detail, self.config.merge.mode);
         let live = detail.pr;
-        if is_current_peer_pr_candidate(&live, &self.ctx.agent_login, &pr.head_sha)
+        if !needs_sync
+            && is_current_peer_pr_candidate(&live, &self.ctx.agent_login, &pr.head_sha)
             && live.number == pr.number
             && live.author == pr.author
             && live.base_ref == pr.base_ref

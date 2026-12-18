@@ -146,6 +146,9 @@ fn seed_repo_with_local_check() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 #[derive(Default)]
 struct MockGitHubApiState {
+    origin: PathBuf,
+    pr_author: &'static str,
+    pr_sha: String,
     backlog_body: String,
     issues: HashMap<u64, Value>,
     timelines: HashMap<u64, Vec<Value>>,
@@ -429,6 +432,13 @@ impl GhExecutor for MockGitHubApiExecutor {
                     .as_ref()
                     .and_then(|p| p["query"].as_str())
                     .unwrap_or("");
+                if query.contains("headRefOid reviewDecision") {
+                    let resp = json!({"data": {"repository": {"pullRequest": {
+                        "headRefOid": guard.pr_sha,
+                        "reviewDecision": null
+                    }}}});
+                    return std::future::ready(Ok(Self::http(200, "OK", &resp.to_string())));
+                }
                 if query.contains("owner { __typename }") && query.contains("blockedBy") {
                     let resp = json!({
                         "data": {
@@ -488,13 +498,32 @@ impl GhExecutor for MockGitHubApiExecutor {
             }
             ("POST", ep) if ep.ends_with("/pulls") => {
                 let payload = input_json.unwrap();
+                guard.pr_sha = run_git(
+                    &guard.origin,
+                    &[
+                        "--git-dir=.",
+                        "rev-parse",
+                        payload["head"].as_str().unwrap(),
+                    ],
+                );
                 guard.created_pr = Some(payload.clone());
                 let resp = json!({
                     "number": 42,
                     "html_url": "https://github.com/example-org/example-repo/pull/42",
-                    "head": {"ref": payload["head"], "sha": "e".repeat(40)}
+                    "head": {"ref": payload["head"], "sha": guard.pr_sha}
                 });
                 Self::http(201, "Created", &resp.to_string())
+            }
+            ("GET", ep) if ep.ends_with("/pulls/42") => {
+                let payload = guard.created_pr.as_ref().unwrap();
+                let resp = json!({
+                    "number": 42, "state": "open", "title": payload["title"], "body": payload["body"],
+                    "user": {"login": guard.pr_author},
+                    "head": {"ref": payload["head"], "sha": guard.pr_sha},
+                    "base": {"ref": payload["base"], "sha": run_git(&guard.origin, &["--git-dir=.", "rev-parse", "main"])},
+                    "mergeable": true, "mergeable_state": "clean"
+                });
+                Self::http(200, "OK", &resp.to_string())
             }
             other => panic!("unexpected mock gh request: {other:?}"),
         };
@@ -559,6 +588,8 @@ exit 1
     );
 
     let mut api_state = MockGitHubApiState {
+        origin: origin.clone(),
+        pr_author: "agent-alpha",
         backlog_body: "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
@@ -1098,7 +1129,7 @@ exit 1
 #[cfg(unix)]
 #[tokio::test]
 async fn crashed_runner_dead_worktree_is_reaped_on_retry_and_emits_telemetry() {
-    let (_repo_tmp, _origin, clone) = seed_repo_with_local_check();
+    let (_repo_tmp, origin, clone) = seed_repo_with_local_check();
     let wt_root = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
 
@@ -1178,6 +1209,8 @@ exit 1
         });
 
     let mut api_state = MockGitHubApiState {
+        origin,
+        pr_author: "agent-alejandro[bot]",
         backlog_body: "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
