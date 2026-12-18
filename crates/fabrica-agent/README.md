@@ -2,7 +2,7 @@
 title: fabrica-agent
 description: Implementation crate owning the deterministic Issue Agent polling loop, Stages 1-7 state machine, peer code review, PR convergence loop, merge/human reserved-path gate, follow-up discovery, and pre-push local verification gate
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-17
 ms.topic: reference
 keywords:
   - rust
@@ -19,7 +19,8 @@ estimated_reading_time: 1
 
 `fabrica-agent` owns Fabrica's deterministic Issue Agent orchestration per ADRs 0002, 0003, 0004, and 0005, depending exclusively on `fabrica-core` contract ports so all collaborators are injected from the `fabrica-runner` composition root:
 
-* `runner`: Continuous polling loop, single-cycle `--once` execution, `.fabrica/config.yml` refresh from `origin/main`, Stage 1 Tier 1 resume (interrupted peer reviews, owned issues, actionable authored PRs, and bounded offline reviewer escalation), Tier 2 peer PR claiming (`review.wait_for_ci`, `review.required_approvals`, blocking `CHANGES_REQUESTED` re-review routing and `needs-review` preservation, claim timeout takeover, two-step verification), Tier 3 CONWIP/prerequisite issue claiming, Stage 2 readiness assessment (all four verdicts), Stage 3 implementation, shared pre-push `checks.local_command` / `ci_fix` gate, PR creation with runner-verified `## Validation`, cumulative per-issue credit budgets, and Human Escalation.
+* [`runner::delivery::run`](src/runner/delivery.rs) accepts a mutable `IssueAgentRunner` and `Mode` (`Once`, `Continuous` or `UntilMainUpdate`). It returns `AgentRunSummary` with the last `CycleOutcome`. Only idle polls sleep. After work, including a peer wait or human handoff, continuous delivery rechecks all tiers from GitHub rather than resuming a local stage pointer. `delivery::descriptor` exposes the [built-in topology](../fabrica-core/src/topology.rs) for reporting only ([ADR 0028](../../docs/adrs/0028-composable-workflow-topologies.md)).
+* `runner`: Hosts the foreground cycle and retains `run_once`, `run_loop` and `run_until_main_update` as adapters. It handles `.fabrica/config.yml` refresh from `origin/main`, Stage 1 Tier 1 resume (interrupted peer reviews, owned issues, actionable authored PRs, and bounded offline reviewer escalation), Tier 2 peer PR claiming (`review.wait_for_ci`, `review.required_approvals`, blocking `CHANGES_REQUESTED` re-review routing and `needs-review` preservation, claim timeout takeover, two-step verification), Tier 3 CONWIP/prerequisite issue claiming, Stage 2 readiness assessment (all four verdicts), Stage 3 implementation, shared pre-push `checks.local_command` / `ci_fix` gate, PR creation with runner-verified `## Validation`, cumulative per-issue credit budgets, and Human Escalation.
   * Before Stage 1 discovers work, the runner checks the refreshed `origin/<default>` policy or pinned `--config` and stops on unsupported [merge or branch update settings](../../docs/cli.md#merge-delivery-commit-strategy-and-branch-updates).
   * `runner::observation` supervises [optional read-only sweeps](../../docs/operations.md#observe-authored-prs-during-foreground-work) between selection boundaries. It reuses authored PR decisions and foreground CI polls, excludes reserved PRs and issues, and drains before the next cycle or exit.
   * `IssueAgentRunner::decomposition_planner()` exposes the read-only `DecompositionPlanner` contract. `runner::planning` uses the same draft, critique and bounded revision loop for parent comments and grooming bundles. Its runtime checks depth, previous proposals and declines, runs in a detached `origin/<default>` checkout and rejects stale evidence. A preview needs no claim and cannot publish or release work.
@@ -76,6 +77,8 @@ Stage 5 reports feedback, CI attribution and reruns, and default-branch sync (`c
 Stages 4, 6, and 7 use the same intervals for review setup and publication, merge eligibility and execution or human handoff, and post-merge backlog preparation, cleanup, follow-up discovery setup, filing, and completion. Timing stops around Copilot attempts and locked backlog mutations so retry and verification sleeps are not billed as runner work. The timeline splits execution at `merged_at`, keeping post-merge work out of Lead Time and Cycle Time.
 
 ## Runner tests
+
+Run `cargo test --locked -p fabrica-agent --lib -- runner::tests::feature_delivery runner::tests::observation` for [delivery transitions and restart behavior](src/runner/tests/feature_delivery.rs) and [observation reservations and drain](src/runner/tests/observation.rs).
 
 Group new runner tests by behavior under `src/runner/tests/`, following [Stage 1 backlog reconciliation](src/runner/tests/backlog_reconciliation.rs). Declare each module inside `#[cfg(test)] mod tests` in [runner.rs](src/runner.rs) and use `use super::*;` to reuse its private doubles and helpers.
 

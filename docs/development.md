@@ -36,6 +36,8 @@ estimated_reading_time: 6
 | [.devcontainer/](../.devcontainer/devcontainer.json)                        | Reproducible development container definition                                                                                                                                                                                                                                  |
 | [AGENTS.md](../AGENTS.md)                                                   | Repository map and working conventions for coding agents                                                                                                                                                                                                                       |
 
+[Binary wiring](../crates/fabrica-runner/src/main.rs) passes the configured runner and polling mode to [`fabrica_agent::runner::delivery::run`](../crates/fabrica-agent/src/runner/delivery.rs). Delivery selects the next poll, wait or exit from typed cycle outcomes. See the [workflow tests](../crates/fabrica-agent/src/runner/tests/feature_delivery.rs) and [observation tests](../crates/fabrica-agent/src/runner/tests/observation.rs) for the foreground and background boundaries.
+
 ## Development container setup
 
 Open this repository in a Dev Container (VS Code Dev Containers, GitHub Codespaces, or the Dev Container CLI) to launch an environment pre-installed with `git`, `gh`, `copilot`, Node.js LTS, the pinned Rust toolchain (`rustfmt`, `clippy`), `sccache`, `jq`, `ripgrep`, and `shellcheck`.

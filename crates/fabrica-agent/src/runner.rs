@@ -66,6 +66,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 mod decomposition;
+pub mod delivery;
 mod observation;
 mod planning;
 
@@ -390,7 +391,7 @@ impl IssueAgentRunner {
 
     /// Runs continuous Stage 1 polling until graceful shutdown (`SIGTERM`/`SIGINT`).
     pub async fn run_loop(&mut self) -> Result<AgentRunSummary, AgentError> {
-        self.run_loop_inner(false, None).await
+        delivery::run(self, delivery::Mode::Continuous).await
     }
 
     /// Runs Stage 1 polling like [`Self::run_loop`], checking `origin/main` at each safe
@@ -400,87 +401,24 @@ impl IssueAgentRunner {
         &mut self,
         baseline_sha: Option<String>,
     ) -> Result<AgentRunSummary, AgentError> {
-        self.run_loop_inner(true, baseline_sha).await
-    }
-
-    async fn run_loop_inner(
-        &mut self,
-        exit_on_main_update: bool,
-        baseline_sha: Option<String>,
-    ) -> Result<AgentRunSummary, AgentError> {
-        let mut tracked_baseline = if exit_on_main_update {
-            baseline_sha
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| self.ports.git.fetch_origin_main_sha().ok().flatten())
-        } else {
-            None
-        };
-
-        let mut cycles_executed = 0u64;
-        loop {
-            if self.ports.runtime.is_shutdown() {
-                self.set_heartbeat_state(RunnerState::Draining);
-                return Ok(AgentRunSummary {
-                    cycles_executed,
-                    last_outcome: CycleOutcome::Shutdown,
-                });
-            }
-
-            let outcome = self.run_cycle(true).await?;
-            cycles_executed = cycles_executed.saturating_add(1);
-
-            if outcome == CycleOutcome::Shutdown {
-                self.set_heartbeat_state(RunnerState::Draining);
-                return Ok(AgentRunSummary {
-                    cycles_executed,
-                    last_outcome: CycleOutcome::Shutdown,
-                });
-            }
-
-            if exit_on_main_update
-                && let Ok(Some(remote_sha)) = self.ports.git.fetch_origin_main_sha()
-            {
-                let remote_trimmed = remote_sha.trim();
-                if !remote_trimmed.is_empty() {
-                    if let Some(ref baseline) = tracked_baseline {
-                        if !shas_match(baseline, remote_trimmed) {
-                            self.set_heartbeat_state(RunnerState::Draining);
-                            return Ok(AgentRunSummary {
-                                cycles_executed,
-                                last_outcome: CycleOutcome::UpdateAvailable {
-                                    baseline_sha: baseline.clone(),
-                                    remote_sha: remote_trimmed.to_string(),
-                                },
-                            });
-                        }
-                    } else {
-                        tracked_baseline = Some(remote_trimmed.to_string());
-                    }
-                }
-            }
-
-            if outcome == CycleOutcome::Idle {
-                let poll_delay = Duration::from_secs(self.config.polling.interval_seconds);
-                let mut workers = tokio::task::JoinSet::new();
-                self.start_observation(Some(&mut workers), None, None);
-                let shutdown = self.ports.runtime.sleep_or_shutdown(poll_delay).await;
-                self.drain_observation(workers).await;
-                if shutdown {
-                    self.set_heartbeat_state(RunnerState::Draining);
-                    return Ok(AgentRunSummary {
-                        cycles_executed,
-                        last_outcome: CycleOutcome::Shutdown,
-                    });
-                }
-            }
-        }
+        delivery::run(self, delivery::Mode::UntilMainUpdate { baseline_sha }).await
     }
 
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
-        self.run_cycle(false).await
+        Ok(delivery::run(self, delivery::Mode::Once)
+            .await?
+            .last_outcome)
+    }
+
+    async fn wait_for_poll_or_shutdown(&self) -> bool {
+        let poll_delay = Duration::from_secs(self.config.polling.interval_seconds);
+        let mut workers = tokio::task::JoinSet::new();
+        self.start_observation(Some(&mut workers), None, None);
+        let shutdown = self.ports.runtime.sleep_or_shutdown(poll_delay).await;
+        self.drain_observation(workers).await;
+        shutdown
     }
 
     async fn run_cycle(&mut self, continuous: bool) -> Result<CycleOutcome, AgentError> {
@@ -491,9 +429,7 @@ impl IssueAgentRunner {
         self.config.backlog.dependency_source = effective_source;
         self.ensure_startup_worktree_reap();
         let mut workers = tokio::task::JoinSet::new();
-        let result = self
-            .run_once_inner(continuous.then_some(&mut workers))
-            .await;
+        let result = Box::pin(self.run_once_inner(continuous.then_some(&mut workers))).await;
         self.drain_observation(workers).await;
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
@@ -4616,21 +4552,6 @@ impl IssueAgentRunner {
     }
 }
 
-fn shas_match(a: &str, b: &str) -> bool {
-    let a = a.trim().to_ascii_lowercase();
-    let b = b.trim().to_ascii_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.len() == b.len() {
-        a == b
-    } else if a.len() >= 7 && b.len() >= 7 {
-        a.starts_with(&b) || b.starts_with(&a)
-    } else {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4673,6 +4594,7 @@ mod tests {
     mod closing_linkage;
     mod decomposition;
     mod escalation_telemetry;
+    mod feature_delivery;
     mod human_owner;
     mod observation;
     mod stage3_remote_branch;

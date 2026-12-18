@@ -1,0 +1,107 @@
+//! Feature delivery owns the transitions between foreground cycles (ADR 0028).
+
+use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
+use fabrica_core::telemetry::RunnerState;
+
+/// Read-side metadata only; the workflow never dispatches by telemetry ID.
+pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;
+
+#[derive(Debug)]
+pub enum Mode {
+    Once,
+    Continuous,
+    UntilMainUpdate { baseline_sha: Option<String> },
+}
+
+/// Run one foreground cycle or reselect from GitHub until shutdown or a safe update exit.
+pub async fn run(
+    runner: &mut IssueAgentRunner,
+    mut mode: Mode,
+) -> Result<AgentRunSummary, AgentError> {
+    match &mut mode {
+        Mode::Once => {
+            return Ok(AgentRunSummary {
+                cycles_executed: 1,
+                last_outcome: runner.run_cycle(false).await?,
+            });
+        }
+        Mode::Continuous => {}
+        Mode::UntilMainUpdate { baseline_sha } => {
+            *baseline_sha = baseline_sha
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| runner.ports.git.fetch_origin_main_sha().ok().flatten());
+        }
+    }
+
+    let mut cycles_executed = 0u64;
+    let last_outcome = loop {
+        if runner.ports.runtime.is_shutdown() {
+            break CycleOutcome::Shutdown;
+        }
+        let outcome = runner.run_cycle(true).await?;
+        cycles_executed = cycles_executed.saturating_add(1);
+
+        // Waiting on one PR, retrying later or handing off does not idle the whole agent.
+        let idle = match outcome {
+            CycleOutcome::Shutdown | CycleOutcome::UpdateAvailable { .. } => break outcome,
+            CycleOutcome::Idle => true,
+            CycleOutcome::DecompositionProposed { .. }
+            | CycleOutcome::ReadinessBounced { .. }
+            | CycleOutcome::PrOpened { .. }
+            | CycleOutcome::PeerReviewSubmitted { .. }
+            | CycleOutcome::PeerReviewDiscardedStale { .. }
+            | CycleOutcome::PeerReviewFailed { .. }
+            | CycleOutcome::PrAwaitingReview { .. }
+            | CycleOutcome::HandedOffForHumanMerge { .. }
+            | CycleOutcome::PrMergedAndCompleted { .. }
+            | CycleOutcome::Escalated { .. } => false,
+        };
+        if let Mode::UntilMainUpdate { baseline_sha } = &mut mode
+            && let Some(update) = check_update(runner, baseline_sha)
+        {
+            break update;
+        }
+        if idle && runner.wait_for_poll_or_shutdown().await {
+            break CycleOutcome::Shutdown;
+        }
+    };
+    runner.set_heartbeat_state(RunnerState::Draining);
+    Ok(AgentRunSummary {
+        cycles_executed,
+        last_outcome,
+    })
+}
+
+fn check_update(runner: &IssueAgentRunner, baseline: &mut Option<String>) -> Option<CycleOutcome> {
+    // A transient fetch failure defers the check to the next safe boundary.
+    let remote = runner.ports.git.fetch_origin_main_sha().ok()??;
+    let remote = remote.trim();
+    if remote.is_empty() {
+        return None;
+    }
+    let Some(baseline) = baseline else {
+        *baseline = Some(remote.to_string());
+        return None;
+    };
+    (!shas_match(baseline, remote)).then(|| CycleOutcome::UpdateAvailable {
+        baseline_sha: baseline.clone(),
+        remote_sha: remote.to_string(),
+    })
+}
+
+fn shas_match(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == b.len() {
+        a == b
+    } else if a.len() >= 7 && b.len() >= 7 {
+        a.starts_with(&b) || b.starts_with(&a)
+    } else {
+        false
+    }
+}
