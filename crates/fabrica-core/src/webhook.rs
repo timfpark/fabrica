@@ -1,0 +1,202 @@
+//! ADR 0024: the retained portion of a delivery and its disposable runner hint.
+
+use std::num::NonZeroU64;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+
+use crate::{attempt::is_valid_sha40, pool::validate_repo_slug};
+
+pub const SSE_EVENT_GITHUB_WAKEUP: &str = "github.wakeup";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeupKind {
+    Discovery,
+    Ci,
+}
+
+/// Advisory only. No event, action or timeline evidence crosses this boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitHubWakeup {
+    v: u8,
+    pub repo: String,
+    pub kind: WakeupKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+impl GitHubWakeup {
+    pub fn new(
+        repo: String,
+        kind: WakeupKind,
+        issue: Option<NonZeroU64>,
+        pr: Option<NonZeroU64>,
+        head_sha: Option<String>,
+    ) -> Result<Self, &'static str> {
+        validate_repo_slug(&repo).map_err(|_| "invalid wakeup repository")?;
+        if head_sha.as_deref().is_some_and(|sha| !is_valid_sha40(sha)) {
+            return Err("invalid wakeup head SHA");
+        }
+        Ok(Self {
+            v: 1,
+            repo,
+            kind,
+            issue,
+            pr,
+            head_sha,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for GitHubWakeup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            v: u8,
+            repo: String,
+            kind: WakeupKind,
+            issue: Option<NonZeroU64>,
+            pr: Option<NonZeroU64>,
+            head_sha: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.v != 1 {
+            return Err(D::Error::custom("unsupported wakeup version"));
+        }
+        Self::new(wire.repo, wire.kind, wire.issue, wire.pr, wire.head_sha)
+            .map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookEvent {
+    Issues,
+    IssueComment,
+    PullRequest,
+    PullRequestReview,
+    CheckRun,
+    CheckSuite,
+    WorkflowRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookAction {
+    Opened,
+    Edited,
+    Closed,
+    Reopened,
+    Labeled,
+    Unlabeled,
+    Assigned,
+    Unassigned,
+    Created,
+    Deleted,
+    Synchronize,
+    ConvertedToDraft,
+    ReadyForReview,
+    ReviewRequested,
+    ReviewRequestRemoved,
+    Enqueued,
+    Dequeued,
+    AutoMergeEnabled,
+    AutoMergeDisabled,
+    Submitted,
+    Dismissed,
+    Completed,
+}
+
+/// Body-derived facts only. The receiver supplies App ID, delivery ID and receipt time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookReceipt {
+    pub installation_id: NonZeroU64,
+    pub repository_id: NonZeroU64,
+    pub event: WebhookEvent,
+    pub action: WebhookAction,
+    pub wakeup: GitHubWakeup,
+    /// Scoped to the issue or PR in `wakeup`, never an inferred linked issue.
+    pub facts: Vec<TimelineFact>,
+    /// Fetch the original thread for provisional transitions or incomplete evidence.
+    pub requires_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineFact {
+    pub occurred_at: DateTime<Utc>,
+    pub actor: Option<String>,
+    pub change: TimelineChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TimelineChange {
+    Labeled {
+        name: String,
+    },
+    Unlabeled {
+        name: String,
+    },
+    Closed,
+    Reopened,
+    Merged {
+        pr: NonZeroU64,
+        merge_commit_sha: Option<String>,
+    },
+    Reviewed {
+        review_id: NonZeroU64,
+        state: ReviewState,
+    },
+}
+
+impl TimelineChange {
+    /// `None` requires a delivery-scoped provisional ID, not a time or label key.
+    /// Merge snapshots belong on verified linked issues; reviews stay on the PR.
+    pub fn stable_id(&self) -> Option<String> {
+        match self {
+            Self::Merged { pr, .. } => Some(format!("snapshot:pr:{pr}:merged")),
+            Self::Reviewed { review_id, .. } => Some(review_id.to_string()),
+            Self::Labeled { .. } | Self::Unlabeled { .. } | Self::Closed | Self::Reopened => None,
+        }
+    }
+}
+
+/// A submitted review observation, not a runner approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn runner_rejects_unknown_versions_and_malformed_hints() {
+        for (key, value) in [
+            ("v", json!(2)),
+            ("kind", json!("approve")),
+            ("repo", json!("not-a-repository")),
+            ("pr", json!(0)),
+            ("head_sha", json!("HEAD")),
+            ("action", json!("merge")),
+        ] {
+            let mut wire = json!({"v":1,"repo":"sample/widget","kind":"ci"});
+            wire[key] = value;
+            assert!(
+                serde_json::from_value::<GitHubWakeup>(wire).is_err(),
+                "{key}"
+            );
+        }
+    }
+}
