@@ -5,14 +5,14 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
     LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
-    extract_decision_summary, extract_pr_linked_issues_with_verified_trace,
-    extract_pr_linked_issues_without_trace, extract_subsystems_from_issue_body,
-    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
-    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
-    is_issue_eligible_for_tier1_resume, is_issue_eligible_for_tier3_claim,
-    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
-    verify_sole_ownership,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, Tier1Backlog, count_conwip_active_items,
+    count_extra_conwip_pr_items, extract_decision_summary,
+    extract_pr_linked_issues_with_verified_trace, extract_pr_linked_issues_without_trace,
+    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
+    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
+    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
+    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
+    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -897,6 +897,17 @@ impl IssueAgentRunner {
         });
     }
 
+    async fn tier1_backlog(&self) -> Result<Tier1Backlog, AgentPortError> {
+        self.ports
+            .backlog
+            .tier1_backlog(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                &self.ctx.agent_login,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_once_inner(
         &mut self,
@@ -938,14 +949,10 @@ impl IssueAgentRunner {
         let is_bot = self.is_bot_actor();
 
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
-        let mut owned_issues = if is_bot {
-            let owned_rows = discovery_read!(self.ports.backlog.list_owned_backlog_issues(
-                &self.ctx.repo,
-                &self.ctx.backlog_target,
-                &self.ctx.agent_login,
-            ));
-            let mut fetched = Vec::with_capacity(owned_rows.len());
-            for item in owned_rows {
+        let (owned_issues, backlog_priority) = if is_bot {
+            let backlog = discovery_read!(self.tier1_backlog());
+            let mut fetched = Vec::with_capacity(backlog.owned.len());
+            for item in backlog.owned {
                 let read = self
                     .ports
                     .github
@@ -956,13 +963,14 @@ impl IssueAgentRunner {
                     fetched.push(issue);
                 }
             }
-            fetched
+            (fetched, Some(backlog.priority))
         } else {
-            discovery_read!(
+            let assigned = discovery_read!(
                 self.ports
                     .github
                     .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
-            )
+            );
+            (assigned, None)
         };
         let active_count = u32::try_from(owned_issues.len()).unwrap_or(u32::MAX);
         let mut hb = self.heartbeat.snapshot();
@@ -1180,8 +1188,15 @@ impl IssueAgentRunner {
                 queued.insert(pr.number, observation);
             }
         }
-        // Keep owned_issues immutable below for active issue count.
-        let _ = &mut owned_issues;
+        if authored_candidates.len() > 1 {
+            let priority = match backlog_priority {
+                Some(priority) => priority,
+                None => discovery_read!(self.tier1_backlog()).priority,
+            };
+            // Stable sorting keeps off-backlog work in discovery order after ranked issues.
+            authored_candidates
+                .sort_by_key(|issue| priority.get(issue).copied().unwrap_or(usize::MAX));
+        }
         for issue_number in authored_candidates {
             // A retargeted PR must not hide another PR for the same issue.
             for linked_pr in &open_prs {
@@ -5999,24 +6014,28 @@ mod tests {
     }
 
     impl BacklogPort for FakeBacklog {
-        fn list_owned_backlog_issues<'a>(
+        fn tier1_backlog<'a>(
             &'a self,
             _: &'a str,
             _: &'a BacklogTarget,
-            owner: &'a str,
-        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+            owner_login: &'a str,
+        ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .labeled_items
-                    .lock()
-                    .unwrap()
+                let rows = self.labeled_items.lock().unwrap();
+                let owned = rows
                     .iter()
-                    .filter(|item| item.row.owner.as_deref() == Some(owner))
+                    .filter(|item| item.row.owner.as_deref() == Some(owner_login))
                     .map(|item| EligibleBacklogItem {
                         issue_number: item.row.issue_number,
                         subsystems: item.row.subsystems.clone(),
                     })
-                    .collect())
+                    .collect();
+                let priority = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (item.row.issue_number, i))
+                    .collect();
+                Ok(Tier1Backlog { owned, priority })
             })
         }
 
@@ -23746,6 +23765,19 @@ mod tests {
     }
 
     impl BacklogPort for SharedAtomicBacklog {
+        fn tier1_backlog<'a>(
+            &'a self,
+            repo: &'a str,
+            _: &'a BacklogTarget,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
+            Box::pin(async move {
+                fabrica_core::backlog::parse_backlog_document(&self.body(), Some(repo))
+                    .map(|doc| Tier1Backlog::from_document(&doc, owner))
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))
+            })
+        }
+
         fn list_labeled_backlog_items<'a>(
             &'a self,
             _: &'a str,
