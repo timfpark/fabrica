@@ -548,6 +548,46 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(screen.getAllByText("Not observed")).toHaveLength(2);
   });
 
+  it("distinguishes partial, measured zero, unavailable and legacy stage usage", async () => {
+    const timeline = makeTimeline();
+    timeline.stage_breakdown[0] = {
+      ...timeline.stage_breakdown[0]!,
+      measured_ai_credits: 1,
+      total_input_tokens: 0,
+      measured_input_tokens: 2,
+      total_output_tokens: 0,
+      measured_output_tokens: 0,
+    };
+    stubTimelineFetch(() => Response.json(timeline));
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const table = within(
+      await screen.findByRole("table", {
+        name: "Per-stage execution breakdown",
+      }),
+    );
+    const measured = within(
+      table.getByRole("row", { name: /claude-sonnet-4/ }),
+    );
+    expect(
+      measured.getByRole("cell", { name: "3.25 (1/2 measured)" }),
+    ).toBeInTheDocument();
+    expect(measured.getByRole("cell", { name: "0" })).toBeInTheDocument();
+    expect(
+      measured.getByRole("cell", { name: "Unavailable" }),
+    ).not.toHaveAttribute("title");
+    const legacy = within(table.getByRole("row", { name: /gpt-5\.3-codex/ }));
+    for (const total of ["1.25", "30.0k", "8.0k"]) {
+      expect(
+        legacy.getByRole("cell", { name: `${total} (coverage unknown)` }),
+      ).toBeInTheDocument();
+    }
+  });
+
   it("renders issue header, validated GitHub links, stage_breakdown, phase timeline slot, and unified runner + GitHub trace", async () => {
     stubTimelineFetch(
       () =>

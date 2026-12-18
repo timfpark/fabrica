@@ -3934,6 +3934,24 @@
             "format": "int64",
             "minimum": 0
           },
+          "measured_ai_credits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with measured AI credits, including zero.",
+            "minimum": 0
+          },
+          "measured_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured input token count, including zero.",
+            "minimum": 0
+          },
+          "measured_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured output token count, including zero.",
+            "minimum": 0
+          },
           "model": {
             "type": [
               "string",
