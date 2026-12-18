@@ -7,9 +7,10 @@ use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
 use fabrica_core::telemetry_api::{
     ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineBatch,
-    GitHubTimelineClient, GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput, decompose_issue_timeline,
+    GitHubTimelineClient, GitHubTimelineClientError, GitHubTimelineTarget, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssuesQuery, RepoSyncStatus, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    TimelineDecompositionInput, decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -501,32 +502,26 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     async fn reconcile_escalation_pr(&self, repo: &str, pr: u64) -> Result<usize, ReconcilerError> {
         let key = EtagKey::PrTimeline(repo.to_owned(), pr);
         let cached = self.get_etag(&key);
-        // GitHub serves both thread kinds through /issues/{number}/timeline.
-        let ConditionalResponse::Modified { value, etag } = self
+        let ConditionalResponse::Modified { mut value, etag } = self
             .client
-            .fetch_issue_timeline(repo, pr, cached.as_deref())
+            .fetch_timeline(repo, GitHubTimelineTarget::Pr(pr), cached.as_deref())
             .await?
         else {
             return Ok(0);
         };
-        let mut value = value.events;
-        value.retain(|event| {
+        value.events.retain(|event| {
             matches!(
                 event.event_type.as_str(),
-                "labeled" | "unlabeled" | "closed" | "reopened" | "merged"
+                "labeled" | "unlabeled" | "closed" | "reopened" | "merged" | "reviewed"
             )
         });
-        for event in &mut value {
-            event.entity_type = "pr".into();
-            event.pr_number = Some(pr);
-        }
         let mut inserted = 0;
-        if !value.is_empty() {
+        if !value.events.is_empty() || value.coverage.is_some() {
             let mut changes = crate::fleet::FleetChanges::default();
             if self.event_hub.is_some() {
                 changes.watch(self.store.as_ref(), repo).await?;
             }
-            inserted = self.store.upsert_github_timeline_events(&value).await?;
+            inserted = self.store.apply_github_timeline(value).await?;
             if let Some(hub) = &self.event_hub {
                 changes.publish(self.store.as_ref(), hub).await;
             }
@@ -802,11 +797,12 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             incomplete_linkage = Some(value.incomplete_linkage);
             pending_etags.push((tl_key, etag.filter(|_| !value.incomplete_linkage)));
             batch.events.extend(value.events);
+            batch.coverage = value.coverage;
             batch.legacy_links = value.legacy_links;
             batch.incomplete_linkage = value.incomplete_linkage;
         }
 
-        let mut inserted_github_events = if batch.events.is_empty() {
+        let mut inserted_github_events = if batch.events.is_empty() && batch.coverage.is_none() {
             0
         } else {
             self.store.apply_github_timeline(batch).await?
@@ -1076,7 +1072,9 @@ fn is_pass_abort_error(err: &ReconcilerError) -> bool {
 }
 
 fn is_authoritative_pr_link_event(ev: &StoredGitHubTimelineEvent) -> bool {
-    ev.pr_number.is_some() && ev.event_type.eq_ignore_ascii_case("connected")
+    ev.entity_type == "issue"
+        && ev.pr_number.is_some_and(|pr| pr != ev.entity_number)
+        && ev.event_type.eq_ignore_ascii_case("connected")
 }
 
 fn resolve_pr_number(

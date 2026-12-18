@@ -176,6 +176,25 @@ pub enum ReviewState {
     Commented,
 }
 
+impl ReviewState {
+    pub fn from_github(state: &str) -> Option<Self> {
+        match state.to_ascii_lowercase().as_str() {
+            "approved" => Some(Self::Approved),
+            "changes_requested" => Some(Self::ChangesRequested),
+            "commented" => Some(Self::Commented),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Commented => "commented",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

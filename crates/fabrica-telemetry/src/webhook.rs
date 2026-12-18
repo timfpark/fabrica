@@ -339,12 +339,7 @@ fn transition(
 }
 
 fn review_fact(review: Review) -> Option<TimelineFact> {
-    let state = match review.state?.to_ascii_lowercase().as_str() {
-        "approved" => ReviewState::Approved,
-        "changes_requested" => ReviewState::ChangesRequested,
-        "commented" => ReviewState::Commented,
-        _ => return None,
-    };
+    let state = ReviewState::from_github(&review.state?)?;
     Some(TimelineFact {
         occurred_at: timestamp(review.submitted_at.as_deref())?,
         actor: login(review.user),
