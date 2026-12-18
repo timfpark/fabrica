@@ -792,6 +792,9 @@ pub struct AgentActivityResponse {
 pub struct GitHubTimelineBatch {
     pub events: Vec<StoredGitHubTimelineEvent>,
     pub legacy_links: BTreeMap<String, LegacyTimelineLink>,
+    /// At least one PR's closing references were unavailable. An absent REST
+    /// `ETag` alone says nothing about the completeness of this evidence.
+    pub incomplete_linkage: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
