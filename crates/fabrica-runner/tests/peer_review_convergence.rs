@@ -1269,10 +1269,16 @@ async fn stage5c_known_conflict_and_one_finding_need_only_two_reviews() {
     converge_after_main_advances(BaseAdvance::ConflictBeforeFeedback).await;
 }
 
+#[tokio::test]
+async fn stage5c_conflict_after_approval_requires_a_third_review() {
+    converge_after_main_advances(BaseAdvance::ConflictAfterApproval).await;
+}
+
 #[derive(PartialEq, Eq)]
 enum BaseAdvance {
     Clean,
     ConflictBeforeFeedback,
+    ConflictAfterApproval,
     RequiredAfterApproval,
 }
 
@@ -1282,7 +1288,7 @@ async fn review_synced_head(
     github: &Mutex<SharedGitHubState>,
 ) {
     let CycleOutcome::PrAwaitingReview { head_sha, .. } = author.run_once().await.unwrap() else {
-        panic!("a clean sync requires fresh review");
+        panic!("a new head after sync requires fresh review");
     };
     {
         let mut state = github.lock().unwrap();
@@ -1508,6 +1514,19 @@ fi
     };
     let sha_v1 = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{pr_branch}")]);
 
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        assert_eq!(peer.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = gh_state.lock().unwrap();
+        assert_eq!(state.submitted_review_payloads, []);
+        assert!(state.tokens_seen.iter().any(|(actor, request)| {
+            actor == "agent-betty"
+                && request.ends_with(&format!("/{sha_v1}/check-runs?per_page=100"))
+        }));
+        assert!(!state.tokens_seen.iter().any(|(actor, request)| {
+            actor == "agent-betty" && request.ends_with("/issues/100/assignees")
+        }));
+    }
+
     // 2. While CI is still pending on sha_v1, Peer skips PR #100 (`review.wait_for_ci: true`)
     gh_state.lock().unwrap().check_runs_by_sha.insert(
         sha_v1.clone(),
@@ -1640,7 +1659,7 @@ fi
         }
     );
 
-    // 6. Advance origin/main without conflicts. Only strict protection reports BEHIND.
+    // 6. A new conflict or a required update invalidates the approved head.
     let advancer = repo_tmp.path().join("advancer");
     run_git(
         repo_tmp.path(),
@@ -1652,12 +1671,29 @@ fi
     );
     run_git(&advancer, &["config", "user.name", "Synthetic Test Bot"]);
     run_git(&advancer, &["config", "user.email", "bot@example.invalid"]);
-    std::fs::write(advancer.join("CHANGELOG.md"), "# Changelog\n").unwrap();
-    run_git(&advancer, &["add", "CHANGELOG.md"]);
-    run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
+    if advance == BaseAdvance::ConflictAfterApproval {
+        std::fs::write(
+            advancer.join("src/lib.rs"),
+            "pub fn base() -> i32 { 1 }\npub fn other() {}\n",
+        )
+        .unwrap();
+        run_git(&advancer, &["commit", "-am", "feat: add other function"]);
+    } else {
+        std::fs::write(advancer.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+        run_git(&advancer, &["add", "CHANGELOG.md"]);
+        run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
+    }
     run_git(&advancer, &["push", "origin", "main"]);
+    let late = matches!(
+        advance,
+        BaseAdvance::RequiredAfterApproval | BaseAdvance::ConflictAfterApproval
+    );
     if advance == BaseAdvance::RequiredAfterApproval {
         gh_state.lock().unwrap().prs[0].behind_head = Some(sha_v2.clone());
+    } else if advance == BaseAdvance::ConflictAfterApproval {
+        gh_state.lock().unwrap().prs[0].mergeable_state = "dirty".into();
+    }
+    if late {
         review_synced_head(&mut author, &mut peer, &gh_state).await;
     }
 
@@ -1684,8 +1720,19 @@ fi
         assert_eq!(approval["commit_id"], merge_commit_sha);
         assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
-        let late = advance == BaseAdvance::RequiredAfterApproval;
         assert_eq!(st.submitted_review_payloads.len(), if late { 3 } else { 2 });
+        assert_eq!(
+            std::fs::read_to_string(&review_counter_file).unwrap(),
+            st.submitted_review_payloads.len().to_string()
+        );
+        assert_eq!(
+            st.tokens_seen
+                .iter()
+                .filter(|(_, request)| request.starts_with("POST ")
+                    && request.ends_with("/pulls/100/reviews"))
+                .count(),
+            st.submitted_review_payloads.len()
+        );
         assert_eq!(merge_commit_sha != sha_v2, late);
         if advance == BaseAdvance::Clean {
             assert!(
@@ -1746,6 +1793,15 @@ fi
     assert!(author_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains("\"event\":\"review.submitted\""));
+    let claims: Vec<Value> = peer_log_str
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "work.claimed" && event["tier"] == 2)
+        .collect();
+    assert_eq!(claims.len(), if late { 3 } else { 2 });
+    assert_eq!(claims[0]["head_sha"], sha_v1);
+    assert_eq!(claims[1]["head_sha"], sha_v2);
+    assert_eq!(claims.last().unwrap()["head_sha"], merge_commit_sha);
     assert!(author_log_str.contains("\"event\":\"feedback.completed\""));
     assert!(author_log_str.contains("\"check_kind\":\"commit_status\""));
     assert!(!author_log_str.contains("\"check_name\":\"fabrica/"));

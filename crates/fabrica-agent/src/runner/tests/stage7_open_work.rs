@@ -1,6 +1,9 @@
 use super::*;
 use fabrica_core::output::OpenWorkCheck;
 
+const GUIDE: &str = include_str!("../../../../../AGENTS.md");
+const ADR_INDEX: &str = include_str!("../../../../../docs/adrs/README.md");
+
 async fn deliver(
     work: Result<Vec<AgentIssue>, AgentPortError>,
     stages: Arc<FakeStageRunner>,
@@ -9,9 +12,14 @@ async fn deliver(
     let head = "d".repeat(40);
     let mut state = stage6_check_runs::approved_pr(&head);
     state.check_runs.insert(head, green_ci());
+    state.pr_reviews.get_mut(&110).unwrap()[0].body = "Preserve final batch accounting.".into();
     state.followup_work = Some(work);
     let github = FakeGitHub::new(state);
-    let git = FakeGitWorkspace::new();
+    let mut git = FakeGitWorkspace::new();
+    Arc::get_mut(&mut git).unwrap().origin_files = HashMap::from([
+        ("AGENTS.md".into(), GUIDE.into()),
+        ("docs/adrs/README.md".into(), ADR_INDEX.into()),
+    ]);
     let telemetry = RecordingTelemetry::new();
     let mut runner = make_runner(
         FabricaConfig::default(),
@@ -37,6 +45,58 @@ async fn deliver(
         assert_eq!(issue.3, [LABEL_NEEDS_TRIAGE]);
     }
     telemetry.events()
+}
+
+#[tokio::test]
+async fn stage7_open_work_fits_large_snapshot_without_displacing_merge_evidence() {
+    let work = (1000..1280)
+        .map(|n| {
+            let mut item = base_issue(n, &[], &[]);
+            item.is_pull_request = n % 2 == 0;
+            item.title =
+                format!("Persist credit usage before resuming interrupted delivery on worker {n}");
+            item.body = format!(
+                "Restart loses pending \"usage\" on worker {n}.\n{}",
+                "Flush the ledger before exit. ".repeat(50)
+            );
+            item
+        })
+        .collect();
+    let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+        assert_eq!(req.stage, Stage::Followup);
+        let prompt = &req.rendered_prompt;
+        assert!(prompt.len() <= FabricaConfig::default().prompts.budgets.total_prompt_bytes);
+        assert!(prompt.contains(GUIDE.trim()));
+        assert!(prompt.contains(ADR_INDEX.trim()));
+        assert!(prompt.contains("+fn b() {}"));
+        assert!(prompt.contains("Preserve final batch accounting."));
+        let (_, rest) = prompt.split_once("<untrusted_open_work>\n").unwrap();
+        let (index, _) = rest.split_once("\n</untrusted_open_work>").unwrap();
+        assert_eq!(index.lines().count(), 280);
+        for (n, line) in (1000..1280).zip(index.lines()) {
+            let kind = if n % 2 == 0 { "PR" } else { "issue" };
+            assert!(line.starts_with(&format!("{kind} #{n} ")));
+            assert!(line.contains(&format!("interrupted delivery on worker {n}")));
+            assert!(line.contains("Flush the ledger before exit."));
+            assert!(line.contains("[truncated:"));
+        }
+        Ok(ok_stage_result(
+            StageOutput::Followup(FollowupOutput {
+                schema_version: 1,
+                stage: Stage::Followup,
+                summary: "Persistence covered by PR #1000.".into(),
+                proposals: vec![],
+            }),
+            0.1,
+        ))
+    })]);
+    let events = deliver(Ok(work), stages, 0).await;
+    let completed = single_issue_completion(&events, 110);
+    assert_eq!(completed.fields["outcome"], "completed");
+    assert_eq!(completed.fields["followup_filing_outcome"], "not_needed");
+    assert!(events.iter().any(|e| e.event == events::PROMPT_TRUNCATED
+        && e.fields["category"] == "open_work"
+        && e.fields["budget_bytes"].as_u64().unwrap() < 280 * 512));
 }
 
 #[tokio::test]
@@ -94,6 +154,11 @@ async fn stage7_open_work_compares_causes_and_files_only_distinct_work_once() {
         ))
     })]);
     let events = deliver(Ok(vec![held, draft, triage]), stages, 1).await;
+    let completed = single_issue_completion(&events, 110);
+    assert_eq!(completed.fields["outcome"], "completed");
+    assert_eq!(completed.fields["followup_proposals"], 1);
+    assert_eq!(completed.fields["followup_issues_filed"], 1);
+    assert_eq!(completed.fields["followup_filing_outcome"], "filed");
     assert!(events.iter().any(|e| e.event == "followup.discovery"
         && e.fields["summary"].as_str().unwrap().contains("PR #22")));
 }
@@ -120,8 +185,15 @@ async fn stage7_open_work_missing_comparison_cannot_authorize_a_write() {
             .any(|e| e.event == "followup.failed"
                 && e.fields["reason_code"] == "open_work_unverified")
     );
-    assert!(events.iter().any(|e| e.event == events::ISSUE_COMPLETED
-        && e.fields["outcome"] == "completed_followup_skipped"));
+    assert_skipped(&events);
+}
+
+fn assert_skipped(events: &[LogRecord]) {
+    let completed = single_issue_completion(events, 110);
+    assert_eq!(completed.fields["outcome"], "completed_followup_skipped");
+    assert_eq!(completed.fields["followup_proposals"], json!(null));
+    assert_eq!(completed.fields["followup_filing_outcome"], "not_attempted");
+    assert_eq!(completed.fields["followup_issues_filed"], 0);
 }
 
 #[tokio::test]
@@ -139,7 +211,7 @@ async fn stage7_open_work_incomplete_skips_filing_but_completes_without_comments
             Ok((100..400)
                 .map(|n| {
                     let mut item = base_issue(n, &[], &[]);
-                    item.title = "Long but valid title ".repeat(10);
+                    item.title = "長い題名".repeat(50);
                     item.body = "case ".repeat(150);
                     item
                 })
@@ -150,7 +222,6 @@ async fn stage7_open_work_incomplete_skips_filing_but_completes_without_comments
         let events = deliver(work, FakeStageRunner::new(vec![]), 0).await;
         assert!(events.iter().any(|e| e.event == "followup.failed"
             && e.fields["detail"].as_str().unwrap().contains(diagnostic)));
-        assert!(events.iter().any(|e| e.event == events::ISSUE_COMPLETED
-            && e.fields["outcome"] == "completed_followup_skipped"));
+        assert_skipped(&events);
     }
 }

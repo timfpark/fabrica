@@ -651,9 +651,18 @@ Canonical event catalog emitted by the outer runner:
 | `escalation.triggered`           | `warn`        | `label` (`needs-clarification`, `needs-human`), `reason_code`, `assigned_to`, optional `diagnostic_comment` and `checks` ([Escalation diagnostics](#escalation-diagnostics))                                                                                     |
 | `pr.handoff_human_merge`         | `info`        | `matched_paths`, `has_label`, `assigned_to`, `claim_to_handoff_ms`                                                                                                                                                                                               |
 | `pr.merged`                      | `info`        | `strategy`, `base_sha`, `head_sha`, `merge_commit_sha`, `branch_deleted`, `claim_to_merge_ms`, `pr_open_to_merge_ms`                                                                                                                                             |
-| `issue.completed`                | `info`        | `outcome`, `lead_time_ms`, `triage_to_merge_ms`, `cycle_time_ms`, `end_to_end_ms`, `review_rounds`, `ci_fix_attempts`, `sync_attempts`, `followup_issues_filed`, `total_ai_credits`, lifecycle timestamps                                                        |
+| `issue.completed`                | `info`        | `outcome`, `lead_time_ms`, `triage_to_merge_ms`, `cycle_time_ms`, `end_to_end_ms`, `review_rounds`, `ci_fix_attempts`, `sync_attempts`, [follow-up counts](#stage-7-follow-up-counts), `total_ai_credits`, lifecycle timestamps                                  |
+| `followup.failed`                | `error`       | `reason_code`, redacted `detail` for discovery or individual filing failures                                                                                                                                                                                     |
 | `backlog.updated`                | `info`        | `action` (`claim`, `outcome`, `release`, `complete`), `affected_issues`                                                                                                                                                                                          |
 | `backlog.not_owned`              | `warn`        | `backlog_issue`, `action` (`release`, `outcome`), `issue_number`, `expected_owner`, `current_owner`                                                                                                                                                              |
+
+#### Stage 7 follow-up counts
+
+The parent's `issue.completed` event records `followup_proposals` before any issue writes. With `outcome: completed`, this counts distinct proposals eligible for filing after [open work comparison](./0034-stage7-open-work.md) and deduplication. An empty or fully covered list counts as zero. With `outcome: completed_followup_skipped`, discovery was unavailable, skipped or left unverified work with no eligible proposals, and the count is `null`. The event contains neither proposal text nor discarded ideas.
+
+`followup_issues_filed` counts successful creates only. `followup_issue_numbers` lists those children on the event, never as metric labels. `followup_filing_outcome` distinguishes `not_attempted` (discovery unavailable), `not_needed` (zero proposed), `filed` (all succeeded), `partial` (some succeeded) and `failed` (none succeeded despite proposals). Filing errors keep `outcome: completed` and emit `followup.failed` with `reason_code: followup_issue_create_failed` for each failed write.
+
+These additions are optional in schema version 1. Missing proposal counts and filing outcomes on older events are unknown.
 
 #### Escalation diagnostics
 

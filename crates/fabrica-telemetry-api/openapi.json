@@ -1643,7 +1643,8 @@
         "tags": [
           "webhooks"
         ],
-        "summary": "Optional shared App receiver. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens do not authenticate this operation. Disabled in the production binary.",
+        "summary": "Receive a signed delivery for the configured shared GitHub App.",
+        "description": "Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.",
         "operationId": "github_webhook_handler",
         "parameters": [
           {
@@ -1722,7 +1723,7 @@
             }
           },
           "404": {
-            "description": "Receiver disabled",
+            "description": "Receiver disabled or paused",
             "content": {
               "application/json": {
                 "schema": {
@@ -1761,7 +1762,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "github_webhook_hmac": []
+          }
+        ]
       }
     }
   },
@@ -2624,6 +2630,27 @@
           },
           "repo": {
             "type": "string"
+          },
+          "revision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunnerRevision"
+              }
+            ]
+          },
+          "revision_status": {
+            "$ref": "#/components/schemas/RevisionStatus"
+          },
+          "revision_valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last instant the revision classification is supported by fresh evidence."
           },
           "run_id": {
             "type": "string"
@@ -3902,6 +3929,44 @@
           }
         }
       },
+      "RevisionStatus": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "current",
+          "mismatch",
+          "pending",
+          "stale"
+        ]
+      },
+      "RunnerRevision": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "build_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Embedded binary revision, which may be abbreviated."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/UpdateMode"
+          },
+          "observation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpdateObservation"
+              }
+            ]
+          }
+        }
+      },
       "SpanPassKind": {
         "type": "string",
         "description": "Orthogonal pass classification partitioning `PhaseSpan` intervals\nwithout breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.",
@@ -3932,6 +3997,24 @@
           "invocations": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "measured_ai_credits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with measured AI credits, including zero.",
+            "minimum": 0
+          },
+          "measured_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured input token count, including zero.",
+            "minimum": 0
+          },
+          "measured_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured output token count, including zero.",
             "minimum": 0
           },
           "model": {
@@ -4245,6 +4328,41 @@
           "intra_phase"
         ]
       },
+      "UpdateMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "pinned"
+        ]
+      },
+      "UpdateObservation": {
+        "type": "object",
+        "required": [
+          "default_branch_sha",
+          "observed_at",
+          "restart_pending"
+        ],
+        "properties": {
+          "default_branch_sha": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "previous_mismatch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Latest earlier mismatch at least one poll apart in this run."
+          },
+          "restart_pending": {
+            "type": "boolean"
+          }
+        }
+      },
       "WakeupKind": {
         "type": "string",
         "enum": [
@@ -4384,6 +4502,12 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Bearer token authentication (FABRICA_TELEMETRY_INGEST_TOKEN for /v1/ingest/*, FABRICA_TELEMETRY_READ_TOKEN for read-only /v1/* routes)"
+      },
+      "github_webhook_hmac": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Hub-Signature-256",
+        "description": "Per-delivery sha256=<hex HMAC-SHA256 of the exact request body>. Never send the App secret."
       }
     }
   },

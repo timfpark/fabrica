@@ -45,6 +45,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "store_conformance/webhook_api.rs"]
+mod webhook_api;
 #[path = "store_conformance/webhooks.rs"]
 mod webhooks;
 
@@ -125,6 +127,7 @@ fn make_fleet_state(
         agent: agent.to_string(),
         run_id: run_id.to_string(),
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         reported_state,
         workflow: WorkflowId::default(),
@@ -2342,6 +2345,7 @@ fn make_fleet_heartbeat_record(
     let hb = RunnerHeartbeatFields {
         state: reported_state,
         runner_version: "0.2.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         stage_started_at,
         model: Some("gemini-4-neon".to_string()),
@@ -2489,7 +2493,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         "panic:\n  {}\n  stack",
         "e".repeat(MAX_HEARTBEAT_ERROR_BYTES + 32)
     );
-    let hb_active = make_fleet_heartbeat_record(
+    let mut hb_active = make_fleet_heartbeat_record(
         "fp-hb-1",
         svc_repo,
         agent_hb,
@@ -2503,6 +2507,19 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         Some(raw_err.clone()),
         base_ts,
     );
+    hb_active.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "build_sha": "aaaaaaaaaaaa",
+            "mode": "auto",
+            "observation": {
+                "default_branch_sha": "b".repeat(40),
+                "observed_at": base_ts,
+                "previous_mismatch_at": base_ts - Duration::seconds(60),
+                "restart_pending": false
+            }
+        }),
+    );
     ingest_fleet_batches(
         &store,
         &mem_store,
@@ -2514,6 +2531,10 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let active_state =
         assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(active_state.max_active_backlog_items, Some(4));
+    assert_eq!(
+        active_state.revision.as_ref().unwrap().build_sha.as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
     assert_eq!(
         active_state.issue_trace_id,
         Some(compute_issue_trace_id(svc_repo, 284))
@@ -2549,6 +2570,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let idle_state = assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(idle_state.stage_started_at, None);
     assert_eq!(idle_state.reported_state, RunnerState::Idle);
+    assert!(idle_state.revision.is_none());
 
     // Scenario B: Takeover grace window across separate batches (previously bypassed on SQLite/PG),
     // followed by takeover strictly past RUN_TAKEOVER_GRACE_SECONDS.
@@ -5794,6 +5816,208 @@ async fn escalation_store_conformance() {
 }
 
 #[tokio::test]
+async fn topology_backfill_store_conformance() {
+    use fabrica_core::telemetry_api::TopologyWrite;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+
+    let (client, server) = serve_timeline(axum::Router::new()).await;
+    let check = async |open: &dyn Fn() -> Arc<dyn TelemetryStore>| {
+        let repo = "test/topology";
+        let at = dt("2026-12-14T12:00:00Z");
+        let config = ReconcilerConfig {
+            topology_backfill_limit: 2,
+            ..ReconcilerConfig::for_repos([repo])
+        };
+        let store = open();
+        let mut historical =
+            make_lifecycle(repo, 1, IssueLifecycleStatus::Merged, Some("owner"), at);
+        historical.issue_trace_id = "trace-a".into();
+        historical.rework_ms = 1234;
+        store.upsert_issue_lifecycle(&historical).await.unwrap();
+        let mut empty = make_lifecycle(repo, 2, IssueLifecycleStatus::Closed, None, at);
+        empty.issue_trace_id = "trace-b".into();
+        empty.closed_at = Some(at);
+        store.upsert_issue_lifecycle(&empty).await.unwrap();
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: repo.into(),
+                entity_type: "issue".into(),
+                entity_number: 2,
+                github_event_id: "123".into(),
+                event_type: "labeled".into(),
+                actor: None,
+                label_name: Some("needs-human".into()),
+                pr_number: None,
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: at - Duration::minutes(1),
+            }])
+            .await
+            .unwrap();
+        let mut claim = make_event(
+            "claim",
+            events::WORK_CLAIMED,
+            repo,
+            "agent",
+            at - Duration::minutes(10),
+            Some(1),
+            Some(Stage::Implementation),
+        );
+        claim.issue_trace_id = Some(historical.issue_trace_id.clone());
+        let mut event_only = claim.clone();
+        event_only.event_id = "event-only".into();
+        event_only.issue_number = Some(4);
+        event_only.issue_trace_id = Some("trace-c".into());
+        let mut run = make_event(
+            "first",
+            events::STAGE_TRANSITION,
+            repo,
+            "agent",
+            at,
+            None,
+            None,
+        );
+        run.workflow = WorkflowId::new("pipeline").unwrap();
+        run.fields.insert("workflow_run_id".into(), json!("run"));
+        run.fields.insert("to".into(), json!("gather"));
+        let mut next = run.clone();
+        next.event_id = "second".into();
+        next.ts += Duration::minutes(1);
+        next.fields.insert("to".into(), json!("publish"));
+        let mut foreign = run.clone();
+        foreign.event_id = "foreign".into();
+        foreign.repo = "other/repo".into();
+        store
+            .ingest_events(&[claim, next, foreign, event_only])
+            .await
+            .unwrap();
+        store
+            .ingest_events(std::slice::from_ref(&run))
+            .await
+            .unwrap();
+        let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|u| u.unit_key.as_str())
+                .collect::<Vec<_>>(),
+            ["trace-a", "trace-b", "trace-c", "run", "run"]
+        );
+        let reconciler =
+            GitHubTimelineReconciler::new(store.clone(), client.clone(), config.clone());
+        let cursor = reconciler
+            .backfill_topology(at, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor, pending[1]);
+        assert_eq!(
+            store
+                .topology_backfill_batch(&config.repos, Some(&cursor), 2)
+                .await
+                .unwrap(),
+            [pending[2].clone(), pending[4].clone()]
+        );
+        assert_eq!(
+            store.list_topology_backfill_units(None, 10).await.unwrap(),
+            pending[2..]
+        );
+        let summary = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
+        historical.has_runner_telemetry = true;
+        historical.first_pass_ms = 600_000;
+        assert_eq!(summary, historical);
+        empty.pre_claim_human_wait_ms = 60_000;
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 2).await.unwrap(),
+            Some(empty)
+        );
+        let page = store
+            .query_topology_projections(&TopologyQuery::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.untracked_units_excluded, 1);
+        assert_eq!(page.units.len(), 1);
+        assert_eq!(page.units[0].unit_key, "trace-a");
+        drop(reconciler);
+        drop(store);
+
+        let store = open();
+        let reconciler = GitHubTimelineReconciler::new(store.clone(), client.clone(), config);
+        let query = TopologyQuery {
+            workflow: run.workflow,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(
+                reconciler
+                    .backfill_topology(at, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.list_topology_backfill_units(None, 10).await.unwrap(),
+                pending[3..4]
+            );
+            let trace = store.get_issue_lifecycle(repo, 4).await.unwrap().unwrap();
+            assert_eq!(trace.issue_trace_id, "trace-c");
+            assert!(trace.has_runner_telemetry);
+            let page = store.query_topology_projections(&query, 10).await.unwrap();
+            assert_eq!(page.units.len(), 1);
+            let projected = &page.units[0];
+            assert_eq!(projected.repo, repo);
+            assert_eq!(projected.issue_number, None);
+            assert_eq!(projected.stage_executions[0].wall_clock_ms, 60_000);
+            assert_eq!(projected.transitions[0].to_node, "publish");
+            let mut stale = projected.clone();
+            stale.transitions.clear();
+            assert!(
+                !store
+                    .write_unit_topology_projection(&stale, None, TopologyWrite::Backfill(None))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let mut old = make_lifecycle(repo, 3, IssueLifecycleStatus::Open, None, at);
+        let mut newer = old.clone();
+        newer.owner_agent = Some("newer".into());
+        store.upsert_issue_lifecycle(&newer).await.unwrap();
+        let projection = topology_unit(3, at);
+        let guard = TopologyWrite::Backfill(Some(Box::new(old.clone())));
+        old.has_runner_telemetry = true;
+        assert!(
+            !store
+                .write_unit_topology_projection(&projection, Some(&old), guard)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 3).await.unwrap(),
+            Some(newer)
+        );
+        assert_eq!(
+            store
+                .list_topology_backfill_units(Some(repo), 10)
+                .await
+                .unwrap()[0]
+                .issue_number,
+            Some(3)
+        );
+    };
+    let memory = Arc::new(InMemoryTelemetryStore::default());
+    check(&|| memory.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backfill.db");
+    check(&|| Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(&|| Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn topology_store_conformance() {
     let memory = InMemoryTelemetryStore::default();
     topology_conformance(&memory).await;
@@ -6261,7 +6485,7 @@ async fn ci_baseline_contexts_upgrade() {
 async fn sqlite_store_conformance() {
     let store =
         Arc::new(SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store"));
-    run_conformance_suite(store, "sqlite").await;
+    Box::pin(run_conformance_suite(store, "sqlite")).await;
 
     let conwip_store = Arc::new(
         SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for conwip suite"),
@@ -6364,7 +6588,11 @@ async fn postgres_store_conformance() {
         return;
     };
 
-    run_conformance_suite(Arc::new(env.store.clone()), "postgres").await;
+    Box::pin(run_conformance_suite(
+        Arc::new(env.store.clone()),
+        "postgres",
+    ))
+    .await;
 
     if let Some(conwip_env) = IsolatedPostgresSchema::setup().await {
         run_conwip_capacity_conformance_suite(Arc::new(conwip_env.store.clone())).await;

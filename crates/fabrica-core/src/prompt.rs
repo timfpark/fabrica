@@ -935,14 +935,9 @@ pub fn render_stage_prompt(
             .open_work
             .as_deref()
             .ok_or(PromptError::MissingOpenWork)?;
-        let appendix = format_open_work(work, &mut truncations);
         let available = budgets.total_prompt_bytes - assembled.len();
-        if appendix.len() > available {
-            return Err(PromptError::OpenWorkTooLarge {
-                required: appendix.len(),
-                available,
-            });
-        }
+        let (appendix, record) = pack_open_work(work, available)?;
+        truncations.extend(record);
         assembled.insert_str(assembled.len() - output_contract.len(), &appendix);
     }
 
@@ -961,11 +956,45 @@ pub fn render_stage_prompt(
     })
 }
 
+fn pack_open_work(
+    work: &[crate::agent::AgentIssue],
+    available: usize,
+) -> Result<(String, Option<TruncationRecord>), PromptError> {
+    // Leave room for context as well as the truncation marker, never just titles.
+    const MIN_BODY_BYTES: usize = 128;
+    const MAX_BODY_BYTES: usize = 512;
+    let full = format_open_work(work, MAX_BODY_BYTES);
+    if full.0.len() <= available {
+        return Ok(full);
+    }
+
+    // Measure the rendered appendix: JSON and untrusted-tag escaping can expand excerpts.
+    let mut low = MIN_BODY_BYTES;
+    let mut high = MAX_BODY_BYTES;
+    let mut best = format_open_work(work, low);
+    if best.0.len() > available {
+        return Err(PromptError::OpenWorkTooLarge {
+            required: best.0.len(),
+            available,
+        });
+    }
+    while high - low > 1 {
+        let mid = low.midpoint(high);
+        let candidate = format_open_work(work, mid);
+        if candidate.0.len() <= available {
+            low = mid;
+            best = candidate;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(best)
+}
+
 fn format_open_work(
     work: &[crate::agent::AgentIssue],
-    truncations: &mut Vec<TruncationRecord>,
-) -> String {
-    const BODY_BYTES: usize = 512;
+    body_bytes: usize,
+) -> (String, Option<TruncationRecord>) {
     let policy = strip_frontmatter(include_str!("../prompts/followup_open_work.md")).trim();
     let mut lines = Vec::with_capacity(work.len());
     let mut omitted_bytes = 0;
@@ -974,7 +1003,7 @@ fn format_open_work(
         let kind = if item.is_pull_request { "PR" } else { "issue" };
         let body = item.body.trim();
         original_bytes += body.len();
-        let (excerpt, record) = truncate_head_with_record("open_work", body, BODY_BYTES, None);
+        let (excerpt, record) = truncate_head_with_record("open_work", body, body_bytes, None);
         if let Some(record) = record {
             omitted_bytes += record.omitted_bytes;
         }
@@ -982,19 +1011,17 @@ fn format_open_work(
         let fields = serde_json::json!({"title": item.title, "body": excerpt});
         lines.push(format!("{kind} #{} {fields}", item.number));
     }
-    if omitted_bytes > 0 {
-        truncations.push(TruncationRecord {
-            category: "open_work".into(),
-            original_bytes,
-            budget_bytes: work.len() * BODY_BYTES,
-            omitted_bytes,
-        });
-    }
+    let record = (omitted_bytes > 0).then(|| TruncationRecord {
+        category: "open_work".into(),
+        original_bytes,
+        budget_bytes: work.len() * body_bytes,
+        omitted_bytes,
+    });
     if lines.is_empty() {
         lines.push("(none)".into());
     }
     let evidence = wrap_untrusted("open_work", &lines.join("\n"));
-    format!("{policy}\n\n{evidence}\n\n")
+    (format!("{policy}\n\n{evidence}\n\n"), record)
 }
 
 /// Renders the prompt for the single non-mutating output repair pass (ADR 0003 Section 3).
@@ -2361,6 +2388,13 @@ mod tests {
         assert!(full.content.contains("pub fn ok()"));
         assert!(full.truncations.iter().any(|t| t.category == "open_work"));
         budgets.total_prompt_bytes = full.rendered_bytes - 1;
+        let smaller = render(&ctx, &budgets).unwrap();
+        assert!(smaller.rendered_bytes <= budgets.total_prompt_bytes);
+        assert!(smaller.content.contains("PR #70"));
+        assert!(smaller.content.contains("[truncated:"));
+        assert!(smaller.content.contains("Please handle UTF-8 boundaries."));
+        assert!(smaller.content.contains("pub fn ok()"));
+        budgets.total_prompt_bytes = empty.rendered_bytes;
         assert!(matches!(
             render(&ctx, &budgets),
             Err(PromptError::OpenWorkTooLarge { .. })

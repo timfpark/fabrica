@@ -5,14 +5,14 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
     LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
-    extract_decision_summary, extract_pr_linked_issues_with_verified_trace,
-    extract_pr_linked_issues_without_trace, extract_subsystems_from_issue_body,
-    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
-    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
-    is_issue_eligible_for_tier1_resume, is_issue_eligible_for_tier3_claim,
-    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
-    verify_sole_ownership,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, Tier1Backlog, count_conwip_active_items,
+    count_extra_conwip_pr_items, extract_decision_summary,
+    extract_pr_linked_issues_with_verified_trace, extract_pr_linked_issues_without_trace,
+    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
+    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
+    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
+    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
+    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -310,7 +310,7 @@ pub struct IssueAgentRunner {
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
     poll_write_permission_cache: Mutex<BTreeMap<String, bool>>,
     observed_split_approvals: BTreeMap<u64, String>,
-    observed_ci: Mutex<BTreeMap<String, BTreeSet<CiContext>>>,
+    observed_ci: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     delivery: Option<DeliveryEvidence>,
@@ -332,7 +332,7 @@ impl IssueAgentRunner {
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
             poll_write_permission_cache: Mutex::new(BTreeMap::new()),
             observed_split_approvals: BTreeMap::new(),
-            observed_ci: Mutex::default(),
+            observed_ci: Arc::default(),
             ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
             delivery: None,
@@ -897,6 +897,17 @@ impl IssueAgentRunner {
         });
     }
 
+    async fn tier1_backlog(&self) -> Result<Tier1Backlog, AgentPortError> {
+        self.ports
+            .backlog
+            .tier1_backlog(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                &self.ctx.agent_login,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_once_inner(
         &mut self,
@@ -938,14 +949,10 @@ impl IssueAgentRunner {
         let is_bot = self.is_bot_actor();
 
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
-        let mut owned_issues = if is_bot {
-            let owned_rows = discovery_read!(self.ports.backlog.list_owned_backlog_issues(
-                &self.ctx.repo,
-                &self.ctx.backlog_target,
-                &self.ctx.agent_login,
-            ));
-            let mut fetched = Vec::with_capacity(owned_rows.len());
-            for item in owned_rows {
+        let (owned_issues, backlog_priority) = if is_bot {
+            let backlog = discovery_read!(self.tier1_backlog());
+            let mut fetched = Vec::with_capacity(backlog.owned.len());
+            for item in backlog.owned {
                 let read = self
                     .ports
                     .github
@@ -956,13 +963,14 @@ impl IssueAgentRunner {
                     fetched.push(issue);
                 }
             }
-            fetched
+            (fetched, Some(backlog.priority))
         } else {
-            discovery_read!(
+            let assigned = discovery_read!(
                 self.ports
                     .github
                     .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
-            )
+            );
+            (assigned, None)
         };
         let active_count = u32::try_from(owned_issues.len()).unwrap_or(u32::MAX);
         let mut hb = self.heartbeat.snapshot();
@@ -973,10 +981,6 @@ impl IssueAgentRunner {
             self.seed_observation(&open_prs);
         }
         let heads: BTreeSet<_> = open_prs.iter().map(|pr| pr.head_sha.as_str()).collect();
-        let observed = self
-            .observed_ci
-            .get_mut()
-            .expect("CI observations poisoned");
         self.ci_waits.retain(|number, (head, _)| {
             open_prs.iter().any(|pr| {
                 pr.number == *number
@@ -986,7 +990,10 @@ impl IssueAgentRunner {
                         .is_none()
             })
         });
-        observed.retain(|head, _| heads.contains(head.as_str()));
+        self.observed_ci
+            .lock()
+            .expect("CI observations poisoned")
+            .retain(|head, _| heads.contains(head.as_str()));
         let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
         let mut tier1a_skipped_prs = BTreeSet::new();
@@ -1181,8 +1188,15 @@ impl IssueAgentRunner {
                 queued.insert(pr.number, observation);
             }
         }
-        // Keep owned_issues immutable below for active issue count.
-        let _ = &mut owned_issues;
+        if authored_candidates.len() > 1 {
+            let priority = match backlog_priority {
+                Some(priority) => priority,
+                None => discovery_read!(self.tier1_backlog()).priority,
+            };
+            // Stable sorting keeps off-backlog work in discovery order after ranked issues.
+            authored_candidates
+                .sort_by_key(|issue| priority.get(issue).copied().unwrap_or(usize::MAX));
+        }
         for issue_number in authored_candidates {
             // A retargeted PR must not hide another PR for the same issue.
             for linked_pr in &open_prs {
@@ -1532,7 +1546,8 @@ impl IssueAgentRunner {
             let issue_num = self
                 .resolve_pr_issue_number(live_pr, Some(Stage::Review))
                 .await;
-            let corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
+            let mut corr = self.pr_corr(issue_num, live_pr.number, Some(Stage::Review));
+            corr.head_sha = Some(live_pr.head_sha.clone());
             self.emit_tier2_review_claim(&corr, live_pr.number, queue_wait_ms);
             self.emit_tier2_ci_run_completed(
                 &corr,
@@ -3278,7 +3293,7 @@ impl IssueAgentRunner {
             }
         };
 
-        self.reserve_published_pr(pr.number);
+        self.reserve_published_pr(pr.number).await;
         pr_open.corr.pr_number = Some(pr.number);
         let pr_corr = pr_open.corr.clone();
         if draft && !pr.is_draft {
@@ -4592,6 +4607,7 @@ mod tests {
     struct RecordingHeartbeat {
         snapshots: Mutex<Vec<RunnerLiveSnapshot>>,
         runtime_configs: Mutex<Vec<HeartbeatRuntimeConfig>>,
+        observations: Mutex<Vec<(String, bool)>>,
     }
 
     impl HeartbeatStatePort for RecordingHeartbeat {
@@ -4606,6 +4622,12 @@ mod tests {
         }
         fn update_runtime_config(&self, config: HeartbeatRuntimeConfig) {
             self.runtime_configs.lock().unwrap().push(config);
+        }
+        fn observe_update(&self, sha: &str, restart_pending: bool) {
+            self.observations
+                .lock()
+                .unwrap()
+                .push((sha.to_string(), restart_pending));
         }
         fn snapshot(&self) -> RunnerLiveSnapshot {
             self.snapshots
@@ -4797,6 +4819,7 @@ mod tests {
         after_gate_publication: Option<fn(&mut FakeGitHubState)>,
         after_review_publication: Option<fn(&mut FakeGitHubState)>,
         created_issues: Vec<CreatedIssueRecord>,
+        create_issue_failures_remaining: usize,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
@@ -5929,6 +5952,10 @@ mod tests {
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if guard.create_issue_failures_remaining > 0 {
+                    guard.create_issue_failures_remaining -= 1;
+                    return Err(AgentPortError::GitHub("issue creation failed".into()));
+                }
                 if guard.next_issue_number == 0 {
                     guard.next_issue_number = 500;
                 }
@@ -6016,24 +6043,28 @@ mod tests {
     }
 
     impl BacklogPort for FakeBacklog {
-        fn list_owned_backlog_issues<'a>(
+        fn tier1_backlog<'a>(
             &'a self,
             _: &'a str,
             _: &'a BacklogTarget,
-            owner: &'a str,
-        ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+            owner_login: &'a str,
+        ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .labeled_items
-                    .lock()
-                    .unwrap()
+                let rows = self.labeled_items.lock().unwrap();
+                let owned = rows
                     .iter()
-                    .filter(|item| item.row.owner.as_deref() == Some(owner))
+                    .filter(|item| item.row.owner.as_deref() == Some(owner_login))
                     .map(|item| EligibleBacklogItem {
                         issue_number: item.row.issue_number,
                         subsystems: item.row.subsystems.clone(),
                     })
-                    .collect())
+                    .collect();
+                let priority = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (item.row.issue_number, i))
+                    .collect();
+                Ok(Tier1Backlog { owned, priority })
             })
         }
 
@@ -6203,6 +6234,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        origin_files: HashMap<String, String>,
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
@@ -6232,6 +6264,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                origin_files: HashMap::new(),
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
@@ -6304,6 +6337,9 @@ mod tests {
         }
 
         fn read_origin_main_file(&self, relative_path: &str) -> Option<String> {
+            if let Some(file) = self.origin_files.get(relative_path) {
+                return Some(file.clone());
+            }
             match relative_path {
                 "AGENTS.md" => Some("Synthetic AGENTS guide".to_string()),
                 "docs/adrs/README.md" => Some(
@@ -20394,18 +20430,26 @@ mod tests {
             body_markdown: "Update AGENTS.md to require verifying the lease before writing and aborting on expiry.".into(),
             source_refs: vec!["PR #101 review:1, backlog edits".into()],
         };
-        assert_stage7_delivery(&[]).await;
-        assert_stage7_delivery(std::slice::from_ref(&stranded)).await;
-        assert_stage7_delivery(&[stranded, lock_rule]).await;
+        assert_stage7_delivery(&[], 0, "not_needed").await;
+        assert_stage7_delivery(std::slice::from_ref(&stranded), 0, "filed").await;
+        let proposals = [stranded, lock_rule];
+        assert_stage7_delivery(&proposals, 0, "filed").await;
+        assert_stage7_delivery(&proposals, 1, "partial").await;
+        assert_stage7_delivery(&proposals, 2, "failed").await;
     }
 
-    async fn assert_stage7_delivery(proposals: &[FollowupProposal]) {
+    async fn assert_stage7_delivery(
+        proposals: &[FollowupProposal],
+        failed_creates: usize,
+        filing_outcome: &str,
+    ) {
         use fabrica_core::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
 
         let sha_1 = "1".repeat(40);
         let runtime = FakeRuntime::ticking();
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
+            create_issue_failures_remaining: failed_creates,
             merge_clock: Some(runtime.clone()),
             labels_during_ci: Some((101, vec![])),
             ..Default::default()
@@ -20517,6 +20561,7 @@ mod tests {
         .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
+        let filed = &proposals[failed_creates..];
         assert_eq!(
             outcome,
             CycleOutcome::PrMergedAndCompleted {
@@ -20524,7 +20569,7 @@ mod tests {
                 pr_number: 101,
                 merge_commit_sha: "9".repeat(40),
                 backlog_updated: true,
-                followup_issues_filed: proposals.len(),
+                followup_issues_filed: filed.len(),
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
@@ -20536,11 +20581,9 @@ mod tests {
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
         assert!(g.merged_prs[0].4);
         assert_eq!(g.closed_issues, vec![13]);
-        assert_eq!(g.created_issues.len(), proposals.len());
+        assert_eq!(g.created_issues.len(), filed.len());
         assert!(!g.posted_comments.iter().any(|(number, _)| *number == 13));
-        for ((_, title, body, labels, assignees), proposal) in
-            g.created_issues.iter().zip(proposals)
-        {
+        for ((_, title, body, labels, assignees), proposal) in g.created_issues.iter().zip(filed) {
             assert_eq!(title, &proposal.title);
             assert_eq!(labels, &[LABEL_NEEDS_TRIAGE]);
             assert_eq!(assignees, &["maintainer-alice"]);
@@ -20559,22 +20602,46 @@ mod tests {
         );
 
         let evs = telemetry.events();
-        let completed = evs
-            .iter()
-            .find(|e| e.event == events::ISSUE_COMPLETED)
-            .unwrap();
-        assert_eq!(completed.fields["outcome"], "completed");
-        assert_eq!(completed.fields["followup_issues_filed"], proposals.len());
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.event == "followup.failed"
+                    && e.fields["reason_code"] == "followup_issue_create_failed")
+                .count(),
+            failed_creates
+        );
         assert_merge_timeline(&evs);
         let ingest_json =
             serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
                 events: evs,
             })
             .expect("serialize pr.merged batch");
-        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+        let batch: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
             &ingest_json,
         )
         .expect("pr.merged telemetry batch must deserialize cleanly as IngestEventsRequest");
+        let completed = single_issue_completion(&batch.events, 101);
+        assert_eq!(completed.fields["outcome"], "completed");
+        assert_eq!(completed.fields["followup_proposals"], proposals.len());
+        assert_eq!(completed.fields["followup_filing_outcome"], filing_outcome);
+        assert_eq!(completed.fields["followup_issues_filed"], filed.len());
+        assert_eq!(
+            completed.fields["followup_issue_numbers"],
+            json!(g.created_issues.iter().map(|i| i.0).collect::<Vec<_>>())
+        );
+    }
+
+    fn single_issue_completion(events: &[LogRecord], pr: u64) -> &LogRecord {
+        let mut completions = events.iter().filter(|e| e.event == events::ISSUE_COMPLETED);
+        let completed = completions.next().expect("missing issue.completed");
+        assert!(completions.next().is_none(), "duplicate issue.completed");
+        assert_eq!(completed.repo, "example-org/example-repo");
+        assert_eq!(completed.issue_number, Some(13));
+        assert_eq!(completed.pr_number, Some(pr));
+        assert_eq!(
+            completed.issue_trace_id,
+            Some(compute_issue_trace_id(&completed.repo, 13))
+        );
+        completed
     }
 
     fn assert_merge_timeline(evs: &[LogRecord]) {
@@ -21517,10 +21584,16 @@ mod tests {
             RecordingTelemetry::new(),
         );
 
+        let heartbeat = Arc::new(RecordingHeartbeat::default());
+        runner = runner.with_heartbeat(heartbeat.clone());
         let summary = runner
             .run_until_main_update(Some(sha_v1.clone()))
             .await
             .unwrap();
+        assert_eq!(
+            *heartbeat.observations.lock().unwrap(),
+            [(sha_v1.clone(), false), (sha_v2.clone(), true)]
+        );
         assert_eq!(summary.cycles_executed, 3);
         assert_eq!(
             summary.last_outcome,
@@ -23482,13 +23555,13 @@ mod tests {
                 .any(|(n, body)| *n == 13 && body.contains("Stage 7 follow-up discovery")),
             "must post brief note on closed issue"
         );
-        assert!(
-            telemetry
-                .events()
-                .iter()
-                .any(|e| e.event == events::ISSUE_COMPLETED
-                    && e.fields.get("outcome") == Some(&json!("completed_followup_skipped")))
-        );
+        let events = telemetry.events();
+        let completed = single_issue_completion(&events, 104);
+        assert_eq!(completed.fields["outcome"], "completed_followup_skipped");
+        assert_eq!(completed.fields["followup_proposals"], json!(null));
+        assert_eq!(completed.fields["followup_filing_outcome"], "not_attempted");
+        assert_eq!(completed.fields["followup_issues_filed"], 0);
+        assert_eq!(completed.fields["followup_issue_numbers"], json!([]));
     }
 
     #[tokio::test]
@@ -23771,6 +23844,19 @@ mod tests {
     }
 
     impl BacklogPort for SharedAtomicBacklog {
+        fn tier1_backlog<'a>(
+            &'a self,
+            repo: &'a str,
+            _: &'a BacklogTarget,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
+            Box::pin(async move {
+                fabrica_core::backlog::parse_backlog_document(&self.body(), Some(repo))
+                    .map(|doc| Tier1Backlog::from_document(&doc, owner))
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))
+            })
+        }
+
         fn list_labeled_backlog_items<'a>(
             &'a self,
             _: &'a str,

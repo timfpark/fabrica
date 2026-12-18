@@ -518,6 +518,7 @@ async fn decomposes_unmaterialized_lifecycle_and_falls_back_to_fleet_conwip() {
             agent: "octo-agent-alejandro[bot]".to_string(),
             run_id: "run-live".to_string(),
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),
@@ -1417,6 +1418,7 @@ fn make_fleet_row(
         agent: agent.to_string(),
         run_id: format!("run-{agent}"),
         runner_version: "0.3.0".to_string(),
+        revision: None,
         host_profile: HostProfile {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),

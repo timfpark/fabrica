@@ -2,7 +2,7 @@ use crate::runner::{AgentError, CycleError, IssueAgentRunner};
 use fabrica_core::agent::{
     AgentPullRequest, DraftTransitionOutcome, LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
-use fabrica_core::config::LogLevel;
+use fabrica_core::config::{LogLevel, ReconciliationMode};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, AuthoredPrDecision, CheckRunInfo, CiCheckStatus, CiChecksSummary,
     CiReadMode, ForegroundReason, is_pr_mergeability_unknown, needs_pre_review_sync,
@@ -23,6 +23,39 @@ pub(crate) struct QueueObservation {
 
 static UNSUPPORTED_REPOS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) fn supported(repo: &str) -> bool {
+    !UNSUPPORTED_REPOS
+        .lock()
+        .expect("draft capability cache poisoned")
+        .contains(&repo.to_ascii_lowercase())
+}
+
+pub(crate) fn unsupported_warning(
+    corr: &CorrelationContext,
+    now: chrono::DateTime<chrono::Utc>,
+    operation: &str,
+    status_code: Option<u16>,
+    details: &str,
+) -> Option<LogRecord> {
+    UNSUPPORTED_REPOS
+        .lock()
+        .expect("draft capability cache poisoned")
+        .insert(corr.repo.to_ascii_lowercase())
+        .then(|| {
+            LogRecord::new(
+                LogLevel::Warn,
+                events::PR_DRAFT_UNSUPPORTED,
+                corr,
+                now,
+                Map::from_iter([
+                    ("operation".into(), json!(operation)),
+                    ("status_code".into(), json!(status_code)),
+                    ("details".into(), json!(details)),
+                ]),
+            )
+        })
+}
 
 pub(crate) enum DraftChange {
     CiPassed,
@@ -121,12 +154,16 @@ impl IssueAgentRunner {
                 }
                 let mut corr = self.pr_corr(Some(issue), pr.number, None);
                 corr.head_sha = Some(live.pr.head_sha.clone());
-                let reason = if summary.status == CiCheckStatus::NotRequired {
-                    DraftChange::CiNotRequired
+                if self.config.reconciliation.mode == ReconciliationMode::Enabled {
+                    self.promote_queued_draft(&live.pr, &corr).await;
                 } else {
-                    DraftChange::CiPassed
-                };
-                self.change_draft_state(&mut live.pr, reason, &corr).await?;
+                    let reason = if summary.status == CiCheckStatus::NotRequired {
+                        DraftChange::CiNotRequired
+                    } else {
+                        DraftChange::CiPassed
+                    };
+                    self.change_draft_state(&mut live.pr, reason, &corr).await?;
+                }
             }
         }
         Ok(Some(QueueObservation {
@@ -137,11 +174,7 @@ impl IssueAgentRunner {
     }
 
     pub(crate) fn draft_lifecycle_enabled(&self) -> bool {
-        self.config.review.draft_pr_lifecycle
-            && !UNSUPPORTED_REPOS
-                .lock()
-                .expect("draft capability cache poisoned")
-                .contains(&self.ctx.repo.to_ascii_lowercase())
+        self.config.review.draft_pr_lifecycle && supported(&self.ctx.repo)
     }
 
     pub(crate) fn record_draft_unsupported(
@@ -151,22 +184,14 @@ impl IssueAgentRunner {
         status_code: Option<u16>,
         details: &str,
     ) {
-        if UNSUPPORTED_REPOS
-            .lock()
-            .expect("draft capability cache poisoned")
-            .insert(self.ctx.repo.to_ascii_lowercase())
-        {
-            self.ports.telemetry.emit(LogRecord::new(
-                LogLevel::Warn,
-                events::PR_DRAFT_UNSUPPORTED,
-                corr,
-                self.ports.runtime.now_utc(),
-                Map::from_iter([
-                    ("operation".into(), json!(operation)),
-                    ("status_code".into(), json!(status_code)),
-                    ("details".into(), json!(self.redact(details))),
-                ]),
-            ));
+        if let Some(record) = unsupported_warning(
+            corr,
+            self.ports.runtime.now_utc(),
+            operation,
+            status_code,
+            &self.redact(details),
+        ) {
+            self.ports.telemetry.emit(record);
         }
     }
 

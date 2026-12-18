@@ -3,9 +3,10 @@ use crate::escalations::blocker;
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
 use crate::telemetry::{
-    CiBranchContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
-    WorkflowId, compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events,
-    sha256_hex, truncate_error_for_heartbeat,
+    CiBranchContext, HostProfile, LogRecord, MetricRecord, RevisionStatus, RunnerHeartbeatFields,
+    RunnerRevision, RunnerState, WorkflowId, compute_issue_trace_id,
+    deserialize_workflow_or_default, event_fields, events, sha256_hex,
+    truncate_error_for_heartbeat,
 };
 pub use crate::topology::{
     IssueLoopSummary, IssuesSortMode, SECURITY_REVIEW_WORKFLOW, SpanPassKind,
@@ -97,6 +98,8 @@ pub struct AgentFleetStateRecord {
     pub agent: String,
     pub run_id: String,
     pub runner_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RunnerRevision>,
     pub host_profile: HostProfile,
     pub reported_state: RunnerState,
     #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
@@ -169,6 +172,13 @@ pub struct FleetAgentView {
     pub agent: String,
     pub run_id: String,
     pub runner_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RunnerRevision>,
+    #[serde(default)]
+    pub revision_status: RevisionStatus,
+    /// Last instant the revision classification is supported by fresh evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_valid_until: Option<DateTime<Utc>>,
     pub status: FleetAgentStatus,
     #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
     pub workflow: WorkflowId,
@@ -204,6 +214,12 @@ pub struct FleetAgentView {
 impl FleetAgentView {
     pub fn from_state(state: &AgentFleetStateRecord, now: DateTime<Utc>) -> Self {
         let status = compute_fleet_liveness(state, now);
+        let (revision_status, revision_valid_until) = state
+            .revision
+            .as_ref()
+            .map_or((RevisionStatus::Unknown, None), |revision| {
+                revision.classify(state.polling_interval_seconds, now)
+            });
         let elapsed_stage_ms = if status == FleetAgentStatus::Active {
             state.stage_started_at.map(|started| {
                 now.signed_duration_since(started)
@@ -220,6 +236,9 @@ impl FleetAgentView {
             agent: state.agent.clone(),
             run_id: state.run_id.clone(),
             runner_version: state.runner_version.clone(),
+            revision: state.revision.clone(),
+            revision_status,
+            revision_valid_until,
             status,
             workflow: state.workflow.clone(),
             stage: state.stage.clone(),
@@ -400,6 +419,7 @@ fn project_fleet_heartbeat(
         agent: record.agent.clone(),
         run_id: record.run_id.clone(),
         runner_version: hb.runner_version,
+        revision: hb.revision,
         host_profile: hb.host_profile,
         reported_state: hb.state,
         workflow: record.workflow.clone(),
@@ -440,6 +460,9 @@ fn project_fleet_stopped(
             }
         }
         let mut next = prev.clone();
+        if prev.run_id != record.run_id {
+            next.revision = None;
+        }
         next.run_id.clone_from(&record.run_id);
         next.workflow.clone_from(&record.workflow);
         next.reported_state = RunnerState::Idle;
@@ -456,6 +479,7 @@ fn project_fleet_stopped(
         agent: record.agent.clone(),
         run_id: record.run_id.clone(),
         runner_version: UNKNOWN_RUNNER_VERSION.to_string(),
+        revision: None,
         host_profile: unknown_host_profile(),
         reported_state: RunnerState::Idle,
         workflow: record.workflow.clone(),
@@ -793,6 +817,8 @@ pub enum GitHubTimelineTarget {
     Issue(u64),
     Pr(u64),
 }
+
+pub type TimelineRepairKey = (String, GitHubTimelineTarget);
 
 impl GitHubTimelineTarget {
     pub fn entity_type(self) -> &'static str {
@@ -1704,8 +1730,17 @@ pub struct StageBreakdownItem {
     pub invocations: u64,
     pub total_duration_ms: u64,
     pub total_ai_credits: f64,
+    /// Invocations with measured AI credits, including zero.
+    #[serde(default)]
+    pub measured_ai_credits: u64,
     pub total_input_tokens: u64,
+    /// Invocations with a measured input token count, including zero.
+    #[serde(default)]
+    pub measured_input_tokens: u64,
     pub total_output_tokens: u64,
+    /// Invocations with a measured output token count, including zero.
+    #[serde(default)]
+    pub measured_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3256,6 +3291,13 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
+/// REST backfill boundary. An initial pinned lookback is not a successful sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitHubSweepCheckpoint {
+    pub since: DateTime<Utc>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
 /// Primary-key `(repo, issue_number)` tuple for `issue_lifecycles` lookups.
 pub type IssueLifecycleKey = (String, u64);
 
@@ -3307,6 +3349,14 @@ pub struct TopologyBackfillUnit {
     pub issue_number: Option<u64>,
 }
 
+/// Historical writers must still own a pending unit and the lifecycle snapshot
+/// used for attribution (including its absence for an event-only trace).
+#[derive(Debug)]
+pub enum TopologyWrite {
+    Live,
+    Backfill(Option<Box<IssueLifecycleSummary>>),
+}
+
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 ///
@@ -3336,6 +3386,14 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         metrics: &'a [MetricRecord],
     ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+
+    /// Pin the first lookback or return the existing checkpoint. Only a completed
+    /// REST sweep (`last_synced_at` set) may advance the stored boundary.
+    fn checkpoint_github_sweep<'a>(
+        &'a self,
+        repo: &'a str,
+        checkpoint: GitHubSweepCheckpoint,
+    ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>>;
 
     /// Commit a normalized delivery once. A duplicate never changes the existing row.
     fn insert_webhook(
@@ -3393,6 +3451,23 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         repo: &'a str,
     ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>;
+
+    /// Page durable obligations across repositories, strictly after the last key.
+    /// Unlike provisional rows these survive replacement until lifecycle publication.
+    fn timeline_repair_batch(
+        &self,
+        after: Option<TimelineRepairKey>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>>;
+
+    /// Schedule missing evidence or acknowledge a fully rebuilt thread. Provisional
+    /// writes also schedule their own thread in the timeline transaction.
+    fn set_timeline_repair<'a>(
+        &'a self,
+        repo: &'a str,
+        target: GitHubTimelineTarget,
+        pending: bool,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
     /// Atomically upsert observations, retire provisional transitions strictly
     /// within replacement coverage and refresh affected work projections.
@@ -3497,7 +3572,22 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         projection: &'a UnitTopologyProjection,
         lifecycle: Option<&'a IssueLifecycleSummary>,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            self.write_unit_topology_projection(projection, lifecycle, TopologyWrite::Live)
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// Check the write condition and replace the unit in one transaction.
+    /// Return false without changes if a historical writer lost the race.
+    fn write_unit_topology_projection<'a>(
+        &'a self,
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+        mode: TopologyWrite,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>>;
 
     /// Count distinct observed units per workflow in the requested scope.
     fn list_observed_workflows<'a>(
@@ -3518,6 +3608,21 @@ pub trait TelemetryStore: Send + Sync {
     fn list_topology_backfill_units<'a>(
         &'a self,
         repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let repos = repo.map(str::to_owned);
+            self.topology_backfill_batch(repos.as_slice(), None, limit)
+                .await
+        })
+    }
+
+    /// Same pending selector, strictly after `(workflow, repo, unit_key)`.
+    /// An empty allowlist includes all repositories.
+    fn topology_backfill_batch<'a>(
+        &'a self,
+        repos: &'a [String],
+        after: Option<&'a TopologyBackfillUnit>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>>;
 
@@ -3783,6 +3888,17 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded checkpoint_github_sweep [$($except)*] {
+            fn checkpoint_github_sweep<'a>(
+                &'a $self,
+                repo: &'a str,
+                checkpoint: $crate::telemetry_api::GitHubSweepCheckpoint,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<$crate::telemetry_api::GitHubSweepCheckpoint, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.checkpoint_github_sweep(repo, checkpoint)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded insert_webhook [$($except)*] {
             fn insert_webhook(
                 &$self,
@@ -3875,6 +3991,29 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded timeline_repair_batch [$($except)*] {
+            fn timeline_repair_batch(
+                &$self,
+                after: Option<$crate::telemetry_api::TimelineRepairKey>,
+                limit: u32,
+            ) -> $crate::telemetry_api::BoxFuture<'_, ::core::result::Result<Vec<$crate::telemetry_api::TimelineRepairKey>, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.timeline_repair_batch(after, limit)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded set_timeline_repair [$($except)*] {
+            fn set_timeline_repair<'a>(
+                &'a $self,
+                repo: &'a str,
+                target: $crate::telemetry_api::GitHubTimelineTarget,
+                pending: bool,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.set_timeline_repair(repo, target, pending)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded apply_github_timeline [$($except)*] {
             fn apply_github_timeline(
                 &$self,
@@ -4097,6 +4236,19 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded write_unit_topology_projection [$($except)*] {
+            fn write_unit_topology_projection<'a>(
+                &'a $self,
+                projection: &'a $crate::telemetry_api::UnitTopologyProjection,
+                lifecycle: ::core::option::Option<&'a $crate::telemetry_api::IssueLifecycleSummary>,
+                mode: $crate::telemetry_api::TopologyWrite,
+            ) -> $crate::telemetry_api::BoxFuture<'a, ::core::result::Result<bool, $crate::telemetry_api::TelemetryStoreError>> {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.write_unit_topology_projection(projection, lifecycle, mode)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_observed_workflows [$($except)*] {
             fn list_observed_workflows<'a>(
                 &'a $self,
@@ -4147,6 +4299,25 @@ macro_rules! delegate_telemetry_store {
                 #[allow(unused_imports)]
                 use $crate::telemetry_api::TelemetryStore as _;
                 $inner.list_topology_backfill_units(repo, limit)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded topology_backfill_batch [$($except)*] {
+            fn topology_backfill_batch<'a>(
+                &'a $self,
+                repos: &'a [::std::string::String],
+                after: ::core::option::Option<&'a $crate::telemetry_api::TopologyBackfillUnit>,
+                limit: usize,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::TopologyBackfillUnit>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.topology_backfill_batch(repos, after, limit)
             }
         });
 
@@ -4434,6 +4605,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except checkpoint_github_sweep $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except insert_webhook $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4456,6 +4630,12 @@ macro_rules! delegate_telemetry_store {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except pending_timeline_repairs $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except timeline_repair_batch $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except set_timeline_repair $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except apply_github_timeline $($rest:ident)*) => {
@@ -4497,6 +4677,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except replace_unit_topology_projection $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except write_unit_topology_projection $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_observed_workflows $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4504,6 +4687,9 @@ macro_rules! delegate_telemetry_store {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except list_topology_backfill_units $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except topology_backfill_batch $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
     (@validate_except get_issue_github_timeline $($rest:ident)*) => {
@@ -4559,6 +4745,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded schema_version [schema_version $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded checkpoint_github_sweep [checkpoint_github_sweep $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4567,6 +4754,8 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded expire_webhooks [expire_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_timeline_repairs [pending_timeline_repairs $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded timeline_repair_batch [timeline_repair_batch $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded set_timeline_repair [set_timeline_repair $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded apply_github_timeline [apply_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4580,9 +4769,11 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_events [get_issue_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_workflow_run_events [get_workflow_run_events $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded replace_unit_topology_projection [replace_unit_topology_projection $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded write_unit_topology_projection [write_unit_topology_projection $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_observed_workflows [list_observed_workflows $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded query_topology_projections [query_topology_projections $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_topology_backfill_units [list_topology_backfill_units $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded topology_backfill_batch [topology_backfill_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_pr_issue_candidates [list_pr_issue_candidates $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_github_work_events [list_github_work_events $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4729,6 +4920,7 @@ mod tests {
             agent: "octo-agent-alejandro[bot]".to_string(),
             run_id: "run-1".to_string(),
             runner_version: "0.1.0".to_string(),
+            revision: None,
             host_profile: HostProfile {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),
@@ -4751,6 +4943,58 @@ mod tests {
             last_seen_at,
             stopped_at,
         }
+    }
+
+    #[test]
+    fn fleet_revision_needs_fresh_boundary_evidence_independent_of_liveness() {
+        use crate::telemetry::{RunnerRevision, UpdateMode, UpdateObservation};
+        use RevisionStatus::{Current, Mismatch, Pending, Stale, Unknown};
+
+        let now = dt("2026-12-11T12:00:00Z");
+        let mut state = sample_fleet_state(RunnerState::Active, 30, now, None);
+        let status = |state: &AgentFleetStateRecord, time| {
+            FleetAgentView::from_state(state, time).revision_status
+        };
+        assert_eq!(status(&state, now), Unknown);
+        let mut revision = RunnerRevision::new("aaaaaaaaaaaa", UpdateMode::Auto);
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now), Unknown);
+        let mut observation = UpdateObservation {
+            default_branch_sha: "b".repeat(40),
+            observed_at: now,
+            previous_mismatch_at: None,
+            restart_pending: false,
+        };
+        revision.observation = Some(observation.clone());
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now + Duration::seconds(100)), Mismatch);
+        observation.previous_mismatch_at = Some(now - Duration::seconds(59));
+        revision.observation = Some(observation.clone());
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now), Mismatch);
+        observation.previous_mismatch_at = Some(now - Duration::seconds(60));
+        revision.observation = Some(observation.clone());
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now), Stale);
+        assert_eq!(status(&state, now + Duration::seconds(241)), Mismatch);
+        state.last_seen_at = now + Duration::seconds(301);
+        assert_eq!(status(&state, state.last_seen_at), Unknown);
+        observation.restart_pending = true;
+        revision.observation = Some(observation.clone());
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now), Pending);
+
+        // Same package version, new binary. The embedded prefix matches the full fetch.
+        observation.restart_pending = false;
+        revision = RunnerRevision::new("BBBBBBBBBBBB", UpdateMode::Auto);
+        revision.observation = Some(observation);
+        state.polling_interval_seconds = 120;
+        state.revision = Some(revision.clone());
+        assert_eq!(status(&state, now + Duration::seconds(360)), Current);
+        assert_eq!(status(&state, now + Duration::seconds(361)), Unknown);
+        revision.build_sha = None;
+        state.revision = Some(revision);
+        assert_eq!(status(&state, now), Unknown);
     }
 
     #[test]
@@ -8168,6 +8412,7 @@ mod tests {
             fields_from_serialize(&RunnerHeartbeatFields {
                 state: RunnerState::Active,
                 runner_version: "0.2.0".to_string(),
+                revision: None,
                 host_profile: host.clone(),
                 stage_started_at: Some(t0 - Duration::seconds(15)),
                 model: Some("gemini-4-neon".to_string()),
@@ -8214,6 +8459,7 @@ mod tests {
             fields_from_serialize(&RunnerHeartbeatFields {
                 state: RunnerState::Draining,
                 runner_version: "0.2.0".to_string(),
+                revision: None,
                 host_profile: host.clone(),
                 stage_started_at: Some(t0),
                 model: None,
@@ -8244,6 +8490,7 @@ mod tests {
             fields_from_serialize(&RunnerHeartbeatFields {
                 state: RunnerState::Idle,
                 runner_version: "0.1.9".to_string(),
+                revision: None,
                 host_profile: host.clone(),
                 stage_started_at: None,
                 model: None,
@@ -8381,6 +8628,7 @@ mod tests {
             fields_from_serialize(&RunnerHeartbeatFields {
                 state: RunnerState::Active,
                 runner_version: "0.2.0".to_string(),
+                revision: None,
                 host_profile: host,
                 stage_started_at: Some(t0 - Duration::seconds(10)),
                 model: Some("gemini-4-neon".to_string()),
@@ -8820,6 +9068,14 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn checkpoint_github_sweep<'a>(
+                &'a self,
+                _: &'a str,
+                checkpoint: GitHubSweepCheckpoint,
+            ) -> BoxFuture<'a, Result<GitHubSweepCheckpoint, TelemetryStoreError>> {
+                Box::pin(ready(Ok(checkpoint)))
+            }
+
             fn insert_webhook(
                 &self,
                 _: WebhookDelivery,
@@ -8874,12 +9130,13 @@ mod tests {
                 Box::pin(ready(Ok(Vec::new())))
             }
 
-            fn replace_unit_topology_projection<'a>(
+            fn write_unit_topology_projection<'a>(
                 &'a self,
                 _: &'a UnitTopologyProjection,
                 _: Option<&'a IssueLifecycleSummary>,
-            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-                Box::pin(ready(Ok(())))
+                _: TopologyWrite,
+            ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+                Box::pin(ready(Ok(true)))
             }
 
             fn list_observed_workflows<'a>(
@@ -8897,9 +9154,10 @@ mod tests {
                 Box::pin(ready(Ok(TopologyProjectionPage::default())))
             }
 
-            fn list_topology_backfill_units<'a>(
+            fn topology_backfill_batch<'a>(
                 &'a self,
-                _: Option<&'a str>,
+                _: &'a [String],
+                _: Option<&'a TopologyBackfillUnit>,
                 _: usize,
             ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
                 Box::pin(ready(Ok(Vec::new())))
@@ -8934,6 +9192,23 @@ mod tests {
             ) -> BoxFuture<'a, Result<BTreeSet<GitHubTimelineTarget>, TelemetryStoreError>>
             {
                 Box::pin(ready(Ok(BTreeSet::new())))
+            }
+
+            fn timeline_repair_batch(
+                &self,
+                _: Option<TimelineRepairKey>,
+                _: u32,
+            ) -> BoxFuture<'_, Result<Vec<TimelineRepairKey>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn set_timeline_repair<'a>(
+                &'a self,
+                _: &'a str,
+                _: GitHubTimelineTarget,
+                _: bool,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
             }
 
             fn apply_github_timeline(

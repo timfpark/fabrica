@@ -166,15 +166,40 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 
 ### Observe authored PRs during foreground work
 
-To try [ADR 0026](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
-without enabling writes, add this section to the trusted default branch's `.fabrica/config.yml`:
+Roll out [background reconciliation](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
+in four steps. No additional daemon, database, webhook, permission or credential is needed.
+
+#### 1. Establish an off baseline
+
+For a fresh installation, [onboard the repository](#1-repository-onboarding-fabrica-init).
+For an upgrade, stop older binaries and upgrade **all** authors and peers. Reconciliation
+needs no provisioning. If rerunning [`fabrica onboard`](#upgrade-an-existing-repository),
+review the preview, confirm unrelated setup changes separately and verify a completed
+rerun creates no setup PR, labels, Ruleset or Apps. It does not enable reconciliation.
+Keep existing opt-outs. Omit `reconciliation.mode` or set it to `off`: verify no
+`reconciliation.attempt` events or extra polling, and normal foreground Tier 1c progress.
+Record review counts, GitHub usage and promotion and pickup times before comparing modes.
+
+Use one runner per repository and author. **Do not allow the same identity to write
+from different hosts** without verified cross-host protection (#446, #447). A host-local
+lock, heartbeat or separate checkout cannot fence another host. Check
+`locks.runner_lease_enabled: true` on every host and [verify acquisition, renewal and
+release](#5-multi-agent-container-deployment-and-egress-sandboxing). On an isolated test
+repository a live renewing holder must exclude a second host (exit `78`); loss must stop
+the writer (exit `1`). If disabled, unverified or mixed with older binaries, restrict
+that identity to one host with a shared lock directory or keep it stopped. Even `observe`
+and `off` allow foreground writes.
+
+#### 2. Observe without background writes
+
+Edit the existing section in the trusted default branch's `.fabrica/config.yml`, retaining
+the [verified external CI policy](#verify-external-ci-before-review) across modes:
 
 ```yaml
 reconciliation:
   mode: observe
 ```
 
-No provisioning, extra credentials, webhook or database is needed. The default is `off`.
 Continuous runners load the mode at the normal Stage 1 boundary. During foreground work or an idle wait,
 the worker checks the trusted config digest before each sweep. An unreadable file defers observation;
 a change stops it until the next trusted reload. An explicit `--config` stays pinned until restart.
@@ -186,15 +211,88 @@ checks up to two per 25-second sweep and budgets 1,200 calls per rolling hour.
 It skips the foreground PR and linked issues, drops changed snapshots and defers incomplete reads.
 Failures back off independently of stage retries. Low or unknown quota, throttling or a token
 awaiting foreground renewal can suspend reads. No task crosses a selection or update boundary.
-Heartbeat and review renewal keep their own deadlines. The existing same-host lock still applies;
-observation does not provide a cross-host lease.
+Heartbeat and review renewal keep their own deadlines.
 
 Check the runner's NDJSON for `reconciliation.attempt` and `reconciliation.result`.
 Compare `scope: pr` results by repo, PR, issue trace and head against the next foreground decision.
 `action: would_promote` predicts discovery only, not approval or complete merge evidence.
 Use `scope: sweep` for total `requests` (including conditional requests), `duration_ms` and
-`rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish,
-start an AI session or change Draft state.
+`rate_delay_ms`; do not add the per-PR counts again. Only foreground work can claim, publish
+code, start an AI session, repair conflicts, convert Ready to Draft or merge.
+
+#### 3. Canary one author
+
+First explain every disagreement with the live foreground decision, including any
+intervening push or hold. Leave the shared mode at `observe`. Stop one author, copy
+the **complete reviewed config** to an operator-controlled path outside worktrees,
+and change only its mode. Do not pin an old snapshot or a PR's policy. For example,
+with `Build` as the only expected context:
+
+```yaml
+reconciliation:
+  mode: enabled
+  ci:
+    - { kind: check_run, name: Build }
+```
+
+Omitting `ci` fails validation in `enabled` mode. Use `ci: none` only for an intentionally
+CI-free repository; unexpected checks then prevent promotion and automatic merge remains gated.
+Leave `review.draft_pr_lifecycle` and `review.wait_for_ci` on to promote. Do not override
+an intentional opt-out. Run `fabrica doctor --config /path/to/canary.yml` and, if healthy,
+restart only that author with `fabrica run --config /path/to/canary.yml` and its usual
+identity and launch settings. The file is pinned until restart: stop the canary on
+trusted policy changes, recompare the whole file and repeat preflight.
+
+Test with a runner-created Draft while the same author works on another issue. Verify the
+author's queue label, trace, unique closing issue and current ownership (sole assignee or bot
+Backlog owner). A human re-draft, a removed `needs-review`, a `needs-human` or `needs-clarification`
+hold on either entity, conflicting or unknown mergeability, or incomplete history stops promotion.
+The author checks live GitHub state, policy and exact-head CI on both sides of the Ready mutation.
+Ready does not grant approval: peers independently reload the head and CI, and Stage 6 retains
+all human and merge gates.
+
+#### 4. Decide whether to expand
+
+Run the [synthetic rehearsal](#automated-full-stages-17-verification-suite) first.
+For each cohort, compare a representative busy period with the off baseline. Group by
+`repo`, `pr_number` and `head_sha` across runners, not by session or PR number alone.
+
+* **CI to Ready:** use the latest decisive external completion and GitHub's Ready timeline
+  event. For verified background transitions `pr.draft_state_changed` has `background: true`,
+  `ci_completed_at`, `ready_at` and `ci_to_ready_ms`. Report p50, p95, misses over 60 seconds
+  and still-Draft eligible heads overdue, not just successes. Separate missing timestamps,
+  no-CI, holds, offline time and throttling; never substitute zero.
+* **Ready to claim:** subtract that Ready time from the first subsequent peer `work.claimed`
+  timestamp (`tier: 2`, `target_type: pr`) on the same head. Keep unclaimed heads separate.
+  `queue_wait_ms` can start at CI completion or PR creation, **not** Ready. Count
+  `review.submitted` per head; a conflict known before re-review should not add a review,
+  but a late conflict requires fresh CI and verification.
+* **Safety and load:** count PR results by `action` and `reason`, including `skip`, `stale_pr`,
+  `policy_changed`, `budget`, `timeout` and `rate_limit`. Compare sweep request totals with
+  GitHub quota and foreground traffic. Check attempt spacing: transient errors back off
+  from one interval to five minutes plus jitter, or longer for server cooldowns. Check
+  `runner.heartbeat`, review-claim renewals and runner lease renewals during long stages.
+
+**Go** only with no unsafe or duplicate writes, extra sessions, missed renewals or unexplained
+disagreements, no quota pressure (at most 36 calls per sweep and 1,200 per rolling hour
+per runner), and no normal-case misses. Normal means a live author, stable eligible head
+and policy, 30-second cadence, at most two due PRs, sufficient quota and one-page reads
+within 25 seconds. Otherwise stop expansion. With operator approval, add authors in small
+cohorts using the same canary procedure. Only after all cohorts pass, review a shared
+`enabled` change and retire temporary pins on restart. Preserve deliberate exclusions.
+
+#### Roll back without losing pending work
+
+On any no-go signal, stop pinned canaries and restart on the reviewed `observe` or `off`
+policy. For shared configuration, change only the mode and verify reload at the next
+cycle; use `off` for quota pressure. For immediate shutdown send `SIGTERM`, allow drain
+and check lease release before replacement. Do not kill an in-flight writer to retry it.
+For `worker_failed`, `promotion_uncertain` or `promotion_race`, inspect the timeline,
+head, CI, ownership and holds before resuming. Never blindly repeat or reverse Ready.
+Keep queue labels, claims, attempts and accepted deliveries intact. Verify Tier 1c
+rediscovers pending drafts and foreground work continues; confirm no more background
+transitions and, in `off`, no sweep traffic. Drain accepted deliveries before downgrading.
+On unsupported plans, check `pr.draft_unsupported`; new PRs fall back to Ready.
 
 ## 3. Decoupled identity and cross-model diversity
 
@@ -318,13 +416,33 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 
 Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
 
-**Receiver availability:** The [router library](../crates/fabrica-telemetry/README.md) supports signed deliveries. The shipped `fabrica-telemetry-api` does not yet run a receipt drainer and leaves ingress disabled. Verify that `POST /v1/webhooks/github` returns `404` on the private listener. Do not expose the service or enable delivery to it.
+**Receiver activation:** On a fresh installation or upgrade without [webhook settings](./cli.md#telemetry-api-webhook-configuration), verify that `POST /v1/webhooks/github` returns `404` on the private listener. No new secret or public route is required. Rerunning `fabrica onboard` leaves the App subscription and receiver settings unchanged.
+
+To opt in, use one API process for ingress, [private wakeups](#private-repository-wakeups) and recovery against a persistent database. Keep the shared read-only App ID and PEM configured for REST, or use a dedicated read-only GitHub token. Confirm the App owner has granted read access to every allowed repository. The API validates local credential material without contacting GitHub at startup; verify actual access with a successful sweep. Mount the separate webhook secret read-only and supply the App, installation and repository IDs from GitHub, for example:
+
+```shell
+fabrica-telemetry-api --database-url ./fabrica-telemetry.db \
+  --webhook-app-id 123 --webhook-secret-file /run/secrets/github-hook \
+  --webhook-repo 456:789:demo/widget --webhook-repo 456:790:demo/tools
+```
 
 For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
 
 Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
 
-Receipt acceptance does not mean the dashboard has updated. The [reconciler library](../crates/fabrica-telemetry/README.md) can project one receipt and repair its original thread with REST. No additional provisioning is required. To verify a human handoff, inspect `/v1/issues/{n}/timeline` for `pr.merged_reconciled` on the linked issue. Expect `issue.completed_reconciled` only after the issue itself closes. A submitted GitHub review is timeline evidence, not a runner approval.
+Receipt acceptance does not mean the dashboard has updated. The API signals the worker and publishes a live hint only after commit. Restarting with the same database recovers committed receipts without repeating live hints. Failed projections retry on the next active tick (default 60 seconds).
+
+**Drain or roll back:** Disable delivery in App settings first. Restart the API with `--webhook-paused` and the same receiver settings. Verify `404` and keep REST access and repository coverage in place until `github_webhook_deliveries` has no rows with `completed_at IS NULL` and `github_timeline_repairs` is empty. A partial refresh or `304` does not clear a repair, even for a closed PR. For rollback remove all webhook settings, including the pause flag, withdraw the proxy route and keep REST polling. For rotation replace the secret at both ends, remove the pause flag, verify delivery and backfill the gap.
+
+**REST recovery:** The telemetry reconciler checks active work and human handoffs at startup and every `--reconciler-active-interval` (60 seconds by default). For each repository with healthy processing and a newly accepted delivery within the last `--reconciler-sweep-interval` (300 seconds by default), it runs that check with the sweep instead. It still checks linked PRs when the issue is unchanged. Pending receipts and timeline repairs keep the active schedule. Failures or a full sweep interval of silence restore ordinary polling. Pings, rejections, duplicates and traffic in other repositories do not extend the interval. Runner timers are unchanged.
+
+**Historical topology:** When the reconciler is enabled, each active tick also backfills up to 100 pending issue traces and workflow runs across the configured repositories using local evidence only. After an upgrade, check `SELECT repo, COUNT(*) FROM workflow_units WHERE has_runner_telemetry IS NULL GROUP BY repo` for remaining work. A false flag means processed but untracked. Check `telemetry.reconciliation_failed` for `topology_queue` or `topology_backfill` if progress stalls. Failed units retry after the worker reaches the end of the queue.
+
+Migration `0014` stores each repository's REST boundary in `github_sweeps`. The first sweep pins a 3,600-second lookback. After an outage, restart against the same database: the next sweep follows GitHub pages from the last complete sweep's start minus 30 seconds, even across a longer gap. A failed page or issue write leaves the boundary in place. Successful writes are safe to replay. Check read permissions and quota on repeated failures; do not move the boundary to a delivery timestamp.
+
+Keep the API's stderr private. On active ticks, `telemetry.webhook_outcomes` reports cumulative `accepted`, `duplicate`, `ignored`, `rejected` and `failed` requests since startup. A rising failed count or `telemetry.webhook_failed` warrants checking capacity, timeouts and storage before redelivery. `telemetry.webhook_queue.oldest_pending_age_ms` includes retries across the store and `telemetry.webhook_processing.projection_lag_ms` measures receipt to last successful completion per repository. A null value means no pending receipt or no completed sample, respectively. Look for `telemetry.reconciliation_failed` with the operation and reason. Verify `telemetry.rest_sweep.last_synced_at` or `repo_sync` on the private `/v1/health` advances only after a complete sweep, not after receipt or an active check. No payload or response body is needed for diagnosis.
+
+No additional provisioning is required. To verify a human handoff, inspect `/v1/issues/{n}/timeline` for `pr.merged_reconciled` on the linked issue. Expect `issue.completed_reconciled` only after the issue itself closes. A submitted GitHub review is timeline evidence, not a runner approval.
 
 **New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
 
@@ -425,6 +543,22 @@ curl -sf \
 Fleet's `outstanding_escalation_count` and optional `escalation` refer to work escalated by that agent in that repository, not necessarily its current task. An `unknown` state means evidence is insufficient; it does not count as outstanding. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations) for selection and live update rules.
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
+
+### Verify runner revisions in Fleet
+
+Check the **Build SHA** for each repository and agent, not just its package version or heartbeat. `GET /v1/fleet/agents` and `fleet.updated` expose `revision.build_sha` from the running binary's `fabrica version --json` metadata. A short SHA matches the corresponding prefix of the full commit. Neither the working checkout nor `--update-baseline-sha` identifies the binary.
+
+In `auto` mode (`--exit-on-main-update`), `revision.observation` records the last successful update fetch's `default_branch_sha` and `observed_at`. This is the **update repository**, which can differ from the work repository. Checks run at startup when a baseline is needed and at safe cycle boundaries, never on a heartbeat or in the middle of a stage. Failed fetches do not refresh the timestamp.
+
+In `pinned` mode, including `tools/run-agent --no-pull`, automatic updates are off. Verify the intended build and deploy manually. For automatic updates, use `revision_status`:
+
+* `unknown`: Older runners, missing build metadata or missing/expired observations cannot establish the current revision. Wait for a safe boundary, then check the deployed binary and update fetch logs.
+* `mismatch`: The build differs, but there is not yet enough evidence for a warning. Wait for another check.
+* `pending`: The runner explicitly selected an update restart. Let it drain, then verify the supervisor replaces it after exit `75`.
+* `stale`: Two fresh mismatches at least one polling interval apart, excluding planned restarts. Check the supervisor, selected branch, update baseline and build logs. Rebuild and restart at a safe boundary.
+* `current`: Fresh evidence matches the build. Verify this after rollout even if the package version did not change.
+
+Each observation expires after `max(3 × polling.interval_seconds, 300)` seconds. `revision_valid_until` bounds the reported classification. Long work alone never proves staleness. The separate `status` field reports heartbeat liveness, not revision freshness.
 
 ## 7. Observability dashboard and telemetry API
 
@@ -574,7 +708,22 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Human merge gate:** A `merge.require_human_paths` match anywhere in the Git diff (including either side of a rename) or `require-human-merge` on the PR or linked issue requires human approval. Without it, the runner posts a readiness summary, sets `needs-human` on both, assigns the human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the worktree.
 * **Returning a handoff to automation:** A non-author human outside the agent pool with current `write`, `maintain` or `admin` permission must approve the exact head. That approval must remain their latest decisive review. Then release the PR hold as described below. Workflow changes and GitHub rejections for missing workflow permission still require manual merge.
 * **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
-* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution. To measure rollout, track the share of normal Backlog deliveries with zero filings and the number filed per delivery using `issue.completed` (`outcome: completed`, `followup_issues_filed`). Check `followup.failed` separately so failed filings do not count as clean results. Do not replay past sessions or file test issues.
+* **Triaging Stage 7 follow-ups:** A clean merge normally produces no follow-ups. The runner files [evidence-backed proposals](./adrs/0002-issue-agent-lifecycle.md#stage-7-follow-up-discovery-and-cleanup) with `needs-triage` and assigns the resolved human owner. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
+
+### Inspecting Stage 7 follow-ups
+
+Filter the runner's stderr NDJSON for one parent and PR. The same [completion fields](./adrs/0003-stage-prompts-contracts-observability.md#stage-7-follow-up-counts) travel with optional telemetry. No collector or replay is needed.
+
+```bash
+jq 'select(.event == "issue.completed" and .repo == "example-org/example-repo"
+    and .issue_number == 13 and .pr_number == 101)
+    | {repo, issue_number, pr_number, issue_trace_id, outcome, followup_proposals,
+       followup_filing_outcome, followup_issues_filed, followup_issue_numbers}' runner.ndjson
+```
+
+For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. Count only verified distinct proposals after deduplication, before issue creation. Empty and fully covered results are measured zeros. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
+
+Compare proposals with `followup_issues_filed` and the child numbers in `followup_issue_numbers`. For `followup_filing_outcome: partial` or `failed`, inspect `followup.failed` on the same `issue_trace_id`. Do not replay sessions or file test issues.
 
 ### Checking Stage 7 discovery
 
@@ -583,7 +732,9 @@ runner uses its existing Issues and Pull requests access to list open work,
 including drafts, held, prioritized and `needs-triage` items. It skips the
 Backlog Issue and completed pair. The lookup allows 15 seconds and three
 uncached pages of 100 items, without retries. The existing read-only session
-gets numbers, titles and up to 512 UTF-8 bytes per body, with omissions marked.
+gets every number and title. The runner adjusts the per-body cap from 512
+down to 128 UTF-8 bytes to fit the space left after merge evidence, marking
+omissions and skipping discovery if the complete index still cannot fit.
 It may use up to five targeted read-only views to clarify plausible matches
 if read access is provisioned. It compares triggers, causes and fixes, not
 keywords. Only `open_work_check: distinct` permits filing.
@@ -616,6 +767,18 @@ be filed. A skipped discovery emits `issue.completed` with
 ## 9. Two-agent bootstrap verification
 
 ### Automated full Stages 1–7 verification suite
+
+Rehearse reconciliation on Unix without a live pool. The paused-clock
+[busy-author test](../crates/fabrica-runner/tests/support/reconciliation.rs) compares
+actual synthetic GitHub calls with sweep totals during 1,800 seconds of foreground work.
+It checks off, observe, enabled, `--once`, missing external CI, lost Ready responses,
+heartbeat continuity and shutdown. The agent tests inject contention, stale evidence,
+holds, throttling, worker failure, restart, rollback and update exits.
+
+```bash
+cargo test --locked -p fabrica-runner --test agent_mvp --test peer_review_convergence -- busy_author_rehearsal stage5c_
+cargo test --locked -p fabrica-agent --lib -- runner::tests::observation hung_observation runner_lease
+```
 
 Fabrica includes an automated end-to-end two-agent verification suite in [peer_review_convergence.rs](../crates/fabrica-runner/tests/peer_review_convergence.rs) exercising two decoupled `IssueAgentRunner` instances (`agent-author` and `agent-peer`) over a real bare Git `origin`, isolated clones, real worktrees, deterministic `checks.local_command`, `refs/fabrica/locks/backlog`, and NDJSON redacting telemetry:
 

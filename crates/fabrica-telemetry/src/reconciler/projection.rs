@@ -28,6 +28,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let hint = &receipt.wakeup;
         let repo = &hint.repo;
         let mut result = WebhookProjection::default();
+        if !receipt.backlog && receipt.facts.is_empty() && !receipt.requires_refresh {
+            return Ok(result);
+        }
+        let _guard = self.webhooks.lock_repo(repo).await;
         if receipt.backlog
             && self
                 .config
@@ -122,12 +126,29 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         target: GitHubTimelineTarget,
         now: DateTime<Utc>,
     ) -> Result<Vec<ReconcileIssueOutcome>, ReconcilerError> {
+        let _guard = self.webhooks.lock_repo(repo).await;
+        self.refresh_target(repo, target, now, false).await
+    }
+
+    pub(super) async fn refresh_target(
+        &self,
+        repo: &str,
+        target: GitHubTimelineTarget,
+        now: DateTime<Utc>,
+        require_complete: bool,
+    ) -> Result<Vec<ReconcileIssueOutcome>, ReconcilerError> {
         match target {
             GitHubTimelineTarget::Issue(issue) => {
                 self.set_etag(EtagKey::IssueSnapshot(repo.into(), issue), None);
                 self.set_etag(EtagKey::IssueTimeline(repo.into(), issue), None);
+                let existing = self.store.get_issue_lifecycle(repo, issue).await?;
+                let read = if require_complete {
+                    IssueRead::Repair
+                } else {
+                    IssueRead::Poll(None)
+                };
                 Ok(self
-                    .reconcile_issue(repo, issue, None, now)
+                    .reconcile_issue_with_existing(repo, issue, read, existing.as_ref(), now)
                     .await?
                     .into_iter()
                     .collect())
@@ -135,13 +156,37 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             GitHubTimelineTarget::Pr(pr) => {
                 let snapshot = match self.client.fetch_pr_snapshot(repo, pr, None).await? {
                     ConditionalResponse::Modified { value, .. } => Some(value),
+                    ConditionalResponse::NotModified if require_complete => {
+                        return Err(super::drain::incomplete_refresh());
+                    }
                     ConditionalResponse::NotModified => None,
                 };
                 self.set_etag(EtagKey::PrTimeline(repo.into(), pr), None);
-                self.reconcile_escalation_pr(repo, pr, None).await?;
+                let (_, complete) = self.reconcile_escalation_pr(repo, pr, None).await?;
+                if require_complete && !complete {
+                    return Err(super::drain::incomplete_refresh());
+                }
+                if let Some(snap) = &snapshot
+                    && let Some(merged_at) = snap.merged_at
+                {
+                    self.store
+                        .upsert_github_timeline_events(&[merge_snapshot(
+                            repo,
+                            pr,
+                            merged_at,
+                            snap.merged_by.clone(),
+                            snap.merge_commit_sha.clone(),
+                        )])
+                        .await?;
+                }
                 let mut result = WebhookProjection::default();
                 self.rebuild_target(repo, target, snapshot.as_ref(), now, &mut result)
                     .await?;
+                for other in result.repairs {
+                    if other != target {
+                        self.store.set_timeline_repair(repo, other, true).await?;
+                    }
+                }
                 Ok(result.issues)
             }
         }

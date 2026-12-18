@@ -1,12 +1,124 @@
 use super::*;
 use crate::test_support::InMemoryTelemetryStore;
-use fabrica_core::telemetry::event_fields;
+use fabrica_core::telemetry::{WorkflowId, event_fields};
 use fabrica_core::telemetry_api::{
     BoxFuture, IssueLifecycleKey, IssueLifecycleMap, IssuesListResponse, PaginationQuery,
+    TopologyQuery,
 };
 use std::sync::Mutex;
 
 mod projection;
+
+#[tokio::test]
+async fn topology_backfill_advances_past_failed_pages_and_retries_without_github() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let now = dt("2026-12-04T00:00:00Z");
+    for n in 1..=3 {
+        let mut summary = pre_seeded_backlog_lifecycle("octo/demo", n);
+        summary.issue_trace_id = format!("trace-{n}");
+        store.upsert_issue_lifecycle(&summary).await.unwrap();
+    }
+    let mut reconciler = GitHubTimelineReconciler::new(
+        store.clone(),
+        Arc::new(MockGitHubTimelineClient::default()),
+        ReconcilerConfig {
+            topology_backfill_limit: 1,
+            ..Default::default()
+        },
+    );
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = errors.clone();
+    reconciler.diagnostic_sink = Box::new(move |value| sink.lock().unwrap().push(value));
+    let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+    store.fail_next_lifecycle_upsert("transient write failure");
+    let after = reconciler.backfill_topology(now, None).await.unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        pending
+    );
+    assert_eq!(errors.lock().unwrap()[0]["operation"], "topology_backfill");
+    let after = reconciler
+        .backfill_topology(now, after.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        [pending[0].clone(), pending[2].clone()]
+    );
+    assert!(
+        reconciler
+            .backfill_topology(now, after.as_ref())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        pending[..1]
+    );
+    reconciler.config.topology_backfill_limit = 2;
+    let mut fourth = pre_seeded_backlog_lifecycle("octo/demo", 4);
+    fourth.issue_trace_id = "trace-0".into();
+    store.upsert_issue_lifecycle(&fourth).await.unwrap();
+    store.fail_next_lifecycle_upsert("transient write failure");
+    reconciler.backfill_topology(now, None).await.unwrap();
+    let left = store.list_topology_backfill_units(None, 10).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].issue_number, Some(4));
+    reconciler.backfill_topology(now, None).await.unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(reconciler.client.state.lock().unwrap().calls, 0);
+}
+
+#[tokio::test]
+async fn topology_backfill_shares_one_background_budget_across_repos() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let client = Arc::new(MockGitHubTimelineClient::default());
+    let repos = ["octo/one", "octo/two"];
+    for repo in repos {
+        client.set_recent_issues(repo, vec![], "empty");
+        let mut run = make_runner_event(
+            events::STAGE_TRANSITION,
+            "agent",
+            None,
+            1,
+            None,
+            dt("2026-12-04T00:00:00Z"),
+            Map::from_iter([("workflow_run_id".into(), json!("run"))]),
+        );
+        run.repo = repo.into();
+        run.workflow = WorkflowId::new("pipeline").unwrap();
+        run.issue_number = None;
+        run.issue_trace_id = None;
+        store.ingest_events(&[run]).await.unwrap();
+    }
+    let mut reconciler = GitHubTimelineReconciler::new(
+        store.clone(),
+        client,
+        ReconcilerConfig {
+            topology_backfill_limit: 1,
+            ..ReconcilerConfig::for_repos(repos)
+        },
+    );
+    let (tx, rx) = watch::channel(false);
+    reconciler.diagnostic_sink = Box::new(move |record| {
+        if record["event"] == "telemetry.rest_sweep" {
+            tx.send(true).unwrap();
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::new(reconciler).run_until_shutdown(rx),
+    )
+    .await
+    .unwrap();
+    let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].repo, "octo/two");
+}
 
 fn dt(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339)
@@ -503,6 +615,8 @@ async fn human_merge_close_out_transitions_awaiting_human_merge_and_deduplicates
             events::ISSUE_COMPLETED_RECONCILED.to_string()
         ]
     );
+    let query = TopologyQuery::default();
+    let merged = store.query_topology_projections(&query, 1).await.unwrap();
 
     // Phase 3: Re-reconciling with unchanged ETags (304 Not Modified) is idempotent
     let repeat = reconciler
@@ -515,6 +629,10 @@ async fn human_merge_close_out_transitions_awaiting_human_merge_and_deduplicates
     assert_eq!(repeat.lifecycle.status, IssueLifecycleStatus::Merged);
     assert_eq!(repeat.lifecycle.lead_time_ms, Some(3_600_000));
     assert_eq!(repeat.lifecycle.human_wait_ms, 1_200_000);
+    assert_eq!(
+        store.query_topology_projections(&query, 1).await.unwrap(),
+        merged
+    );
 }
 
 #[tokio::test]
@@ -674,6 +792,140 @@ async fn label_pause_intervals_and_rework_attribution_are_materialized_accuratel
         + lc.human_wait_ms
         + lc.unattributed_gap_ms;
     assert_eq!(Some(sum), lc.lead_time_ms);
+
+    let query = TopologyQuery::default();
+    let initial = store.query_topology_projections(&query, 1).await.unwrap();
+    let unit = &initial.units[0];
+    unit.validate_lifecycle(&lc).unwrap();
+    assert!(unit.has_runner_telemetry && lc.has_runner_telemetry);
+    assert!(
+        unit.stage_executions
+            .iter()
+            .any(|v| v.node_id == "feedback")
+    );
+    assert!(unit.transitions.iter().any(|t| t.to_node == "merge"));
+    assert_eq!(unit.loop_cycles.len(), 1);
+    assert_eq!(unit.loop_cycles[0].loop_id, "review_feedback");
+    assert_eq!(lc.backward_loop_cycles, 1);
+    assert_eq!(lc.backward_loop_ms, 1_500_000);
+    assert_eq!(lc.first_pass_ms, 600_000);
+
+    // Late runner events must replace the projection even on a GitHub 304.
+    let gate = |at, passed| {
+        make_runner_event(
+            events::COMMAND_COMPLETED,
+            "agent-a[bot]",
+            Some(Stage::Implementation),
+            50,
+            None,
+            dt(at),
+            Map::from_iter([
+                ("source".into(), json!("runner_gate")),
+                ("passed".into(), json!(passed)),
+                ("duration_ms".into(), json!(60_000)),
+            ]),
+        )
+    };
+    store
+        .ingest_events(&[
+            gate("2026-12-11T10:16:00Z", false),
+            gate("2026-12-11T10:17:00Z", true),
+        ])
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let updated = reconciler
+            .reconcile_issue("octo/demo", 50, None, dt("2026-12-11T10:47:00Z"))
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle;
+        let page = store.query_topology_projections(&query, 2).await.unwrap();
+        assert_eq!(page.units.len(), 1);
+        let unit = &page.units[0];
+        assert_eq!(unit.loop_cycles.len(), 2);
+        assert!(
+            unit.loop_cycles
+                .iter()
+                .any(|c| c.loop_id == "local_check_retry")
+        );
+        assert_eq!(updated.loop_breakdown.len(), 2);
+        assert_eq!(updated.intra_phase_loop_cycles, 1);
+        assert_eq!(updated.intra_phase_loop_ms, 120_000);
+        assert_eq!(updated.first_pass_ms, 480_000);
+        assert_eq!(updated.backward_loop_ms, lc.backward_loop_ms);
+        assert_eq!(updated.cycle_time_ms, lc.cycle_time_ms);
+        assert_eq!(updated.lead_time_ms, lc.lead_time_ms);
+        assert_eq!(
+            store.get_issue_lifecycle("octo/demo", 50).await.unwrap(),
+            Some(updated)
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_issue_replaces_stale_topology_and_reuses_the_stored_trace() {
+    let r = spy_reconciler();
+    let repo = "octo/demo";
+    let now = dt("2026-12-11T10:00:00Z");
+    let store = &r.store.inner;
+    let end = now + ChronoDuration::minutes(1);
+    let mut transition = make_runner_event(
+        events::STAGE_TRANSITION,
+        "author",
+        Some(Stage::Implementation),
+        52,
+        None,
+        now,
+        Map::from_iter([("to".into(), json!("implementation"))]),
+    );
+    transition.issue_trace_id = Some("stored-trace".into());
+    transition.workflow = WorkflowId::new("custom").unwrap();
+    let (previous, stale) = materialize_issue_projection(
+        repo,
+        52,
+        "stored-trace",
+        std::slice::from_ref(&transition),
+        &[],
+        Some(&open_snapshot(52)),
+        None,
+        None,
+        end,
+    );
+    assert!(stale.has_rows());
+    store
+        .replace_unit_topology_projection(&stale, Some(&previous))
+        .await
+        .unwrap();
+    r.client.set_issue_snapshot(repo, open_snapshot(52), "open");
+    let query = TopologyQuery {
+        workflow: transition.workflow.clone(),
+        ..Default::default()
+    };
+    let untracked = r
+        .reconcile_issue(repo, 52, None, now)
+        .await
+        .unwrap()
+        .unwrap()
+        .lifecycle;
+    assert!(!untracked.has_runner_telemetry);
+    assert_eq!(untracked.issue_trace_id, "stored-trace");
+    assert_eq!(untracked.workflow, transition.workflow);
+    let page = store.query_topology_projections(&query, 1).await.unwrap();
+    assert_eq!(page.units, Vec::new());
+    assert_eq!(page.untracked_units_excluded, 1);
+
+    store.ingest_events(&[transition]).await.unwrap();
+    let tracked = r
+        .reconcile_issue(repo, 52, None, end)
+        .await
+        .unwrap()
+        .unwrap()
+        .lifecycle;
+    assert!(tracked.has_runner_telemetry);
+    let page = store.query_topology_projections(&query, 1).await.unwrap();
+    assert_eq!(page.untracked_units_excluded, 0);
+    assert_eq!(page.units, [stale]);
 }
 
 #[tokio::test]
@@ -787,7 +1039,9 @@ async fn provisional_repair_bypasses_validators_until_a_complete_write() {
         .await
         .unwrap();
     client.state.lock().unwrap().timeline_not_modified = true;
-    poll().await.unwrap();
+    let waiting = poll().await.unwrap().unwrap().lifecycle;
+    assert!(!waiting.has_runner_telemetry);
+    assert_eq!(waiting.pre_claim_human_wait_ms, 60_000);
     client.state.lock().unwrap().timeline_not_modified = false;
     client.set_timeline_error(
         repo,
@@ -819,6 +1073,7 @@ async fn provisional_repair_bypasses_validators_until_a_complete_write() {
     );
     let outcome = poll().await.unwrap().unwrap();
     assert_eq!(outcome.lifecycle.human_wait_ms, 0);
+    assert_eq!(outcome.lifecycle.pre_claim_human_wait_ms, 0);
     assert!(
         store
             .pending_timeline_repairs(repo)
@@ -1225,7 +1480,7 @@ async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: 
         ReconcilerConfig::for_repos([repo, other]),
     );
     let sweep = async |repo: &str, now| {
-        let since = reconciler.compute_sweep_since(repo, now);
+        let since = reconciler.initial_sweep_since(now);
         reconciler.reconcile_sweep(repo, since, now).await.unwrap()
     };
     if let Some(now) = previous {
@@ -1247,6 +1502,7 @@ async fn check_partial_sweep_retry(previous: Option<DateTime<Utc>>, updated_at: 
     let now = dt("2026-12-11T10:30:00Z");
     let partial = sweep(repo, now).await;
     assert_eq!(partial.failed_issues, 1);
+    assert_eq!(reconciler.repo_sync_statuses()[0].last_synced_at, previous);
     assert_eq!(partial.issues_reconciled, 1);
     assert!(store.get_issue_lifecycle(repo, 30).await.unwrap().is_none());
     assert!(store.get_issue_lifecycle(repo, 31).await.unwrap().is_some());
@@ -1650,10 +1906,7 @@ async fn active_and_sweep_isolate_per_issue_errors_and_abort_on_rate_limit_or_au
         .unwrap();
     assert_eq!(active_summary.failed_issues, 1);
     assert_eq!(active_summary.issues_reconciled, 1);
-    assert_eq!(
-        reconciler.repo_sync_statuses()[0].last_synced_at,
-        Some(dt("2026-12-11T10:25:00Z"))
-    );
+    assert_eq!(reconciler.repo_sync_statuses()[0].last_synced_at, None);
 
     // Sweep also isolates a per-issue timeline failure and does not cache sweep ETag
     let snap_fail = GitHubIssueSnapshot {
@@ -1877,7 +2130,7 @@ async fn check_overlapping_fleet_watch(update: InterveningUpdate, close_issue: b
     let mut resyncs = 0;
     while let Ok(notification) = rx.try_recv() {
         match notification {
-            StreamNotification::FleetUpdated { view, .. } => views.push(view),
+            StreamNotification::FleetUpdated { view, .. } => views.push(*view),
             StreamNotification::FleetResyncRequired {
                 repo: target,
                 agents,
@@ -2041,11 +2294,13 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
     );
     client.set_timeline("octo/demo", 75, vec![], "\"tl-75-v1\"");
 
+    let hub = TelemetryEventHub::new();
     let reconciler = GitHubTimelineReconciler::new(
         Arc::clone(&store),
         Arc::clone(&client),
         ReconcilerConfig::for_repos(["octo/demo"]),
-    );
+    )
+    .with_event_hub(hub.clone());
 
     let before = reconciler
         .reconcile_issue("octo/demo", 75, None, dt("2026-12-11T10:35:00Z"))
@@ -2056,6 +2311,11 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
         before.lifecycle.status,
         IssueLifecycleStatus::AwaitingHumanMerge
     );
+    let mut rx = hub.subscribe();
+    let query = TopologyQuery::default();
+    let original = store.query_topology_projections(&query, 1).await.unwrap();
+    assert_eq!(original.units.len(), 1);
+    let validators = reconciler.etags.read().unwrap().clone();
 
     // Phase 2: Human merges PR #175 and closes Issue #75, but store write fails transiently
     client.set_issue_snapshot(
@@ -2086,6 +2346,7 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
         "\"pr-175-v2\"",
     );
 
+    client.set_timeline("octo/demo", 75, vec![], "\"tl-75-v2\"");
     // Inject failure on PR merge milestone upsert (before lifecycle upsert)
     store.fail_next_github_timeline_upsert("simulated sqlite busy");
     let failed_pass = reconciler
@@ -2103,6 +2364,22 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
         .unwrap();
     assert_eq!(failed_lifecycle.failed_issues, 1);
     assert_eq!(failed_lifecycle.issues_reconciled, 0);
+    assert_eq!(reconciler.repo_sync_statuses()[0].last_synced_at, None);
+    assert_eq!(
+        store.get_issue_lifecycle("octo/demo", 75).await.unwrap(),
+        Some(before.lifecycle)
+    );
+    assert_eq!(
+        store.query_topology_projections(&query, 1).await.unwrap(),
+        original
+    );
+    assert_eq!(*reconciler.etags.read().unwrap(), validators);
+    while let Ok(notification) = rx.try_recv() {
+        assert!(!matches!(
+            notification,
+            crate::stream::StreamNotification::LifecycleUpdated { .. }
+        ));
+    }
 
     // Phase 3: Store recovers; because ETags were not cached on failed attempts,
     // the next pass re-fetches and closes out the human merge.
@@ -2135,6 +2412,16 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
     assert_eq!(lc.status, IssueLifecycleStatus::Merged);
     assert_eq!(lc.merged_by.as_deref(), Some("maintainer"));
     assert_eq!(lc.human_wait_ms, 900_000);
+    let page = store.query_topology_projections(&query, 1).await.unwrap();
+    assert!(
+        page.units[0]
+            .transitions
+            .iter()
+            .any(|t| t.to_node == "merge")
+    );
+    assert!(
+        matches!(rx.try_recv().unwrap(), crate::stream::StreamNotification::LifecycleUpdated { lifecycle, .. } if lifecycle == lc)
+    );
 
     let stored_event_names: Vec<String> = store
         .stored_events()
@@ -3200,7 +3487,7 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         updated_at: merged,
     };
 
-    let first = materialize_issue_lifecycle(
+    let (first, _) = materialize_issue_projection(
         "octo/demo",
         318,
         "trace-octo-demo-318",
@@ -3216,7 +3503,7 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
     assert_eq!(first.first_pass_ms, 90 * 60 * 1000);
 
     // Re-reconciling the unchanged issue at a later `now` must not advance `updated_at`.
-    let second = materialize_issue_lifecycle(
+    let (second, _) = materialize_issue_projection(
         "octo/demo",
         318,
         "trace-octo-demo-318",
@@ -3244,7 +3531,7 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         state_reason: None,
         occurred_at: gh_follow,
     }];
-    let third = materialize_issue_lifecycle(
+    let (third, _) = materialize_issue_projection(
         "octo/demo",
         318,
         "trace-octo-demo-318",
@@ -3258,7 +3545,7 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
     assert_eq!(third.updated_at, gh_follow);
 
     // When no lifecycle or event timestamps exist at all, fall back to `now`.
-    let fallback = materialize_issue_lifecycle(
+    let (fallback, _) = materialize_issue_projection(
         "octo/demo",
         999,
         "trace-octo-demo-999",

@@ -79,6 +79,28 @@ enum Stage6a {
     Checked(MergeEvidence),
 }
 
+struct FollowupReport {
+    proposal_count: Option<usize>,
+    filed_numbers: Vec<u64>,
+}
+
+impl FollowupReport {
+    const SKIPPED: Self = Self {
+        proposal_count: None,
+        filed_numbers: Vec::new(),
+    };
+
+    fn filing_outcome(&self) -> &'static str {
+        match self.proposal_count {
+            None => "not_attempted",
+            Some(0) => "not_needed",
+            Some(_) if self.filed_numbers.is_empty() => "failed",
+            Some(count) if self.filed_numbers.len() < count => "partial",
+            Some(_) => "filed",
+        }
+    }
+}
+
 impl IssueAgentRunner {
     /// Resolves the first non-author human outside the agent pool with write permission whose
     /// latest decisive PR review is `APPROVED` pinned to `head_sha`.
@@ -761,7 +783,7 @@ impl IssueAgentRunner {
         // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
         self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
 
-        let (followup_issue_numbers, stage7_outcome) = self
+        let followup = self
             .execute_stage7_followup(
                 &live_issue,
                 pr_number,
@@ -800,6 +822,11 @@ impl IssueAgentRunner {
         let durations = compute_lifecycle_durations(&timestamps);
 
         let mut completed_fields = Map::new();
+        let stage7_outcome = if followup.proposal_count.is_some() {
+            "completed"
+        } else {
+            "completed_followup_skipped"
+        };
         completed_fields.insert("outcome".to_string(), json!(stage7_outcome));
         completed_fields.insert("lead_time_ms".to_string(), json!(durations.lead_time_ms));
         completed_fields.insert(
@@ -812,12 +839,20 @@ impl IssueAgentRunner {
         completed_fields.insert("ci_fix_attempts".to_string(), json!(s6.ci_fix_attempts));
         completed_fields.insert("sync_attempts".to_string(), json!(s6.sync_attempts));
         completed_fields.insert(
+            "followup_proposals".to_string(),
+            json!(followup.proposal_count),
+        );
+        completed_fields.insert(
+            "followup_filing_outcome".to_string(),
+            json!(followup.filing_outcome()),
+        );
+        completed_fields.insert(
             "followup_issues_filed".to_string(),
-            json!(followup_issue_numbers.len()),
+            json!(followup.filed_numbers.len()),
         );
         completed_fields.insert(
             "followup_issue_numbers".to_string(),
-            json!(followup_issue_numbers),
+            json!(followup.filed_numbers),
         );
         completed_fields.insert(
             "total_ai_credits".to_string(),
@@ -902,7 +937,7 @@ impl IssueAgentRunner {
                 pr_number,
                 merge_commit_sha,
                 backlog_updated,
-                followup_issues_filed: followup_issue_numbers.len(),
+                followup_issues_filed: followup.filed_numbers.len(),
             },
         ))
     }
@@ -923,9 +958,9 @@ impl IssueAgentRunner {
         pr_comments: &[PrConversationComment],
         issue_budget: &mut IssueCreditBudget,
         s7_corr: &CorrelationContext,
-    ) -> (Vec<u64>, &'static str) {
+    ) -> FollowupReport {
         if self.ports.runtime.is_shutdown() {
-            return (Vec::new(), "completed_followup_skipped");
+            return FollowupReport::SKIPPED;
         }
 
         let setup = self.stage_phase(s7_corr, "setup");
@@ -951,7 +986,7 @@ impl IssueAgentRunner {
                     false,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
         open_work.retain(|item| {
@@ -977,7 +1012,7 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
 
@@ -1034,7 +1069,7 @@ impl IssueAgentRunner {
                     !incomplete,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
 
@@ -1068,12 +1103,12 @@ impl IssueAgentRunner {
                         true,
                     )
                     .await;
-                    return (Vec::new(), "completed_followup_skipped");
+                    return FollowupReport::SKIPPED;
                 }
             }
             StageAttemptOutcome::Cancelled => {
                 let _ = followup_wt.cleanup();
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
@@ -1086,7 +1121,7 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
             StageAttemptOutcome::Failed {
                 reason_code,
@@ -1102,7 +1137,7 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
 
@@ -1152,11 +1187,12 @@ impl IssueAgentRunner {
             )
             .await;
             if distinct.is_empty() {
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         }
+        let proposal_count = distinct.len();
         let mut filed_numbers = Vec::new();
-        if !distinct.is_empty() {
+        if proposal_count > 0 {
             let assignees: Vec<String> = match self.resolve_human_owner(issue.number).await {
                 Ok(res) => res.assignee.into_iter().collect(),
                 Err(_) => Vec::new(),
@@ -1193,7 +1229,10 @@ impl IssueAgentRunner {
             }
         }
 
-        (filed_numbers, "completed")
+        FollowupReport {
+            proposal_count: Some(proposal_count),
+            filed_numbers,
+        }
     }
 
     async fn log_stage7_error(

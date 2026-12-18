@@ -709,18 +709,9 @@ impl From<GraphqlThreadComment> for PrReviewThreadComment {
             id: c.id,
             database_id: c.database_id,
             commit_id: c.commit.map(|commit| commit.oid),
-            author: c.author.map_or_else(
-                || "unknown".to_string(),
-                |a| {
-                    if a.typename.as_deref() == Some("Bot")
-                        && !a.login.to_ascii_lowercase().ends_with("[bot]")
-                    {
-                        format!("{}[bot]", a.login)
-                    } else {
-                        a.login
-                    }
-                },
-            ),
+            author: c
+                .author
+                .map_or_else(|| "unknown".to_string(), GraphqlActor::into_login),
             author_association: parse_author_association(c.author_association.as_deref()),
             body: c.body,
             created_at: c.created_at,
@@ -738,6 +729,18 @@ struct GraphqlActor {
     #[serde(rename = "__typename", default)]
     typename: Option<String>,
     login: String,
+}
+
+impl GraphqlActor {
+    fn into_login(self) -> String {
+        if self.typename.as_deref() == Some("Bot")
+            && !self.login.to_ascii_lowercase().ends_with("[bot]")
+        {
+            format!("{}[bot]", self.login)
+        } else {
+            self.login
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3162,20 +3165,23 @@ impl<E: GhExecutor> GhClient<E> {
         &self,
         node_id: Option<&str>,
     ) -> Result<DraftTransitionOutcome, GhError> {
-        self.transition_draft(node_id, false).await
+        self.transition_draft(node_id, false, RequestPolicy::SingleAttempt)
+            .await
     }
 
     pub async fn convert_pr_to_draft(
         &self,
         node_id: Option<&str>,
     ) -> Result<DraftTransitionOutcome, GhError> {
-        self.transition_draft(node_id, true).await
+        self.transition_draft(node_id, true, RequestPolicy::SingleAttempt)
+            .await
     }
 
     async fn transition_draft(
         &self,
         node_id: Option<&str>,
         draft: bool,
+        policy: RequestPolicy<'_>,
     ) -> Result<DraftTransitionOutcome, GhError> {
         let Some(id) = node_id.filter(|id| !id.trim().is_empty()) else {
             return Ok(DraftTransitionOutcome::UnsupportedPlan {
@@ -3192,7 +3198,7 @@ impl<E: GhExecutor> GhClient<E> {
         );
         let payload = serde_json::json!({ "query": query, "variables": { "id": id } });
         let resp = self
-            .api_request("POST", "/graphql", Some(&payload), false)
+            .request("POST", "/graphql", Some(&payload), false, policy)
             .await?;
         let parsed: GraphqlResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
@@ -4779,6 +4785,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observation_ready_never_retries_an_ambiguous_write() {
+        use fabrica_core::agent::ObservationPort;
+        let client = check_client(vec![GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 503 Service Unavailable\r\n\r\n{}".into(),
+            stderr: String::new(),
+        }]);
+        assert!(client.promote("PR_2").await.is_err());
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let payload: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_ref().unwrap()).unwrap();
+        assert_eq!(payload["variables"], serde_json::json!({"id": "PR_2"}));
+        assert!(
+            payload["query"]
+                .as_str()
+                .unwrap()
+                .contains("markPullRequestReadyForReview")
+        );
+    }
+
+    #[tokio::test]
     async fn observation_stops_before_dispatch_after_runner_lease_loss() {
         use fabrica_core::agent::ObservationPort;
 
@@ -4801,7 +4829,12 @@ mod tests {
             http_200_with_headers("", r#"{"total_count":1,"statuses":[]}"#),
         ]);
         for kind in [CiCheckKind::CheckRun, CiCheckKind::CommitStatus] {
-            assert!(client.checks("example/demo", "abc", kind).await.is_err());
+            assert!(
+                client
+                    .checks("example/demo", "abc", kind, CiReadMode::Poll)
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -4837,7 +4870,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             client
-                .checks(repo, "abc", CiCheckKind::CheckRun)
+                .checks(repo, "abc", CiCheckKind::CheckRun, CiReadMode::Poll)
                 .await
                 .unwrap(),
             Vec::<CheckRunInfo>::new()

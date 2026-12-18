@@ -9,12 +9,13 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
     IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
-    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome,
+    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, Tier1Backlog,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
-    BacklogMutation, ClaimConwipLimit, DependencySource, PrerequisiteStateEvaluation,
-    WorkGraphCapabilities, evaluate_live_prerequisite_state, parse_backlog_document,
+    BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
+    PrerequisiteStateEvaluation, WorkGraphCapabilities, evaluate_live_prerequisite_state,
+    parse_backlog_document,
 };
 use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
@@ -972,6 +973,25 @@ impl<E: GhExecutor> GitHubBacklogAdapter<E, SystemLockRuntime> {
 }
 
 impl<E: GhExecutor, R: LockRuntime + Clone> GitHubBacklogAdapter<E, R> {
+    fn report_schema_error(
+        &self,
+        corr: &CorrelationContext,
+        backlog_issue_number: u64,
+        error: &BacklogSchemaError,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("backlog_issue".to_string(), json!(backlog_issue_number));
+        fields.insert("reason_code".to_string(), json!(error.reason_code()));
+        fields.insert("details".to_string(), json!(error.details()));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Error,
+            events::BACKLOG_SCHEMA_ERROR,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn with_runtime(
         gh: Arc<GhClient<E>>,
@@ -1086,17 +1106,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             let doc = match parse_backlog_document(&body, Some(repo)) {
                 Ok(doc) => doc,
                 Err(schema_err) => {
-                    let mut fields = Map::new();
-                    fields.insert("backlog_issue".to_string(), json!(backlog_issue_number));
-                    fields.insert("reason_code".to_string(), json!(schema_err.reason_code()));
-                    fields.insert("details".to_string(), json!(schema_err.details()));
-                    self.telemetry.emit(LogRecord::new(
-                        LogLevel::Error,
-                        events::BACKLOG_SCHEMA_ERROR,
-                        corr,
-                        Utc::now(),
-                        fields,
-                    ));
+                    self.report_schema_error(corr, backlog_issue_number, &schema_err);
                     return Ok(BacklogScanResult::MarkdownSchemaError(schema_err));
                 }
             };
@@ -1221,12 +1231,12 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         })
     }
 
-    fn list_owned_backlog_issues<'a>(
+    fn tier1_backlog<'a>(
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
         owner_login: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
         Box::pin(async move {
             let backlog_issue_number = require_issue_target(target)?;
             let issue = self
@@ -1235,33 +1245,20 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
             let body = issue.body.unwrap_or_default();
-            let Ok(doc) = parse_backlog_document(&body, Some(repo)) else {
-                return Ok(Vec::new());
-            };
-            let normalized_owner = owner_login.trim().trim_start_matches('@');
-            let mut owned = Vec::new();
-            for row in &doc.rows {
-                let Some(conwip_owner) = row.conwip_owner.as_deref() else {
-                    continue;
-                };
-                if !conwip_owner
-                    .trim()
-                    .trim_start_matches('@')
-                    .eq_ignore_ascii_case(normalized_owner)
-                {
-                    continue;
-                }
-                if let Some(issue_number) = row.parsed_issue_number() {
-                    let subsystems = doc
-                        .find_valid_row(issue_number)
-                        .map_or_default(|(_, _, v)| v.subsystems.clone());
-                    owned.push(EligibleBacklogItem {
-                        issue_number,
-                        subsystems,
-                    });
+            match parse_backlog_document(&body, Some(repo)) {
+                Ok(doc) => Ok(Tier1Backlog::from_document(&doc, owner_login)),
+                Err(error) => {
+                    let corr = CorrelationContext {
+                        repo: repo.into(),
+                        agent: self.holder.clone(),
+                        run_id: self.run_id.clone(),
+                        ..Default::default()
+                    };
+                    self.report_schema_error(&corr, backlog_issue_number, &error);
+                    // Without a usable table, existing PRs can still resume by authorship.
+                    Ok(Tier1Backlog::default())
                 }
             }
-            Ok(owned)
         })
     }
 

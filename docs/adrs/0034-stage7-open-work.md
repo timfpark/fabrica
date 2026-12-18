@@ -27,11 +27,14 @@ Issue and completed pair, not the work items referenced by the backlog.
 Recent diffs measured 1,147 bytes (`282660e`) and 116,260 bytes (`5cf28b9`)
 against their parents. Keep existing merge budgets first, then fit the entire
 index and comparison instructions under `total_prompt_bytes` (196,608 by
-default), even with replacement templates. At 512 UTF-8 bytes per body, 100
-excerpts cost at most 51,200 bytes before titles, escaping and framing. Mark
-truncation, wrap the index as untrusted data and count actual rendered bytes.
-If the index cannot fit, skip instead of dropping work. The session can clarify
-up to five plausible matches using existing read-only access.
+default), even with replacement templates. At 279 items, fixed 512-byte excerpts
+cost 176,974 rendered bytes, leaving less than the 22,989 bytes needed for the
+guide and ADR index alone. Instead, start at 512 UTF-8 bytes per body and
+reduce the shared cap to fit the remaining space, measuring the rendered
+index including JSON escaping, truncation markers and untrusted framing.
+Keep every number and title. If even a 128-byte cap cannot fit, skip rather
+than drop items or reduce long bodies to titles and markers. The session can
+clarify up to five plausible matches using existing read-only access.
 
 Compare trigger, cause and intended fix. Prefer citing covered numbers in
 `summary` over emitting proposals. Within the existing zero-to-five proposal
@@ -42,4 +45,6 @@ The snapshot cannot serialize concurrent discoveries. The runner alone files
 for human triage; it does not comment on matches or change prioritization.
 
 Report counts and the redacted summary in `followup.discovery` and skipped
-checks in `followup.failed`. See [operator verification](../operations.md#checking-stage-7-discovery).
+checks in `followup.failed`. Count only eligible, deduplicated proposals in
+[completion telemetry](./0003-stage-prompts-contracts-observability.md#stage-7-follow-up-counts).
+See [operator verification](../operations.md#checking-stage-7-discovery).
