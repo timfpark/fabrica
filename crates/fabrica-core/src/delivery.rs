@@ -135,7 +135,16 @@ impl DeliveryEvidence {
         actor: &str,
     ) -> Result<(), String> {
         self.check(config, &previous.default_branch)?;
-        if self != previous {
+        // The live check above verifies the target and required producers. Optional
+        // jobs, retries and result order belong to a particular group, not policy.
+        if self.rules != previous.rules
+            || self.allowed_methods != previous.allowed_methods
+            || self.auto_merge_enabled != previous.auto_merge_enabled
+            || self.queue != previous.queue
+            || self.classic_checks != previous.classic_checks
+            || self.supported != previous.supported
+            || self.granted != previous.granted
+        {
             return Err(
                 "GitHub delivery evidence changed since preflight; recheck rules and grants".into(),
             );

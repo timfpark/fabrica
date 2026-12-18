@@ -18,6 +18,13 @@ const TARGET: &str = r"query DeliveryCapabilities($owner: String!, $name: String
   }
 ";
 
+const WORKFLOW_TREES: &str = r"query DeliveryWorkflows($owner: String!, $name: String!, $group: String!, $base: String!) {
+  repository(owner: $owner, name: $name) {
+    group: object(expression: $group) { ... on Tree { oid } }
+    base: object(expression: $base) { ... on Tree { oid } }
+  }
+}";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
@@ -242,6 +249,55 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    async fn verify_group_base(&self, repo: &str, sha: &str, base: &str) -> Result<(), GhError> {
+        if !is_valid_sha40(sha) || !is_valid_sha40(base) {
+            return Err(GhError::Json("invalid merge group or base SHA".into()));
+        }
+        if sha == base {
+            return Ok(());
+        }
+        // A batch can have another group as its first parent, and squash/rebase can
+        // advance the target without landing the synthetic commit itself.
+        let comparison: Value = self
+            .delivery_get(&format!("/repos/{repo}/compare/{base}...{sha}?per_page=1"))
+            .await?;
+        if comparison["base_commit"]["sha"] != base
+            || !comparison["merge_base_commit"]["sha"]
+                .as_str()
+                .is_some_and(is_valid_sha40)
+        {
+            return Err(GhError::Json(
+                "cannot verify a common ancestor of the merge group and target".into(),
+            ));
+        }
+
+        // Compare complete workflow trees, not the compare endpoint's capped file list.
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json("expected owner/name".into()))?;
+        let result: GraphqlResponse = self
+            .query_graphql(&json!({
+                "query": WORKFLOW_TREES,
+                "variables": {
+                    "owner": owner, "name": name,
+                    "group": format!("{sha}:.github/workflows"),
+                    "base": format!("{base}:.github/workflows")
+                }
+            }))
+            .await?;
+        if !result.errors.is_empty() {
+            return Err(self.graphql_error(&result.errors, "merge group workflows"));
+        }
+        let trees = &result.data["repository"];
+        let group = trees["group"]["oid"].as_str();
+        if !group.is_some_and(is_valid_sha40) || group != trees["base"]["oid"].as_str() {
+            return Err(GhError::Json(
+                "cannot verify matching merge group and target workflows; verify group CI on the current workflows".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn merge_group_checks(
         &self,
         repo: &str,
@@ -255,6 +311,7 @@ impl<E: GhExecutor> GhClient<E> {
         #[derive(Deserialize)]
         struct Run {
             event: String,
+            status: String,
             head_branch: String,
             head_sha: String,
         }
@@ -275,32 +332,22 @@ impl<E: GhExecutor> GhClient<E> {
             total_count: usize,
             statuses: Vec<Status>,
         }
-        // Only accept a real checks_requested group on the current base. Never pool producers
-        // across SHAs or walk unbounded history looking for a formerly working configuration.
+        // Never pool producers across SHAs or search older groups for missing checks.
         let runs: Runs = self
             .delivery_get(&format!(
-                "/repos/{repo}/actions/runs?event=merge_group&per_page=100"
+                "/repos/{repo}/actions/runs?event=merge_group&status=completed&per_page=100"
             ))
             .await?;
         let prefix = format!("gh-readonly-queue/{branch}");
         let run = runs.workflow_runs.into_iter().find(|run| {
             run.event == "merge_group"
+                && run.status == "completed"
                 && run.head_branch.rsplit_once('/').is_some_and(|(target, _)| target == prefix)
         }).ok_or_else(|| {
-            GhError::Json("no merge_group Actions run for the target in the latest 100 runs; verify group CI".into())
+            GhError::Json("no target run in the latest 100 completed merge_group Actions runs; verify group CI".into())
         })?;
         let sha = run.head_sha;
-        if !is_valid_sha40(&sha) || !is_valid_sha40(base) {
-            return Err(GhError::Json("invalid merge group or base SHA".into()));
-        }
-        let commit: Value = self
-            .delivery_get(&format!("/repos/{repo}/commits/{sha}"))
-            .await?;
-        if commit["sha"] != sha || commit["parents"][0]["sha"] != base {
-            return Err(GhError::Json(
-                "merge group does not cover the current default-branch tip".into(),
-            ));
-        }
+        self.verify_group_base(repo, &sha, base).await?;
         let path = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
         let mut total = 0;
         let (runs, _) = self
