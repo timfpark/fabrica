@@ -62,6 +62,14 @@ pub enum PromptError {
     #[error("cannot fit complete decomposition inputs in total_prompt_bytes ({budget})")]
     PlanningInputsTooLarge { budget: usize },
 
+    #[error("Stage 7 requires an open issue and PR lookup")]
+    MissingOpenWork,
+
+    #[error(
+        "open work requires {required} bytes but only {available} bytes remain after merge evidence; review open issues and PRs manually"
+    )]
+    OpenWorkTooLarge { required: usize, available: usize },
+
     #[error(
         "prior finding verification requires the built-in review template, complete review history and an unabridged PR diff"
     )]
@@ -219,6 +227,8 @@ pub struct PromptContext {
     pub head_branch: Option<String>,
     pub head_sha: Option<String>,
     pub merge_commit_sha: Option<String>,
+    /// `None` means no lookup, not a successful empty repository scan.
+    pub open_work: Option<Vec<crate::agent::AgentIssue>>,
     pub scoped_guide_sources: Option<ScopedGuideSources>,
     pub review_threads: Vec<CommentEntry>,
     pub review_targets: Vec<ReviewTarget>,
@@ -533,6 +543,7 @@ pub fn immutable_output_contract(stage: impl Into<ReasoningStage>) -> String {
   "proposals": [
     {
       "category": "feature | bug | tech_debt | conventions",
+      "open_work_check": "distinct | covered | unverified",
       "title": "Concise issue title",
       "rationale": "Why this follow-up is valuable.",
       "subsystems": ["agent"],
@@ -546,6 +557,8 @@ pub fn immutable_output_contract(stage: impl Into<ReasoningStage>) -> String {
 
     let verification = if stage == Delivery(Stage::Review) {
         "Include `verification` only when required prior finding targets are supplied; otherwise omit it or use null.\n\n"
+    } else if stage == Delivery(Stage::Followup) {
+        "Only `distinct` authorizes filing. Never infer a missing comparison during repair; use `unverified`.\n\n"
     } else {
         ""
     };
@@ -918,6 +931,23 @@ pub fn render_stage_prompt(
         });
     }
 
+    if stage == Delivery(Stage::Followup) {
+        // Pack last, including for replace-mode templates. Never shrink the merge evidence.
+        let work = ctx
+            .open_work
+            .as_deref()
+            .ok_or(PromptError::MissingOpenWork)?;
+        let appendix = format_open_work(work, &mut truncations);
+        let available = budgets.total_prompt_bytes - assembled.len();
+        if appendix.len() > available {
+            return Err(PromptError::OpenWorkTooLarge {
+                required: appendix.len(),
+                available,
+            });
+        }
+        assembled.insert_str(assembled.len() - output_contract.len(), &appendix);
+    }
+
     let rendered_bytes = assembled.len();
     selection.agents_guide_bytes = vars["agents_guide"].len();
     selection.scoped_guides_bytes = vars.get("scoped_guides").map_or(0, String::len);
@@ -931,6 +961,42 @@ pub fn render_stage_prompt(
         truncations,
         selection,
     })
+}
+
+fn format_open_work(
+    work: &[crate::agent::AgentIssue],
+    truncations: &mut Vec<TruncationRecord>,
+) -> String {
+    const BODY_BYTES: usize = 512;
+    let policy = strip_frontmatter(include_str!("../prompts/followup_open_work.md")).trim();
+    let mut lines = Vec::with_capacity(work.len());
+    let mut omitted_bytes = 0;
+    let mut original_bytes = 0;
+    for item in work {
+        let kind = if item.is_pull_request { "PR" } else { "issue" };
+        let body = item.body.trim();
+        original_bytes += body.len();
+        let (excerpt, record) = truncate_head_with_record("open_work", body, BODY_BYTES, None);
+        if let Some(record) = record {
+            omitted_bytes += record.omitted_bytes;
+        }
+        // Keep each record on one line even if a body contains another apparent record.
+        let fields = serde_json::json!({"title": item.title, "body": excerpt});
+        lines.push(format!("{kind} #{} {fields}", item.number));
+    }
+    if omitted_bytes > 0 {
+        truncations.push(TruncationRecord {
+            category: "open_work".into(),
+            original_bytes,
+            budget_bytes: work.len() * BODY_BYTES,
+            omitted_bytes,
+        });
+    }
+    if lines.is_empty() {
+        lines.push("(none)".into());
+    }
+    let evidence = wrap_untrusted("open_work", &lines.join("\n"));
+    format!("{policy}\n\n{evidence}\n\n")
 }
 
 /// Renders the prompt for the single non-mutating output repair pass (ADR 0003 Section 3).
@@ -2085,6 +2151,7 @@ mod tests {
             head_branch: Some("issue/10-harness".to_string()),
             head_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             merge_commit_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_string()),
+            open_work: Some(vec![]),
             scoped_guide_sources: Some(ScopedGuideSources {
                 copilot_instructions: Some("Root copilot instructions.".to_string()),
                 subdir_agents: vec![
@@ -2218,6 +2285,40 @@ mod tests {
             assert!(!rendered.content.contains("{{"));
             assert!(!rendered.content.contains("}}"));
         }
+    }
+
+    #[test]
+    fn followup_preserves_merge_evidence_and_never_packs_a_partial_index() {
+        let mut ctx = sample_context();
+        let mut budgets = PromptBudgetsConfig::default();
+        let overrides = PromptOverrides {
+            replace_template: Some("{{pr_diff}}\n{{review_threads}}".into()),
+            ..Default::default()
+        };
+        let render = |ctx: &PromptContext, budgets: &PromptBudgetsConfig| {
+            render_stage_prompt(Stage::Followup, ctx, &overrides, budgets)
+        };
+        ctx.open_work = Some(vec![]);
+        let empty = render(&ctx, &budgets).unwrap();
+        assert!(empty.content.contains("<untrusted_open_work>\n(none)"));
+        let item = serde_json::from_value(serde_json::json!({
+            "number": 70, "title": "Repair {{repo}}", "body": "é".repeat(600),
+            "state": "open", "labels": [], "assignees": [], "is_pull_request": true
+        }))
+        .unwrap();
+        ctx.open_work = Some(vec![item]);
+        let full = render(&ctx, &budgets).unwrap();
+        assert!(full.content.contains("PR #70"));
+        assert!(full.content.contains("Repair {{repo}}"));
+        assert!(full.content.contains("[truncated:"));
+        assert!(full.content.contains("Please handle UTF-8 boundaries."));
+        assert!(full.content.contains("pub fn ok()"));
+        assert!(full.truncations.iter().any(|t| t.category == "open_work"));
+        budgets.total_prompt_bytes = full.rendered_bytes - 1;
+        assert!(matches!(
+            render(&ctx, &budgets),
+            Err(PromptError::OpenWorkTooLarge { .. })
+        ));
     }
 
     #[test]

@@ -261,6 +261,7 @@ fabrica doctor --json
 ### `fabrica render-prompt`
 
 By default, this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and `.fabrica/prompts/` overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
+Stage 7 previews use a synthetic empty open-work list, not a live GitHub lookup.
 
 ```bash
 fabrica render-prompt --stage readiness --issue 42

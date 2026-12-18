@@ -576,6 +576,34 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 * **Resuming after `needs-human`:** The latest removal of `needs-human` from the PR by a non-author human outside the pool with current `write`, `maintain` or `admin` permission starts a new retry window for feedback, CI fixes, syncs and review failures ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
 * **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
 
+### Checking Stage 7 discovery
+
+No onboarding changes, new permissions or settings are needed. After merge the
+runner uses its existing Issues and Pull requests access to list open work,
+including drafts, held, prioritized and `needs-triage` items. It skips the
+Backlog Issue and completed pair. The lookup allows 15 seconds and three
+uncached pages of 100 items, without retries. The existing read-only session
+gets numbers, titles and up to 512 UTF-8 bytes per body, with omissions marked.
+It may use up to five targeted read-only views to clarify plausible matches
+if read access is provisioned. It compares triggers, causes and fixes, not
+keywords. Only `open_work_check: distinct` permits filing.
+
+On the next normal delivery, compare `followup.discovery` counts and redacted
+summary with `gh issue list --state open --limit 300` and
+`gh pr list --state open --limit 300` in the repository. Check
+`issue.completed.followup_issue_numbers` against the new `needs-triage` issues.
+The snapshot is not a lock against simultaneous filings. Measure overlap among
+new filings on subsequent deliveries, tracking skipped comparisons separately;
+do not replay merges or bulk-edit old tickets.
+
+For `followup.failed` with `open_work_unavailable`, check access, pagination and
+`gh api rate_limit`. For `open_work_incomplete`, compare the reported bytes with
+`prompts.budgets.total_prompt_bytes`: the index never displaces merge evidence.
+Both skip discovery without posting a comment. For `open_work_unverified`,
+inspect the cited work manually; independently verified proposals can still
+be filed. A skipped discovery emits `issue.completed` with
+`outcome: completed_followup_skipped`, not a successful no-match result.
+
 ### Releasing a paired hold
 
 1. Resolve the escalation and check both timelines for independent pauses. A non-author human outside the pool with current `write`, `maintain` or `admin` access removes `needs-human` **on the PR**. Do not remove `require-human-merge` or dismiss reviews to resume work.

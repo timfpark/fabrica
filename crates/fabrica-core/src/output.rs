@@ -466,8 +466,19 @@ pub enum FollowupCategory {
     Conventions,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenWorkCheck {
+    Distinct,
+    Covered,
+    #[default]
+    Unverified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowupProposal {
+    #[serde(default)]
+    pub open_work_check: OpenWorkCheck,
     pub category: FollowupCategory,
     pub title: String,
     pub rationale: String,

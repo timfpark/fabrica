@@ -1,6 +1,6 @@
 use super::*;
 
-fn approved_pr(head: &str) -> FakeGitHubState {
+pub(super) fn approved_pr(head: &str) -> FakeGitHubState {
     let mut state = FakeGitHubState::default();
     let mut pr = make_pr(110, 13, "agent-alpha", head, &[], &[]);
     pr.head_ref = "feature".into();

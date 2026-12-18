@@ -273,6 +273,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn followup_open_work<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .followup_open_work(repo)
+                .await
+                .map(|items| items.into_iter().map(map_issue).collect())
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn get_issue_uncached<'a>(
         &'a self,
         repo: &'a str,

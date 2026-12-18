@@ -3929,7 +3929,7 @@ impl IssueAgentRunner {
             .map_err(|e| AgentError::Prompt(e.to_string()))
     }
 
-    fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
+    pub(crate) fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
         self.ports
             .git
             .load_prompt_overrides(&self.config.prompts.dir, stage)
@@ -4525,6 +4525,7 @@ mod tests {
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
+    mod stage7_open_work;
     mod tier1_reclaim;
     mod wakeup;
 
@@ -4675,6 +4676,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
         links: Vec<IssueLinkMutation>,
@@ -4896,6 +4898,20 @@ mod tests {
                     return Err(AgentPortError::GitHub(error));
                 }
                 Ok(state.open_prs.clone())
+            })
+        }
+
+        fn followup_open_work<'a>(
+            &'a self,
+            _repo: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .followup_work
+                    .take()
+                    .unwrap_or_else(|| Ok(vec![]))
             })
         }
 
@@ -8058,6 +8074,12 @@ mod tests {
             r: &'a str,
         ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
             self.inner.list_open_prs(r)
+        }
+        fn followup_open_work<'a>(
+            &'a self,
+            r: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            self.inner.followup_open_work(r)
         }
         fn get_issue_uncached<'a>(
             &'a self,
@@ -20397,6 +20419,7 @@ mod tests {
                         .to_string(),
                     proposals: vec![
                         FollowupProposal {
+                            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
                             category: FollowupCategory::Conventions,
                             title: "Document Stage 6 merge gate in AGENTS.md".to_string(),
                             rationale: "Review caught undocumented reserved-path expectation."
@@ -20406,6 +20429,7 @@ mod tests {
                             source_refs: vec!["PR #101 review".to_string()],
                         },
                         FollowupProposal {
+                            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
                             category: FollowupCategory::Feature,
                             title: "Add OTLP batch retry backoff".to_string(),
                             rationale: "Deferred out of scope.".to_string(),
