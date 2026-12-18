@@ -142,7 +142,10 @@ where
 
 pub(crate) fn scrubbed_git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_dir).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV);
     // Never leak Copilot credentials into Git subprocesses.
     strip_copilot_env_vars(&mut cmd, std::env::vars().map(|(k, _)| k));
     cmd
@@ -305,6 +308,21 @@ pub fn fetch_pr_commit_for_branch_with_token(
     gh_token: Option<&SecretString>,
 ) -> Result<(), WorktreeError> {
     let _ = refresh_origin_branch_with_token(repo_root, default_branch, gh_token)?;
+    ensure_pr_commit(repo_root, pr_number, head_sha, head_ref, gh_token)
+}
+
+pub(crate) fn ensure_pr_commit(
+    repo_root: &Path,
+    pr_number: u64,
+    head_sha: &str,
+    head_ref: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<(), WorktreeError> {
+    if !fabrica_core::attempt::is_valid_sha40(head_sha) {
+        return Err(WorktreeError::InvariantViolation(
+            "PR requires a full head SHA".into(),
+        ));
+    }
     let commit_spec = format!("{head_sha}^{{commit}}");
     if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
         return Ok(());
@@ -425,12 +443,26 @@ pub fn is_origin_branch_ancestor_with_token(
     default_branch: &str,
     gh_token: Option<&SecretString>,
 ) -> Result<bool, WorktreeError> {
-    let _ = refresh_origin_branch_with_token(workdir, default_branch, gh_token)?;
-    let remote_ref = origin_branch_ref(default_branch);
-    let status = scrubbed_git_command(workdir)
-        .args(["merge-base", "--is-ancestor", &remote_ref, "HEAD"])
-        .status()?;
-    Ok(status.success())
+    let target = refresh_origin_branch_with_token(workdir, default_branch, gh_token)?;
+    is_ancestor(workdir, &target, "HEAD")
+}
+
+pub(crate) fn is_ancestor(workdir: &Path, target: &str, head: &str) -> Result<bool, WorktreeError> {
+    if !fabrica_core::attempt::is_valid_sha40(target) {
+        return Err(WorktreeError::InvariantViolation(
+            "Sync requires a full target SHA".into(),
+        ));
+    }
+    let args = ["merge-base", "--is-ancestor", target, head];
+    let output = scrubbed_git_command(workdir).args(args).output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(WorktreeError::GitCommand {
+            args: args.into_iter().map(str::to_owned).collect(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        }),
+    }
 }
 
 /// Returns `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
@@ -465,13 +497,20 @@ pub fn merge_origin_branch_with_token(
     default_branch: &str,
     gh_token: Option<&SecretString>,
 ) -> Result<MergeOriginMainResult, WorktreeError> {
-    if is_origin_branch_ancestor_with_token(workdir, default_branch, gh_token)? {
+    let target = refresh_origin_branch_with_token(workdir, default_branch, gh_token)?;
+    merge_sync_target(workdir, &target)
+}
+
+pub(crate) fn merge_sync_target(
+    workdir: &Path,
+    target: &str,
+) -> Result<MergeOriginMainResult, WorktreeError> {
+    if is_ancestor(workdir, target, "HEAD")? {
         return Ok(MergeOriginMainResult::AlreadyUpToDate);
     }
 
-    let remote_ref = origin_branch_ref(default_branch);
     let output = scrubbed_git_command(workdir)
-        .args(["merge", "--no-edit", &remote_ref])
+        .args(["merge", "--no-edit", target])
         .output()?;
 
     if output.status.success() {
@@ -479,20 +518,45 @@ pub fn merge_origin_branch_with_token(
         return Ok(MergeOriginMainResult::MergedCleanly { new_head_sha });
     }
 
-    let unmerged_raw = run_git(workdir, &["diff", "--name-only", "--diff-filter=U"])?;
-    let conflict_files: Vec<String> = unmerged_raw
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    let unmerged = run_git_bytes(
+        workdir,
+        &["diff", "--name-only", "--diff-filter=U", "-z"],
+        None,
+    )?;
+    let names = String::from_utf8(unmerged)
+        .map_err(|_| WorktreeError::InvariantViolation("Non-UTF-8 merge conflict path".into()))?;
+    let conflict_files: Vec<_> = names.split_terminator('\0').map(str::to_owned).collect();
 
     if !conflict_files.is_empty() {
+        // Unmerged index entries also include binaries and structural conflicts. Only
+        // a combined text hunk gives conflict_resolution both sides to reconcile.
+        for path in &conflict_files {
+            let diff = run_git_raw(
+                workdir,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--cc",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                    path,
+                ],
+            )?;
+            if !diff.lines().any(|line| line.starts_with("@@@ ")) {
+                return Ok(MergeOriginMainResult::NonTextualConflicts);
+            }
+        }
         return Ok(MergeOriginMainResult::Conflicts { conflict_files });
     }
 
     Err(WorktreeError::GitCommand {
-        args: vec!["merge".to_string(), "--no-edit".to_string(), remote_ref],
+        args: vec![
+            "merge".to_string(),
+            "--no-edit".to_string(),
+            target.to_owned(),
+        ],
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
     })
 }
@@ -1910,6 +1974,25 @@ mod tests {
         assert_eq!(gate.matched_paths, [reserved]);
         assert!(compute_pr_diff(&clone, "missing", &head).is_err());
         assert!(compute_pr_diff(&clone, "main", &head[..12]).is_err());
+    }
+
+    #[test]
+    fn stage5c_binary_conflict_is_not_a_text_resolution_request() {
+        let (_tmp, _, repo) = init_origin_and_clone();
+        let write = |data: &[u8]| {
+            std::fs::write(repo.join("asset"), data).unwrap();
+            git(&repo, &["add", "asset"]);
+            git(&repo, &["commit", "-m", "chore: change asset"]);
+            current_head_sha(&repo).unwrap()
+        };
+        let base = write(b"base\0");
+        let target = write(b"target\0");
+        git(&repo, &["switch", "--detach", &base]);
+        write(b"head\0");
+        assert_eq!(
+            merge_sync_target(&repo, &target).unwrap(),
+            MergeOriginMainResult::NonTextualConflicts
+        );
     }
 
     #[test]

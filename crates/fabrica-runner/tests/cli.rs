@@ -56,6 +56,32 @@ fn doctor_fails_fast_on_unsupported_config_version_and_redacts_secrets() {
 }
 
 #[test]
+fn doctor_rejects_unavailable_merge_policies_in_explicit_config() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("merge.yml");
+    for (field, value) in [
+        ("mode", "auto_merge"),
+        ("mode", "merge_queue"),
+        ("update_branch", "server_first"),
+    ] {
+        std::fs::write(&config, format!("version: 1\nmerge: {{{field}: {value}}}")).unwrap();
+        let output = fabrica_bin()
+            .args(["doctor", "--offline", "--json", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["checks"].as_array().unwrap().iter().any(|check| {
+            check["status"] == "fail"
+                && check["detail"].as_str().is_some_and(|detail| {
+                    detail.contains(&format!("merge.{field}")) && detail.contains(value)
+                })
+        }));
+    }
+}
+
+#[test]
 fn doctor_rejects_disabled_heartbeat_when_telemetry_api_url_configured_and_redacts_ingest_token() {
     let dir = tempdir().unwrap();
     let cfg_path = dir.path().join("bad-telemetry.yml");
@@ -178,22 +204,45 @@ elif [[ "$ARGS" == *"/user"* ]]; then
   cat <<'JSON'
 {{"login":"agent-alpha","type":"User"}}
 JSON
+elif [[ "$ARGS" == *"GET /versions"* ]]; then
+  hdr "200 OK"; echo '["2022-11-28"]'
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
-  if [[ "$BODY_DATA" == *"isPinned"* ]]; then
+  if [[ "$BODY_DATA" == *"DeliveryCapabilities"* ]]; then
+    queue=null; permission=WRITE; squash=true
+    case "${{TEST_DELIVERY:-}}" in
+      queue) queue='{{"configuration":{{"mergeMethod":"SQUASH","mergingStrategy":"ALLGREEN"}}}}' ;;
+      permission) permission=READ ;;
+      method) squash=false ;;
+      unknown) echo '{{"errors":[{{"message":"unavailable"}}]}}'; exit 0 ;;
+    esac
+    echo '{{"data":{{"repository":{{"nameWithOwner":"acme/demo","defaultBranchRef":{{"name":"trunk","branchProtectionRule":null}},"isArchived":false,"isDisabled":false,"viewerPermission":"'"$permission"'","squashMergeAllowed":'"$squash"',"mergeCommitAllowed":true,"rebaseMergeAllowed":true,"autoMergeAllowed":false,"mergeQueue":'"$queue"'}}}}}}'
+  elif [[ "$BODY_DATA" == *"isPinned"* ]]; then
     pinned=true
     if [[ -f "$HOME/backlog" && ! -f "$HOME/pinned" ]]; then pinned=false; fi
     printf '{{"data":{{"repository":{{"issue":{{"isPinned":%s}}}}}}}}' "$pinned"
   elif [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
+    if [[ -f "$HOME/linked" ]]; then cat "$HOME/linked"; exit 0; fi
+    if [[ -f "$HOME/states" ]]; then
+      cat "$HOME/states"
+      if [[ -f "$HOME/next-states" ]]; then mv "$HOME/next-states" "$HOME/states"; fi
+      exit 0
+    fi
     cat <<'JSON'
 {batch_states_resp}
 JSON
+  elif [[ "$BODY_DATA" == *"blockedBy"* && -n "${{DENY_PROBE:-}}" ]]; then
+    echo '{{"errors":[{{"type":"FORBIDDEN","message":"fixture-private-error"}}]}}'
   else
     cat <<'JSON'
 {graphql_probe_resp}
 JSON
   fi
 elif [[ "$ARGS" == *"/dependencies/blocked_by"* ]]; then
+  if [[ "$ARGS" == *"/issues/12/"* ]]; then
+    hdr "403 Forbidden"; echo '{{"message":"fixture-private-error"}}'; exit 1
+  fi
+  if [[ -f "$HOME/after-link" ]]; then cp "$HOME/after-link" "$HOME/linked"; fi
   hdr "201 Created"
   printf '{{}}'
 elif [[ "$ARGS" == *"/git/ref/heads/trunk"* ]]; then
@@ -205,6 +254,37 @@ elif [[ "$ARGS" == *"/git/ref/heads/trunk"* ]]; then
 elif [[ "$ARGS" == *"/git/ref/heads/fabrica/onboard"* ]]; then
   if [[ ! -f "$HOME/branch" ]]; then hdr "404 Not Found"; echo '{{}}'; exit 1; fi
   hdr "200 OK"; echo '{{"object":{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/commits/trunk"* ]]; then
+  hdr "200 OK"; echo '{{"commit":{{"tree":{{"sha":"tree"}}}}}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/ref/fabrica/locks/runner/"* ]]; then
+  hdr "200 OK"
+  if [[ ! -f "$HOME/held" ]]; then
+    echo '{{"object":{{"sha":"candidate"}}}}'
+  elif [[ ! -f "$HOME/observed" ]]; then
+    touch "$HOME/observed"; echo '{{"object":{{"sha":"initial"}}}}'
+  else
+    echo '{{"object":{{"sha":"renewed"}}}}'
+  fi
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* && -f "$HOME/held" ]]; then
+  hdr "200 OK"; cat "$HOME/${{5##*/}}"
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/commits"* && "$BODY_DATA" == *"fabrica:lease "* ]]; then
+  hdr "201 Created"; echo '{{"sha":"candidate","message":"","committer":{{"date":"2026-12-15T11:00:00Z"}}}}'
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/refs"* && -f "$HOME/held" ]]; then
+  hdr "422 Conflict"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
+  hdr "204 No Content"
+elif [[ "$ARGS" == *"PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
+  if [[ -z "${{WAIT_FOR_REJECTION:-}}" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
+  touch "$HOME/rejected"
+  hdr "422 Conflict"; echo '{{}}'; exit 1
+elif [[ "$ARGS" == *"/issues?state=open&assignee="* ]]; then
+  if [[ -n "${{WAIT_FOR_REJECTION:-}}" ]]; then
+    for _ in {{1..100}}; do
+      if [[ -f "$HOME/rejected" ]]; then break; fi
+      sleep 0.05
+    done
+  fi
+  hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* ]]; then
   hdr "200 OK"
   if [[ "$ARGS" == *"/bbbbbbbb"* ]]; then
@@ -257,7 +337,12 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/7"* ]]; then
     hdr "403 Forbidden"; echo '{{"message":"fixture-private-error"}}'; exit 1
   fi
   hdr "200 OK"
-  if [[ -f "$HOME/backlog-issue" ]]; then cat "$HOME/backlog-issue"; exit 0; fi
+  if [[ -f "$HOME/backlog-issue" ]]; then
+    cat "$HOME/backlog-issue"
+    if [[ -f "$HOME/next-backlog" ]]; then mv "$HOME/next-backlog" "$HOME/backlog-issue"; fi
+    exit 0
+  fi
+  if [[ -n "${{TEST_FRESH:-}}" ]]; then echo '{starter_issue}'; exit 0; fi
   cat <<'JSON'
 {{"id":90007,"number":7,"title":"Backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
 JSON
@@ -277,6 +362,7 @@ elif [[ "$ARGS" == *"/codeowners/errors?ref="* ]]; then
   if [[ -f "$HOME/owner-errors" ]]; then cat "$HOME/owner-errors"; else echo '{{"errors":[]}}'; fi
 elif [[ "$ARGS" == *"/rules/branches/trunk?"* ]]; then
   if [[ "${{GH_TOKEN:-}}" == "fixture-denied" ]]; then hdr "403 Forbidden"; echo '{{}}'; exit 1; fi
+  if [[ -f "$HOME/next-rules" ]]; then mv "$HOME/next-rules" "$HOME/active"; hdr "200 OK"; echo '[]'; exit 0; fi
   if [[ -f "$HOME/active" ]]; then hdr "200 OK"; cat "$HOME/active"; exit 0; fi
   case "${{TEST_RULES:-}}" in
     plan) hdr "403 Forbidden"; echo '{{"message":"Upgrade to GitHub Pro"}}'; exit 1 ;;
@@ -295,7 +381,10 @@ elif [[ "$ARGS" == *"/rulesets?includes_parents=true"* ]]; then
     exit 0
   fi
   echo '[{{"id":1,"name":"org","source_type":"Organization","target":"branch","enforcement":"active"}},{{"id":2,"name":"local","source_type":"Repository","target":"branch","enforcement":"active"}}]'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/rulesets/42?"* && -f "$HOME/detail" ]]; then
+  hdr "200 OK"; cat "$HOME/detail"
 elif [[ "$ARGS" == *"/rulesets/1?"* ]]; then
+  if [[ -f "$HOME/parent" ]]; then hdr "200 OK"; cat "$HOME/parent"; exit 0; fi
   hdr "404 Not Found"; echo '{{}}'; exit 1
 elif [[ "$ARGS" == *"/rulesets/2?"* ]]; then
   hdr "200 OK"
@@ -340,6 +429,7 @@ fi
         batch_states_resp = batch_states_resp,
         graphql_probe_resp = graphql_probe_resp,
         backlog_body = backlog_body,
+        starter_issue = serde_json::json!({"number":7,"title":"Backlog","state":"open","body":fabrica_core::init::STARTER_BACKLOG_ISSUE_BODY}),
     );
 
     let fake_gh = bin_dir.join("gh");
@@ -443,9 +533,24 @@ mod onboard {
         "yes\ncargo test\nbuild, unit tests\n2\nrebase\n.fabrica/**,tools/check\n@acme/team\n";
 
     fn merged(dir: &Path) -> (Command, Value) {
+        fs::write(dir.join("backlog-issue"), backlog_issue("")).unwrap();
+        merged_with(dir, "")
+    }
+
+    fn backlog_issue(rows: &str) -> String {
+        json!({"number":7,"title":"Backlog","state":"open","body":format!("{STARTER_BACKLOG_ISSUE_BODY}{rows}")}).to_string()
+    }
+
+    fn merged_with(dir: &Path, extra: &str) -> (Command, Value) {
+        merged_config(dir, "", extra)
+    }
+
+    fn merged_config(dir: &Path, checks: &str, extra: &str) -> (Command, Value) {
         let mut cmd = checkout(dir);
         cmd.arg("--stdin").env("TEST_RULES", "empty");
-        let yaml = "version: 1\nchecks:\n  local_command: cargo test\nreview:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n";
+        let yaml = &format!(
+            "version: 1\nchecks:\n  local_command: cargo test\n{checks}review:\n  required_approvals: 2\nmerge:\n  strategy: rebase\n  require_human_paths: [.github/CODEOWNERS]\n# Fabrica required CI contexts: [\"build\",\"unit tests\"]\n{extra}"
+        );
         let mut files: Vec<_> = starter_repository_files(None)
             .into_iter()
             .map(|f| json!({"path":f.relative_path, "content":f.content}))
@@ -524,18 +629,39 @@ mod onboard {
         let addr = listener.local_addr().unwrap();
         cmd.env("FABRICA_GITHUB_API_BASE_URL", format!("http://{addr}"));
         let mut requests = Vec::new();
-        let read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
-        let write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
-        let app = |id: usize| json!({"id":id,"slug":format!("team-{}", APPS[id-1])});
+        let mut read = build_read_only_app_manifest("ro", "acme/demo", "").default_permissions;
+        let mut write = build_agent_app_manifest("agent", "acme/demo", "").default_permissions;
+        let requested = write.clone();
+        if dir.join("legacy-grants").exists() {
+            write.remove("checks");
+            write.remove("statuses");
+            read.remove("statuses");
+        }
+        let app = |id: usize| {
+            let permissions = if id == 5 {
+                &read
+            } else if failure == Some("approval") {
+                &requested
+            } else {
+                &write
+            };
+            json!({"id":id,"slug":format!("team-{}", APPS[id-1]),"permissions":permissions,
+                "owner":{"type":"Organization","login":"app-owners"}})
+        };
         let install = "GET /repos/acme/demo/installation ";
         for id in ids.into_iter().chain([5]) {
             requests.push(("GET /app ", app(id)));
-            requests.push((
-                install,
-                json!({"id":id,"permissions":if id==5 { &read } else { &write }}),
-            ));
+            let installation = if failure == Some("probe") && id == ids[0] {
+                json!({"id":id,"message":"fixture-incomplete"})
+            } else {
+                json!({"id":id,"permissions":if id==5 { &read } else { &write }})
+            };
+            requests.push((install, installation));
         }
-        if !matches!(failure, Some("protection" | "backlog")) {
+        if !matches!(
+            failure,
+            Some("protection" | "backlog" | "required" | "approval" | "probe")
+        ) {
             for id in ids {
                 let token = if failure == Some(APPS[id - 1]) {
                     "fixture-denied"
@@ -543,14 +669,24 @@ mod onboard {
                     "fixture-agent"
                 };
                 requests.push(("GET /app ", app(id)));
-                let grants = json!({"id":id,"permissions":write});
+                let mut live = write.clone();
+                if failure == Some("revoked") && id == ids[1] {
+                    live.remove("checks");
+                }
+                let grants = json!({"id":id,"permissions":live});
                 requests.push((install, grants.clone()));
                 requests.push((install, grants));
                 requests.push((
                     "POST /app/installations/",
-                    json!({"token":token,"permissions":write}),
+                    json!({"token":token,"permissions":live}),
                 ));
                 requests.push((install, json!({"id":5,"permissions":read})));
+                if !read.contains_key("statuses") && !dir.join("statuses-disabled").exists() {
+                    requests.push(("GET /app ", app(5)));
+                }
+                if token != "fixture-denied" {
+                    requests.push((install, json!({"id":id,"permissions":write})));
+                }
             }
         }
         let active = dir.join("active");
@@ -561,6 +697,15 @@ mod onboard {
                 let mut buf = [0; 8192];
                 let n = stream.read(&mut buf).unwrap();
                 assert!(buf[..n].starts_with(prefix.as_bytes()), "expected {prefix}");
+                if prefix.starts_with("POST") {
+                    assert!(
+                        String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .ends_with("/access_tokens HTTP/1.1")
+                    );
+                }
                 if drift && active.exists() {
                     fs::remove_file(&active).unwrap();
                 }
@@ -670,7 +815,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
     fn resumed_handoff_rechecks_protection_and_all_doctors_before_printing_selected_blocks() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
-        let (mut cmd, plan) = merged(dir);
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: table}\n");
         provisioned(dir, &mut cmd);
         let ids = [1, 3, 4];
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
@@ -683,7 +828,29 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             "{text}"
         );
         let text = handoff(dir, &mut cmd, ids, None);
+        assert!(text.contains("checks: write granted"), "{text}");
+        assert!(text.contains("statuses: read granted"), "{text}");
         execute_blocks(dir, &text, ids, false);
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        let text = handoff(dir, &mut cmd, ids, None);
+        assert!(text.contains("checks: write missing") && text.contains("statuses: read missing"));
+        assert!(
+            text.contains("optional") && text.contains("publication skipped"),
+            "{text}"
+        );
+        let context = text
+            .split_once("read-only readonly (")
+            .unwrap()
+            .1
+            .split_once("Launch ready")
+            .unwrap()
+            .0;
+        assert!(context.contains("statuses: read missing") && !context.contains("checks: write"));
+        assert!(
+            context.contains("/organizations/app-owners/settings/apps/team-readonly/permissions")
+        );
+        assert!(context.contains("/organizations/acme/settings/installations/5"));
+        assert!(text.contains("Launch ready") && !text.contains("Proceed with only"));
         assert!(
             !fs::read_to_string(dir.join("calls"))
                 .unwrap()
@@ -692,10 +859,86 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
     }
 
     #[test]
+    fn required_upgrade_waits_for_effective_grants_then_rechecks_without_app_writes() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_config(
+            dir,
+            "  github_check_runs: {mode: enforce}\n",
+            "backlog: {dependency_source: table}\n",
+        );
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let pool = dir.join("fabrica/pools/shared/pool.json");
+        let before = fs::read(&pool).unwrap();
+        let ids = [1, 3, 4];
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("required"));
+        assert!(
+            text.contains("checks: write missing; required (enforce)")
+                && text.contains("team-carlos/permissions"),
+            "{text}"
+        );
+        let text = handoff(dir, &mut cmd, ids, Some("approval"));
+        assert!(
+            text.contains("pending or declined")
+                && text.contains("/organizations/acme/settings/installations/3"),
+            "{text}"
+        );
+        assert!(!text.contains("team-carlos/permissions") && !text.contains("Proceed with only"));
+        fs::remove_file(dir.join("legacy-grants")).unwrap();
+        let text = handoff(dir, &mut cmd, ids, Some("probe"));
+        assert!(
+            text.contains("inconclusive") && !text.contains("checks: write missing"),
+            "{text}"
+        );
+        let text = handoff(dir, &mut cmd, ids, Some("revoked"));
+        assert!(
+            text.contains("doctor failed for carlos (checks_write)"),
+            "{text}"
+        );
+        for _ in 0..2 {
+            let text = handoff(dir, &mut cmd, ids, None);
+            assert!(text.contains("Launch ready") && !text.contains("Proceed with only"));
+            assert_eq!(text.matches("checks: write granted").count(), 3);
+            assert_eq!(text.matches("statuses: read granted").count(), 4);
+            assert!(!text.contains("/settings/installations/"));
+        }
+        assert_eq!(fs::read(pool).unwrap(), before);
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("POST /repos/")
+        );
+    }
+
+    #[test]
+    fn disabled_features_do_not_prompt_legacy_apps_for_upgrades() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_config(
+            dir,
+            "  github_check_runs: {mode: off}\n  include_commit_statuses: false\n",
+            "backlog: {dependency_source: table}\n",
+        );
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        fs::write(dir.join("statuses-disabled"), "").unwrap();
+        let text = handoff(dir, &mut cmd, [1, 2, 3], None);
+        assert!(text.contains("Launch ready"));
+        assert!(
+            !text.contains("checks: write missing") && !text.contains("statuses: read missing")
+        );
+        assert!(!text.contains("/permissions") && !text.contains("/settings/installations/"));
+    }
+
+    #[test]
     fn handoff_requires_a_readable_pinned_backlog_and_resumes_after_manual_repair() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
-        let (mut cmd, plan) = merged(dir);
+        // Exercise final validation independently of the earlier native backfill preview.
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: table}\n");
         provisioned(dir, &mut cmd);
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
         let ids = [1, 2, 3];
@@ -758,9 +1001,400 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             text.contains("Governance verified") && !text.contains("Create and activate"),
             "{text}"
         );
+        assert!(text.contains("Rulesets: already effective"), "{text}");
+        assert!(text.contains("Check Runs: pending") && text.contains("mode=auto"));
+        assert!(text.contains("dependency_source=merged") && text.contains("blocked_by supported"));
+        assert!(text.contains("Draft PRs: runtime") && text.contains("wait_for_ci=true"));
+        assert!(!text.contains("Apply only"));
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         assert_eq!(calls.matches("POST /repos/").count(), 1);
         assert!(!calls.contains("PUT ") && !calls.contains("PATCH "));
+    }
+
+    #[test]
+    fn legacy_preview_preserves_explicit_opt_outs_and_skips_native_probe() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin");
+        let yaml = "version: 1
+backlog: {dependency_source: table}
+decomposition: {native_sub_issues: false}
+checks: {local_command: custom, github_check_runs: {mode: off}, include_commit_statuses: false}
+review: {draft_pr_lifecycle: false, request_human_reviewers: off, auto_apply_peer_suggestions: false}
+merge: {require_human_paths: [.github/CODEOWNERS]}
+# Fabrica required CI contexts: []
+";
+        snapshot(
+            dir.path(),
+            "tree",
+            &[
+                json!({"path":".fabrica/config.yml","content":yaml}),
+                json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+            ],
+        );
+        let text = run(&mut cmd, "y\nno\n", false);
+        for feature in [
+            "Native dependencies",
+            "Sub-issues",
+            "Check Runs",
+            "Commit Statuses",
+            "Draft PRs",
+            "Human review requests",
+            "Peer suggestion auto-apply",
+        ] {
+            assert!(
+                text.contains(&format!("{feature}: explicitly disabled")),
+                "{text}"
+            );
+        }
+
+        assert!(
+            text.contains("preserve .fabrica/config.yml") && text.contains("no changes made"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(!calls.contains("blockedBy") && !calls.contains("POST /repos/"));
+    }
+
+    #[test]
+    fn preview_uses_merged_review_policy_and_rejects_unsupported_merge_without_writes() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin");
+        let yaml = "version: 1
+checks: {local_command: custom, github_check_runs: {mode: enforce}}
+review: {wait_for_ci: false, request_human_reviewers: handoff_only, required_approvals: 1}
+merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEOWNERS]}
+# Fabrica required CI contexts: []
+";
+        snapshot(
+            dir.path(),
+            "tree",
+            &[
+                json!({"path":".fabrica/config.yml","content":yaml}),
+                json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+            ],
+        );
+        let local = dir.path().join("repo/.fabrica");
+        fs::create_dir(&local).unwrap();
+        fs::write(
+            local.join("config.yml"),
+            "version: 1\nreview: {draft_pr_lifecycle: false}\n",
+        )
+        .unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        for expected in [
+            "wait_for_ci=false",
+            "handoff_only",
+            "mode=enforce",
+            "merge_queue is not supported",
+            "preserve .fabrica/config.yml",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Apply only"));
+        assert!(
+            fs::read_to_string(dir.path().join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
+    }
+
+    #[test]
+    fn dependency_preview_distinguishes_unsupported_from_unknown_and_respects_native_only() {
+        for source in ["native", "merged"] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let (mut cmd, _) =
+                merged_with(root, &format!("backlog: {{dependency_source: {source}}}\n"));
+            install_fake_cli_tools(root, false, &root.join("calls"));
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("Native dependencies: unavailable"), "{text}");
+            assert_eq!(text.contains("fall back to table"), source == "merged");
+            assert_eq!(
+                text.contains("native requires blocked_by"),
+                source == "native"
+            );
+            assert_eq!(text.contains("Create and activate"), source == "merged");
+            cmd.env("DENY_PROBE", "1");
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("blocked_by access unknown"), "{text}");
+            assert!(!text.contains("Create and activate"));
+            assert!(
+                !text.contains("fall back to table") && !text.contains("fixture-private-error")
+            );
+            assert!(
+                !fs::read_to_string(root.join("calls"))
+                    .unwrap()
+                    .contains("POST /repos/")
+            );
+        }
+    }
+
+    fn dependency_states(linked: bool) -> String {
+        let issue = |nodes: Vec<Value>| {
+            json!({"__typename":"Issue","state":"OPEN",
+            "blockedBy":{"totalCount":nodes.len(),"pageInfo":{"hasNextPage":false},"nodes":nodes}})
+        };
+        let blockers = if linked {
+            vec![json!({"number":10,"state":"OPEN","repository":{"nameWithOwner":"acme/demo"}})]
+        } else {
+            vec![]
+        };
+        json!({"data":{"repository":{"i10":issue(vec![]),"i11":issue(blockers),"i12":issue(vec![])}}}).to_string()
+    }
+
+    #[test]
+    fn dependency_backfill_confirms_configured_issue_verifies_and_reruns_without_writes() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "backlog: {issue: 8}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("after-link"), dependency_states(true)).unwrap();
+        for answer in ["", "\n", "no\n", "cancel\n"] {
+            let text = run(&mut cmd, &format!("y\n{answer}"), false);
+            assert!(
+                text.contains("acme/demo#8") && text.contains("#11 <- #10"),
+                "{text}"
+            );
+            assert!(!text.contains("Dependency backfill verified"));
+        }
+        let text = run(&mut cmd, "y\nyes\nlater\n", true);
+        assert!(text.contains("Dependency backfill verified"), "{text}");
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("[ALREADY_EXISTS] #11 <- #10") && !text.contains("Create only"),
+            "{text}"
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let writes: Vec<_> = calls.lines().filter(|l| !preview_read(l)).collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].contains("POST /repos/acme/demo/issues/11/dependencies/blocked_by")
+                && writes[0].contains("\"issue_id\":90010")
+        );
+        assert!(!calls.contains("/issues/7") && !calls.contains("/issues?"));
+    }
+
+    const CHILD: &str = "| 11 | #11 Child | backlog | | Waiting | #10 |\n";
+    const SECOND: &str = "| 12 | #12 Second | backlog | | Waiting | #10 |\n";
+
+    #[test]
+    fn repository_consent_only_pins_the_backlog_and_merged_can_defer_backfill() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("backlog"), "").unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            dir.join("pinned").exists() && text.contains("Create only"),
+            "{text}"
+        );
+        let text = run(&mut cmd, "y\nskip\nlater\n", true);
+        assert!(
+            text.contains("backfill deferred") && text.contains("Governance verified"),
+            "{text}"
+        );
+        cmd.env("DENY_BACKLOG_READ", "1");
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            text.contains("Issues read access") && !text.contains("fixture-private-error"),
+            "{text}"
+        );
+        assert!(
+            !fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .contains("/dependencies/blocked_by")
+        );
+    }
+
+    #[test]
+    fn native_mode_does_not_claim_readiness_with_skipped_prerequisites() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(dir, "backlog: {dependency_source: native}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(
+            dir.join("backlog-issue"),
+            backlog_issue("| 10 | #10 Self | backlog | | | #10 |\n"),
+        )
+        .unwrap();
+        let text = run(&mut cmd, "y\nlater\n", false);
+        assert!(
+            text.contains("[SKIPPED] #10 <- #10") && text.contains("resolve skipped entries"),
+            "{text}"
+        );
+        assert!(!text.contains("Dependency backfill verified") && !text.contains("Create only"));
+        assert!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
+    }
+
+    #[test]
+    fn dependency_consent_does_not_cover_changed_backlog_graph_or_default_head() {
+        for change in ["backlog", "graph", "head"] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path();
+            let (mut cmd, _) = merged_with(dir, "");
+            fs::write(dir.join("backlog-issue"), backlog_issue(CHILD)).unwrap();
+            fs::write(dir.join("states"), dependency_states(false)).unwrap();
+            match change {
+                "backlog" => fs::write(
+                    dir.join("next-backlog"),
+                    backlog_issue(&format!("{CHILD}{SECOND}")),
+                )
+                .unwrap(),
+                "graph" => fs::write(dir.join("next-states"), dependency_states(true)).unwrap(),
+                _ => {
+                    cmd.env("MOVE_HEAD", "1");
+                }
+            }
+            let text = run(&mut cmd, "y\nyes\n", false);
+            assert!(
+                text.contains("#11 <- #10") && text.contains("changed since preview"),
+                "{text}"
+            );
+            assert!(
+                fs::read_to_string(dir.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .all(preview_read)
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_backfill_reports_invalid_entries_partial_failure_and_missing_readback() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, _) = merged_with(dir, "");
+        let rows = format!(
+            "{CHILD}{SECOND}| 13 | #13 Bad | backlog | | | TBD |\n| 10 | #10 Self | backlog | | | #10 |\n"
+        );
+        fs::write(dir.join("backlog-issue"), backlog_issue(&rows)).unwrap();
+        fs::write(dir.join("states"), dependency_states(false)).unwrap();
+        fs::write(dir.join("after-link"), dependency_states(true)).unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        for expected in [
+            "#13",
+            "invalid_prerequisite",
+            "[SKIPPED] #10 <- #10",
+            "[VERIFIED] #11 <- #10",
+            "[FAILED] #12 <- #10",
+            "Issues write",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(
+            !text.contains("fixture-private-error")
+                && !text.contains("Dependency backfill verified")
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("/dependencies/blocked_by").count(), 2);
+        assert!(!calls.contains("PATCH ") && !calls.contains("DELETE "));
+
+        fs::remove_file(dir.join("linked")).unwrap();
+        fs::remove_file(dir.join("after-link")).unwrap();
+        fs::write(dir.join("backlog-issue"), backlog_issue(CHILD)).unwrap();
+        let text = run(&mut cmd, "y\nyes\n", false);
+        assert!(
+            text.contains("[UNVERIFIED] #11 <- #10")
+                && !text.contains("Dependency backfill verified"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn decomposition_label_upgrade_requires_consent_and_preserves_existing_setup() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("backlog-issue"), backlog_issue("")).unwrap();
+        let (mut cmd, plan) = merged_with(dir, "decomposition: {mode: off}\n");
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let labels = dir.join("labels");
+        let existing = r#"{"name":"fabrica:backlog"}
+{"name":"fabrica:pending"}
+{"name":"Needs-Review","color":"abcdef","description":"Team review"}
+{"name":"needs-clarification"}
+{"name":"needs-human"}
+{"name":"needs-triage"}
+{"name":"require-human-merge"}
+{"name":"blocked"}
+"#;
+        fs::write(&labels, existing).unwrap();
+
+        let text = run(&mut cmd, "y\nno\n", false);
+        assert!(text.contains("create label: needs-decomposition"), "{text}");
+        assert_eq!(text.matches("create label:").count(), 1);
+        assert!(text.contains("no changes made"));
+        assert_eq!(fs::read_to_string(&labels).unwrap(), existing);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+
+        let text = run(&mut cmd, "y\nyes\nlater\n", true);
+        assert!(text.contains("no repository file changes needed"), "{text}");
+        let updated = fs::read_to_string(&labels).unwrap();
+        let created: Value = serde_json::from_str(updated.strip_prefix(existing).unwrap()).unwrap();
+        assert_eq!(
+            created,
+            json!({
+                "name": "needs-decomposition",
+                "color": "7057ff",
+                "description": "Request agent-assisted issue decomposition"
+            })
+        );
+
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("preserve label: needs-decomposition"),
+            "{text}"
+        );
+        assert!(text.contains("decomposition is off") && text.contains("already configured"));
+        assert!(!text.contains("Apply only") && !text.contains("create label:"));
+        assert_eq!(fs::read_to_string(&labels).unwrap(), updated);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let writes: Vec<_> = calls.lines().filter(|line| !preview_read(line)).collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].contains("POST /repos/acme/demo/labels "));
+    }
+
+    #[test]
+    fn approved_split_links_are_runtime_only_on_upgrade_and_rerun() {
+        let dir = tempdir().unwrap();
+        let (mut cmd, _) = merged_with(dir.path(), "decomposition: {mode: manual}\n");
+        for _ in 0..2 {
+            let text = run(&mut cmd, "y\nno\n", false);
+            assert!(text.contains("Sub-issues: runtime"), "{text}");
+            assert!(!text.contains("update .fabrica/config.yml"));
+        }
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+    }
+
+    #[test]
+    fn pending_integrations_are_not_advertised_as_supported_or_replaced() {
+        let dir = tempdir().unwrap();
+        let (mut cmd, _) = merged_with(
+            dir.path(),
+            "backlog: {backend: project_v2, project_v2: {number: 7}}\ndecomposition: {mode: manual}\n",
+        );
+        let text = run(&mut cmd, "y\nno\n", false);
+        assert!(
+            text.contains("Projects v2: unavailable") && text.contains("Sub-issues: unavailable"),
+            "{text}"
+        );
+        assert!(!text.contains("Launch ready") && !text.contains("update .fabrica/config.yml"));
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            !calls.contains("blockedBy")
+                && !calls.contains("/issues")
+                && !calls.contains("POST /repos/")
+        );
     }
 
     #[test]
@@ -796,6 +1430,135 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         }
         assert!(!text.contains("acme-demo-beatriz") && !text.contains("127.0.0.1"));
         assert!(!dir.join("fabrica").exists());
+    }
+
+    #[test]
+    fn governance_plans_only_missing_controls_and_rechecks_manual_repairs() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, mut policy) = merged(dir);
+        policy["id"] = json!(42);
+        policy["source_type"] = json!("Repository");
+        policy["bypass_actors"] = json!([{"actor_type":"Team","actor_id":77}]);
+        let rules = &mut policy["rules"];
+        rules[3]["parameters"]["required_approving_review_count"] = json!(1);
+        rules[3]["parameters"]["require_last_push_approval"] = json!(false);
+        rules[4]["parameters"]["required_status_checks"] = json!([
+            {"context":"build","integration_id":17}, {"context":"extra"}
+        ]);
+        rules.as_array_mut().unwrap().remove(1);
+        rules
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"required_signatures"}));
+        let parent = json!({
+            "id":1,"name":"parent","source_type":"Organization","target":"branch","enforcement":"active",
+            "conditions":{"ref_name":{"include":["~ALL"]}},
+            "rules":[{"type":"pull_request","parameters":{"required_approving_review_count":3}}]
+        });
+        let effective = |local: &Value| {
+            let mut rules = local["rules"].as_array().unwrap().clone();
+            rules.push(parent["rules"][0].clone());
+            fs::write(dir.join("active"), json!(rules).to_string()).unwrap();
+        };
+        fs::write(dir.join("policies"), json!([policy, parent]).to_string()).unwrap();
+        fs::write(dir.join("parent"), parent.to_string()).unwrap();
+        fs::write(dir.join("detail"), policy.to_string()).unwrap();
+        effective(&policy);
+
+        let text = run(&mut cmd, "y\ny\n", false);
+        for expected in [
+            "Administrator change plan",
+            "fabrica-default-branch",
+            "42",
+            "add non_fast_forward",
+            "require_last_push_approval=false -> true",
+            "required_approving_review_count=3",
+            "organization administrator",
+            "preserve stricter approvals",
+            "integration_id=17",
+            "extra",
+            "append it to required_status_checks",
+            "unit tests",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Governance verified") && !text.contains("Choose a pool"));
+        assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
+        assert!(!text.contains("raise to") && !text.contains("add deletion"));
+
+        let rules = &mut policy["rules"];
+        rules[2]["parameters"]["require_last_push_approval"] = json!(true);
+        rules[3]["parameters"]["required_status_checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"context":"unit tests"}));
+        rules
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"non_fast_forward"}));
+        effective(&policy);
+        fs::write(dir.join("detail"), policy.to_string()).unwrap();
+        fs::write(dir.join("owner-errors"), r#"{"errors":[{}]}"#).unwrap();
+        let text = run(&mut cmd, "y\n", false);
+        assert!(text.contains("CODEOWNERS errors") && !text.contains("Governance verified"));
+        fs::remove_file(dir.join("owner-errors")).unwrap();
+        let text = run(&mut cmd, "y\nlater\n", true);
+        assert!(
+            text.contains("Governance verified") && !text.contains("Administrator change plan")
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read), "{calls}");
+        assert_eq!(calls.matches("/codeowners/errors?ref=aaaaaaaa").count(), 3);
+    }
+
+    #[test]
+    fn governance_routes_uncertain_policy_to_its_administrator_without_a_recipe() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, mut policy) = merged(dir);
+        policy["id"] = json!(42);
+        policy["source_type"] = json!("Repository");
+        policy["rules"][3]["parameters"]["required_approving_review_count"] = json!(1);
+        fs::write(dir.join("active"), policy["rules"].to_string()).unwrap();
+        let org = json!({"id":1,"name":"parent","target":"branch","source_type":"Organization","enforcement":"active"});
+        let mut custom = policy.clone();
+        custom["name"] = json!("custom");
+        for (summaries, detail, expected) in [
+            (json!([org]), &policy, "organization administrator"),
+            (json!([custom]), &custom, "custom or inherited policy"),
+            (json!([policy, policy]), &policy, "ambiguous duplicate"),
+            (json!([policy]), &custom, "changed during inspection"),
+        ] {
+            fs::write(dir.join("policies"), summaries.to_string()).unwrap();
+            fs::write(dir.join("detail"), detail.to_string()).unwrap();
+            let text = run(&mut cmd, "y\ny\n", false);
+            assert!(
+                text.contains(expected) && text.contains("raise to 2"),
+                "{text}"
+            );
+            assert!(!text.contains("Administrator change plan") && !text.contains("Launch ready"));
+        }
+        fs::remove_file(dir.join("active")).unwrap();
+        fs::write(dir.join("policies"), json!([org]).to_string()).unwrap();
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("parent") && text.contains("unreadable"),
+            "{text}"
+        );
+        assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
+        cmd.env("TEST_RULES", "denied");
+        let text = run(&mut cmd, "y\ny\n", false);
+        assert!(
+            text.contains("administrator") && !text.contains("Governance verified"),
+            "{text}"
+        );
+        assert!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .all(preview_read)
+        );
     }
 
     #[test]
@@ -864,11 +1627,18 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         assert!(run(&mut cmd, "y\ny\n", false).contains("GitHub Pro"));
         cmd.env("TEST_RULES", "empty");
         for mode in ["evaluate", "disabled"] {
-            let policy = json!([{"id":42,"name":"fabrica-default-branch","target":"branch","source_type":"Repository","enforcement":mode}]);
-            fs::write(dir.join("policies"), policy.to_string()).unwrap();
+            let mut policy = plan.clone();
+            policy["id"] = json!(42);
+            policy["source_type"] = json!("Repository");
+            policy["enforcement"] = json!(mode);
+            fs::write(dir.join("policies"), json!([policy]).to_string()).unwrap();
+            fs::write(dir.join("detail"), policy.to_string()).unwrap();
             let text = run(&mut cmd, "y\ny\n", false);
+            assert!(!text.contains("Canonical Ruleset") && !text.contains("Create and activate"));
             assert!(
-                text.contains(mode) && !text.contains("Governance verified"),
+                text.contains(mode)
+                    && text.contains("activate only after review")
+                    && !text.contains("Governance verified"),
                 "{text}"
             );
         }
@@ -921,10 +1691,29 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         cmd.env("MOVE_HEAD", "1");
         assert!(run(&mut cmd, &answers, false).contains("changed since preview"));
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.lines().all(preview_read));
+    }
+
+    fn preview_read(line: &str) -> bool {
+        line.starts_with("api --include --method GET ")
+            || (line.contains("POST /graphql")
+                && (line.contains("isPinned") || line.contains("blockedBy"))
+                && !line.contains("mutation"))
+    }
+
+    #[test]
+    fn setup_rechecks_rules_before_writing() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin").env("TEST_FRESH", "1");
+        fs::write(dir.path().join("next-rules"), r#"[{"type":"deletion"}]"#).unwrap();
+        let text = run(&mut cmd, &format!("{CHOICES}yes\n"), false);
+        assert!(text.contains("changed since preview"), "{text}");
         assert!(
-            calls
+            fs::read_to_string(dir.path().join("calls"))
+                .unwrap()
                 .lines()
-                .all(|line| line.starts_with("api --include --method GET "))
+                .all(preview_read)
         );
     }
 
@@ -990,6 +1779,10 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         )
         .unwrap();
         assert_eq!(cfg.checks.local_command.as_deref(), Some("cargo test"));
+        assert_eq!(
+            cfg.decomposition.mode,
+            fabrica_core::config::DecompositionMode::Off
+        );
         assert_eq!(cfg.review.required_approvals, 2);
         assert_eq!(
             cfg.merge.strategy,
@@ -1014,6 +1807,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             );
             assert!(!text.contains("Local check command"));
             assert!(!text.contains("Governance verified"));
+            assert!(text.contains("Setup PR pending"), "{text}");
         }
         assert!(
             !fs::read_to_string(dir.join("calls"))
@@ -1033,7 +1827,9 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         fs::write(dir.join("active"), policy.as_json()["rules"].to_string()).unwrap();
         let text = run(&mut cmd, "yes\nlater\n", true);
         assert!(
-            text.contains("already configured") && text.contains("Governance verified"),
+            text.contains("already configured")
+                && text.contains("Governance verified")
+                && text.contains("No missing valid links"),
             "{text}"
         );
         assert_eq!(before, git(&root, &["status", "--porcelain"]));
@@ -1049,7 +1845,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             ("git/commits", 1),
             ("git/refs", 1),
             ("pulls", 2),
-            ("labels", 8),
+            ("labels", ADR_0002_LABELS.len()),
         ] {
             assert_eq!(
                 calls
@@ -1064,7 +1860,10 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
                 && calls.contains("\"ref\":\"refs/heads/fabrica/onboard\"")
         );
         assert!(
-            !calls.contains("/merge ") && !calls.contains("/rulesets") && !calls.contains("notes")
+            !calls.contains("/merge ")
+                && !calls.contains("/rulesets")
+                && !calls.contains("notes")
+                && !calls.contains("/dependencies/blocked_by")
         );
         provisioned(dir, &mut cmd);
         cmd.env_remove("COPILOT_HOME")
@@ -1137,8 +1936,14 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             "GitHub changes",
             "create label: needs-review",
             "create label: fabrica:pending",
+            "create label: needs-decomposition",
             "create and pin",
             "Pending operator steps",
+            "Native GitHub preview",
+            "Sub-issues: unavailable",
+            "CODEOWNERS: change needed",
+            "Rulesets: change needed",
+            "Check Runs: pending",
             "@acme/team",
             "activate",
             "at least 3",
@@ -1158,11 +1963,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         assert_eq!(git(&root, &["show", ":notes"]), b"staged");
         assert!(!dir.path().join("fabrica").exists());
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-        assert!(
-            calls
-                .lines()
-                .all(|line| line.starts_with("api --include --method GET "))
-        );
+        assert!(calls.lines().all(preview_read));
         assert!(calls.contains("/rules/branches/trunk?"));
     }
 
@@ -1210,10 +2011,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         );
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.contains("/issues/8") && !calls.contains("/issues?"));
-        assert!(calls.lines().all(|line| line.contains("--method GET ")
-            || (line.contains("POST /graphql")
-                && line.contains("isPinned")
-                && !line.contains("mutation"))));
+        assert!(calls.lines().all(preview_read));
     }
 
     #[test]
@@ -1265,6 +2063,156 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
         assert!(text.contains("origin") && !text.contains("private-url-value"));
         assert!(!dir.path().join("calls").exists());
     }
+}
+
+#[cfg(unix)]
+fn runner_lease_command(root: &std::path::Path) -> Command {
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    install_fake_cli_tools(root, true, &root.join("calls"));
+    let cfg = root.join("config.yml");
+    std::fs::write(
+        &cfg,
+        "version: 1\nrepo: acme/demo\nlocks:\n  runner_lease_renew_interval_seconds: 1\n",
+    )
+    .unwrap();
+    let mut cmd = fabrica_bin();
+    cmd.current_dir(repo)
+        .args(["run", "--once", "--config"])
+        .arg(cfg)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("TMPDIR", root)
+        .env("FABRICA_INSTANCE_LOCK_DIR", root)
+        .env("GH_TOKEN", "synthetic-agent")
+        .env("COPILOT_GITHUB_TOKEN", "synthetic-copilot");
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_loss_aborts_active_poll_without_releasing_replacement() {
+    let dir = tempdir().unwrap();
+    let out = runner_lease_command(dir.path())
+        .env("WAIT_FOR_REJECTION", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("lock.ownership_lost"), "{stderr}");
+    assert!(stderr.contains("\"reason\":\"fatal_error\""), "{stderr}");
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"));
+    assert!(!calls.contains("DELETE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_sigterm_releases_before_process_exit() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    let mut child = runner_lease_command(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("runner.started") {
+            assert!(
+                Command::new("kill")
+                    .arg("-TERM")
+                    .arg(child.id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        stderr.push_str(&line);
+    }
+    assert!(child.wait().unwrap().success(), "{stderr}");
+    assert!(stderr.contains("\"reason\":\"signal\""), "{stderr}");
+    assert!(
+        stderr.contains("lock.released") && stderr.contains("\"verified\":true"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_released_even_when_worktree_setup_fails() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let out = runner_lease_command(root)
+        .arg("--workdir")
+        .arg(root.join("repo"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("lock.acquired") && stderr.contains("lock.released"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("\"verified\":true"), "{stderr}");
+    assert!(
+        std::fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .contains("DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_lease_live_remote_holder_exits_78_before_work() {
+    use fabrica_core::runner_lease::{RunnerLeaseIdentity, RunnerLeaseMetadata};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let holder = RunnerLeaseIdentity {
+        repo: "acme/demo".into(),
+        agent: "agent-alpha".into(),
+        run_id: "remote-run".into(),
+        holder_host: "pod-2".into(),
+        pid: 42,
+    };
+    let message =
+        RunnerLeaseMetadata::new(holder, "lease".into(), chrono::DateTime::UNIX_EPOCH, 180)
+            .format_message();
+    for sha in ["initial", "renewed"] {
+        let commit = serde_json::json!({
+            "sha": sha, "message": message, "committer": {"date":"2026-12-15T11:00:00Z"}
+        });
+        std::fs::write(root.join(sha), commit.to_string()).unwrap();
+    }
+    std::fs::write(root.join("held"), "").unwrap();
+    let out = runner_lease_command(root).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(78), "{stderr}");
+    assert!(stderr.contains("run_id=remote-run"), "{stderr}");
+    assert!(
+        stderr.contains("expires_at=2026-12-15T11:03:00"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("runner.started"));
+    assert!(!root.join("fabrica-worktrees").exists());
+    assert!(
+        !std::fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .contains("DELETE")
+    );
 }
 
 #[cfg(unix)]
@@ -1332,11 +2280,39 @@ fn rulesets_audit_enforces_active_rules_but_allows_limited_visibility_and_offlin
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("[FAIL] rulesets_audit"));
 
+    for (mode, reason) in [
+        ("queue", "merge_queue"),
+        ("permission", "permission"),
+        ("method", "merge.strategy"),
+        ("unknown", "delivery"),
+    ] {
+        for command in ["doctor", "run"] {
+            let mut check = preflight(command);
+            if command == "run" {
+                check.arg("--once");
+            }
+            let out = check.env("TEST_DELIVERY", mode).output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("delivery_capabilities") && text.contains(reason),
+                "{text}"
+            );
+        }
+    }
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("PUT ") && !calls.contains("PATCH ") && !calls.contains("mutation "));
+
     std::fs::remove_file(&log).unwrap();
     let out = cmd.arg("--offline").output().unwrap();
     assert!(out.status.success());
     assert!(!log.exists());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("rulesets_audit"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("delivery_capabilities"));
 }
 
 #[cfg(unix)]

@@ -195,7 +195,7 @@ export interface paths {
         };
         /**
          * Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,
-         *     and per-stage breakdown for a single repository-scoped issue.
+         *     per-stage breakdown and Stage 7 follow-up evidence for a single repository-scoped issue.
          */
         get: operations["get_issue_timeline_handler"];
         put?: never;
@@ -218,6 +218,7 @@ export interface paths {
          * @description Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,
          *     active CONWIP and backlog anomalies. For the non-additive Copilot and local check
          *     distributions, the window selects tracked merges, not individual execution events.
+         *     Stage 7 follow-up rates use parent completion times, not merge times.
          */
         get: operations["get_kpis_summary_handler"];
         put?: never;
@@ -298,12 +299,35 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded
-         *     `Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.
+         * Streams dashboard events with bounded replay or private, live-only GitHub wakeups.
+         * @description `topics=wakeups` requires an explicitly configured read bearer even on loopback.
+         *     The repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`
+         *     without an SSE id; `Last-Event-ID` is ignored for this topic.
          */
         get: operations["stream_events_handler"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhooks/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Receive a signed delivery for the configured shared GitHub App.
+         * @description Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).
+         *     Bearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.
+         */
+        post: operations["github_webhook_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -558,6 +582,13 @@ export interface components {
             /** Format: int64 */
             pr_number?: number | null;
             repo: string;
+            revision?: null | components["schemas"]["RunnerRevision"];
+            revision_status?: components["schemas"]["RevisionStatus"];
+            /**
+             * Format: date-time
+             * @description Last instant the revision classification is supported by fresh evidence.
+             */
+            revision_valid_until?: string | null;
             run_id: string;
             runner_version: string;
             stage?: null | components["schemas"]["StageId"];
@@ -595,6 +626,56 @@ export interface components {
         FleetUpdatedEvent: {
             agent: components["schemas"]["FleetAgentView"];
         };
+        /** @enum {string} */
+        FollowupDiscoveryOutcome: "measured" | "skipped_or_failed" | "unknown";
+        /** @enum {string} */
+        FollowupFilingOutcome: "not_attempted" | "not_needed" | "filed" | "partial" | "failed";
+        /** @description Stage 7 coverage and rates per distinct parent in the inclusive completion window. */
+        FollowupSummary: {
+            /** Format: int64 */
+            completions: number;
+            /** Format: double */
+            mean_filed?: number | null;
+            /** Format: double */
+            mean_proposed?: number | null;
+            /**
+             * Format: int64
+             * @description Parents with a validated proposal count, including zero.
+             */
+            measured_discoveries: number;
+            /**
+             * Format: int64
+             * @description Parents with known successful create counts, including legacy evidence but not skips.
+             */
+            measured_filings: number;
+            /** Format: int64 */
+            skipped_or_failed: number;
+            /** Format: int64 */
+            total_filed: number;
+            /** Format: int64 */
+            total_proposed: number;
+            /** Format: int64 */
+            unknown_discoveries: number;
+            /**
+             * Format: double
+             * @description Share of measured discoveries proposing nothing, or null without samples.
+             */
+            zero_proposal_fraction?: number | null;
+            /** Format: int64 */
+            zero_proposals: number;
+        };
+        /** @description Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence. */
+        GitHubWakeup: {
+            head_sha?: string;
+            /** Format: int64 */
+            issue?: number;
+            kind: components["schemas"]["WakeupKind"];
+            /** Format: int64 */
+            pr?: number;
+            repo: string;
+            /** Format: int32 */
+            v: number;
+        };
         HealthResponse: {
             repo_sync: components["schemas"]["RepoSyncStatus"][];
             /** Format: int32 */
@@ -624,6 +705,16 @@ export interface components {
          * @enum {string}
          */
         IssueEscalationFilter: "outstanding";
+        /** @description Stage 7 evidence from the parent completion. Null means unreported, not zero. */
+        IssueFollowups: {
+            discovery_outcome: components["schemas"]["FollowupDiscoveryOutcome"];
+            /** Format: int64 */
+            filed?: number | null;
+            filing_outcome?: null | components["schemas"]["FollowupFilingOutcome"];
+            issue_numbers?: number[] | null;
+            /** Format: int64 */
+            proposed?: number | null;
+        };
         /** @enum {string} */
         IssueLifecycleStatus: "open" | "in_progress" | "awaiting_review" | "awaiting_human_merge" | "merged" | "closed" | "escalated";
         IssueLifecycleSummary: {
@@ -720,6 +811,7 @@ export interface components {
         };
         IssueTimelineResponse: {
             entries: components["schemas"]["TimelineEntry"][];
+            followups?: components["schemas"]["IssueFollowups"];
             loop_cycles?: components["schemas"]["WorkflowLoopCycleItem"][];
             phase_spans: components["schemas"]["PhaseSpan"][];
             /**
@@ -751,6 +843,7 @@ export interface components {
             escalations_by_reason: {
                 [key: string]: number;
             };
+            followups?: components["schemas"]["FollowupSummary"];
             /** Format: int64 */
             human_merged_prs: number;
             lead_time_ms: components["schemas"]["DurationDistribution"];
@@ -922,6 +1015,14 @@ export interface components {
         ReviewsEffectivenessResponse: {
             groups: components["schemas"]["ReviewEffectivenessGroup"][];
         };
+        /** @enum {string} */
+        RevisionStatus: "unknown" | "current" | "mismatch" | "pending" | "stale";
+        RunnerRevision: {
+            /** @description Embedded binary revision, which may be abbreviated. */
+            build_sha?: string | null;
+            mode: components["schemas"]["UpdateMode"];
+            observation?: null | components["schemas"]["UpdateObservation"];
+        };
         /**
          * @description Orthogonal pass classification partitioning `PhaseSpan` intervals
          *     without breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.
@@ -932,6 +1033,21 @@ export interface components {
             context_tier?: string | null;
             /** Format: int64 */
             invocations: number;
+            /**
+             * Format: int64
+             * @description Invocations with measured AI credits, including zero.
+             */
+            measured_ai_credits?: number;
+            /**
+             * Format: int64
+             * @description Invocations with a measured input token count, including zero.
+             */
+            measured_input_tokens?: number;
+            /**
+             * Format: int64
+             * @description Invocations with a measured output token count, including zero.
+             */
+            measured_output_tokens?: number;
             model?: string | null;
             reasoning_effort?: string | null;
             stage: components["schemas"]["StageId"];
@@ -968,17 +1084,15 @@ export interface components {
             server_time: string;
         };
         /**
-         * @description SSE `stream.resync_required` payload signaling that the client must execute a full REST
-         *     snapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an
-         *     invalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live
-         *     projection topics (`fleet` or `lifecycle`).
+         * @description SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or
+         *     live delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.
          */
         StreamResyncRequiredEvent: {
             /** Format: int64 */
             last_event_id?: number | null;
             /**
              * @description Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,
-             *     `replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`).
+             *     `replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`).
              */
             reason: string;
             replay_window: number;
@@ -1062,6 +1176,21 @@ export interface components {
          * @enum {string}
          */
         TopologyLoopKind: "backward" | "intra_phase";
+        /** @enum {string} */
+        UpdateMode: "auto" | "pinned";
+        UpdateObservation: {
+            default_branch_sha: string;
+            /** Format: date-time */
+            observed_at: string;
+            /**
+             * Format: date-time
+             * @description Latest earlier mismatch at least one poll apart in this run.
+             */
+            previous_mismatch_at?: string | null;
+            restart_pending: boolean;
+        };
+        /** @enum {string} */
+        WakeupKind: "discovery" | "ci";
         /**
          * @description Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.
          *
@@ -2179,23 +2308,23 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.
+                 * @description Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.
                  * @example fleet,lifecycle,events
                  */
                 topics?: string;
                 /**
-                 * @description Optional `owner/name` repository filter. Omit to stream across all repositories.
+                 * @description Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.
                  * @example octo/demo
                  */
                 repo?: string;
                 /**
-                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @description Optional dashboard agent login filter. Not allowed for `wakeups`.
                  * @example octo-agent-alejandro[bot]
                  */
                 agent?: string;
             };
             header?: {
-                /** @description Last received SSE event sequence number for bounded reconnection replay */
+                /** @description Last received telemetry sequence for bounded dashboard replay; ignored for wakeups */
                 "Last-Event-ID"?: number | null;
             };
             path?: never;
@@ -2203,7 +2332,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames */
+            /** @description Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2223,6 +2352,105 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    github_webhook_handler: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description sha256= followed by the 64 hex digits of the HMAC-SHA256 */
+                "X-Hub-Signature-256": string;
+                /** @description Hyphenated delivery UUID */
+                "X-GitHub-Delivery": string;
+                /** @description GitHub event matching the signed body */
+                "X-GitHub-Event": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description New receipt committed */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Duplicate, ping or ignored action */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid delivery, event or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid signature */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Installation or repository not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Receiver disabled or paused */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Delivery exceeds 1 MiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unencoded JSON required */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Overloaded, timed out or commit not confirmed */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

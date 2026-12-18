@@ -1,230 +1,120 @@
-//! Author-only persistence for ADR 0023. These operations never dispatch a request.
+//! Feature delivery owns the transitions between foreground cycles (ADR 0028).
 
-use super::IssueAgentRunner;
-use fabrica_core::agent::{AgentPortError, AgentPullRequest, LABEL_PENDING, has_any_label_ci};
-use fabrica_core::attempt::is_valid_sha40;
-use fabrica_core::marker::delivery::{
-    DeliveryCheckpoint, DeliveryPhase, DeliveryRecord, DeliveryTarget, evaluate_delivery,
-};
+use super::wakeup::{Poll, PollWait};
+use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
+use fabrica_core::telemetry::RunnerState;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct DeliverySnapshot {
-    pub indexed: bool,
-    pub record: Option<DeliveryRecord>,
+mod checkpoint;
+pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
+
+/// Read-side metadata only; the workflow never dispatches by telemetry ID.
+pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;
+
+#[derive(Debug)]
+pub enum Mode {
+    Once,
+    Continuous,
+    UntilMainUpdate { baseline_sha: Option<String> },
 }
 
-#[derive(Debug, PartialEq, Eq)]
-#[must_use]
-pub enum DeliveryWrite {
-    /// This call posted and verified a new checkpoint.
-    Recorded(DeliveryRecord),
-    /// A previous process may already have acted. Never replay the operation.
-    Observe(DeliveryRecord),
-}
-
-#[derive(Clone, Copy)]
-enum SnapshotUse {
-    Read,
-    Record(DeliveryPhase),
-    ReconcileIndex,
-}
-
-fn stopped(reason: &str) -> AgentPortError {
-    AgentPortError::GitHub(format!("delivery checkpoint: {reason}"))
-}
-
-impl IssueAgentRunner {
-    /// Read the full conversation even when the index is missing. `target` must come
-    /// from independently verified lineage, not from a candidate marker or queue group.
-    pub async fn read_delivery(
-        &self,
-        target: &DeliveryTarget,
-    ) -> Result<DeliverySnapshot, AgentPortError> {
-        self.delivery_snapshot(target, SnapshotUse::Read)
-            .await
-            .map(|(_, snapshot)| snapshot)
+/// Run one foreground cycle or reselect from GitHub until shutdown or a safe update exit.
+pub async fn run(
+    runner: &mut IssueAgentRunner,
+    mut mode: Mode,
+) -> Result<AgentRunSummary, AgentError> {
+    match &mut mode {
+        Mode::Once => {
+            return Ok(AgentRunSummary {
+                cycles_executed: 1,
+                last_outcome: runner.run_cycle(Poll::Once).await?,
+            });
+        }
+        Mode::Continuous => {}
+        Mode::UntilMainUpdate { baseline_sha } => {
+            *baseline_sha = baseline_sha
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if baseline_sha.is_none() {
+                check_update(runner, baseline_sha);
+            }
+        }
     }
 
-    async fn delivery_snapshot(
-        &self,
-        target: &DeliveryTarget,
-        purpose: SnapshotUse,
-    ) -> Result<(AgentPullRequest, DeliverySnapshot), AgentPortError> {
-        let repo = &self.ctx.repo;
-        if target.repo != *repo || target.pr == 0 {
-            return Err(stopped("unexpected repository or PR"));
+    let mut cycles_executed = 0u64;
+    let mut wait = PollWait::default();
+    let mut poll = Poll::Scheduled;
+    let last_outcome = loop {
+        if runner.ports.runtime.is_shutdown() {
+            break CycleOutcome::Shutdown;
         }
-        let github = &self.ports.github;
-        let pr = github.get_pr_uncached(repo, target.pr).await?.pr;
-        let trace = self.verify_pr_trace_anchor(&pr, None).await;
-        let comments = github.get_pr_conversation_comments(repo, target.pr).await?;
-        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
-        let eval = evaluate_delivery(repo, &pr, trace.as_ref(), target, &comments, &policy);
-        self.emit_comment_marker_rejections(
-            &self.pr_corr(Some(target.issue), target.pr, None),
-            target.pr,
-            &eval.rejections,
-        );
-        if !self.is_own_pr(&pr)
-            || pr.is_fork
-            || pr.number != target.pr
-            || pr.base_ref != self.ctx.default_branch
-            || !is_valid_sha40(&pr.head_sha)
-            || trace.is_none_or(|anchor| anchor.issue != target.issue)
+        let outcome = runner.run_cycle(poll).await?;
+        cycles_executed = cycles_executed.saturating_add(1);
+
+        // Waiting on one PR, retrying later or handing off does not idle the whole agent.
+        let idle = match outcome {
+            CycleOutcome::Shutdown | CycleOutcome::UpdateAvailable { .. } => break outcome,
+            CycleOutcome::Idle => true,
+            CycleOutcome::DecompositionProposed { .. }
+            | CycleOutcome::DecompositionMaterialized { .. }
+            | CycleOutcome::ReadinessBounced { .. }
+            | CycleOutcome::PrOpened { .. }
+            | CycleOutcome::PeerReviewSubmitted { .. }
+            | CycleOutcome::PeerReviewDiscardedStale { .. }
+            | CycleOutcome::PeerReviewFailed { .. }
+            | CycleOutcome::PrAwaitingReview { .. }
+            | CycleOutcome::HandedOffForHumanMerge { .. }
+            | CycleOutcome::PrMergedAndCompleted { .. }
+            | CycleOutcome::Escalated { .. } => false,
+        };
+        if let Mode::UntilMainUpdate { baseline_sha } = &mut mode
+            && let Some(update) = check_update(runner, baseline_sha)
         {
-            return Err(stopped("PR ownership, linkage or lineage mismatch"));
+            break update;
         }
-        if eval.conflict {
-            return Err(stopped("unresolved or conflicting delivery history"));
-        }
-        if pr.head_sha != target.head_sha {
-            let allowed = match purpose {
-                SnapshotUse::Read | SnapshotUse::Record(DeliveryPhase::Retired) => {
-                    eval.record.is_some()
-                }
-                SnapshotUse::Record(_) => false,
-                SnapshotUse::ReconcileIndex => eval
-                    .record
-                    .as_ref()
-                    .is_some_and(|r| r.checkpoint.phase == DeliveryPhase::Retired),
+        poll = if idle {
+            let Some(next) = runner.wait_for_poll_or_shutdown(&mut wait).await else {
+                break CycleOutcome::Shutdown;
             };
-            if !allowed {
-                return Err(stopped("PR head changed"));
-            }
-        }
-        let indexed = has_any_label_ci(&pr.labels, &[LABEL_PENDING]);
-        Ok((
-            pr,
-            DeliverySnapshot {
-                indexed,
-                record: eval.record,
-            },
-        ))
-    }
-
-    fn check_new_intent(
-        &self,
-        pr: &AgentPullRequest,
-        target: &DeliveryTarget,
-    ) -> Result<(), AgentPortError> {
-        if !self.can_advance_owned_pr(pr)
-            || self
-                .ports
-                .git
-                .remote_branch_sha(&self.ctx.default_branch)?
-                .as_deref()
-                != Some(&target.target_sha)
-        {
-            return Err(stopped("PR or target changed before dispatch"));
-        }
-        Ok(())
-    }
-
-    async fn set_delivery_index(
-        &self,
-        target: &DeliveryTarget,
-        present: bool,
-        prior: &DeliverySnapshot,
-    ) -> Result<AgentPullRequest, AgentPortError> {
-        let github = &self.ports.github;
-        if present {
-            github
-                .add_issue_labels(&self.ctx.repo, target.pr, &[LABEL_PENDING.into()])
-                .await?;
+            next
         } else {
-            github
-                .remove_issue_label(&self.ctx.repo, target.pr, LABEL_PENDING)
-                .await?;
-        }
-        let (pr, after) = self
-            .delivery_snapshot(target, SnapshotUse::ReconcileIndex)
-            .await?;
-        if after.indexed != present || after.record != prior.record {
-            return Err(stopped(
-                "pending label or checkpoint changed during read-back",
-            ));
-        }
-        Ok(pr)
-    }
+            wait.reselect()
+        };
+    };
+    runner.set_heartbeat_state(RunnerState::Draining);
+    Ok(AgentRunSummary {
+        cycles_executed,
+        last_outcome,
+    })
+}
 
-    /// Repair an active index, or clean up after `done` or durable retirement.
-    /// Call for retirement only once the next state is durable.
-    pub async fn reconcile_delivery_index(
-        &mut self,
-        target: &DeliveryTarget,
-    ) -> Result<DeliverySnapshot, AgentPortError> {
-        let (_, mut snapshot) = self
-            .delivery_snapshot(target, SnapshotUse::ReconcileIndex)
-            .await?;
-        let record = snapshot
-            .record
-            .as_ref()
-            .ok_or_else(|| stopped("missing trusted intent"))?;
-        let pending = !record.checkpoint.phase.terminal();
-        if snapshot.indexed != pending {
-            self.set_delivery_index(target, pending, &snapshot).await?;
-            snapshot.indexed = pending;
-        }
-        Ok(snapshot)
+fn check_update(runner: &IssueAgentRunner, baseline: &mut Option<String>) -> Option<CycleOutcome> {
+    // A transient fetch failure defers the check to the next safe boundary.
+    let remote = runner.ports.git.fetch_origin_main_sha().ok()??;
+    let remote = remote.trim();
+    if remote.is_empty() {
+        return None;
     }
+    let baseline = baseline.get_or_insert_with(|| remote.to_string());
+    let restart_pending = !shas_match(baseline, remote);
+    runner.heartbeat.observe_update(remote, restart_pending);
+    restart_pending.then(|| CycleOutcome::UpdateAvailable {
+        baseline_sha: baseline.clone(),
+        remote_sha: remote.to_string(),
+    })
+}
 
-    /// Append once under the author singleton. A failed or ambiguous write is never
-    /// retried here. Only a newly recorded intent can precede a first dispatch.
-    /// Before retiring a prior head, verify the update outcome or merge request
-    /// inactivity independently. A head change alone proves neither.
-    pub async fn record_delivery(
-        &mut self,
-        checkpoint: &DeliveryCheckpoint,
-    ) -> Result<DeliveryWrite, AgentPortError> {
-        let target = &checkpoint.target;
-        let body = checkpoint
-            .format_comment_line()
-            .map_err(|_| stopped("invalid checkpoint"))?;
-        if self.redact(&body) != body {
-            return Err(stopped("redaction would change checkpoint"));
-        }
-        let phase = checkpoint.phase;
-        let purpose = SnapshotUse::Record(phase);
-        let (pr, before) = self.delivery_snapshot(target, purpose).await?;
-        if let Some(record) = &before.record
-            && (phase == DeliveryPhase::Intent || phase == record.checkpoint.phase)
-        {
-            return Ok(DeliveryWrite::Observe(record.clone()));
-        }
-        let previous = before.record.as_ref().map(|r| r.checkpoint.phase);
-        if !phase.can_follow(previous, target.operation) {
-            return Err(stopped("missing intent or invalid phase transition"));
-        }
-        if phase == DeliveryPhase::Intent {
-            if before.indexed {
-                return Err(stopped("pending label without trusted intent"));
-            }
-            self.check_new_intent(&pr, target)?;
-            let indexed = self.set_delivery_index(target, true, &before).await?;
-            self.check_new_intent(&indexed, target)?;
-        } else if !before.indexed && pr.head_sha == target.head_sha {
-            // A moved head permits only retirement, never re-indexing stale work.
-            return Err(stopped("repair pending index before advancing"));
-        }
-        let id = self
-            .ports
-            .github
-            .comment_issue_with_id(&self.ctx.repo, target.pr, &body)
-            .await?
-            .ok_or_else(|| stopped("unconfirmed comment ID; observe before proceeding"))?;
-        let (pr, after) = self.delivery_snapshot(target, purpose).await?;
-        let expected_index = before.indexed || phase == DeliveryPhase::Intent;
-        let record = after
-            .record
-            .filter(|r| {
-                after.indexed == expected_index
-                    && r.comment_id == id.get()
-                    && r.checkpoint == *checkpoint
-            })
-            .ok_or_else(|| stopped("unverified checkpoint read-back"))?;
-        if phase == DeliveryPhase::Intent {
-            self.check_new_intent(&pr, target)?;
-        }
-        Ok(DeliveryWrite::Recorded(record))
+fn shas_match(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == b.len() {
+        a == b
+    } else if a.len() >= 7 && b.len() >= 7 {
+        a.starts_with(&b) || b.starts_with(&a)
+    } else {
+        false
     }
 }

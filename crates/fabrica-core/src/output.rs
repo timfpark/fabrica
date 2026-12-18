@@ -487,6 +487,43 @@ pub struct FollowupOutput {
     pub proposals: Vec<FollowupProposal>,
 }
 
+impl DecompositionOutput {
+    pub fn validate_output(
+        &self,
+        request: Option<&crate::decomposition::DecompositionRequest>,
+    ) -> Result<(), StageOutputError> {
+        let mut errors = Vec::new();
+        validate_common_envelope(
+            self.schema_version,
+            self.stage,
+            ReasoningStage::Decomposition,
+            &self.summary,
+            &mut errors,
+        );
+        if let Err(error) = self.validate(request) {
+            errors.push(error);
+        }
+        finish_validation(errors)
+    }
+}
+
+impl DecompositionCritiqueOutput {
+    pub fn validate_output(&self, targets: &BTreeSet<String>) -> Result<(), StageOutputError> {
+        let mut errors = Vec::new();
+        validate_common_envelope(
+            self.schema_version,
+            self.stage,
+            ReasoningStage::DecompositionCritique,
+            &self.summary,
+            &mut errors,
+        );
+        if let Err(error) = self.validate(targets) {
+            errors.push(error);
+        }
+        finish_validation(errors)
+    }
+}
+
 /// Extracts and validates a structured stage JSON output from an assistant message per ADR 0003.
 pub fn parse_and_validate_stage_output(
     expected_stage: impl Into<ReasoningStage>,
@@ -499,34 +536,12 @@ pub fn parse_and_validate_stage_output(
     let output = match expected_stage {
         ReasoningStage::Decomposition => {
             let parsed: DecompositionOutput = parse_json(&json_payload)?;
-            let mut errors = Vec::new();
-            validate_common_envelope(
-                parsed.schema_version,
-                parsed.stage,
-                expected_stage,
-                &parsed.summary,
-                &mut errors,
-            );
-            if let Err(error) = parsed.validate(ctx.decomposition.as_ref()) {
-                errors.push(error);
-            }
-            finish_validation(errors)?;
+            parsed.validate_output(ctx.decomposition.as_ref())?;
             StageOutput::Decomposition(parsed)
         }
         ReasoningStage::DecompositionCritique => {
             let parsed: DecompositionCritiqueOutput = parse_json(&json_payload)?;
-            let mut errors = Vec::new();
-            validate_common_envelope(
-                parsed.schema_version,
-                parsed.stage,
-                expected_stage,
-                &parsed.summary,
-                &mut errors,
-            );
-            if let Err(error) = parsed.validate(&ctx.critique_targets) {
-                errors.push(error);
-            }
-            finish_validation(errors)?;
+            parsed.validate_output(&ctx.critique_targets)?;
             StageOutput::DecompositionCritique(parsed)
         }
         Delivery(Stage::Readiness) => {
@@ -722,7 +737,7 @@ fn finish_validation(errors: Vec<String>) -> Result<(), StageOutputError> {
     }
 }
 
-fn validate_readiness(out: &ReadinessOutput) -> Result<(), StageOutputError> {
+pub fn validate_readiness(out: &ReadinessOutput) -> Result<(), StageOutputError> {
     let mut errors = Vec::new();
     validate_common_envelope(
         out.schema_version,

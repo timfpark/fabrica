@@ -1,25 +1,28 @@
 mod suggestions;
 
-use crate::draft::DraftChange;
+use crate::draft::{DraftChange, MAX_MERGEABILITY_RETRIES};
 use crate::review_requests::HumanReviewRequest;
+use crate::runner::paired_hold::HoldKind;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalCheckError, LocalGateOutcome, PrReclaim, StageAttemptOutcome,
+    LocalCheckError, LocalGateOutcome, Poll, PrReclaim,
 };
+use crate::stage_runtime::StageAttemptOutcome;
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
-    LocalGateCommandResult, StageRunRequest, clean_pr_title, extract_subsystems_from_issue_body,
-    format_escalation_comment, has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
+    LocalGateCommandResult, StageRunRequest, WorktreeLease, clean_pr_title,
+    extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
+    refresh_pr_body_summary, refresh_pr_validation,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType, PrAttemptCounts};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::PrMergeFailureKind;
-use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
+use fabrica_core::config::{GitHubCheckRunsMode, LogLevel, MergeMode};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
-    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline,
+    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline, Stage5cRequirement, Stage5cSync,
     actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
     active_changes_requested_reviews, are_changes_requested_already_addressed,
     are_required_approvals_met, build_stage5a_feedback_entries, build_stage5a_prior_review_history,
@@ -29,8 +32,8 @@ use fabrica_core::convergence::{
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
     is_check_failing_conclusion, is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted,
-    is_pr_mergeability_unknown, latest_check_runs_by_name, needs_stage5c_sync,
-    select_aggregate_ci_failure_class, summarize_check_runs,
+    is_pr_mergeability_unknown, latest_check_runs_by_name, needs_pre_review_sync,
+    plan_stage5c_sync, select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -38,7 +41,7 @@ use fabrica_core::output::{
     OutputValidationContext, StageOutput,
 };
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CiBranchContext, CiRunOutcome, CorrelationContext, DiagnosticTarget, EscalationCheck,
     LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT,
@@ -50,19 +53,21 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
-const MAX_MERGEABILITY_RETRIES: u32 = 3;
 const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
 enum PushChecks {
     Complete(Option<String>),
-    Failed(String),
+    Failed {
+        detail: String,
+        published: Vec<EscalationCheck>,
+    },
 }
 
 impl PushChecks {
     fn validation(&self) -> Option<&str> {
         match self {
             Self::Complete(line) => line.as_deref(),
-            Self::Failed(_) => Some("Check Run publication failed."),
+            Self::Failed { .. } => Some("Check Run publication failed."),
         }
     }
 }
@@ -121,17 +126,40 @@ impl IssueAgentRunner {
             .await)
     }
 
-    async fn requeue_after_feedback(
+    async fn queue_for_review(
         &self,
         pr: &mut AgentPullRequest,
         corr: &CorrelationContext,
     ) -> Result<(), AgentError> {
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
-            .await?;
+        if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
+            self.ports
+                .github
+                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+                .await?;
+        }
         self.change_draft_state(pr, DraftChange::Stage5PushNoCiWait, corr)
             .await
+    }
+
+    async fn live_rework_head(
+        &self,
+        pr: &AgentPullRequest,
+        issue: u64,
+    ) -> Result<Option<AgentPullRequestDetail>, AgentError> {
+        let Some(live) = self
+            .review_head(pr.number, &pr.head_sha, &pr.head_ref, issue, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if (has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+            && !has_any_label_ci(&live.pr.labels, &[LABEL_NEEDS_REVIEW]))
+            || !self.issue_allows_work(issue).await?
+            || self.review_in_progress(&live.pr).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(live))
     }
 
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
@@ -189,9 +217,10 @@ impl IssueAgentRunner {
         }
 
         if let Some(limit) = issue_budget.limit()
-            && issue_budget.spent() >= limit
+            && issue_budget.is_at_or_over_limit()
         {
-            self.emit_budget_exceeded(&base_corr, "issue", issue_budget.spent(), limit);
+            self.stages()
+                .emit_issue_budget_exceeded(&base_corr, issue_budget.spent(), limit);
             drop(initial_setup);
             return self
                 .escalate_pr_to_human(
@@ -208,45 +237,13 @@ impl IssueAgentRunner {
                 .await;
         }
 
-        // Reconstruct local feature worktree directly from the remote PR branch (resilient to restarts).
-        let mut worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-            Ok(wt) => {
-                let recon_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
-                self.emit_reaped_worktrees(
-                    &recon_corr,
-                    "reconstruct_remote_pr_worktree",
-                    wt.reaped_worktrees(),
-                );
-                wt
-            }
-            Err(err) => {
-                drop(initial_setup);
-                return self
-                    .escalate_pr_to_human(
-                        issue.number,
-                        &initial_pr_detail.pr,
-                        Stage::Feedback,
-                        "worktree_reconstruct_failed",
-                        &err.to_string(),
-                        &issue_budget,
-                    )
-                    .await;
-            }
-        };
-
         let issue_comments_raw = self
             .ports
             .github
             .get_issue_comments(&self.ctx.repo, issue.number)
             .await?;
-        let mut issue_comment_entries: Vec<CommentEntry> = issue_comments_raw
-            .iter()
-            .map(|c| CommentEntry {
-                id: c.id.clone(),
-                resolved: false,
-                body: format!("@{}: {}", c.author, c.body),
-            })
-            .collect();
+        let mut issue_comment_entries: Vec<CommentEntry> =
+            issue_comments_raw.iter().map(CommentEntry::from).collect();
         let (agents_guide, adr_index, relevant_adrs) =
             self.load_origin_main_guides(&subsystems, &[], &init_setup_corr);
 
@@ -257,14 +254,15 @@ impl IssueAgentRunner {
         let mut pending_rerun: Option<PendingCiRerun> = None;
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut replacement_after_watch = None;
+        let mut completed_feedback: Option<(String, Vec<u64>)> = None;
         let mut prev_stage: Option<Stage> = None;
+        let mut retained: Option<(String, Box<dyn WorktreeLease>)> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
             let mut setup = initial_setup
                 .take()
                 .unwrap_or_else(|| self.stage_phase(&setup_corr, "setup"));
             if self.ports.runtime.is_shutdown() {
-                let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Shutdown);
             }
 
@@ -274,10 +272,27 @@ impl IssueAgentRunner {
                 None => self.linked_stage5_pr(pr_number, issue.number).await?,
             };
             let Some(mut live_detail) = snapshot else {
-                let _ = worktree.cleanup();
                 return Ok(CycleOutcome::Idle);
             };
             let current_head_sha = live_detail.pr.head_sha.clone();
+            if retained
+                .as_ref()
+                .is_some_and(|(sha, _)| sha != &current_head_sha)
+            {
+                retained = None;
+            }
+            let mut checkout = |corr: &CorrelationContext| -> Result<_, AgentPortError> {
+                if let Some((_, wt)) = retained.take() {
+                    return Ok(wt);
+                }
+                let wt = self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)?;
+                self.emit_reaped_worktrees(
+                    corr,
+                    "reconstruct_remote_pr_worktree",
+                    wt.reaped_worktrees(),
+                );
+                Ok(wt)
+            };
             let mut rerun_request = pending_rerun.take();
             if head_changed_during_watch
                 || rerun_request
@@ -288,30 +303,6 @@ impl IssueAgentRunner {
                     .is_some_and(|prior| !prior.head_sha.eq_ignore_ascii_case(&current_head_sha))
             {
                 rerun_request = None;
-                let _ = worktree.cleanup();
-                worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                    Ok(wt) => {
-                        self.emit_reaped_worktrees(
-                            &setup_corr,
-                            "reconstruct_remote_pr_worktree",
-                            wt.reaped_worktrees(),
-                        );
-                        wt
-                    }
-                    Err(err) => {
-                        drop(setup);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                &live_detail.pr,
-                                Stage::CiFix,
-                                "worktree_reconstruct_failed",
-                                &err.to_string(),
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
             }
             let pr_author = live_detail
                 .pr
@@ -353,7 +344,6 @@ impl IssueAgentRunner {
                 )
                 .await;
             if pr_author.is_empty() {
-                let _ = worktree.cleanup();
                 drop(setup);
                 return self
                     .escalate_pr_to_human(
@@ -368,6 +358,9 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
+            if !self.can_advance_owned_pr(&live_detail.pr) || live_detail.pr.head_ref != pr_branch {
+                return Ok(CycleOutcome::Idle);
+            }
             let review_rounds = effective_feedback_review_round(
                 &pr_author,
                 &reviews,
@@ -376,6 +369,19 @@ impl IssueAgentRunner {
             );
 
             let has_needs_review = has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
+            let claim_timeout =
+                Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+            if self
+                .has_live_review_claim(
+                    &live_detail.pr,
+                    &pr_comments,
+                    self.ports.runtime.now_utc(),
+                    claim_timeout,
+                )
+                .await?
+            {
+                return Ok(CycleOutcome::Idle);
+            }
             let unresolved_threads = actionable_unresolved_review_threads(&pr_author, &threads);
             let active_changes_requested = active_changes_requested_reviews(&pr_author, &reviews);
             let changes_requested = !active_changes_requested.is_empty();
@@ -385,7 +391,30 @@ impl IssueAgentRunner {
                 .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha));
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
-            if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
+            let addressed = unresolved_threads.is_empty()
+                && changes_requested
+                && are_changes_requested_already_addressed(
+                    &pr_author,
+                    &active_changes_requested,
+                    &pr_comments,
+                    counts.reset_at,
+                    &comment_policy,
+                );
+            let early_sync = needs_pre_review_sync(&live_detail, self.config.merge.mode);
+            // GitHub timestamps can tie within one second. Match the exact
+            // just-addressed reviews while the durable marker becomes visible.
+            let just_addressed = completed_feedback.as_ref().is_some_and(|(sha, ids)| {
+                sha == &current_head_sha
+                    && unresolved_threads.is_empty()
+                    && active_changes_requested
+                        .iter()
+                        .all(|review| ids.contains(&review.id))
+            });
+            let feedback_done = just_addressed || (early_sync && addressed);
+            if !has_needs_review
+                && !feedback_done
+                && (!unresolved_threads.is_empty() || changes_requested)
+            {
                 setup.corr.stage = Some(Stage::Feedback.into());
                 // An interrupted feedback round can leave its marker but no queue label.
                 // The author can restore the queue, never dismiss another review.
@@ -399,33 +428,27 @@ impl IssueAgentRunner {
                     count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                if unresolved_threads.is_empty()
-                    && changes_requested
-                    && (has_active_bot_cr || peer_approvals_on_head_met)
-                    && are_changes_requested_already_addressed(
-                        &pr_author,
-                        &active_changes_requested,
-                        &pr_comments,
-                        counts.reset_at,
-                        &comment_policy,
-                    )
-                {
+                if addressed && (has_active_bot_cr || peer_approvals_on_head_met) {
                     if has_active_bot_cr {
-                        self.requeue_after_feedback(&mut live_detail.pr, &iter_corr)
-                            .await?;
-                        let _ = worktree.cleanup();
-                        return Ok(CycleOutcome::PrAwaitingReview {
-                            issue_number: issue.number,
-                            pr_number,
-                            head_sha: current_head_sha,
-                        });
+                        if let Some(outcome) = self
+                            .after_rework(
+                                issue.number,
+                                &live_detail.pr,
+                                &current_head_sha,
+                                &iter_corr,
+                                true,
+                            )
+                            .await?
+                        {
+                            return Ok(outcome);
+                        }
+                        continue;
                     }
                     let reviewers = active_changes_requested
                         .iter()
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -459,7 +482,6 @@ impl IssueAgentRunner {
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -489,7 +511,6 @@ impl IssueAgentRunner {
                     exceeded,
                 );
                 if exceeded {
-                    let _ = worktree.cleanup();
                     drop(setup);
                     return self
                         .escalate_pr_to_human(
@@ -505,6 +526,22 @@ impl IssueAgentRunner {
                         .await;
                 }
 
+                let mut worktree = match checkout(&fb_corr) {
+                    Ok(wt) => wt,
+                    Err(err) => {
+                        drop(setup);
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                &live_detail.pr,
+                                Stage::Feedback,
+                                "worktree_reconstruct_failed",
+                                &err.to_string(),
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                };
                 let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
@@ -655,7 +692,9 @@ impl IssueAgentRunner {
 
                         drop(setup);
                         let attempt = self
-                            .run_stage_with_retries(&fb_req, &mut issue_budget)
+                            .stages()
+                            .attempts(&fb_req, &mut issue_budget)
+                            .run()
                             .await;
                         let post_run = self.stage_phase(&fb_corr, "post_run");
                         let fb_output = match attempt {
@@ -664,11 +703,10 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                                self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 let detail = format!(
-                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                    "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                 );
                                 return self
                                     .escalate_pr_to_human(
@@ -845,6 +883,12 @@ impl IssueAgentRunner {
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
                 let checks = if actual_commits_created {
+                    let Some(current) =
+                        self.live_rework_head(&live_detail.pr, issue.number).await?
+                    else {
+                        return Ok(CycleOutcome::Idle);
+                    };
+                    live_detail = current;
                     let push_token = self.resolve_git_push_token().await?;
                     self.change_draft_state(
                         &mut live_detail.pr,
@@ -1015,18 +1059,19 @@ impl IssueAgentRunner {
                     }
                 }
 
-                if let PushChecks::Failed(detail) = checks {
+                if let PushChecks::Failed { detail, published } = checks {
                     let _ = worktree.cleanup();
                     drop(publication);
                     live_detail.pr.head_sha = new_head_sha;
                     return self
-                        .escalate_pr_to_human(
+                        .escalate_pr_with_checks(
                             issue.number,
                             &live_detail.pr,
                             Stage::Feedback,
                             "check_run_publish_failed",
                             &detail,
                             &issue_budget,
+                            &published,
                         )
                         .await;
                 }
@@ -1082,14 +1127,21 @@ impl IssueAgentRunner {
                         &reviews,
                     );
                 if needs_reapproval {
-                    self.requeue_after_feedback(&mut live_detail.pr, &fb_corr)
-                        .await?;
                     let _ = worktree.cleanup();
-                    return Ok(CycleOutcome::PrAwaitingReview {
-                        issue_number: issue.number,
-                        pr_number,
-                        head_sha: new_head_sha,
-                    });
+                    if let Some(outcome) = self
+                        .after_rework(issue.number, &live_detail.pr, &new_head_sha, &fb_corr, true)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    completed_feedback = Some((
+                        new_head_sha,
+                        active_changes_requested
+                            .iter()
+                            .map(|review| review.id)
+                            .collect(),
+                    ));
+                    continue;
                 }
                 drop(publication);
             } else {
@@ -1120,7 +1172,8 @@ impl IssueAgentRunner {
             // The watchers own the full remote wait, including retries between polls.
             let ci_summary = match self
                 .watch_pr_ci_until_terminal(
-                    &current_head_sha,
+                    &live_detail,
+                    issue.number,
                     &ci_corr,
                     &mut seen_completed_checks,
                     post_rerun,
@@ -1129,23 +1182,32 @@ impl IssueAgentRunner {
                 )
                 .await
             {
-                CiWatchOutcome::Completed(summary) => summary,
+                CiWatchOutcome::Replaced(replacement) => {
+                    replacement_after_watch = Some(*replacement);
+                    continue;
+                }
+                CiWatchOutcome::Ineligible => return Ok(CycleOutcome::Idle),
+                CiWatchOutcome::SyncRequired => None,
+                CiWatchOutcome::Completed(summary) => Some(summary),
                 CiWatchOutcome::Cancelled => {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
                 CiWatchOutcome::TimedOut {
                     elapsed_secs,
                     last_poll_error,
                     waiting_for_rerun,
+                    status,
                     checks,
                 } => {
                     let timeout = self.stage_phase(&ci_corr, "convergence");
                     let Some(refreshed) = refresh_after_ci().await? else {
-                        let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Idle);
                     };
-                    if head_changed(&refreshed) {
+                    if head_changed(&refreshed)
+                        || (last_poll_error.is_none()
+                            && status != CiCheckStatus::Unavailable
+                            && needs_pre_review_sync(&refreshed, self.config.merge.mode))
+                    {
                         replacement_after_watch = Some(refreshed);
                         continue;
                     }
@@ -1158,16 +1220,21 @@ impl IssueAgentRunner {
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not advance past the pre-rerun terminal snapshot within polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
-                        None if checks.is_empty() => format!(
-                            "No external CI checks were visible on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s).",
-                            self.config.polling.ci_timeout_seconds, elapsed_secs
-                        ),
+                        None if matches!(
+                            status,
+                            CiCheckStatus::Missing | CiCheckStatus::Unavailable
+                        ) =>
+                        {
+                            format!(
+                                "Expected external CI is missing or incomplete on PR #{pr_number} ({current_head_sha}) after polling.ci_timeout_seconds ({}s; elapsed {}s). Check workflow triggers and filters, status permissions and reconciliation.ci against this head, then rerun CI.",
+                                self.config.polling.ci_timeout_seconds, elapsed_secs
+                            )
+                        }
                         None => format!(
                             "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
                     };
-                    let _ = worktree.cleanup();
                     drop(timeout);
                     return self
                         .escalate_pr_with_checks(
@@ -1183,17 +1250,18 @@ impl IssueAgentRunner {
                 }
             };
 
+            let ci_status = ci_summary.as_ref().map(|summary| summary.status);
             let failed_checks: Vec<_> = ci_summary
-                .failed_checks
                 .iter()
+                .flat_map(|summary| &summary.failed_checks)
                 .map(EscalationCheck::from)
                 .collect();
-            if let Some(prior) = rerun_request
-                && !has_new_failure(&prior.checks, &ci_summary)
+            if let (Some(prior), Some(ci_summary)) = (rerun_request, ci_summary.as_ref())
+                && !has_new_failure(&prior.checks, ci_summary)
             {
                 let remaining = match &prior.reason {
                     CiRerunReason::Inherited { targets } => {
-                        remaining_failed_checks(targets, &ci_summary)
+                        remaining_failed_checks(targets, ci_summary)
                     }
                     CiRerunReason::Flake { .. } => ci_summary.failed_checks.clone(),
                 };
@@ -1204,7 +1272,7 @@ impl IssueAgentRunner {
                             issue.number,
                             &live_detail.pr,
                             remaining,
-                            &ci_summary,
+                            ci_summary,
                             prior.reason,
                             &ci_corr,
                             &mut infra_reruns_by_head,
@@ -1212,7 +1280,6 @@ impl IssueAgentRunner {
                         .await?
                     {
                         CiRerunOutcome::Unlinked => {
-                            let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Idle);
                         }
                         CiRerunOutcome::Watch(expectation) => {
@@ -1224,14 +1291,12 @@ impl IssueAgentRunner {
                             detail,
                         } => {
                             let Some(refreshed) = refresh_after_ci().await? else {
-                                let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Idle);
                             };
                             if head_changed(&refreshed) {
                                 replacement_after_watch = Some(refreshed);
                                 continue;
                             }
-                            let _ = worktree.cleanup();
                             drop(rerun);
                             return self
                                 .escalate_pr_with_checks(
@@ -1249,7 +1314,9 @@ impl IssueAgentRunner {
                 }
             }
 
-            if ci_summary.status == CiCheckStatus::Failed {
+            if let Some(ci_summary) = ci_summary
+                && ci_summary.status == CiCheckStatus::Failed
+            {
                 let logs = self.stage_phase(&ci_corr, "logs");
                 // Fetch failed run logs (deduplicated per workflow run_id) for attribution & ci_fix context.
                 let mut logs_by_run_id: BTreeMap<u64, String> = BTreeMap::new();
@@ -1282,7 +1349,6 @@ impl IssueAgentRunner {
                         baseline_error,
                     } => (checks, baseline_error),
                     MainBaselineWatchOutcome::Cancelled => {
-                        let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Shutdown);
                     }
                 };
@@ -1290,10 +1356,11 @@ impl IssueAgentRunner {
                 let setup = self.stage_phase(&ci_corr, "setup");
                 // Both the PR watch and the default-branch baseline can wait for CI.
                 let Some(refreshed) = refresh_after_ci().await? else {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Idle);
                 };
-                if head_changed(&refreshed) {
+                if head_changed(&refreshed)
+                    || needs_pre_review_sync(&refreshed, self.config.merge.mode)
+                {
                     replacement_after_watch = Some(refreshed);
                     continue;
                 }
@@ -1342,7 +1409,6 @@ impl IssueAgentRunner {
                             exceeded,
                         );
                         if exceeded {
-                            let _ = worktree.cleanup();
                             drop(setup);
                             return self
                                 .escalate_pr_with_checks(
@@ -1360,61 +1426,42 @@ impl IssueAgentRunner {
                                 .await;
                         }
 
-                        // Ensure the local worktree HEAD matches the exact failing PR HEAD before
-                        // invoking `Stage::CiFix` (ADR 0003 unchanged failing-head invariant). If
-                        // the remote PR advanced externally since worktree setup, reconstruct once.
-                        let mut from_sha = self.ports.git.current_head_sha(worktree.path())?;
-                        if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
-                            let _ = worktree.cleanup();
-                            worktree =
-                                match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                                    Ok(wt) => {
-                                        let recon_corr = self.pr_corr(
-                                            Some(issue.number),
-                                            pr_number,
-                                            Some(Stage::CiFix),
-                                        );
-                                        self.emit_reaped_worktrees(
-                                            &recon_corr,
-                                            "reconstruct_remote_pr_worktree",
-                                            wt.reaped_worktrees(),
-                                        );
-                                        wt
-                                    }
-                                    Err(err) => {
-                                        drop(setup);
-                                        return self
-                                            .escalate_pr_with_checks(
-                                                issue.number,
-                                                &live_detail.pr,
-                                                Stage::CiFix,
-                                                "worktree_reconstruct_failed",
-                                                &err.to_string(),
-                                                &issue_budget,
-                                                &failed_checks,
-                                            )
-                                            .await;
-                                    }
-                                };
-                            from_sha = self.ports.git.current_head_sha(worktree.path())?;
-                            if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
-                                let _ = worktree.cleanup();
-                                drop(setup);
-                                return self
-                                    .escalate_pr_with_checks(
-                                        issue.number,
-                                        &live_detail.pr,
-                                        Stage::CiFix,
-                                        "worktree_head_mismatch",
-                                        &format!(
-                                            "Local worktree HEAD `{from_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."
-                                        ),
-                                        &issue_budget,
-                                        &failed_checks,
-                                    )
-                                    .await;
+                        // Retry a drifted checkout once before invoking ci_fix on the failing head.
+                        let mut retried = false;
+                        let (worktree, from_sha) = loop {
+                            let wt = match checkout(&ci_corr) {
+                                Ok(wt) => wt,
+                                Err(err) => {
+                                    drop(setup);
+                                    return self
+                                        .escalate_pr_with_checks(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            Stage::CiFix,
+                                            "worktree_reconstruct_failed",
+                                            &err.to_string(),
+                                            &issue_budget,
+                                            &failed_checks,
+                                        )
+                                        .await;
+                                }
+                            };
+                            let sha = self.ports.git.current_head_sha(wt.path())?;
+                            if sha.eq_ignore_ascii_case(&current_head_sha) {
+                                break (wt, sha);
                             }
-                        }
+                            let _ = wt.cleanup();
+                            if retried {
+                                drop(setup);
+                                return self.escalate_pr_with_checks(
+                                    issue.number, &live_detail.pr, Stage::CiFix,
+                                    "worktree_head_mismatch",
+                                    &format!("Local worktree HEAD `{sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."),
+                                    &issue_budget, &failed_checks,
+                                ).await;
+                            }
+                            retried = true;
+                        };
 
                         self.emit_stage_transition(&ci_corr, prev_stage, Stage::CiFix);
                         prev_stage = Some(Stage::CiFix);
@@ -1470,7 +1517,9 @@ impl IssueAgentRunner {
 
                         drop(setup);
                         let attempt = self
-                            .run_stage_with_retries(&ci_req, &mut issue_budget)
+                            .stages()
+                            .attempts(&ci_req, &mut issue_budget)
+                            .run()
                             .await;
                         let post_run = self.stage_phase(&ci_corr, "post_run");
                         let ci_fix_out = match attempt {
@@ -1479,7 +1528,6 @@ impl IssueAgentRunner {
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                                self.emit_budget_exceeded(&ci_corr, "issue", spent, limit);
                                 let _ = worktree.cleanup();
                                 drop(post_run);
                                 return self
@@ -1489,7 +1537,7 @@ impl IssueAgentRunner {
                                         Stage::CiFix,
                                         "budget_exceeded",
                                         &format!(
-                                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                            "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                         ),
                                         &issue_budget,
                                         &failed_checks,
@@ -1690,6 +1738,12 @@ impl IssueAgentRunner {
                         };
 
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+                        let Some(current) =
+                            self.live_rework_head(&live_detail.pr, issue.number).await?
+                        else {
+                            return Ok(CycleOutcome::Idle);
+                        };
+                        live_detail = current;
                         let push_token = self.resolve_git_push_token().await?;
                         self.change_draft_state(
                             &mut live_detail.pr,
@@ -1740,36 +1794,31 @@ impl IssueAgentRunner {
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
-                        if let PushChecks::Failed(detail) = checks {
+                        if let PushChecks::Failed { detail, published } = checks {
                             let _ = worktree.cleanup();
                             drop(push);
                             live_detail.pr.head_sha = new_head_sha;
                             return self
-                                .escalate_pr_to_human(
+                                .escalate_pr_with_checks(
                                     issue.number,
                                     &live_detail.pr,
                                     Stage::CiFix,
                                     "check_run_publish_failed",
                                     &detail,
                                     &issue_budget,
+                                    &published,
                                 )
                                 .await;
                         }
-                        self.change_draft_state(
-                            &mut live_detail.pr,
-                            DraftChange::Stage5PushNoCiWait,
-                            &ci_corr,
-                        )
-                        .await?;
-
                         drop(push);
                         let _convergence = self.stage_phase(&ci_corr, "convergence");
                         if let Some(outcome) = self
-                            .return_to_stage1_if_review_needed_after_push(
+                            .after_rework(
                                 issue.number,
-                                pr_number,
-                                &pr_author,
+                                &live_detail.pr,
                                 &new_head_sha,
+                                &ci_corr,
+                                false,
                             )
                             .await?
                         {
@@ -1813,7 +1862,6 @@ impl IssueAgentRunner {
                                 break;
                             }
                             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
-                                let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
                             }
                             slept = true;
@@ -1866,7 +1914,6 @@ impl IssueAgentRunner {
 
                         let recovery = self.stage_phase(&ci_corr, "convergence");
                         let Some(refreshed) = refresh_after_ci().await? else {
-                            let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Idle);
                         };
                         if head_changed(&refreshed) {
@@ -1885,7 +1932,6 @@ impl IssueAgentRunner {
                                 self.ctx.default_branch
                             ),
                         };
-                        let _ = worktree.cleanup();
                         drop(recovery);
                         return self
                             .escalate_pr_with_checks(
@@ -1928,7 +1974,6 @@ impl IssueAgentRunner {
                                 failing_names.join(", ")
                             ),
                         };
-                        let _ = worktree.cleanup();
                         drop(setup);
                         return self
                             .escalate_pr_with_checks(
@@ -1945,7 +1990,7 @@ impl IssueAgentRunner {
                 }
             }
 
-            // ---------- Sub-phase 5c: Sync with `main` and Check Mergeability ----------
+            // ---------- Sub-phase 5c: Check mergeability and sync the default branch ----------
             let mut conv_corr = self.pr_corr(Some(issue.number), pr_number, None);
             conv_corr.head_sha = Some(current_head_sha.clone());
             let mut convergence = self.stage_phase(&conv_corr, "convergence");
@@ -1953,11 +1998,11 @@ impl IssueAgentRunner {
             // Refresh before Stage 5 itself can requeue or sync after a green watch.
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
             if awaiting_review
+                || ci_status == Some(CiCheckStatus::NotRequired)
                 || is_pr_github_behind_or_conflicted(&live_detail)
                 || stage6_base_sync_required
             {
                 let Some(refreshed) = refresh_after_ci().await? else {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Idle);
                 };
                 if head_changed(&refreshed) {
@@ -1966,28 +2011,6 @@ impl IssueAgentRunner {
                 }
                 live_detail = refreshed;
             }
-            // Ensure required approvals are satisfied before advancing to Stage 6.
-            if awaiting_review {
-                if !has_needs_review
-                    && !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
-                {
-                    self.ports
-                        .github
-                        .add_issue_labels(
-                            &self.ctx.repo,
-                            pr_number,
-                            &[LABEL_NEEDS_REVIEW.to_string()],
-                        )
-                        .await?;
-                }
-                let _ = worktree.cleanup();
-                return Ok(CycleOutcome::PrAwaitingReview {
-                    issue_number: issue.number,
-                    pr_number,
-                    head_sha: current_head_sha,
-                });
-            }
-
             // Re-fetch mergeability if GitHub is still computing it asynchronously.
             let mut merge_detail = live_detail;
             for _ in 0..MAX_MERGEABILITY_RETRIES {
@@ -1995,11 +2018,9 @@ impl IssueAgentRunner {
                     break;
                 }
                 if convergence.sleep_or_shutdown(Duration::from_secs(2)).await {
-                    let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
-                let Some(refreshed) = self.linked_stage5_pr(pr_number, issue.number).await? else {
-                    let _ = worktree.cleanup();
+                let Some(refreshed) = refresh_after_ci().await? else {
                     return Ok(CycleOutcome::Idle);
                 };
                 merge_detail = refreshed;
@@ -2008,39 +2029,8 @@ impl IssueAgentRunner {
                 }
             }
 
-            // If the PR head changed during mergeability polling, discard the stale worktree and
-            // restart convergence so reviews, CI, ancestry, and human-approval checks evaluate
-            // against the new head SHA.
             if head_changed(&merge_detail) {
-                let _ = worktree.cleanup();
-                worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-                    Ok(wt) => {
-                        let recon_corr = self.pr_corr(
-                            Some(issue.number),
-                            pr_number,
-                            Some(Stage::ConflictResolution),
-                        );
-                        self.emit_reaped_worktrees(
-                            &recon_corr,
-                            "reconstruct_remote_pr_worktree",
-                            wt.reaped_worktrees(),
-                        );
-                        wt
-                    }
-                    Err(err) => {
-                        drop(convergence);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                &merge_detail.pr,
-                                Stage::ConflictResolution,
-                                "worktree_reconstruct_failed",
-                                &err.to_string(),
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
+                replacement_after_watch = Some(merge_detail);
                 continue;
             }
 
@@ -2051,7 +2041,6 @@ impl IssueAgentRunner {
                 .map_or("", str::trim)
                 .to_string();
             if pr_author.is_empty() {
-                let _ = worktree.cleanup();
                 drop(convergence);
                 return self
                     .escalate_pr_to_human(
@@ -2067,14 +2056,137 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            let origin_main_is_ancestor =
-                self.ports.git.is_origin_main_ancestor(worktree.path())?;
-
-            if !needs_stage5c_sync(
+            if !self.can_advance_owned_pr(&merge_detail.pr)
+                || merge_detail.pr.head_ref != pr_branch
+                || (has_needs_review
+                    && !has_any_label_ci(&merge_detail.pr.labels, &[LABEL_NEEDS_REVIEW]))
+            {
+                return Ok(CycleOutcome::Idle);
+            }
+            if !needs_pre_review_sync(&merge_detail, self.config.merge.mode) {
+                if early_sync {
+                    continue;
+                }
+                if awaiting_review && !stage6_base_sync_required {
+                    if !self.issue_allows_work(issue.number).await? {
+                        return Ok(CycleOutcome::Idle);
+                    }
+                    self.queue_for_review(&mut merge_detail.pr, &conv_corr)
+                        .await?;
+                    return Ok(CycleOutcome::PrAwaitingReview {
+                        issue_number: issue.number,
+                        pr_number,
+                        head_sha: current_head_sha,
+                    });
+                }
+                if ci_status == Some(CiCheckStatus::NotRequired) && !stage6_base_sync_required {
+                    drop(convergence);
+                    return self.escalate_pr_to_human(
+                        issue.number,
+                        &merge_detail.pr,
+                        Stage::CiFix,
+                        "ci_not_required",
+                        "reconciliation.ci is 'none'. Review does not require CI, but automated merge requires external checks. Verify and merge manually.",
+                        &issue_budget,
+                    ).await;
+                }
+            }
+            let target = self
+                .ports
+                .git
+                .stage5c_target(pr_number, &current_head_sha, &pr_branch)?;
+            let requirement = if stage6_base_sync_required {
+                Stage5cRequirement::DirectBaseRejected
+            } else {
+                Stage5cRequirement::Normal
+            };
+            let plan = plan_stage5c_sync(
                 &merge_detail,
-                origin_main_is_ancestor,
-                stage6_base_sync_required,
-            ) {
+                &target,
+                requirement,
+                &self.config,
+                counts.sync_attempts,
+            );
+            if plan == Stage5cSync::Skip && awaiting_review {
+                // A direct merge race can outlive approval. There is no update
+                // to make, but the replacement review evidence is still required.
+                base_sync_required_heads.remove(&current_head_sha);
+                continue;
+            }
+            let mut sync_corr = self.pr_corr(
+                Some(issue.number),
+                pr_number,
+                Some(Stage::ConflictResolution),
+            );
+            sync_corr.head_sha = Some(current_head_sha.clone());
+            sync_corr.base_sha = Some(target.sha.clone());
+            let max_syncs = self.config.limits.max_sync_attempts;
+            if plan != Stage5cSync::Skip {
+                if !self.issue_allows_work(issue.number).await?
+                    || self.review_in_progress(&merge_detail.pr).await?
+                {
+                    return Ok(CycleOutcome::Idle);
+                }
+                self.emit_retry_checked(
+                    &sync_corr,
+                    "sync_attempts",
+                    counts.sync_attempts,
+                    max_syncs,
+                    plan == Stage5cSync::Exhausted,
+                );
+            }
+            match plan {
+                Stage5cSync::Skip if ci_status != Some(CiCheckStatus::Passed) => {
+                    return Ok(CycleOutcome::Idle);
+                }
+                Stage5cSync::Exhausted => {
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "max_sync_attempts_exceeded",
+                            &format!(
+                                "PR #{pr_number} reached limits.max_sync_attempts ({}/{max_syncs}).",
+                                counts.sync_attempts
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+                Stage5cSync::ServerFirst => {
+                    return Err(AgentError::UnsupportedCapability(
+                        "Stage 5c server-first branch updates are not supported by this runner"
+                            .into(),
+                    ));
+                }
+                Stage5cSync::Skip if self.config.merge.mode != MergeMode::Direct => {
+                    return Err(AgentError::UnsupportedCapability(
+                        "Delegated merges are not supported by this runner".into(),
+                    ));
+                }
+                Stage5cSync::Local | Stage5cSync::Skip => {}
+            }
+
+            // Local sync and Stage 6's complete changed-path evidence both need a checkout.
+            let worktree = match checkout(&sync_corr) {
+                Ok(wt) => wt,
+                Err(err) => {
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "worktree_reconstruct_failed",
+                            &err.to_string(),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            };
+            if plan == Stage5cSync::Skip {
                 let merge_race_retries = merge_race_retries_by_head
                     .get(&current_head_sha)
                     .copied()
@@ -2106,7 +2218,7 @@ impl IssueAgentRunner {
                             merge_race_retries.saturating_add(1),
                         );
                         if retry.failure_kind == PrMergeFailureKind::BaseConflictOrOutOfDate {
-                            base_sync_required_heads.insert(current_head_sha);
+                            base_sync_required_heads.insert(current_head_sha.clone());
                         }
                         issue = retry.issue;
                         issue_comment_entries = retry.issue_comment_entries;
@@ -2120,84 +2232,27 @@ impl IssueAgentRunner {
                             return Ok(CycleOutcome::Shutdown);
                         }
 
-                        worktree = match retry.feature_worktree {
-                            Some(wt) => wt,
-                            None => match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)
-                            {
-                                Ok(wt) => {
-                                    let recon_corr = self.pr_corr(
-                                        Some(issue.number),
-                                        pr_number,
-                                        Some(Stage::ConflictResolution),
-                                    );
-                                    self.emit_reaped_worktrees(
-                                        &recon_corr,
-                                        "reconstruct_remote_pr_worktree",
-                                        wt.reaped_worktrees(),
-                                    );
-                                    wt
-                                }
-                                Err(err) => {
-                                    drop(retry_phase);
-                                    return self
-                                        .escalate_pr_to_human(
-                                            issue.number,
-                                            &initial_pr_detail.pr,
-                                            Stage::ConflictResolution,
-                                            "worktree_reconstruct_failed",
-                                            &err.to_string(),
-                                            &issue_budget,
-                                        )
-                                        .await;
-                                }
-                            },
-                        };
+                        retained = retry.feature_worktree.map(|wt| (current_head_sha, wt));
                         continue;
                     }
                 }
             }
 
             drop(convergence);
-            let mut sync_corr = self.pr_corr(
-                Some(issue.number),
-                pr_number,
-                Some(Stage::ConflictResolution),
-            );
-            sync_corr.head_sha = Some(current_head_sha.clone());
             let mut sync = self.stage_phase(&sync_corr, "setup");
-
-            let max_syncs = self.config.limits.max_sync_attempts;
-            let exceeded = counts.sync_attempts >= max_syncs;
-            self.emit_retry_checked(
-                &sync_corr,
-                "sync_attempts",
-                counts.sync_attempts,
-                max_syncs,
-                exceeded,
-            );
-            if exceeded {
-                let _ = worktree.cleanup();
-                drop(sync);
-                return self
-                    .escalate_pr_to_human(
-                        issue.number,
-                        &merge_detail.pr,
-                        Stage::ConflictResolution,
-                        "max_sync_attempts_exceeded",
-                        &format!(
-                            "PR #{pr_number} reached limits.max_sync_attempts ({}/{}).",
-                            counts.sync_attempts, max_syncs
-                        ),
-                        &issue_budget,
-                    )
-                    .await;
-            }
-
             let next_sync = counts.sync_attempts.saturating_add(1);
             let from_sha = self.ports.git.current_head_sha(worktree.path())?;
+            if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
+                let _ = worktree.cleanup();
+                continue;
+            }
             let credits_before = issue_budget.spent();
 
-            let conflict_output = match self.ports.git.merge_origin_main(worktree.path())? {
+            let conflict_output = match self
+                .ports
+                .git
+                .merge_sync_target(worktree.path(), &target.sha)?
+            {
                 MergeOriginMainResult::AlreadyUpToDate
                     if stage6_base_sync_required
                         && !is_pr_github_behind_or_conflicted(&merge_detail) =>
@@ -2227,6 +2282,21 @@ impl IssueAgentRunner {
                         .await;
                 }
                 MergeOriginMainResult::MergedCleanly { .. } => None,
+                MergeOriginMainResult::NonTextualConflicts => {
+                    let _ = self.ports.git.abort_merge(worktree.path());
+                    let _ = worktree.cleanup();
+                    drop(sync);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "conflict_unresolvable",
+                            "The default-branch merge has non-textual conflicts requiring manual resolution.",
+                            &issue_budget,
+                        )
+                        .await;
+                }
                 MergeOriginMainResult::Conflicts { conflict_files } => {
                     self.emit_stage_transition(&sync_corr, prev_stage, Stage::ConflictResolution);
                     prev_stage = Some(Stage::ConflictResolution);
@@ -2270,7 +2340,9 @@ impl IssueAgentRunner {
 
                     drop(sync);
                     let attempt = self
-                        .run_stage_with_retries(&cr_req, &mut issue_budget)
+                        .stages()
+                        .attempts(&cr_req, &mut issue_budget)
+                        .run()
                         .await;
                     sync = self.stage_phase(&sync_corr, "post_run");
                     let cr_out = match attempt {
@@ -2281,7 +2353,6 @@ impl IssueAgentRunner {
                         }
                         StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                             let _ = self.ports.git.abort_merge(worktree.path());
-                            self.emit_budget_exceeded(&sync_corr, "issue", spent, limit);
                             let _ = worktree.cleanup();
                             drop(sync);
                             return self
@@ -2291,7 +2362,7 @@ impl IssueAgentRunner {
                                     Stage::ConflictResolution,
                                     "budget_exceeded",
                                     &format!(
-                                        "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                        "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                                     ),
                                     &issue_budget,
                                 )
@@ -2362,7 +2433,11 @@ impl IssueAgentRunner {
             };
 
             // Verify `origin/<default_branch>` is an ancestor of HEAD before running local checks and pushing.
-            if !self.ports.git.is_origin_main_ancestor(worktree.path())? {
+            if !self
+                .ports
+                .git
+                .is_sync_target_ancestor(worktree.path(), &target.sha)?
+            {
                 let _ = worktree.cleanup();
                 drop(sync);
                 return self
@@ -2460,6 +2535,24 @@ impl IssueAgentRunner {
             };
 
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+            let Some(current) = self
+                .live_rework_head(&merge_detail.pr, issue.number)
+                .await?
+            else {
+                return Ok(CycleOutcome::Idle);
+            };
+            if (early_sync && !needs_pre_review_sync(&current, self.config.merge.mode))
+                || plan_stage5c_sync(
+                    &current,
+                    &target,
+                    requirement,
+                    &self.config,
+                    counts.sync_attempts,
+                ) != Stage5cSync::Local
+            {
+                return Ok(CycleOutcome::Idle);
+            }
+            merge_detail = current;
             let push_token = self.resolve_git_push_token().await?;
             self.change_draft_state(&mut merge_detail.pr, DraftChange::Stage5Rework, &sync_corr)
                 .await?;
@@ -2504,42 +2597,38 @@ impl IssueAgentRunner {
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
+                local.is_some(),
                 &marker_line,
             ));
             self.ports
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
-            if let PushChecks::Failed(detail) = checks {
+            if let PushChecks::Failed { detail, published } = checks {
                 let _ = worktree.cleanup();
                 drop(push);
                 merge_detail.pr.head_sha = new_head_sha;
                 return self
-                    .escalate_pr_to_human(
+                    .escalate_pr_with_checks(
                         issue.number,
                         &merge_detail.pr,
                         Stage::ConflictResolution,
                         "check_run_publish_failed",
                         &detail,
                         &issue_budget,
+                        &published,
                     )
                     .await;
             }
-            self.change_draft_state(
-                &mut merge_detail.pr,
-                DraftChange::Stage5PushNoCiWait,
-                &sync_corr,
-            )
-            .await?;
-
             drop(push);
             let _convergence = self.stage_phase(&sync_corr, "convergence");
             if let Some(outcome) = self
-                .return_to_stage1_if_review_needed_after_push(
+                .after_rework(
                     issue.number,
-                    pr_number,
-                    &pr_author,
+                    &merge_detail.pr,
                     &new_head_sha,
+                    &sync_corr,
+                    false,
                 )
                 .await?
             {
@@ -2547,6 +2636,7 @@ impl IssueAgentRunner {
                 return Ok(outcome);
             }
             // Otherwise loop back to Stage 5b to verify CI passes on the newly synced head!
+            retained = Some((new_head_sha, worktree));
         }
 
         let corr = self.pr_corr(
@@ -2555,7 +2645,9 @@ impl IssueAgentRunner {
             Some(Stage::ConflictResolution),
         );
         let cleanup = self.stage_phase(&corr, "cleanup");
-        let _ = worktree.cleanup();
+        if let Some((_, wt)) = retained {
+            let _ = wt.cleanup();
+        }
         drop(cleanup);
         let Some(latest) = self.linked_stage5_pr(pr_number, issue.number).await? else {
             return Ok(CycleOutcome::Idle);
@@ -2581,8 +2673,9 @@ impl IssueAgentRunner {
         pr: &AgentPullRequest,
         local: Option<&LocalGateCommandResult>,
     ) -> Result<PushChecks, AgentError> {
+        let mut published = Vec::new();
         match self
-            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut Vec::new())
+            .publish_push_checks(corr, workdir, issue, Some(pr), local, &mut published)
             .await
         {
             Ok(line) => Ok(PushChecks::Complete(line)),
@@ -2590,7 +2683,10 @@ impl IssueAgentRunner {
                 if self.config.checks.github_check_runs.mode == GitHubCheckRunsMode::Enforce =>
             {
                 let head = corr.head_sha.as_deref().expect("pushed head");
-                Ok(PushChecks::Failed(format!("Pushed `{head}`.\n\n{detail}")))
+                Ok(PushChecks::Failed {
+                    detail: format!("Pushed `{head}`.\n\n{detail}"),
+                    published,
+                })
             }
             Err(err) => Err(err),
         }
@@ -2700,7 +2796,7 @@ impl IssueAgentRunner {
 
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
-        let mut baselines = Vec::new();
+        let mut targets_to_watch = RerunTargets::default();
         let mut refreshed_checks = None;
         let mut runs: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for check in failed {
@@ -2737,7 +2833,13 @@ impl IssueAgentRunner {
                         let retry_observed = running(run_id)
                             || !is_post_rerun_snapshot_stale(&before, &checks, &BTreeSet::new());
                         if retry_observed {
-                            baselines.extend(before);
+                            targets_to_watch.track(before);
+                            // Keep refresh evidence for diagnostics, not as a fresh watch poll.
+                            for check in &latest {
+                                if let Some(target) = targets_to_watch.diagnostic_for(check) {
+                                    target.observe(check);
+                                }
+                            }
                         }
                         if has_new_failure(&snapshot.failed_checks, &summary) {
                             // Start the watch with this evidence, not a potentially stale poll.
@@ -2766,11 +2868,11 @@ impl IssueAgentRunner {
             if let Some(next) = next_rerun.take() {
                 infra_reruns_by_head.insert(pr.head_sha.clone(), next);
             }
-            baselines.extend(before);
+            targets_to_watch.track(before);
         }
         Ok(CiRerunOutcome::Watch(PostRerunExpectation {
             head_sha: pr.head_sha.clone(),
-            baselines,
+            targets: targets_to_watch,
             refreshed_checks,
         }))
     }
@@ -2848,38 +2950,44 @@ impl IssueAgentRunner {
         Ok(current_reruns.saturating_add(1))
     }
 
-    async fn return_to_stage1_if_review_needed_after_push(
+    async fn after_rework(
         &self,
         issue_number: u64,
-        pr_number: u64,
-        pr_author: &str,
+        pr: &AgentPullRequest,
         new_head_sha: &str,
+        corr: &CorrelationContext,
+        needs_reapproval: bool,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        let Some(detail) = self.linked_stage5_pr(pr_number, issue_number).await? else {
+        let pr_number = pr.number;
+        let Some(mut detail) = self
+            .review_head(pr_number, new_head_sha, &pr.head_ref, issue_number, true)
+            .await?
+        else {
             return Ok(Some(CycleOutcome::Idle));
         };
-        let reviews = self
-            .ports
-            .github
-            .get_pr_reviews(&self.ctx.repo, pr_number)
-            .await?;
-        if !has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]) {
-            if detail.pr.head_sha.eq_ignore_ascii_case(new_head_sha)
-                && are_required_approvals_met(
-                    pr_author,
-                    new_head_sha,
-                    self.config.review.required_approvals,
-                    detail.review_decision.as_deref(),
-                    &reviews,
-                )
-            {
+        if !self.issue_allows_work(issue_number).await? {
+            return Ok(Some(CycleOutcome::Idle));
+        }
+        if needs_pre_review_sync(&detail, self.config.merge.mode) {
+            return Ok(None);
+        }
+        if !needs_reapproval && !has_any_label_ci(&detail.pr.labels, &[LABEL_NEEDS_REVIEW]) {
+            let reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr_number)
+                .await?;
+            if are_required_approvals_met(
+                &self.ctx.agent_login,
+                new_head_sha,
+                self.config.review.required_approvals,
+                detail.review_decision.as_deref(),
+                &reviews,
+            ) {
                 return Ok(None);
             }
-            self.ports
-                .github
-                .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_REVIEW.to_string()])
-                .await?;
         }
+        self.queue_for_review(&mut detail.pr, corr).await?;
         Ok(Some(CycleOutcome::PrAwaitingReview {
             issue_number,
             pr_number,
@@ -2914,95 +3022,149 @@ impl IssueAgentRunner {
         }
     }
 
+    fn record_completed_checks(
+        &self,
+        corr: &CorrelationContext,
+        head_sha: &str,
+        checks: &[CheckRunInfo],
+        seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
+    ) {
+        // Keep every attempt, not just the latest one used for gating.
+        for check in filter_external_ci_checks(checks) {
+            if is_check_completed(check)
+                && seen_completed.insert((
+                    check.kind,
+                    head_sha.to_string(),
+                    check.id,
+                    check.run_attempt,
+                ))
+            {
+                self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn watch_pr_ci_until_terminal(
         &self,
-        head_sha: &str,
+        detail: &AgentPullRequestDetail,
+        issue_number: u64,
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun: Option<PostRerunExpectation>,
         rechecking_before_rerun: bool,
         awaiting_review: bool,
     ) -> CiWatchOutcome {
-        let (post_rerun_baselines, mut refreshed_checks) =
-            post_rerun.map_or_default(|exp| (exp.baselines, exp.refreshed_checks));
+        let head_sha = detail.pr.head_sha.as_str();
+        let (mut targets, mut refreshed_checks) =
+            post_rerun.map_or_default(|exp| (exp.targets, exp.refreshed_checks));
         let previously_seen = seen_completed.len();
-        let watch_start = self.ports.runtime.now_utc();
+        let watch_start = self
+            .ci_wait_start(&detail.pr)
+            .unwrap_or_else(|| self.ports.runtime.now_utc());
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
-        let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
-        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let mut early = false;
+        let mut latest_attempts: BTreeMap<_, _> = targets
+            .baselines
+            .iter()
+            .map(|baseline| {
+                (
+                    (
+                        baseline.workflow_run_id,
+                        baseline.check_name.trim().to_ascii_lowercase(),
+                    ),
+                    baseline.run_attempt,
+                )
+            })
+            .collect();
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
         let mut summary = summarize_check_runs(&[]);
         let mut timeout_checks = Vec::new();
-        // Only diagnostics survive missing snapshots. Gating still uses the original baselines.
-        let mut rerun_checks: BTreeMap<_, _> = post_rerun_baselines
-            .iter()
-            .map(|baseline| {
-                let key = (
-                    baseline.check_kind,
-                    baseline.check_name.trim().to_ascii_lowercase(),
-                );
-                (key, RerunDiagnostic::from(baseline))
-            })
-            .collect();
 
         loop {
             if self.ports.runtime.is_shutdown() {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let poll = match refreshed_checks.take() {
-                Some(checks) => Ok(checks),
-                None => self.get_ci_checks(head_sha).await,
+            let poll = if early {
+                match self.linked_stage5_pr(detail.pr.number, issue_number).await {
+                    Err(err) => Err(err),
+                    Ok(None) => return CiWatchOutcome::Ineligible,
+                    Ok(Some(live)) if !self.can_advance_owned_pr(&live.pr) => {
+                        return CiWatchOutcome::Ineligible;
+                    }
+                    Ok(Some(live)) if !live.pr.head_sha.eq_ignore_ascii_case(head_sha) => {
+                        return CiWatchOutcome::Replaced(Box::new(live));
+                    }
+                    Ok(Some(_)) if self.ports.runtime.is_shutdown() => {
+                        return CiWatchOutcome::Cancelled;
+                    }
+                    Ok(Some(_)) => self.get_ci_checks(head_sha).await,
+                }
+            } else if let Some(checks) = refreshed_checks.take() {
+                Ok(checks)
+            } else {
+                self.get_ci_checks(head_sha).await
             };
             let (last_poll_error, waiting_for_rerun) = match poll {
                 Ok(checks) => {
                     let now = self.ports.runtime.now_utc();
                     let latest_checks = latest_check_runs_by_name(&checks);
 
+                    let mut stale_attempt = false;
                     timeout_checks.clear();
                     for &check in &latest_checks {
-                        let pending = !is_check_completed(check);
-                        if pending && check.kind == CiCheckKind::CheckRun {
-                            observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
+                        if check.kind == CiCheckKind::CheckRun {
+                            // A refresh can lag a newer attempt already observed in this watch.
+                            let name = check.name.trim().to_ascii_lowercase();
+                            let attempt = latest_attempts
+                                .entry((check.run_id, name.clone()))
+                                .or_default();
+                            if check.run_attempt < *attempt {
+                                stale_attempt = true;
+                                continue;
+                            }
+                            *attempt = check.run_attempt;
+                            if !is_check_completed(check) {
+                                observed_non_terminal.insert(name);
+                            }
                         }
-                        let outstanding =
-                            pending || is_check_failing_conclusion(check.conclusion.as_deref());
-                        if !rerun_checks.is_empty()
-                            && let Some(target) = rerun_checks
-                                .get_mut(&(check.kind, check.name.trim().to_ascii_lowercase()))
-                        {
-                            target.observe(check, outstanding);
-                        } else if outstanding {
+                        if let Some(target) = targets.diagnostic_for(check) {
+                            target.observe(check);
+                        } else if is_outstanding(check) {
                             timeout_checks.push(EscalationCheck::from(check));
                         }
                     }
 
-                    // Keep every attempt, not just the latest one used for gating.
-                    for check in filter_external_ci_checks(&checks) {
-                        if !is_check_completed(check) {
-                            continue;
-                        }
-                        let key = (
-                            check.kind,
-                            head_sha.to_string(),
-                            check.id,
-                            check.run_attempt,
-                        );
-                        if seen_completed.insert(key) {
-                            self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
-                        }
-                    }
+                    self.record_completed_checks(corr, head_sha, &checks, seen_completed);
 
-                    summary = summarize_check_runs(&checks);
-                    let waiting_for_rerun = is_post_rerun_snapshot_stale(
-                        &post_rerun_baselines,
-                        &checks,
-                        &observed_non_terminal,
-                    );
-                    // Zero checks permit peer review (ADR 0002), but never satisfy Stage 6a.
-                    if summary.all_terminal
-                        && !waiting_for_rerun
-                        && (awaiting_review || summary.total_checks > 0)
+                    summary = self.head_ci(head_sha, &checks);
+                    // GitHub may never start CI on a conflicting head. Only
+                    // Stage 5c can use this result; a cleared conflict restarts CI checks.
+                    if summary.status != CiCheckStatus::Unavailable
+                        && needs_pre_review_sync(detail, self.config.merge.mode)
+                    {
+                        return CiWatchOutcome::SyncRequired;
+                    }
+                    let waiting_for_rerun = stale_attempt
+                        || is_post_rerun_snapshot_stale(
+                            &targets.baselines,
+                            &checks,
+                            &observed_non_terminal,
+                        );
+                    // Hand scheduling back to the nonblocking author queue.
+                    if !waiting_for_rerun
+                        && (summary.status == CiCheckStatus::NotRequired
+                            || (summary.status == CiCheckStatus::Missing
+                                && awaiting_review
+                                && !self.ci_expired(watch_start, now)))
+                    {
+                        return CiWatchOutcome::Completed(summary);
+                    }
+                    if matches!(
+                        summary.status,
+                        CiCheckStatus::Passed | CiCheckStatus::Failed
+                    ) && !waiting_for_rerun
                     {
                         // A pre-rerun refresh of the same failure isn't a second CI run.
                         if rechecking_before_rerun
@@ -3013,7 +3175,7 @@ impl IssueAgentRunner {
                         }
                         if let Some(interval) = compute_pr_ci_run_interval(
                             &latest_checks,
-                            &post_rerun_baselines,
+                            &targets.baselines,
                             watch_start,
                             now,
                         ) {
@@ -3034,9 +3196,12 @@ impl IssueAgentRunner {
             };
 
             let now = self.ports.runtime.now_utc();
-            let elapsed_ms = now.signed_duration_since(watch_start).num_milliseconds();
-            if elapsed_ms >= timeout_ms {
-                if elapsed_ms > 0 {
+            let elapsed = now
+                .signed_duration_since(watch_start)
+                .to_std()
+                .unwrap_or_default();
+            if elapsed >= timeout {
+                if !elapsed.is_zero() {
                     self.emit_ci_run_completed(
                         corr,
                         CiBranchContext::Pr,
@@ -3046,23 +3211,28 @@ impl IssueAgentRunner {
                         Some(true),
                     );
                 }
-                let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
                 timeout_checks.extend(
-                    rerun_checks
+                    targets
+                        .diagnostics
                         .into_values()
                         .filter_map(|target| target.outstanding.then_some(target.check)),
                 );
                 return CiWatchOutcome::TimedOut {
-                    elapsed_secs,
+                    elapsed_secs: elapsed.as_secs(),
                     last_poll_error,
                     waiting_for_rerun,
+                    status: summary.status,
                     checks: timeout_checks,
                 };
             }
 
-            if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
+            let Some(next) = self
+                .wait_for_ci_poll(&detail.pr, timeout.saturating_sub(elapsed), early)
+                .await
+            else {
                 return CiWatchOutcome::Cancelled;
-            }
+            };
+            early = next == Poll::Early;
         }
     }
 
@@ -3321,7 +3491,7 @@ impl IssueAgentRunner {
         }
     }
 
-    /// Executes full Stage 5 Human Escalation per ADR 0002:
+    /// Executes full Stage 5 or 6 Human Escalation per ADR 0002:
     /// posts diagnostic summary on both PR and issue, removes `needs-review`, applies `needs-human`
     /// on both PR and issue, unassigns `@me`, assigns resolved human owner on the issue, clears
     /// Backlog `Owner` (`Needs human`), and emits `escalation.triggered`.
@@ -3329,7 +3499,7 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
@@ -3351,14 +3521,16 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
-        stage: Stage,
+        stage: impl Into<StageId>,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
         checks: &[EscalationCheck],
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = pr.number;
-        let mut corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
+        let stage = stage.into();
+        let mut corr = self.pr_corr(Some(issue_number), pr_number, None);
+        corr.stage = Some(stage.clone());
         corr.head_sha = Some(self.redact(&pr.head_sha));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(
@@ -3384,18 +3556,7 @@ impl IssueAgentRunner {
             .github
             .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
             .await;
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await?;
+        self.apply_pr_hold(pr, &corr, HoldKind::Author).await?;
 
         let human = self.resolve_human_owner(issue_number).await?;
 
@@ -3507,8 +3668,41 @@ fn remaining_failed_checks(prior: &[CheckRunInfo], current: &CiChecksSummary) ->
 
 struct PostRerunExpectation {
     head_sha: String,
-    baselines: Vec<RerunCheckBaseline>,
+    targets: RerunTargets,
     refreshed_checks: Option<Vec<CheckRunInfo>>,
+}
+
+#[derive(Default)]
+struct RerunTargets {
+    // Gating uses the original failures even as diagnostics advance across snapshots.
+    baselines: Vec<RerunCheckBaseline>,
+    diagnostics: BTreeMap<(CiCheckKind, String), RerunDiagnostic>,
+}
+
+impl RerunTargets {
+    fn track(&mut self, baselines: Vec<RerunCheckBaseline>) {
+        for baseline in baselines {
+            let key = (
+                baseline.check_kind,
+                baseline.check_name.trim().to_ascii_lowercase(),
+            );
+            self.diagnostics
+                .insert(key, RerunDiagnostic::from(&baseline));
+            self.baselines.push(baseline);
+        }
+    }
+
+    fn diagnostic_for(&mut self, check: &CheckRunInfo) -> Option<&mut RerunDiagnostic> {
+        if self.diagnostics.is_empty() {
+            return None;
+        }
+        self.diagnostics
+            .get_mut(&(check.kind, check.name.trim().to_ascii_lowercase()))
+    }
+}
+
+fn is_outstanding(check: &CheckRunInfo) -> bool {
+    !is_check_completed(check) || is_check_failing_conclusion(check.conclusion.as_deref())
 }
 
 struct RerunDiagnostic {
@@ -3532,24 +3726,28 @@ impl From<&RerunCheckBaseline> for RerunDiagnostic {
 }
 
 impl RerunDiagnostic {
-    fn observe(&mut self, check: &CheckRunInfo, outstanding: bool) {
+    fn observe(&mut self, check: &CheckRunInfo) {
         if (check.run_attempt, check.id) < (self.attempt, self.check.check_id) {
             return;
         }
         self.attempt = check.run_attempt;
         self.check.check_id = check.id;
         self.check.workflow_run_id = check.run_id.or(self.check.workflow_run_id);
-        self.outstanding = outstanding;
+        self.outstanding = is_outstanding(check);
     }
 }
 
 enum CiWatchOutcome {
+    Replaced(Box<AgentPullRequestDetail>),
+    Ineligible,
+    SyncRequired,
     Completed(fabrica_core::convergence::CiChecksSummary),
     Cancelled,
     TimedOut {
         elapsed_secs: u64,
         last_poll_error: Option<String>,
         waiting_for_rerun: bool,
+        status: CiCheckStatus,
         checks: Vec<EscalationCheck>,
     },
 }

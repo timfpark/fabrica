@@ -1,6 +1,7 @@
 use crate::SUPPORTED_CONFIG_VERSION;
 pub use crate::backlog::DependencySource;
 use crate::backlog::is_valid_github_login;
+use crate::convergence::CiCheckKind;
 use crate::marker::TrustedActorPolicy;
 use crate::stage::{ReasoningStage, Stage};
 use globset::Glob;
@@ -145,6 +146,23 @@ impl FromStr for ContextTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    #[default]
+    Direct,
+    AutoMerge,
+    MergeQueue,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchUpdatePolicy {
+    #[default]
+    Local,
+    ServerFirst,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeStrategy {
@@ -211,8 +229,8 @@ pub struct RunnerConfig {
 /// Agent pool trust-boundary settings (ADR 0016).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsConfig {
-    /// Explicit GitHub logins (e.g., `octo-agent-alejandro[bot]`) trusted for cross-agent
-    /// Tier 1 markers. Normalized to lowercase ASCII without leading `@` and deduplicated.
+    /// Automated pool logins for cross-agent markers, review routing and exclusion from
+    /// human-only actions. Normalized to lowercase ASCII without leading `@` and deduplicated.
     #[serde(default)]
     pub trusted_logins: Vec<String>,
 }
@@ -757,6 +775,21 @@ impl GitHubCheckRunsConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestValidityMode {
+    #[default]
+    Off,
+    Advisory,
+    Enforce,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestValidityConfig {
+    #[serde(default)]
+    pub mode: TestValidityMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksConfig {
     pub local_command: Option<String>,
@@ -765,6 +798,8 @@ pub struct ChecksConfig {
     pub include_commit_statuses: bool,
     #[serde(default)]
     pub github_check_runs: GitHubCheckRunsConfig,
+    #[serde(default)]
+    pub test_validity: TestValidityConfig,
 }
 
 impl Default for ChecksConfig {
@@ -774,6 +809,7 @@ impl Default for ChecksConfig {
             local_timeout_seconds: 300,
             include_commit_statuses: true,
             github_check_runs: GitHubCheckRunsConfig::default(),
+            test_validity: TestValidityConfig::default(),
         }
     }
 }
@@ -846,7 +882,11 @@ impl Default for LimitsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LocksConfig {
+    pub runner_lease_enabled: bool,
+    pub runner_lease_ttl_seconds: u64,
+    pub runner_lease_renew_interval_seconds: u64,
     pub backlog_ttl_seconds: u64,
     pub max_acquire_attempts: u32,
     pub initial_backoff_ms: u64,
@@ -860,6 +900,10 @@ pub struct LocksConfig {
 impl Default for LocksConfig {
     fn default() -> Self {
         Self {
+            runner_lease_enabled: true,
+            runner_lease_ttl_seconds: crate::runner_lease::DEFAULT_TTL_SECONDS,
+            runner_lease_renew_interval_seconds:
+                crate::runner_lease::DEFAULT_RENEW_INTERVAL_SECONDS,
             backlog_ttl_seconds: 60,
             max_acquire_attempts: 5,
             initial_backoff_ms: 500,
@@ -874,6 +918,10 @@ impl Default for LocksConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeConfig {
+    #[serde(default)]
+    pub mode: MergeMode,
+    #[serde(default)]
+    pub update_branch: BranchUpdatePolicy,
     pub strategy: MergeStrategy,
     pub delete_branch: bool,
     pub require_human_paths: Vec<String>,
@@ -882,6 +930,8 @@ pub struct MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
+            mode: MergeMode::default(),
+            update_branch: BranchUpdatePolicy::default(),
             strategy: MergeStrategy::Squash,
             delete_branch: true,
             require_human_paths: vec![
@@ -889,6 +939,80 @@ impl Default for MergeConfig {
                 ".github/CODEOWNERS".to_string(),
                 ".github/workflows/**".to_string(),
             ],
+        }
+    }
+}
+
+/// Verified facts for the requested operations on the resolved default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeTargetCapabilities {
+    pub allowed_methods: Vec<MergeStrategy>,
+    pub protected: bool,
+    pub auto_merge_enabled: bool,
+    pub required_queue: Option<MergeQueueRequirements>,
+    pub api_supported: bool,
+    pub actor_permitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeQueueRequirements {
+    pub method: MergeStrategy,
+    pub all_green: bool,
+    pub group_ci_covered: bool,
+}
+
+impl MergeConfig {
+    /// Keep dispatch readiness separate from parsing and repository compatibility.
+    pub fn check_runner_support(&self) -> Result<(), &'static str> {
+        match self.mode {
+            MergeMode::Direct => {}
+            MergeMode::AutoMerge => {
+                return Err("merge.mode: auto_merge is not supported by this runner; use direct");
+            }
+            MergeMode::MergeQueue => {
+                return Err("merge.mode: merge_queue is not supported by this runner; use direct");
+            }
+        }
+        match self.update_branch {
+            BranchUpdatePolicy::Local => Ok(()),
+            BranchUpdatePolicy::ServerFirst => {
+                Err("merge.update_branch: server_first is not supported by this runner; use local")
+            }
+        }
+    }
+
+    /// Check ADR 0023 target compatibility without inferring a mode from GitHub.
+    pub fn check_target(&self, target: &MergeTargetCapabilities) -> Result<(), &'static str> {
+        if !target.api_supported {
+            return Err("GitHub does not support the requested merge or branch update operation");
+        }
+        if !target.actor_permitted {
+            return Err(
+                "the agent lacks permission for the requested merge or branch update operation",
+            );
+        }
+        if !target.allowed_methods.contains(&self.strategy) {
+            return Err("the target does not allow merge.strategy");
+        }
+        match (self.mode, target.required_queue) {
+            (MergeMode::Direct | MergeMode::AutoMerge, Some(_)) => {
+                Err("the target requires merge.mode: merge_queue")
+            }
+            (MergeMode::AutoMerge, None) if !target.auto_merge_enabled || !target.protected => {
+                Err("merge.mode: auto_merge requires repository auto-merge and a protected target")
+            }
+            (MergeMode::MergeQueue, None) => {
+                Err("merge.mode: merge_queue requires a queue on the target")
+            }
+            (MergeMode::MergeQueue, Some(queue)) if queue.method != self.strategy => {
+                Err("the queue merge method must match merge.strategy")
+            }
+            (MergeMode::MergeQueue, Some(queue)) if !queue.all_green || !queue.group_ci_covered => {
+                Err("merge.mode: merge_queue requires ALLGREEN and merge group CI coverage")
+            }
+            (MergeMode::Direct | MergeMode::AutoMerge, None) | (MergeMode::MergeQueue, Some(_)) => {
+                Ok(())
+            }
         }
     }
 }
@@ -1042,6 +1166,105 @@ impl Default for ObservabilityConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiContext {
+    pub kind: CiCheckKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCiPolicy {
+    None,
+    #[serde(untagged)]
+    Expected(Vec<CiContext>),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReconciliationMode {
+    #[default]
+    Off,
+    Observe,
+    Enabled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReconciliationConfig {
+    pub mode: ReconciliationMode,
+    pub ci: Option<ReviewCiPolicy>,
+    // Onboarding records required names without the source kind.
+    #[serde(skip)]
+    pub required_names: BTreeSet<String>,
+}
+
+impl ReconciliationConfig {
+    pub(crate) fn satisfied_by(&self, current: &BTreeSet<CiContext>) -> bool {
+        if let Some(ReviewCiPolicy::Expected(expected)) = &self.ci {
+            return expected.iter().all(|key| {
+                current.contains(&CiContext {
+                    kind: key.kind,
+                    name: key.name.trim().to_ascii_lowercase(),
+                })
+            });
+        }
+        self.required_names
+            .iter()
+            .all(|name| current.iter().any(|key| &key.name == name))
+    }
+
+    fn validate(&self, include_statuses: bool) -> Result<(), ConfigError> {
+        let invalid = |message: &str| ConfigError::InvalidValue {
+            field: "reconciliation.ci".into(),
+            message: message.into(),
+        };
+        let Some(policy) = &self.ci else {
+            if self.mode == ReconciliationMode::Enabled {
+                return Err(invalid(
+                    "enabled promotion requires expected contexts or 'none'",
+                ));
+            }
+            return Ok(());
+        };
+        let mut keys = BTreeSet::new();
+        if let ReviewCiPolicy::Expected(contexts) = policy {
+            if contexts.is_empty() {
+                return Err(invalid("expected a nonempty context list or 'none'"));
+            }
+            for context in contexts {
+                let name = context.name.trim().to_ascii_lowercase();
+                if name.is_empty() || !keys.insert((context.kind, name.clone())) {
+                    return Err(invalid(
+                        "context names must be nonblank and unique per kind",
+                    ));
+                }
+                if context.kind == CiCheckKind::CheckRun && name.starts_with("fabrica/") {
+                    return Err(invalid(
+                        "runner-owned Check Runs cannot satisfy external CI",
+                    ));
+                }
+                if context.kind == CiCheckKind::CommitStatus && !include_statuses {
+                    return Err(invalid(
+                        "commit_status requires checks.include_commit_statuses",
+                    ));
+                }
+            }
+        }
+        if self
+            .required_names
+            .iter()
+            .any(|required| !keys.iter().any(|(_, name)| name == required))
+        {
+            return Err(invalid(
+                "policy omits a required external CI context recorded by onboard",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Complete resolved Fabrica Issue Agent configuration (`version: 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FabricaConfig {
@@ -1058,6 +1281,8 @@ pub struct FabricaConfig {
     pub context_tier: ContextTierConfig,
     pub polling: PollingConfig,
     pub checks: ChecksConfig,
+    #[serde(default)]
+    pub reconciliation: ReconciliationConfig,
     pub review: ReviewConfig,
     pub limits: LimitsConfig,
     pub locks: LocksConfig,
@@ -1082,6 +1307,7 @@ impl Default for FabricaConfig {
             context_tier: ContextTierConfig::default(),
             polling: PollingConfig::default(),
             checks: ChecksConfig::default(),
+            reconciliation: ReconciliationConfig::default(),
             review: ReviewConfig::default(),
             limits: LimitsConfig::default(),
             locks: LocksConfig::default(),
@@ -1109,6 +1335,7 @@ struct RawFabricaConfig {
     context_tier: Option<RawContextTierConfig>,
     polling: Option<RawPollingConfig>,
     checks: Option<RawChecksConfig>,
+    reconciliation: Option<ReconciliationConfig>,
     review: Option<RawReviewConfig>,
     limits: Option<RawLimitsConfig>,
     locks: Option<RawLocksConfig>,
@@ -1248,6 +1475,7 @@ struct RawChecksConfig {
     local_timeout_seconds: Option<u64>,
     include_commit_statuses: Option<bool>,
     github_check_runs: Option<GitHubCheckRunsConfig>,
+    test_validity: Option<TestValidityConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1276,6 +1504,9 @@ struct RawLimitsConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawLocksConfig {
+    runner_lease_enabled: Option<bool>,
+    runner_lease_ttl_seconds: Option<u64>,
+    runner_lease_renew_interval_seconds: Option<u64>,
     backlog_ttl_seconds: Option<u64>,
     max_acquire_attempts: Option<u32>,
     initial_backoff_ms: Option<u64>,
@@ -1288,6 +1519,10 @@ struct RawLocksConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawMergeConfig {
+    #[serde(default)]
+    mode: MergeMode,
+    #[serde(default)]
+    update_branch: BranchUpdatePolicy,
     strategy: Option<MergeStrategy>,
     delete_branch: Option<bool>,
     require_human_paths: Option<Vec<String>>,
@@ -1361,6 +1596,7 @@ struct RawObservabilityConfig {
 /// Environment overrides defined by ADRs 0002, 0003, 0007, 0016, and Issue #8.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EnvOverrides {
+    pub runner_lease_enabled: Option<bool>,
     pub repo: Option<String>,
     pub model: Option<String>,
     pub stage_models: BTreeMap<ReasoningStage, String>,
@@ -1418,6 +1654,7 @@ impl EnvOverrides {
                 overrides.stage_reasoning_efforts.insert(stage, parsed);
             }
         }
+        overrides.runner_lease_enabled = parse_env("FABRICA_RUNNER_LEASE_ENABLED", &mut lookup)?;
         overrides.decomposition_mode = parse_env("FABRICA_DECOMPOSITION_MODE", &mut lookup)?;
         overrides.decomposition_seconds = parse_env("FABRICA_DECOMPOSITION_SECONDS", &mut lookup)?;
         overrides.decomposition_critique_seconds =
@@ -1582,12 +1819,26 @@ impl FabricaConfig {
         let mut config = Self::default();
 
         if let Some(raw_yaml) = yaml {
-            let raw: RawFabricaConfig = serde_yaml_ng::from_str(raw_yaml)?;
+            let mut raw: RawFabricaConfig = serde_yaml_ng::from_str(raw_yaml)?;
             let version = raw.version.ok_or(ConfigError::MissingVersion)?;
             if version != SUPPORTED_CONFIG_VERSION {
                 return Err(ConfigError::UnsupportedVersion { found: version });
             }
             config.version = version;
+            if trust_source == ConfigTrustSource::TrustedYaml {
+                config.reconciliation = raw.reconciliation.take().unwrap_or_default();
+                config.reconciliation.required_names =
+                    crate::init::onboard::required_contexts(raw_yaml)
+                        .map_err(|message| ConfigError::InvalidValue {
+                            field: "reconciliation.ci".into(),
+                            message: message.into(),
+                        })?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|name| name.trim().to_ascii_lowercase())
+                        .filter(|name| !name.starts_with("fabrica/"))
+                        .collect();
+            }
             config.apply_raw(raw, trust_source)?;
         }
 
@@ -1793,6 +2044,9 @@ impl FabricaConfig {
             if let Some(v) = checks.github_check_runs {
                 self.checks.github_check_runs = v;
             }
+            if let Some(v) = checks.test_validity {
+                self.checks.test_validity = v;
+            }
         }
 
         if let Some(review) = raw.review {
@@ -1847,6 +2101,15 @@ impl FabricaConfig {
         }
 
         if let Some(locks) = raw.locks {
+            if let Some(v) = locks.runner_lease_enabled {
+                self.locks.runner_lease_enabled = v;
+            }
+            if let Some(v) = locks.runner_lease_ttl_seconds {
+                self.locks.runner_lease_ttl_seconds = crate::runner_lease::effective_ttl_seconds(v);
+            }
+            if let Some(v) = locks.runner_lease_renew_interval_seconds {
+                self.locks.runner_lease_renew_interval_seconds = v;
+            }
             if let Some(v) = locks.backlog_ttl_seconds {
                 self.locks.backlog_ttl_seconds = v;
             }
@@ -1874,6 +2137,8 @@ impl FabricaConfig {
         }
 
         if let Some(merge) = raw.merge {
+            self.merge.mode = merge.mode;
+            self.merge.update_branch = merge.update_branch;
             if let Some(v) = merge.strategy {
                 self.merge.strategy = v;
             }
@@ -2011,6 +2276,9 @@ impl FabricaConfig {
     }
 
     fn apply_env(&mut self, env: &EnvOverrides) -> Result<(), ConfigError> {
+        if let Some(enabled) = env.runner_lease_enabled {
+            self.locks.runner_lease_enabled = enabled;
+        }
         if let Some(repo) = &env.repo {
             self.repo = Some(repo.clone());
         }
@@ -2273,6 +2541,14 @@ impl FabricaConfig {
             self.checks.local_timeout_seconds,
         )?;
         self.checks.github_check_runs.validate()?;
+        self.reconciliation
+            .validate(self.checks.include_commit_statuses)?;
+        if self.checks.test_validity.mode != TestValidityMode::Off {
+            return Err(ConfigError::InvalidValue {
+                field: "checks.test_validity.mode".into(),
+                message: "this runner cannot perform pre-push test validity verification".into(),
+            });
+        }
 
         if !(1..=2).contains(&self.review.required_approvals) {
             return Err(ConfigError::InvalidValue {
@@ -2298,6 +2574,23 @@ impl FabricaConfig {
             require_positive_f64("limits.max_credits_per_issue", credits)?;
         }
 
+        let interval = self.locks.runner_lease_renew_interval_seconds;
+        let ttl = crate::runner_lease::effective_ttl_seconds(self.locks.runner_lease_ttl_seconds);
+        require_positive_u64("locks.runner_lease_renew_interval_seconds", interval)?;
+        if interval.saturating_mul(2) >= ttl {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.runner_lease_renew_interval_seconds".to_string(),
+                message: format!(
+                    "must be strictly below half the effective runner lease TTL ({ttl}s)"
+                ),
+            });
+        }
+        if interval.saturating_add(self.locks.min_remaining_ttl_seconds) >= ttl {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.min_remaining_ttl_seconds".to_string(),
+                message: "must leave time for runner lease renewal before expiry".to_string(),
+            });
+        }
         require_positive_u64("locks.backlog_ttl_seconds", self.locks.backlog_ttl_seconds)?;
         require_positive_u32(
             "locks.max_acquire_attempts",
@@ -2741,6 +3034,102 @@ mod tests {
     }
 
     #[test]
+    fn stage5c_unsupported_verification_cannot_be_silently_disabled() {
+        let load = |mode| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!(
+                    "version: 1\nchecks:\n  local_command: null\n  test_validity: {{mode: {mode}}}"
+                )),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        assert!(load("off").is_ok());
+        for mode in ["advisory", "enforce", "invalid"] {
+            assert!(load(mode).is_err());
+        }
+    }
+
+    #[test]
+    fn reconciliation_requires_explicit_ci_for_writes_and_defaults_off() {
+        let load = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        for yaml in ["version: 1", "version: 1\nreconciliation: {mode: off}"] {
+            assert_eq!(
+                load(yaml).unwrap().reconciliation.mode,
+                ReconciliationMode::Off
+            );
+        }
+        assert_eq!(
+            load("version: 1\nreconciliation: {mode: observe}")
+                .unwrap()
+                .reconciliation
+                .mode,
+            ReconciliationMode::Observe
+        );
+        for invalid in ["enabled", "write", "invalid"] {
+            assert!(load(&format!("version: 1\nreconciliation: {{mode: {invalid}}}")).is_err());
+        }
+        for ci in ["none", "[{kind: check_run, name: build}]"] {
+            let yaml = format!("version: 1\nreconciliation: {{mode: enabled, ci: {ci}}}");
+            assert!(load(&yaml).is_ok());
+        }
+        let yaml = "version: 1\nreconciliation: {mode: observe, ci: none}";
+        let trusted = load(yaml).unwrap().reconciliation;
+        assert_eq!(trusted.mode, ReconciliationMode::Observe);
+        assert_eq!(trusted.ci, Some(ReviewCiPolicy::None));
+        let fallback = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback.reconciliation, ReconciliationConfig::default());
+    }
+
+    #[test]
+    fn review_ci_policy_checks_sources_names_and_onboarding_requirements() {
+        let load = |ci: &str, extra: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\nreconciliation:\n  ci: {ci}\n{extra}")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let required = "# Fabrica required CI contexts: [\"Build\", \"fabrica/local-check\"]";
+        let build = "{kind: check_run, name: build}";
+        let status = "{kind: commit_status, name: Build}";
+        assert!(load(&format!("[{build}, {status}]"), required).is_ok());
+        assert_eq!(
+            load("none", "").unwrap().reconciliation.ci,
+            Some(ReviewCiPolicy::None)
+        );
+        assert!(load("none", required).is_err());
+        assert!(
+            load(
+                &format!("[{status}]"),
+                "checks: {include_commit_statuses: false}"
+            )
+            .is_err()
+        );
+        for invalid in [
+            "[]",
+            "off",
+            "[{kind: check_run, name: '  '}]",
+            "[{kind: check_run, name: fabrica/local-check}]",
+            "[{kind: check_run, name: Build}, {kind: check_run, name: ' BUILD '}]",
+        ] {
+            assert!(load(invalid, "").is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn github_check_runs_default_and_validate_partial_overrides() {
         let load = |settings: &str| {
             FabricaConfig::load_from_yaml_str(
@@ -2811,6 +3200,188 @@ mod tests {
     }
 
     #[test]
+    fn merge_policies_preserve_legacy_settings_and_round_trip_independently() {
+        let load = |yaml: Option<&str>| {
+            FabricaConfig::load_from_yaml_str(
+                yaml,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .map(|cfg| cfg.merge)
+        };
+        for yaml in [None, Some("version: 1"), Some("version: 1\nmerge: {}")] {
+            let merge = load(yaml).unwrap();
+            assert_eq!(merge, MergeConfig::default());
+            assert_eq!(merge.mode, MergeMode::Direct);
+            assert_eq!(merge.update_branch, BranchUpdatePolicy::Local);
+        }
+
+        for (mode, expected_mode) in [
+            ("", MergeMode::Direct),
+            ("mode: direct,", MergeMode::Direct),
+            ("mode: auto_merge,", MergeMode::AutoMerge),
+            ("mode: merge_queue,", MergeMode::MergeQueue),
+        ] {
+            for (update, expected_update) in [
+                ("", BranchUpdatePolicy::Local),
+                ("update_branch: local,", BranchUpdatePolicy::Local),
+                (
+                    "update_branch: server_first,",
+                    BranchUpdatePolicy::ServerFirst,
+                ),
+            ] {
+                for strategy in [
+                    MergeStrategy::Squash,
+                    MergeStrategy::Merge,
+                    MergeStrategy::Rebase,
+                ] {
+                    let yaml = format!(
+                        "version: 1\nmerge: {{{mode} {update} strategy: {}, delete_branch: false, require_human_paths: ['policy/**']}}",
+                        serde_json::json!(strategy)
+                    );
+                    let merge = load(Some(&yaml)).unwrap();
+                    assert_eq!(merge.mode, expected_mode);
+                    assert_eq!(merge.update_branch, expected_update);
+                    assert_eq!(merge.strategy, strategy);
+                    assert!(!merge.delete_branch);
+                    assert_eq!(merge.require_human_paths, ["policy/**"]);
+                    assert_eq!(
+                        merge.check_runner_support().is_ok(),
+                        expected_mode == MergeMode::Direct
+                            && expected_update == BranchUpdatePolicy::Local
+                    );
+                    let serialized = format!("version: 1\nmerge: {}", serde_json::json!(merge));
+                    assert_eq!(load(Some(&serialized)).unwrap(), merge);
+                }
+            }
+        }
+        for setting in [
+            "mode: auto-merge",
+            "mode: queue",
+            "mode: null",
+            "update_branch: server-first",
+            "update_branch: remote",
+            "update_branch: null",
+        ] {
+            assert!(
+                matches!(
+                    load(Some(&format!("version: 1\nmerge: {{{setting}}}"))),
+                    Err(ConfigError::Yaml(_))
+                ),
+                "{setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_policy_checks_target_without_selecting_a_different_mode() {
+        let mut merge = MergeConfig::default();
+        let mut target = MergeTargetCapabilities {
+            allowed_methods: vec![MergeStrategy::Squash],
+            protected: true,
+            auto_merge_enabled: false,
+            required_queue: None,
+            api_supported: true,
+            actor_permitted: true,
+        };
+        assert!(merge.check_target(&target).is_ok());
+        assert!(
+            merge
+                .check_target(&MergeTargetCapabilities {
+                    api_supported: false,
+                    ..target.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            merge
+                .check_target(&MergeTargetCapabilities {
+                    actor_permitted: false,
+                    ..target.clone()
+                })
+                .is_err()
+        );
+        merge.strategy = MergeStrategy::Merge;
+        assert!(merge.check_target(&target).is_err());
+        merge.strategy = MergeStrategy::Squash;
+        merge.mode = MergeMode::AutoMerge;
+        assert!(merge.check_target(&target).is_err());
+        target.auto_merge_enabled = true;
+        assert!(merge.check_target(&target).is_ok());
+        target.protected = false;
+        assert!(merge.check_target(&target).is_err());
+        target.protected = true;
+        merge.mode = MergeMode::MergeQueue;
+        assert!(merge.check_target(&target).is_err());
+        target.required_queue = Some(MergeQueueRequirements {
+            method: MergeStrategy::Squash,
+            all_green: true,
+            group_ci_covered: true,
+        });
+        assert!(merge.check_target(&target).is_ok());
+        for mode in [MergeMode::Direct, MergeMode::AutoMerge] {
+            merge.mode = mode;
+            assert!(merge.check_target(&target).is_err());
+        }
+        merge.mode = MergeMode::MergeQueue;
+        for (method, all_green, group_ci_covered) in [
+            (MergeStrategy::Rebase, true, true),
+            (MergeStrategy::Squash, false, true),
+            (MergeStrategy::Squash, true, false),
+        ] {
+            target.required_queue = Some(MergeQueueRequirements {
+                method,
+                all_green,
+                group_ci_covered,
+            });
+            assert!(merge.check_target(&target).is_err());
+        }
+    }
+
+    #[test]
+    fn runner_lease_can_be_disabled_in_yaml_or_overridden_by_the_environment() {
+        let yaml = "version: 1\nlocks:\n  runner_lease_enabled: false\n";
+        let load = |yaml, env| {
+            FabricaConfig::load_from_yaml_str(yaml, &env, &CliOverrides::default())
+                .unwrap()
+                .locks
+                .runner_lease_enabled
+        };
+        assert!(!load(Some(yaml), EnvOverrides::default()));
+        for enabled in [true, false] {
+            let env = EnvOverrides::from_lookup(|key| {
+                (key == "FABRICA_RUNNER_LEASE_ENABLED").then(|| enabled.to_string())
+            })
+            .unwrap();
+            assert_eq!(load(enabled.then_some(yaml), env), enabled);
+        }
+    }
+
+    #[test]
+    fn runner_lease_interval_must_be_positive_and_below_half_the_clamped_ttl() {
+        for (ttl, interval, valid) in [
+            (180, 0, false),
+            (180, 90, false),
+            (180, 91, false),
+            (181, 90, true),
+            (1, 29, true),
+            (1, 30, false),
+            (1000, 450, false),
+            (1000, u64::MAX, false),
+        ] {
+            let yaml = format!(
+                "version: 1\nlocks:\n  runner_lease_ttl_seconds: {ttl}\n  runner_lease_renew_interval_seconds: {interval}\n"
+            );
+            let result = FabricaConfig::load_from_yaml_str(
+                Some(&yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            );
+            assert_eq!(result.is_ok(), valid, "ttl={ttl}, interval={interval}");
+        }
+    }
+
+    #[test]
     fn loads_repo_config_yml_cleanly() {
         let yaml = include_str!("../../../.fabrica/config.yml");
         let cfg = FabricaConfig::load_from_yaml_str(
@@ -2824,6 +3395,7 @@ mod tests {
         assert_eq!(cfg.repo, None);
         assert_eq!(cfg.backlog.label, "fabrica:backlog");
         assert_eq!(cfg.backlog.issue, None);
+        assert_eq!(cfg.decomposition.mode, DecompositionMode::Auto);
         assert_eq!(cfg.resolved_model(Stage::Implementation), "gpt-6.3-astra");
         assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
         assert!(cfg.check_model_diversity().is_none());
@@ -2833,11 +3405,13 @@ mod tests {
         assert!(cfg.review.wait_for_ci);
         assert_eq!(cfg.review.required_approvals, 1);
         assert_eq!(cfg.limits.max_active_issues_per_agent, 2);
-        assert_eq!(cfg.limits.max_active_backlog_items, 4);
+        assert_eq!(cfg.limits.max_active_backlog_items, 6);
         assert_eq!(cfg.limits.max_review_failures, 3);
         assert_eq!(cfg.locks.initial_backoff_ms, 500);
         assert_eq!(cfg.locks.max_verify_retries, 1);
         assert_eq!(cfg.merge.strategy, MergeStrategy::Squash);
+        assert_eq!(cfg.merge.mode, MergeMode::Direct);
+        assert_eq!(cfg.merge.update_branch, BranchUpdatePolicy::Local);
         let gate = crate::completion::evaluate_human_merge_gate(
             &[
                 "AGENTS.md".to_string(),

@@ -18,8 +18,9 @@ use doctor::{
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
 use fabrica_agent::runner::{
-    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts,
+    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts, delivery,
 };
+use fabrica_agent::runner_lease::RunnerLeaseGuard;
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
@@ -28,11 +29,12 @@ use fabrica_core::agent::BacklogTarget;
 use fabrica_core::config::{BacklogBackend, DependencySource, EnvOverrides, LogFormat, LogLevel};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
+use fabrica_core::runner_lease::{RunnerLeaseError, RunnerLeaseIdentity, runner_lease_ref};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
-    MetricsSinkPort, RunnerStopReason, TelemetrySink, events,
+    MetricsSinkPort, RunnerRevision, RunnerStopReason, TelemetrySink, UpdateMode, events,
 };
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
@@ -41,6 +43,7 @@ use fabrica_git::worktree::{self, read_file_from_origin_branch};
 use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
 use fabrica_github::app::{AgentAppTokenProvider, GitHubReadOnlyCredentialProvider};
 use fabrica_github::gh::GhClient;
+use fabrica_github::runner_lease::GitHubRunnerLeaseAdapter;
 use fabrica_observability::heartbeat::HeartbeatReporter;
 use fabrica_observability::host::detect_host_profile;
 use fabrica_observability::logger::StructuredLogger;
@@ -48,10 +51,12 @@ use fabrica_observability::metrics::build_metrics_sink;
 use fabrica_observability::shipper::{
     FanoutMetricsSink, FanoutTelemetrySink, TelemetryShipper, TelemetryShipperConfig,
 };
+use fabrica_observability::wakeup::WakeupClient;
 use git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use serde::Serialize;
 use serde_json::{Map, json};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -77,7 +82,7 @@ async fn main() -> ExitCode {
         Command::Version(args) => handle_version(&args),
         Command::Doctor(args) => handle_doctor(&args).await,
         Command::RenderPrompt(args) => handle_render_prompt(&args),
-        Command::Run(args) => handle_run(&args).await,
+        Command::Run(args) => handle_run(args).await,
         Command::Onboard { stdin } => onboard::handle_onboard(stdin).await,
         Command::Init(args) => handle_init(&args).await,
         Command::Pool(args) => pool::handle_pool(&args).await,
@@ -341,9 +346,9 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     }
 }
 
-async fn handle_run(args: &RunArgs) -> ExitCode {
+async fn handle_run(args: RunArgs) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let outcome = run_doctor(&DoctorOptions {
+    let mut outcome = run_doctor(&DoctorOptions {
         repo_dir: cwd.clone(),
         explicit_config: args.overrides.config.clone(),
         cli_overrides: args.overrides.to_cli_overrides(),
@@ -378,7 +383,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         return outcome.exit_code();
     }
 
-    let Some(config) = outcome.config else {
+    let Some(config) = outcome.config.take() else {
         return ExitCode::FAILURE;
     };
     if config.backlog.backend == BacklogBackend::ProjectV2 {
@@ -419,7 +424,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
 
     // Acquire the same-host `(repo, agent)` advisory lock before touching worktrees, telemetry, or
     // GitHub state so duplicate instances fail fast without colliding.
-    let _instance_lock = match instance_lock::acquire(instance_lock::InstanceLockMetadata {
+    let instance_lock = match instance_lock::acquire(instance_lock::InstanceLockMetadata {
         pid: std::process::id(),
         run_id: run_id.clone(),
         repo: target_repo.clone(),
@@ -451,7 +456,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
     let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
 
-    let (gh_token, gh_client, git_token_provider) = match resolve_agent_app_env() {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    spawn_shutdown_signal_handler(shutdown_tx.clone());
+    let (gh_token, gh_client, lease_client, git_token_provider) = match resolve_agent_app_env() {
         AgentAppEnvConfig::Configured { app_id, key_file } => {
             let provider = Arc::new(AgentAppTokenProvider::new(
                 app_id,
@@ -459,9 +466,13 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 target_repo.clone(),
                 shared_redactor.clone(),
             ));
-            let client = GhClient::with_agent_app(provider.clone(), outcome.redactor.clone());
-            let git_provider = build_app_git_token_provider(provider);
-            (None, client, Some(git_provider))
+            let client = || GhClient::with_agent_app(provider.clone(), outcome.redactor.clone());
+            (
+                None,
+                client(),
+                client(),
+                Some(build_app_git_token_provider(provider)),
+            )
         }
         AgentAppEnvConfig::Partial(msg) => {
             eprintln!("fatal_config_error: {msg}");
@@ -472,9 +483,197 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(SecretString::new);
-            let client = GhClient::new(token.clone(), outcome.redactor.clone());
+            let client = || GhClient::new(token.clone(), outcome.redactor.clone());
             let git_provider = token.clone().map(build_static_git_token_provider);
-            (token, client, git_provider)
+            (token.clone(), client(), client(), git_provider)
+        }
+    };
+
+    let corr = CorrelationContext {
+        agent: actor_login.clone(),
+        repo: target_repo.clone(),
+        run_id: run_id.clone(),
+        ..Default::default()
+    };
+    let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
+    let base_logger: Arc<dyn TelemetrySink> = Arc::new(StructuredLogger::stderr(
+        log_format,
+        config.observability.log_level,
+        shared_redactor.clone(),
+    ));
+    let lost = Arc::new(AtomicBool::new(false));
+    let lease = if config.locks.runner_lease_enabled {
+        let mut backend = GitHubRunnerLeaseAdapter::new(
+            Arc::new(lease_client.with_telemetry(base_logger.clone(), corr.clone())),
+            &default_branch,
+            &config.locks,
+            config.locks.runner_lease_ttl_seconds,
+        );
+        if let Some(old) = &instance_lock.previous
+            && old.repo.eq_ignore_ascii_case(&target_repo)
+            && fabrica_core::worktree::agent_logins_match(&old.agent, &actor_login)
+            && !worktree::is_pid_alive(old.pid)
+        {
+            backend = backend.with_dead_local_holder(old.run_id.clone(), old.pid);
+        }
+        let holder = RunnerLeaseIdentity {
+            repo: target_repo.clone(),
+            agent: actor_login.clone(),
+            run_id: run_id.clone(),
+            holder_host: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
+            pid: std::process::id(),
+        };
+        match RunnerLeaseGuard::acquire(
+            backend,
+            config.locks.clone(),
+            holder,
+            shutdown_tx,
+            lost.clone(),
+            base_logger.clone(),
+        )
+        .await
+        {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(RunnerLeaseError::Contended(active)) => {
+                let details = active.metadata.map_or_else(
+                    || "run_id=unknown".into(),
+                    |m| {
+                        format!(
+                            "run_id={} host={} pid={}",
+                            m.holder.run_id, m.holder.holder_host, m.holder.pid
+                        )
+                    },
+                );
+                eprintln!("{}", outcome.redactor.redact(&format!(
+                    "fatal_config_error: duplicate runner instance for ({target_repo}, {actor_login}): {details} expires_at={} lease_ref={}",
+                    active.expires_at.to_rfc3339(), runner_lease_ref(&actor_login)
+                )));
+                return ExitCode::from(instance_lock::DUPLICATE_INSTANCE_EXIT_CODE);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    outcome
+                        .redactor
+                        .redact(&format!("fatal_config_error: {err}"))
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    // A foreground unwind must still join renewal and release before dropping the OS lock.
+    let redactor = outcome.redactor.clone();
+    // Keep synchronous Git work off the renewal worker pool, even on a one-CPU host.
+    let session = Box::pin(run_session(RunSession {
+        args,
+        outcome,
+        config,
+        repo_root,
+        default_branch,
+        backlog_issue_number,
+        corr,
+        shared_redactor,
+        base_logger,
+        gh_token,
+        gh_client: gh_client.with_lease_fence(lost.clone()),
+        git_token_provider,
+        shutdown_rx,
+        lost,
+    }));
+    let result =
+        tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(session))
+            .await;
+    if let Some(guard) = lease
+        && let Err(error) = guard.finish().await
+    {
+        eprintln!("{}", redactor.redact(&format!("runner error: {error}")));
+        return ExitCode::FAILURE;
+    }
+    result.unwrap_or_else(|_| {
+        eprintln!("runner error: foreground task failed");
+        ExitCode::FAILURE
+    })
+}
+
+struct RunSession {
+    args: RunArgs,
+    outcome: doctor::DoctorOutcome,
+    config: fabrica_core::config::FabricaConfig,
+    repo_root: std::path::PathBuf,
+    default_branch: String,
+    backlog_issue_number: u64,
+    corr: CorrelationContext,
+    shared_redactor: Arc<RwLock<SecretRedactor>>,
+    base_logger: Arc<dyn TelemetrySink>,
+    gh_token: Option<SecretString>,
+    gh_client: GhClient,
+    git_token_provider: Option<worktree::GitTokenProvider>,
+    shutdown_rx: watch::Receiver<bool>,
+    lost: Arc<AtomicBool>,
+}
+
+fn wakeup_client(
+    args: &RunArgs,
+    repo: &str,
+    interval: Duration,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<WakeupClient>, &'static str> {
+    let Some(origin) = args.wakeup_url.as_deref().filter(|_| !args.once) else {
+        return Ok(None);
+    };
+    let token = lookup(fabrica_core::secret::TELEMETRY_READ_TOKEN_ENV)
+        .map(SecretString::new)
+        .ok_or("--wakeup-url requires FABRICA_TELEMETRY_READ_TOKEN")?;
+    for key in [
+        "FABRICA_TELEMETRY_INGEST_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "FABRICA_GITHUB_READ_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+    ] {
+        if lookup(key).is_some_and(|value| value.trim() == token.expose()) {
+            return Err("wakeups require a separate telemetry read token");
+        }
+    }
+    WakeupClient::new(origin, token, repo, interval).map(Some)
+}
+
+async fn run_session(session: RunSession) -> ExitCode {
+    let RunSession {
+        args,
+        outcome,
+        config,
+        repo_root,
+        default_branch,
+        backlog_issue_number,
+        corr,
+        shared_redactor,
+        base_logger,
+        gh_token,
+        gh_client,
+        git_token_provider,
+        shutdown_rx,
+        lost,
+    } = session;
+    let actor_login = corr.agent.clone();
+    let target_repo = corr.repo.clone();
+    let run_id = corr.run_id.clone();
+    let wakeups = match wakeup_client(
+        &args,
+        &target_repo,
+        Duration::from_secs(config.polling.interval_seconds),
+        |key| std::env::var(key).ok(),
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("fatal_config_error: {error}");
+            return ExitCode::FAILURE;
         }
     };
 
@@ -513,25 +712,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         }
     };
 
-    // Graceful SIGTERM/SIGINT signal watcher shared across polling, Copilot harness, and local checks.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    spawn_shutdown_signal_handler(shutdown_tx);
-
-    let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
     let host_profile = detect_host_profile();
     let started_at = std::time::Instant::now();
-    let corr = CorrelationContext {
-        agent: actor_login.clone(),
-        repo: target_repo.clone(),
-        run_id: run_id.clone(),
-        ..Default::default()
-    };
-
-    let base_logger: Arc<dyn TelemetrySink> = Arc::new(StructuredLogger::stderr(
-        log_format,
-        config.observability.log_level,
-        shared_redactor.clone(),
-    ));
     let base_metrics: Arc<dyn MetricsSinkPort> = match build_metrics_sink(
         &config.observability,
         std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
@@ -638,11 +820,17 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         fields,
     ));
 
+    let update_mode = if args.exit_on_main_update && !args.once {
+        UpdateMode::Auto
+    } else {
+        UpdateMode::Pinned
+    };
     let heartbeat_reporter = Arc::new(HeartbeatReporter::new(
         logger.clone(),
         shared_redactor.clone(),
         corr.clone(),
         env!("CARGO_PKG_VERSION"),
+        RunnerRevision::new(env!("FABRICA_GIT_SHA"), update_mode),
         host_profile.clone(),
         config.polling.interval_seconds,
         config.observability.heartbeat_interval_seconds,
@@ -669,7 +857,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         env_overrides,
     };
 
-    let mut git_adapter = GitWorkspaceAdapter::new(&repo_root, worktree_manager);
+    let mut git_adapter =
+        GitWorkspaceAdapter::new(&repo_root, worktree_manager).with_lease_fence(lost.clone());
     if let Some(git_provider) = git_token_provider {
         git_adapter = git_adapter.with_token_provider(git_provider);
     }
@@ -695,7 +884,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let runner_ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
         backlog: Arc::new(GitHubBacklogAdapter::new(
-            gh_client,
+            gh_client.clone(),
             logger.clone(),
             metrics.clone(),
             actor_login,
@@ -704,6 +893,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         )),
         git: Arc::new(git_adapter),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
+        decomposition_planner: Arc::new(fabrica_stage_decomposition::SplitPlanner),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),
             shutdown_rx.clone(),
@@ -715,26 +905,48 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     };
 
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
+        .with_observation(gh_client)
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
         .with_work_graph_capabilities(outcome.work_graph_capabilities);
-    let run_result = if args.once {
-        runner.run_once().await
-    } else if args.exit_on_main_update {
-        runner
-            .run_until_main_update(args.update_baseline_sha.clone())
-            .await
-            .map(|summary| summary.last_outcome)
+    let wakeup_worker = if let Some(client) = wakeups {
+        let (receiver, worker) = client.start(shutdown_rx.clone(), |error| {
+            eprintln!("warning: {error}; continuing to poll");
+        });
+        runner = runner.with_wakeups(Box::new(receiver));
+        Some(worker)
     } else {
-        runner.run_loop().await.map(|summary| summary.last_outcome)
+        None
     };
+    let mode = if args.once {
+        delivery::Mode::Once
+    } else if args.exit_on_main_update {
+        delivery::Mode::UntilMainUpdate {
+            baseline_sha: args.update_baseline_sha,
+        }
+    } else {
+        delivery::Mode::Continuous
+    };
+    let run_result = delivery::run(&mut runner, mode)
+        .await
+        .map(|summary| summary.last_outcome);
+    drop(runner);
+    if let Some(worker) = wakeup_worker
+        && worker.await.is_err()
+    {
+        eprintln!("warning: wakeup subscription worker failed");
+    }
 
     let _ = heartbeat_stop_tx.send(true);
     if let Some(handle) = heartbeat_handle {
         let _ = handle.await;
     }
 
-    let (stop_reason, exit_code) = classify_run_exit(&run_result, *shutdown_rx.borrow(), args.once);
+    let (stop_reason, exit_code) = if lost.load(Ordering::Acquire) {
+        (RunnerStopReason::FatalError, 1)
+    } else {
+        classify_run_exit(&run_result, *shutdown_rx.borrow(), args.once)
+    };
     let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     heartbeat_reporter.emit_stopped(stop_reason, i32::from(exit_code), uptime_ms, Utc::now());
 
@@ -879,6 +1091,51 @@ mod tests {
     use fabrica_core::agent::AgentPortError;
     use std::sync::Mutex;
 
+    #[test]
+    fn wakeup_requires_an_explicit_origin_and_separate_read_token_only_for_continuous_runs() {
+        let parse = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(["fabrica", "run"].iter().chain(flags)).unwrap();
+            let Command::Run(args) = cli.command else {
+                unreachable!()
+            };
+            args
+        };
+        let client = |args: &RunArgs, secret: Option<&str>| {
+            wakeup_client(args, "acme/demo", Duration::from_secs(60), |key| {
+                match key {
+                    "FABRICA_TELEMETRY_READ_TOKEN" => secret,
+                    "FABRICA_TELEMETRY_INGEST_TOKEN" => Some("synthetic-ingest"),
+                    "GH_TOKEN" => Some("synthetic-writer"),
+                    "FABRICA_GITHUB_READ_TOKEN" => Some("synthetic-context"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        let origin = "https://private.example";
+        let read = "synthetic-read-secret";
+        assert!(client(&parse(&[]), None).unwrap().is_none());
+        assert!(client(&parse(&[]), Some(read)).unwrap().is_none());
+        assert!(
+            client(&parse(&["--once", "--wakeup-url", origin]), None)
+                .unwrap()
+                .is_none()
+        );
+        let enabled = parse(&["--wakeup-url", origin, "--exit-on-main-update"]);
+        assert!(client(&enabled, Some(read)).unwrap().is_some());
+        for invalid in [
+            None,
+            Some(""),
+            Some("synthetic-ingest"),
+            Some("synthetic-writer"),
+            Some("synthetic-context"),
+        ] {
+            assert!(client(&enabled, invalid).is_err());
+        }
+        let rejected = parse(&["--wakeup-url", "http://private.example"]);
+        assert!(!client(&rejected, Some(read)).err().unwrap().contains(read));
+    }
+
     #[derive(Default)]
     struct RecordingSink {
         records: Mutex<Vec<LogRecord>>,
@@ -935,6 +1192,7 @@ mod tests {
                 ..Default::default()
             },
             "0.1.0",
+            RunnerRevision::new("unknown", UpdateMode::Pinned),
             detect_host_profile(),
             30,
             60,

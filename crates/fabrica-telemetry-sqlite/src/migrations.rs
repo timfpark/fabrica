@@ -58,10 +58,40 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_work_item_event_indexes",
         sql: include_str!("../migrations/0009_work_item_event_indexes.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_refresh_fleet_escalations",
+        sql: include_str!("../migrations/0010_refresh_fleet_escalations.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "0011_github_webhook_deliveries",
+        sql: include_str!("../migrations/0011_github_webhook_deliveries.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "0012_provisional_timeline",
+        sql: include_str!("../migrations/0012_provisional_timeline.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "0013_timeline_repairs",
+        sql: include_str!("../migrations/0013_timeline_repairs.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "0014_github_sweeps",
+        sql: include_str!("../migrations/0014_github_sweeps.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "0015_runner_revision",
+        sql: include_str!("../migrations/0015_runner_revision.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.
@@ -97,7 +127,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<usize, TelemetryStoreErro
             ))
         })?;
 
-        if migration.version == 8 {
+        // Applying 0008 in this run already uses the corrected replay order.
+        if migration.version == 8 || (migration.version == 10 && current >= 8) {
             crate::escalations::backfill(&tx)?;
         }
         tx.execute(

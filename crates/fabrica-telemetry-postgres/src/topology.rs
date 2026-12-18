@@ -1,10 +1,10 @@
-use crate::query::{i64_to_u64, u64_to_i64};
+use crate::query::{ISSUE_LIFECYCLE_SELECT, i64_to_u64, row_to_issue_lifecycle, u64_to_i64};
 use crate::store::upsert_lifecycle;
 use fabrica_core::telemetry::{LogRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     IssueLifecycleSummary, MAX_TOPOLOGY_UNITS, ObservedWorkflow, TelemetryStoreError,
     TimeRangeQuery, TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery,
-    TopologyStatus, UnitTopologyProjection,
+    TopologyStatus, TopologyWrite, UnitTopologyProjection,
 };
 use sqlx_core::{query::query, row::Row, transaction::Transaction, types::Json};
 use sqlx_postgres::{PgPool, PgRow, Postgres};
@@ -35,7 +35,8 @@ pub(crate) async fn replace(
     pool: &PgPool,
     unit: &UnitTopologyProjection,
     lifecycle: Option<&IssueLifecycleSummary>,
-) -> Result<(), TelemetryStoreError> {
+    mode: TopologyWrite,
+) -> Result<bool, TelemetryStoreError> {
     if let Some(summary) = lifecycle {
         unit.validate_lifecycle(summary)?;
     }
@@ -48,13 +49,47 @@ pub(crate) async fn replace(
         .map(|n| u64_to_i64(n, "issue_number"))
         .transpose()?;
     // Lock the unit before deleting any children, including for concurrent first writes.
-    query(
-        "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
+    let sql = match mode {
+        TopologyWrite::Live => "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
-            has_runner_telemetry = excluded.has_runner_telemetry, has_rows = excluded.has_rows"
-    ).bind(&unit.repo).bind(unit.workflow.as_str()).bind(&unit.unit_key).bind(issue)
-        .bind(unit.has_runner_telemetry).bind(unit.has_rows()).execute(&mut *tx).await.map_err(db_error)?;
+            has_runner_telemetry = excluded.has_runner_telemetry, has_rows = excluded.has_rows",
+        TopologyWrite::Backfill(_) => "UPDATE workflow_units SET has_runner_telemetry = $5, has_rows = $6
+         WHERE repo = $1 AND workflow = $2 AND unit_key = $3 AND issue_number IS NOT DISTINCT FROM $4
+           AND has_runner_telemetry IS NULL",
+    };
+    let changed = query(sql)
+        .bind(&unit.repo)
+        .bind(unit.workflow.as_str())
+        .bind(&unit.unit_key)
+        .bind(issue)
+        .bind(unit.has_runner_telemetry)
+        .bind(unit.has_rows())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    if changed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if let (TopologyWrite::Backfill(previous), Some(_)) = (mode, lifecycle) {
+        let row = query(&format!(
+            "{ISSUE_LIFECYCLE_SELECT} WHERE repo = $1 AND issue_number = $2"
+        ))
+        .bind(&unit.repo)
+        .bind(issue)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if row
+            .as_ref()
+            .map(row_to_issue_lifecycle)
+            .transpose()?
+            .as_ref()
+            != previous.as_deref()
+        {
+            return Ok(false);
+        }
+    }
 
     for table in [
         "workflow_stage_executions",
@@ -108,7 +143,8 @@ pub(crate) async fn replace(
     if let Some(summary) = lifecycle {
         upsert_lifecycle(&mut tx, summary).await?;
     }
-    tx.commit().await.map_err(db_error)
+    tx.commit().await.map_err(db_error)?;
+    Ok(true)
 }
 
 fn workflow(row: &PgRow) -> Result<WorkflowId, TelemetryStoreError> {
@@ -123,15 +159,20 @@ fn count(row: &PgRow, field: &str) -> Result<usize, TelemetryStoreError> {
 
 pub(crate) async fn backfill(
     pool: &PgPool,
-    repo: Option<&str>,
+    repos: &[String],
+    after: Option<&TopologyBackfillUnit>,
     limit: usize,
 ) -> Result<Vec<TopologyBackfillUnit>, TelemetryStoreError> {
     let rows = query(
         "SELECT repo, workflow, unit_key, issue_number FROM workflow_units
-         WHERE has_runner_telemetry IS NULL AND ($1::text IS NULL OR repo = $1)
-         ORDER BY workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\" LIMIT $2",
+         WHERE has_runner_telemetry IS NULL AND (cardinality($1::text[]) = 0 OR repo = ANY($1))
+           AND (workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\") > ($2, $3, $4)
+         ORDER BY workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\" LIMIT $5",
     )
-    .bind(repo)
+    .bind(repos)
+    .bind(after.map_or("", |a| a.workflow.as_str()))
+    .bind(after.map_or("", |a| a.repo.as_str()))
+    .bind(after.map_or("", |a| a.unit_key.as_str()))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(pool)
     .await

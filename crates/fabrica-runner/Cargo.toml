@@ -26,6 +26,7 @@ fabrica-core.workspace = true
 fabrica-git.workspace = true
 fabrica-github.workspace = true
 fabrica-observability.workspace = true
+fabrica-stage-decomposition.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,3 +37,4 @@ uuid.workspace = true
 [dev-dependencies]
 base64.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

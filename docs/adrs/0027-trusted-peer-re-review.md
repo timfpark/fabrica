@@ -10,7 +10,7 @@ subsystems:
 
 ## Decision summary
 
-* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (claim routing and feedback recovery), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (review completion and dismissal telemetry), and amends [ADR 0025](./0025-peer-finding-verification.md) (use validated evidence during the same review).
+* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (claim routing and feedback recovery), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (review completion and dismissal telemetry), and amends [ADR 0025](./0025-peer-finding-verification.md) (use validated evidence during the same review); amended 2026-12-18 by [ADR 0029](./0029-bounded-peer-verification.md).
 * Subsystems: `agent`, `observability`
 * A trusted non-author can take an open review slot on a corrected head. The original reviewer remains eligible even at quorum. Never preempt a live claim.
 * Only the substitute, while still holding the claim, may dismiss the exact earlier pool reviews verified in its own newly published approval. An approval alone never clears another reviewer's objection.

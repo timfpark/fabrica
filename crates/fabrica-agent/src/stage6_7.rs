@@ -1,6 +1,8 @@
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
-use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use crate::runner::paired_hold::HoldKind;
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
+use crate::stage_runtime::StageAttemptOutcome;
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
@@ -19,10 +21,10 @@ use fabrica_core::completion::{
 };
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CiCheckKind, CiReadMode, PrReview, PrReviewThread,
+    AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrReview, PrReviewThread,
     are_required_approvals_met, build_stage7_followup_review_entries,
     count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
-    is_check_passing_conclusion, latest_check_runs_by_name,
+    is_check_passing_conclusion, latest_check_runs_by_name, needs_pre_review_sync,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
@@ -75,6 +77,28 @@ struct MergeEvidence {
 enum Stage6a {
     Stop(CycleOutcome),
     Checked(MergeEvidence),
+}
+
+struct FollowupReport {
+    proposal_count: Option<usize>,
+    filed_numbers: Vec<u64>,
+}
+
+impl FollowupReport {
+    const SKIPPED: Self = Self {
+        proposal_count: None,
+        filed_numbers: Vec::new(),
+    };
+
+    fn filing_outcome(&self) -> &'static str {
+        match self.proposal_count {
+            None => "not_attempted",
+            Some(0) => "not_needed",
+            Some(_) if self.filed_numbers.is_empty() => "failed",
+            Some(count) if self.filed_numbers.len() < count => "partial",
+            Some(_) => "filed",
+        }
+    }
 }
 
 impl IssueAgentRunner {
@@ -175,18 +199,12 @@ impl IssueAgentRunner {
             .github
             .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
             .await;
-        self.ports
-            .github
-            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-            .await?;
-        self.ports
-            .github
-            .add_issue_labels(
-                &self.ctx.repo,
-                issue_number,
-                &[LABEL_NEEDS_HUMAN.to_string()],
-            )
-            .await?;
+        let kind = if manual_merge_only_reason.is_some() {
+            HoldKind::ManualMerge
+        } else {
+            HoldKind::Author
+        };
+        self.apply_pr_hold(pr, &handoff_corr, kind).await?;
 
         // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
         self.unassign_self_from_issue_if_user(issue_number).await;
@@ -304,6 +322,9 @@ impl IssueAgentRunner {
         if !Self::can_advance_linked_issue(&issue, issue_number) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
+        if needs_pre_review_sync(&detail, self.config.merge.mode) {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
         if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
             return Ok(awaiting_review());
         }
@@ -325,14 +346,12 @@ impl IssueAgentRunner {
                 .await?;
             return Ok(awaiting_review());
         }
-        let runs = github
-            .get_check_runs(
-                repo,
-                &pr.head_sha,
-                self.config.checks.include_commit_statuses,
-                CiReadMode::Uncached,
-            )
+        let runs = self
+            .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
             .await?;
+        if self.head_ci(&pr.head_sha, &runs).status != CiCheckStatus::Passed {
+            return Ok(Stage6a::Stop(CycleOutcome::Idle));
+        }
         let mut checks = BTreeSet::new();
         for check in latest_check_runs_by_name(&runs) {
             if check.name.trim().is_empty()
@@ -428,7 +447,7 @@ impl IssueAgentRunner {
                 .escalate_pr_to_human(
                     s6.issue.number,
                     live_pr,
-                    Stage::ConflictResolution,
+                    StageId::merge(),
                     "pr_still_draft",
                     &format!(
                         "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
@@ -465,7 +484,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         s6.issue.number,
                         &s6.merge_detail.pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "check_run_publish_failed",
                         &format!(
                             "Stopped before merging PR #{pr_number} at `{head_sha}`.\n\n{detail}"
@@ -519,6 +538,10 @@ impl IssueAgentRunner {
         let live_pr = &s6.merge_detail.pr;
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
+        if let Err(err) = self.guard_delivery_dispatch(live_pr).await {
+            let _ = s6.feature_worktree.cleanup();
+            return Err(err);
+        }
         let merge = self.stage_phase(&merge_corr, "merge");
         let merge_result = self
             .ports
@@ -606,7 +629,7 @@ impl IssueAgentRunner {
                     .escalate_pr_to_human(
                         live_issue.number,
                         live_pr,
-                        Stage::ConflictResolution,
+                        StageId::merge(),
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,
@@ -760,7 +783,7 @@ impl IssueAgentRunner {
         // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
         self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
 
-        let (followup_issue_numbers, stage7_outcome) = self
+        let followup = self
             .execute_stage7_followup(
                 &live_issue,
                 pr_number,
@@ -799,6 +822,11 @@ impl IssueAgentRunner {
         let durations = compute_lifecycle_durations(&timestamps);
 
         let mut completed_fields = Map::new();
+        let stage7_outcome = if followup.proposal_count.is_some() {
+            "completed"
+        } else {
+            "completed_followup_skipped"
+        };
         completed_fields.insert("outcome".to_string(), json!(stage7_outcome));
         completed_fields.insert("lead_time_ms".to_string(), json!(durations.lead_time_ms));
         completed_fields.insert(
@@ -811,12 +839,20 @@ impl IssueAgentRunner {
         completed_fields.insert("ci_fix_attempts".to_string(), json!(s6.ci_fix_attempts));
         completed_fields.insert("sync_attempts".to_string(), json!(s6.sync_attempts));
         completed_fields.insert(
+            "followup_proposals".to_string(),
+            json!(followup.proposal_count),
+        );
+        completed_fields.insert(
+            "followup_filing_outcome".to_string(),
+            json!(followup.filing_outcome()),
+        );
+        completed_fields.insert(
             "followup_issues_filed".to_string(),
-            json!(followup_issue_numbers.len()),
+            json!(followup.filed_numbers.len()),
         );
         completed_fields.insert(
             "followup_issue_numbers".to_string(),
-            json!(followup_issue_numbers),
+            json!(followup.filed_numbers),
         );
         completed_fields.insert(
             "total_ai_credits".to_string(),
@@ -901,7 +937,7 @@ impl IssueAgentRunner {
                 pr_number,
                 merge_commit_sha,
                 backlog_updated,
-                followup_issues_filed: followup_issue_numbers.len(),
+                followup_issues_filed: followup.filed_numbers.len(),
             },
         ))
     }
@@ -922,9 +958,9 @@ impl IssueAgentRunner {
         pr_comments: &[PrConversationComment],
         issue_budget: &mut IssueCreditBudget,
         s7_corr: &CorrelationContext,
-    ) -> (Vec<u64>, &'static str) {
+    ) -> FollowupReport {
         if self.ports.runtime.is_shutdown() {
-            return (Vec::new(), "completed_followup_skipped");
+            return FollowupReport::SKIPPED;
         }
 
         let setup = self.stage_phase(s7_corr, "setup");
@@ -944,7 +980,7 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
 
@@ -988,7 +1024,7 @@ impl IssueAgentRunner {
                         true,
                     )
                     .await;
-                    return (Vec::new(), "completed_followup_skipped");
+                    return FollowupReport::SKIPPED;
                 }
             };
 
@@ -1005,7 +1041,7 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let attempt = self.run_stage_with_retries(&req, issue_budget).await;
+        let attempt = self.stages().attempts(&req, issue_budget).run().await;
         let _post_run = self.stage_phase(s7_corr, "post_run");
         let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
@@ -1022,16 +1058,15 @@ impl IssueAgentRunner {
                         true,
                     )
                     .await;
-                    return (Vec::new(), "completed_followup_skipped");
+                    return FollowupReport::SKIPPED;
                 }
             }
             StageAttemptOutcome::Cancelled => {
                 let _ = followup_wt.cleanup();
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 let _ = followup_wt.cleanup();
-                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,
@@ -1041,7 +1076,7 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
             StageAttemptOutcome::Failed {
                 reason_code,
@@ -1057,15 +1092,16 @@ impl IssueAgentRunner {
                     true,
                 )
                 .await;
-                return (Vec::new(), "completed_followup_skipped");
+                return FollowupReport::SKIPPED;
             }
         };
 
         // Always clean up detached Stage 7 worktree unconditionally.
         let _ = followup_wt.cleanup();
 
+        let proposal_count = followup_output.proposals.len();
         let mut filed_numbers = Vec::new();
-        if !followup_output.proposals.is_empty() {
+        if proposal_count > 0 {
             let assignees: Vec<String> = match self.resolve_human_owner(issue.number).await {
                 Ok(res) => res.assignee.into_iter().collect(),
                 Err(_) => Vec::new(),
@@ -1102,7 +1138,10 @@ impl IssueAgentRunner {
             }
         }
 
-        (filed_numbers, "completed")
+        FollowupReport {
+            proposal_count: Some(proposal_count),
+            filed_numbers,
+        }
     }
 
     async fn log_stage7_error(

@@ -1,8 +1,12 @@
 //! Pure repository setup decisions and reviewable changes to the init scaffold.
 
 use super::{StarterFile, starter_repository_files};
+use crate::backlog::{DependencySource, WorkGraphCapabilities};
 use crate::completion::evaluate_human_merge_gate;
-use crate::config::{CliOverrides, ConfigTrustSource, EnvOverrides, FabricaConfig, MergeStrategy};
+use crate::config::{
+    BacklogBackend, CliOverrides, ConfigTrustSource, DecompositionMode, EnvOverrides,
+    FabricaConfig, GitHubCheckRunsMode, HumanReviewRequestMode, MergeStrategy, ReviewCiPolicy,
+};
 use crate::governance::{
     CODEOWNERS_BLOCK_END, CODEOWNERS_BLOCK_START, CODEOWNERS_CANONICAL_PATH, CodeownersFile,
     RepositoryRule, RulesetAudit, RulesetOptions, RulesetPayload, audit_effective_rules,
@@ -20,6 +24,104 @@ const MANUAL: &str =
     "cannot safely edit this YAML layout; fill in missing settings in .fabrica/config.yml manually";
 
 pub type SetupFiles = BTreeMap<String, String>;
+
+/// Runtime policy and operator-visible evidence, not proof of agent access or delivery.
+pub fn native_preview(cfg: &FabricaConfig, graph: Option<&WorkGraphCapabilities>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = cfg.backlog.dependency_source;
+    if cfg.backlog.backend == BacklogBackend::ProjectV2 {
+        lines.push("Projects v2: unavailable - project_v2 is preserved but this runner requires the issue backend; dependency reads cannot be verified.".into());
+    } else if source == DependencySource::Table {
+        lines.push("Native dependencies: explicitly disabled - dependency_source=table; keep Markdown prerequisites.".into());
+    } else {
+        let status = match graph {
+            Some(caps) if caps.blocked_by && source == DependencySource::Merged => {
+                "blocked_by supported for operator reads alongside table prerequisites; verify App access with doctor"
+            }
+            Some(caps) if caps.blocked_by => {
+                "blocked_by supported for operator reads; table prerequisites ignored, verify App access with doctor"
+            }
+            Some(_) if source == DependencySource::Merged => {
+                "unavailable - merged will fall back to table; keep Markdown prerequisites"
+            }
+            Some(_) => "unavailable - native requires blocked_by; restore support before launch",
+            None => "pending - blocked_by access unknown; check Issues read access and retry",
+        };
+        lines.push(format!(
+            "Native dependencies: {status} (dependency_source={source})."
+        ));
+        if graph.is_some_and(|caps| caps.blocked_by) {
+            lines.push("Dependency backfill: review existing Backlog prerequisites separately; repository setup never authorizes dependency writes.".into());
+        }
+    }
+    lines.push(if !cfg.decomposition.native_sub_issues {
+        "Sub-issues: explicitly disabled - decomposition.native_sub_issues=false."
+    } else if cfg.decomposition.mode == DecompositionMode::Off {
+        "Sub-issues: unavailable - decomposition is off."
+    } else if cfg.backlog.backend == BacklogBackend::ProjectV2 {
+        "Sub-issues: unavailable - decomposition requires the issue backend."
+    } else {
+        "Sub-issues: runtime - approved splits attach children where supported; verify parent links and lineage markers."
+    }.into());
+    lines.push(match cfg.checks.github_check_runs.mode {
+        GitHubCheckRunsMode::Off => "Check Runs: explicitly disabled - mode=off; no publication.",
+        GitHubCheckRunsMode::Auto => "Check Runs: pending identity selection - mode=auto; without checks: write, rely on PR feedback.",
+        GitHubCheckRunsMode::Enforce => "Check Runs: pending identity selection - mode=enforce requires checks: write on every writer.",
+    }.into());
+    if cfg.checks.github_check_runs.mode != GitHubCheckRunsMode::Off {
+        lines.push("Check Runs: verify local-check, peer-review and human-merge-gate on a live PR; test-validity publication is unavailable.".into());
+    }
+    lines.push(if cfg.checks.include_commit_statuses {
+        "Commit Statuses: pending identity selection - verify statuses: read separately on writers and the read-only App."
+    } else {
+        "Commit Statuses: explicitly disabled - checks.include_commit_statuses=false."
+    }.into());
+    let review = &cfg.review;
+    let draft = if !review.draft_pr_lifecycle {
+        "explicitly disabled - review.draft_pr_lifecycle=false; keep Ready PRs"
+    } else if !review.wait_for_ci {
+        "runtime - open Ready, Draft during rework where supported"
+    } else {
+        "runtime - verify CI runs on Draft PRs; unsupported plans fall back to Ready"
+    };
+    lines.push(format!(
+        "Draft PRs: {draft} (wait_for_ci={}); needs-review remains the queue label.",
+        review.wait_for_ci
+    ));
+    if matches!(cfg.reconciliation.ci, Some(ReviewCiPolicy::None)) {
+        lines.push(
+            "External CI: explicitly disabled - reconciliation.ci=none; manual merge required."
+                .into(),
+        );
+    }
+    lines.push(
+        match review.request_human_reviewers {
+            HumanReviewRequestMode::Off => "Human review requests: explicitly disabled - off.",
+            HumanReviewRequestMode::HandoffOnly => {
+                "Human review requests: runtime - handoff_only, best effort."
+            }
+            HumanReviewRequestMode::All => {
+                "Human review requests: runtime - all handoffs and escalations, best effort."
+            }
+        }
+        .into(),
+    );
+    lines.push(if !review.auto_apply_peer_suggestions {
+        "Peer suggestion auto-apply: explicitly disabled - review.auto_apply_peer_suggestions=false."
+    } else if cfg.checks.local_command.is_none() {
+        "Peer suggestion auto-apply: unavailable - configure a local check first."
+    } else {
+        "Peer suggestion auto-apply: runtime - only validated suggestions from trusted peers with local checks."
+    }.into());
+    if let Err(reason) = cfg.merge.check_runner_support() {
+        lines.push(format!("Merge policy: unavailable - {reason}."));
+    }
+    lines.push(
+        "Opt-ins unchanged: no Projects v2, merge queue, auto-merge or webhook provisioning."
+            .into(),
+    );
+    lines
+}
 
 pub fn setup_paths() -> Vec<&'static str> {
     starter_repository_files(None)
@@ -62,9 +164,15 @@ pub struct SetupDecisions {
     pub strategy: Option<MergeStrategy>,
     pub paths: Option<Vec<String>>,
     active_contexts: bool,
+    active_approvals: Option<u8>,
+    active_method: Option<MergeStrategy>,
 }
 
 impl SetupDecisions {
+    pub fn preview_rules(&self, cfg: &FabricaConfig, rules: &[RepositoryRule]) -> RulesetAudit {
+        audit_effective_rules(cfg, rules, self.contexts.as_deref())
+    }
+
     pub fn discover(
         repo: &str,
         yaml: Option<&str>,
@@ -124,9 +232,11 @@ impl SetupDecisions {
         }
         if (1..=2).contains(&approvals) {
             choices.approvals.get_or_insert(approvals);
+            choices.active_approvals = Some(approvals);
         }
         if let [method] = allowed.as_slice() {
             choices.strategy.get_or_insert(*method);
+            choices.active_method = Some(*method);
         }
         Ok(choices)
     }
@@ -163,12 +273,33 @@ impl SetupDecisions {
         let method = self.strategy.ok_or("choose a merge method")?;
         let contexts = self.contexts.as_ref().ok_or("choose CI contexts")?;
         let mut expected: Value = serde_yaml_ng::from_str(yaml).map_err(|_| MANUAL)?;
-        for (section, key, value) in [
-            ("checks", "local_command", serde_json::json!(check)),
-            ("review", "required_approvals", serde_json::json!(approvals)),
-            ("merge", "strategy", serde_json::json!(method)),
-            ("merge", "require_human_paths", serde_json::json!(paths)),
+        // Do not pin implicit defaults just because GitHub already enforces them.
+        let defaults = FabricaConfig::default();
+        for (section, key, value, implicit) in [
+            ("checks", "local_command", serde_json::json!(check), false),
+            (
+                "review",
+                "required_approvals",
+                serde_json::json!(approvals),
+                self.active_approvals == Some(approvals)
+                    && approvals == defaults.review.required_approvals,
+            ),
+            (
+                "merge",
+                "strategy",
+                serde_json::json!(method),
+                self.active_method == Some(method) && method == defaults.merge.strategy,
+            ),
+            (
+                "merge",
+                "require_human_paths",
+                serde_json::json!(paths),
+                false,
+            ),
         ] {
+            if implicit && expected[section][key].is_null() {
+                continue;
+            }
             let wanted = serde_yaml_ng::to_value(&value).map_err(|_| MANUAL)?;
             if expected[section][key] != wanted {
                 set_field(yaml, section, key, &value.to_string())?;
@@ -192,7 +323,7 @@ impl SetupDecisions {
     }
 }
 
-fn required_contexts(yaml: &str) -> Result<Option<Vec<String>>, &'static str> {
+pub(crate) fn required_contexts(yaml: &str) -> Result<Option<Vec<String>>, &'static str> {
     let mut notes = yaml.lines().filter_map(|line| line.strip_prefix(CI_NOTE));
     let Some(note) = notes.next() else {
         return Ok(None);
@@ -246,24 +377,20 @@ pub fn merged_policy(
     })
 }
 
-/// Check the reviewed CI names in addition to doctor's effective-rule baseline.
-pub fn audit_onboarding_rules(
-    policy: &MergedPolicy,
-    rules: &[RepositoryRule],
-) -> Result<(RulesetAudit, Option<RulesetPayload>), &'static str> {
-    if rules.is_empty() {
-        let contexts = policy
+impl MergedPolicy {
+    /// Check the reviewed CI names in addition to doctor's effective-rule baseline.
+    pub fn audit_rules(&self, rules: &[RepositoryRule]) -> RulesetAudit {
+        let contexts = self.contexts.as_deref().unwrap_or_default();
+        audit_effective_rules(&self.config, rules, Some(contexts))
+    }
+
+    pub fn creation_plan(&self) -> Result<RulesetPayload, &'static str> {
+        let contexts = self
             .contexts
             .as_deref()
             .ok_or("record required CI contexts in a reviewed setup PR before activating rules")?;
-        return Ok((
-            RulesetAudit::default(),
-            Some(ruleset_plan(&policy.config, contexts)?),
-        ));
+        ruleset_plan(&self.config, contexts)
     }
-    let contexts = policy.contexts.as_deref().unwrap_or_default();
-    let audit = audit_effective_rules(&policy.config, rules, Some(contexts));
-    Ok((audit, None))
 }
 
 fn append(text: &mut String, addition: &str) {

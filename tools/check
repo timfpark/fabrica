@@ -696,6 +696,34 @@ validate_adr_readme_index() {
         add_tag(file, item)
       }
     }
+    function records_cells(line, cells,    parts, n, i, count, cell) {
+      n = split(substr(line, 2), parts, /[|]/)
+      for (i = 1; i <= n; i++) {
+        cell = parts[i]
+        # An odd run of backslashes escapes the pipe, including in headers.
+        while (i < n && match(cell, /\\+$/) && RLENGTH % 2) {
+          cell = substr(cell, 1, length(cell) - 1) "|" parts[++i]
+        }
+        cells[++count] = trim(cell)
+      }
+      return count
+    }
+    function required_column(name, cells, n,    i, column) {
+      for (i = 1; i <= n; i++) {
+        if (cells[i] != name) continue
+        if (column) {
+          printf "error: %s:%d: duplicate %s column in Records table\n", readme_display, FNR, name > "/dev/stderr"
+          errors++
+          return 0
+        }
+        column = i
+      }
+      if (!column) {
+        printf "error: %s:%d: missing %s column in Records table\n", readme_display, FNR, name > "/dev/stderr"
+        errors++
+      }
+      return column
+    }
     function compare_tags(file, cell,    items, n, i, tag) {
       n = split(cell, items, ",")
       for (i = 1; i <= n; i++) {
@@ -791,15 +819,13 @@ validate_adr_readme_index() {
         next
       }
       if (table_state == 0) {
-        subsystem_column = 0
-        n = split($0, columns, /[|]/)
-        for (i = 2; i <= n; i++) {
-          if (trim(columns[i]) == "Subsystems") subsystem_column = i
-        }
-        if (!subsystem_column) {
-          printf "error: %s:%d: missing Subsystems column in Records table\n", readme_display, FNR > "/dev/stderr"
+        n = records_cells($0, columns)
+        if (required_column("ADR", columns, n) > 1) {
+          printf "error: %s:%d: ADR must be the first column in Records table\n", readme_display, FNR > "/dev/stderr"
           errors++
         }
+        subsystem_column = required_column("Subsystems", columns, n)
+        required_column("Status", columns, n)
         table_state = 1
         next
       }
@@ -814,14 +840,13 @@ validate_adr_readme_index() {
         table_state = 2
         found_table = 1
       }
-      rest = substr($0, 2)
-      sep = index(rest, "|")
-      if (sep == 0) {
+      n = records_cells($0, columns)
+      if (n < 2) {
         printf "error: %s:%d: malformed Records table row\n", readme_display, FNR > "/dev/stderr"
         errors++
         next
       }
-      cell = trim(substr(rest, 1, sep - 1))
+      cell = columns[1]
       if (cell !~ /^\[[0-9][0-9][0-9][0-9]\]\(\.\/[0-9][0-9][0-9][0-9]-[^\/)[:space:]<>#"\047`]+\.md\)$/) {
         printf "error: %s:%d: invalid ADR Records entry \047%s\047 (expected \047[NNNN](./NNNN-slug.md)\047)\n", readme_display, FNR, cell > "/dev/stderr"
         errors++
@@ -851,9 +876,7 @@ validate_adr_readme_index() {
         printf "error: %s:%d: ADR Records link \047./%s\047 points to missing file \047%s/%s\047\n", readme_display, FNR, target_file, display_dir, target_file > "/dev/stderr"
         errors++
       } else if (subsystem_column) {
-        gsub(/\\[|]/, "", $0)
-        split($0, columns, /[|]/)
-        compare_tags(target_file, columns[subsystem_column])
+        compare_tags(target_file, subsystem_column <= n ? columns[subsystem_column] : "")
       }
     }
     END {

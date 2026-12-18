@@ -33,6 +33,9 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::watch;
 
+#[path = "support/delivery.rs"]
+mod delivery;
+
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -217,9 +220,14 @@ impl MockPrRecord {
         json!({"totalCount": nodes.len(), "pageInfo": {"hasNextPage":false}, "nodes":nodes})
     }
 
-    fn mergeable_state_for(&self, head_sha: &str) -> &str {
+    fn mergeable_state_for(&self, origin: &Path, head_sha: &str) -> &str {
         if self.behind_head.as_deref() == Some(head_sha) {
             "behind"
+        } else if self.mergeable_state == "dirty"
+            && run_git_bare(origin, &["merge-base", head_sha, &self.base_ref])
+                == run_git_bare(origin, &["rev-parse", &self.base_ref])
+        {
+            "clean"
         } else {
             &self.mergeable_state
         }
@@ -262,6 +270,7 @@ impl SharedGitHubState {
 }
 
 struct MultiAgentMockGh {
+    default_branch: String,
     actor_login: String,
     expected_token: String,
     state: Arc<Mutex<SharedGitHubState>>,
@@ -310,7 +319,9 @@ fn find_method_and_endpoint(args: &[String]) -> (String, String) {
             i += 2;
             continue;
         }
-        if args[i].starts_with("/repos/") || args[i] == "/graphql" || args[i] == "/user" {
+        if args[i].starts_with("/repos/")
+            || matches!(args[i].as_str(), "/graphql" | "/user" | "/versions")
+        {
             endpoint.clone_from(&args[i]);
         }
         i += 1;
@@ -342,9 +353,23 @@ impl GhExecutor for MultiAgentMockGh {
         st.tokens_seen
             .push((self.actor_login.clone(), format!("{method} {endpoint}")));
 
+        if method == "GET" && endpoint == "/versions" {
+            return Ok(http_ok(json!(["2022-11-28"])));
+        }
+        if method == "GET"
+            && endpoint.ends_with(&format!(
+                "/rules/branches/{}?per_page=100",
+                self.default_branch
+            ))
+        {
+            return Ok(http_ok(delivery::rules()));
+        }
         if method == "POST" && endpoint == "/graphql" {
             let payload = input.clone().unwrap_or_default();
             let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("DeliveryCapabilities") {
+                return Ok(http_ok(delivery::target(&self.default_branch)));
+            }
             if query.contains("owner { __typename }") && query.contains("blockedBy") {
                 return Ok(http_ok(json!({
                     "data": {
@@ -383,7 +408,7 @@ impl GhExecutor for MultiAgentMockGh {
                     "data": {
                         "repository": {
                             "pullRequest": {
-                                "reviewThreads": { "nodes": nodes }
+                                "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": nodes }
                             }
                         }
                     }
@@ -412,6 +437,7 @@ impl GhExecutor for MultiAgentMockGh {
                                 "body": body,
                                 "createdAt": "2026-12-10T21:00:30Z"
                             }));
+                            t["comments"]["totalCount"] = json!(nodes.len());
                         }
                     }
                 }
@@ -505,12 +531,12 @@ impl GhExecutor for MultiAgentMockGh {
                         "body": pr.body,
                         "state": "open",
                         "user": { "login": pr.author, "type": "User" },
-                        "head": { "ref": pr.head_ref, "sha": head_sha },
-                        "base": { "ref": pr.base_ref, "sha": "0".repeat(40) },
+                        "head": { "ref": pr.head_ref, "sha": head_sha, "repo":{"full_name":"example-org/example-repo"} },
+                        "base": { "ref": pr.base_ref, "sha": "0".repeat(40), "repo":{"full_name":"example-org/example-repo"} },
                         "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                         "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                         "mergeable": pr.mergeable,
-                        "mergeable_state": pr.mergeable_state_for(&head_sha),
+                        "mergeable_state": pr.mergeable_state_for(&st.origin_dir, &head_sha),
                         "created_at": "2026-12-10T20:00:00Z"
                     })
                 })
@@ -698,6 +724,8 @@ impl GhExecutor for MultiAgentMockGh {
                         "path": c["path"],
                         "line": c["line"],
                         "comments": {
+                            "pageInfo": { "hasNextPage": false },
+                            "totalCount": 1,
                             "nodes": [{
                                 "id": format!("PRRC_{review_id}_{idx}"),
                                 "databaseId": review_id * 100 + idx as u64,
@@ -752,12 +780,12 @@ impl GhExecutor for MultiAgentMockGh {
                 "body": pr.body,
                 "state": "open",
                 "user": { "login": pr.author, "type": "User" },
-                "head": { "ref": pr.head_ref, "sha": head_sha },
-                "base": { "ref": pr.base_ref, "sha": "0".repeat(40) },
+                "head": { "ref": pr.head_ref, "sha": head_sha, "repo":{"full_name":"example-org/example-repo"} },
+                "base": { "ref": pr.base_ref, "sha": "0".repeat(40), "repo":{"full_name":"example-org/example-repo"} },
                 "labels": pr.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
                 "assignees": pr.assignees.iter().map(|a| json!({"login": a, "type": "User"})).collect::<Vec<_>>(),
                 "mergeable": pr.mergeable,
-                "mergeable_state": pr.mergeable_state_for(&head_sha),
+                "mergeable_state": pr.mergeable_state_for(&st.origin_dir, &head_sha),
                 "created_at": "2026-12-10T20:00:00Z"
             })));
         }
@@ -818,7 +846,7 @@ impl GhExecutor for MultiAgentMockGh {
 
         // Repo default branch & commit tree for backlog lock
         if method == "GET" && endpoint == "/repos/example-org/example-repo" {
-            return Ok(http_ok(json!({ "default_branch": "main" })));
+            return Ok(http_ok(json!({ "default_branch": self.default_branch })));
         }
         if method == "GET"
             && endpoint.starts_with("/repos/example-org/example-repo/commits/")
@@ -1136,6 +1164,7 @@ fn build_agent_runner_with_branch(
     let metrics = Arc::new(NoopMetricsSink);
 
     let mock_gh = MultiAgentMockGh {
+        default_branch: default_branch.into(),
         actor_login: actor_login.to_string(),
         expected_token: gh_token.to_string(),
         state: gh_state,
@@ -1194,6 +1223,7 @@ fn build_agent_runner_with_branch(
             InstantLockRuntime,
         )),
         git: Arc::new(GitWorkspaceAdapter::new(clone_dir, wt_mgr)),
+        decomposition_planner: Arc::new(fabrica_stage_decomposition::SplitPlanner),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),
@@ -1211,12 +1241,30 @@ fn build_agent_runner_with_branch(
 
 #[tokio::test]
 async fn two_decoupled_agents_author_peer_review_address_feedback_sync_main_and_converge() {
-    converge_after_main_advances(true).await;
+    converge_after_main_advances(BaseAdvance::RequiredAfterApproval).await;
 }
 
 #[tokio::test]
 async fn stage5c_merges_clean_peer_approved_head_without_sync_when_main_advances() {
-    converge_after_main_advances(false).await;
+    converge_after_main_advances(BaseAdvance::Clean).await;
+}
+
+#[tokio::test]
+async fn stage5c_known_conflict_and_one_finding_need_only_two_reviews() {
+    converge_after_main_advances(BaseAdvance::ConflictBeforeFeedback).await;
+}
+
+#[tokio::test]
+async fn stage5c_conflict_after_approval_requires_a_third_review() {
+    converge_after_main_advances(BaseAdvance::ConflictAfterApproval).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum BaseAdvance {
+    Clean,
+    ConflictBeforeFeedback,
+    ConflictAfterApproval,
+    RequiredAfterApproval,
 }
 
 async fn review_synced_head(
@@ -1225,7 +1273,7 @@ async fn review_synced_head(
     github: &Mutex<SharedGitHubState>,
 ) {
     let CycleOutcome::PrAwaitingReview { head_sha, .. } = author.run_once().await.unwrap() else {
-        panic!("a clean sync requires fresh review");
+        panic!("a new head after sync requires fresh review");
     };
     {
         let mut state = github.lock().unwrap();
@@ -1254,7 +1302,7 @@ async fn review_synced_head(
     );
 }
 
-async fn converge_after_main_advances(require_up_to_date: bool) {
+async fn converge_after_main_advances(advance: BaseAdvance) {
     let (repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -1323,6 +1371,14 @@ elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
   git -C "$WORKDIR" commit -q -m "fix: return 42 per peer review"
   cat <<'EOF'
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated return value to 42\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated feature() to return 42.\",\"commit_sha\":\"fixed\"},{\"thread_id\":\"review:1\",\"action\":\"deferred\",\"rationale\":\"Out-of-diff note deferred for Stage 7 follow-up.\",\"commit_sha\":null}],\"commits_created\":true,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`conflict_resolution`)' "$PROMPT_FILE"; then
+  grep -q '^<<<<<<<' "$WORKDIR/src/lib.rs"
+  printf 'pub fn base() -> i32 { 1 }\npub fn other() {}\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "fix: keep both changes"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"conflict_resolution\",\"summary\":\"Kept both functions\",\"status\":\"resolved\",\"resolved_files\":[{\"path\":\"src/lib.rs\",\"resolution_summary\":\"Preserved both functions\"}],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
   cat <<'EOF'
@@ -1441,6 +1497,19 @@ fi
     };
     let sha_v1 = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{pr_branch}")]);
 
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        assert_eq!(peer.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = gh_state.lock().unwrap();
+        assert_eq!(state.submitted_review_payloads, []);
+        assert!(state.tokens_seen.iter().any(|(actor, request)| {
+            actor == "agent-betty"
+                && request.ends_with(&format!("/{sha_v1}/check-runs?per_page=100"))
+        }));
+        assert!(!state.tokens_seen.iter().any(|(actor, request)| {
+            actor == "agent-betty" && request.ends_with("/issues/100/assignees")
+        }));
+    }
+
     // 2. While CI is still pending on sha_v1, Peer skips PR #100 (`review.wait_for_ci: true`)
     gh_state.lock().unwrap().check_runs_by_sha.insert(
         sha_v1.clone(),
@@ -1495,7 +1564,19 @@ fi
         assert_eq!(st.prs[0].assignees.len(), 0);
     }
 
-    // 4. Author resumes actionable PR #100 in Tier 1c -> Stage 5a implements fix, passes ./check.sh, pushes sha_v2, replies on thread, re-applies needs-review
+    // #969: the base conflict is already known when the author addresses the finding.
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        std::fs::write(
+            clone_peer.join("src/lib.rs"),
+            "pub fn base() -> i32 { 1 }\npub fn other() {}\n",
+        )
+        .unwrap();
+        run_git(&clone_peer, &["commit", "-am", "feat: add other function"]);
+        run_git(&clone_peer, &["push", "origin", "main"]);
+        gh_state.lock().unwrap().prs[0].mergeable_state = "dirty".into();
+    }
+
+    // 4. Only release the corrected head after any known conflict is resolved.
     let awaited = author.run_once().await.unwrap();
     let sha_v2 = match awaited {
         CycleOutcome::PrAwaitingReview {
@@ -1506,6 +1587,12 @@ fi
         other => panic!("expected PrAwaitingReview after Stage 5a, got {other:?}"),
     };
     assert_ne!(sha_v2, sha_v1);
+    if advance == BaseAdvance::ConflictBeforeFeedback {
+        let source = run_git_bare(&origin, &["show", &format!("{sha_v2}:src/lib.rs")]);
+        assert!(source.contains("pub fn other()"));
+        assert!(source.contains("pub fn feature() -> i32 { 42 }"));
+        gh_state.lock().unwrap().prs[0].mergeable_state = "clean".into();
+    }
     assert_eq!(
         gh_state.lock().unwrap().thread_replies.len(),
         1,
@@ -1555,7 +1642,7 @@ fi
         }
     );
 
-    // 6. Advance origin/main without conflicts. Only strict protection reports BEHIND.
+    // 6. A new conflict or a required update invalidates the approved head.
     let advancer = repo_tmp.path().join("advancer");
     run_git(
         repo_tmp.path(),
@@ -1567,12 +1654,29 @@ fi
     );
     run_git(&advancer, &["config", "user.name", "Synthetic Test Bot"]);
     run_git(&advancer, &["config", "user.email", "bot@example.invalid"]);
-    std::fs::write(advancer.join("CHANGELOG.md"), "# Changelog\n").unwrap();
-    run_git(&advancer, &["add", "CHANGELOG.md"]);
-    run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
+    if advance == BaseAdvance::ConflictAfterApproval {
+        std::fs::write(
+            advancer.join("src/lib.rs"),
+            "pub fn base() -> i32 { 1 }\npub fn other() {}\n",
+        )
+        .unwrap();
+        run_git(&advancer, &["commit", "-am", "feat: add other function"]);
+    } else {
+        std::fs::write(advancer.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+        run_git(&advancer, &["add", "CHANGELOG.md"]);
+        run_git(&advancer, &["commit", "-m", "docs: add changelog"]);
+    }
     run_git(&advancer, &["push", "origin", "main"]);
-    if require_up_to_date {
+    let late = matches!(
+        advance,
+        BaseAdvance::RequiredAfterApproval | BaseAdvance::ConflictAfterApproval
+    );
+    if advance == BaseAdvance::RequiredAfterApproval {
         gh_state.lock().unwrap().prs[0].behind_head = Some(sha_v2.clone());
+    } else if advance == BaseAdvance::ConflictAfterApproval {
+        gh_state.lock().unwrap().prs[0].mergeable_state = "dirty".into();
+    }
+    if late {
         review_synced_head(&mut author, &mut peer, &gh_state).await;
     }
 
@@ -1599,21 +1703,33 @@ fi
         assert_eq!(approval["commit_id"], merge_commit_sha);
         assert!(!st.prs[0].labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         let pr_comments = st.comments.get(&100).unwrap();
-        if require_up_to_date {
-            assert_ne!(merge_commit_sha, sha_v2);
+        assert_eq!(st.submitted_review_payloads.len(), if late { 3 } else { 2 });
+        assert_eq!(
+            std::fs::read_to_string(&review_counter_file).unwrap(),
+            st.submitted_review_payloads.len().to_string()
+        );
+        assert_eq!(
+            st.tokens_seen
+                .iter()
+                .filter(|(_, request)| request.starts_with("POST ")
+                    && request.ends_with("/pulls/100/reviews"))
+                .count(),
+            st.submitted_review_payloads.len()
+        );
+        assert_eq!(merge_commit_sha != sha_v2, late);
+        if advance == BaseAdvance::Clean {
+            assert!(
+                !pr_comments
+                    .iter()
+                    .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync"))
+            );
+        } else {
             assert!(pr_comments.iter().any(|c| {
                 c["body"]
                     .as_str()
                     .unwrap_or("")
                     .contains(&format!("type=sync count=1 head={merge_commit_sha}"))
             }));
-        } else {
-            assert_eq!(merge_commit_sha, sha_v2);
-            assert!(
-                !pr_comments
-                    .iter()
-                    .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync"))
-            );
         }
         assert_eq!(st.merged_prs.len(), 1);
         assert_eq!(st.merged_prs[0].0, 100);
@@ -1660,13 +1776,22 @@ fi
     assert!(author_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains("\"event\":\"review.submitted\""));
+    let claims: Vec<Value> = peer_log_str
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "work.claimed" && event["tier"] == 2)
+        .collect();
+    assert_eq!(claims.len(), if late { 3 } else { 2 });
+    assert_eq!(claims[0]["head_sha"], sha_v1);
+    assert_eq!(claims[1]["head_sha"], sha_v2);
+    assert_eq!(claims.last().unwrap()["head_sha"], merge_commit_sha);
     assert!(author_log_str.contains("\"event\":\"feedback.completed\""));
     assert!(author_log_str.contains("\"check_kind\":\"commit_status\""));
     assert!(!author_log_str.contains("\"check_name\":\"fabrica/"));
     assert!(author_log_str.contains("\"event\":\"pr.merged\""));
     assert!(author_log_str.contains("\"event\":\"backlog.updated\""));
     assert!(author_log_str.contains("\"event\":\"issue.completed\""));
-    if !require_up_to_date {
+    if advance == BaseAdvance::Clean {
         assert!(author_log_str.lines().any(|line| {
             line.contains("\"event\":\"issue.completed\"") && line.contains("\"sync_attempts\":0")
         }));

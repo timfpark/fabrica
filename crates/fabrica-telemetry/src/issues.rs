@@ -3,15 +3,70 @@ use chrono::{DateTime, Utc};
 use fabrica_core::escalations::EscalationStatus;
 use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
-    IssueEscalationFilter, IssueLifecycleKey, IssueTimelineResponse, IssuesListResponse,
-    IssuesQuery, PaginationQuery, StageBreakdownItem, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    TimelineDecompositionInput, TimelineEntry, TimelineEntrySource, decompose_issue_timeline,
-    normalize_issue_lifecycle_statuses,
+    IssueEscalationFilter, IssueLifecycleKey, IssueLifecycleSummary, IssueTimelineResponse,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
+    TimelinePhaseBreakdown, decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+
+pub(crate) fn stored_issue_breakdown(
+    summary: &IssueLifecycleSummary,
+    runner_events: Vec<LogRecord>,
+    github_events: Vec<StoredGitHubTimelineEvent>,
+    now: DateTime<Utc>,
+) -> TimelinePhaseBreakdown {
+    let earliest = runner_events
+        .first()
+        .map(|e| e.ts)
+        .into_iter()
+        .chain(github_events.first().map(|e| e.occurred_at))
+        .min();
+    decompose_issue_timeline(&TimelineDecompositionInput {
+        issue_created_at: summary
+            .issue_created_at
+            .or(summary.first_claimed_at)
+            .or(earliest)
+            .unwrap_or(summary.updated_at),
+        triage_completed_at: summary.triage_completed_at,
+        merged_at: summary.merged_at,
+        closed_at: summary.closed_at,
+        as_of: Some(now),
+        runner_events,
+        github_events,
+    })
+}
+
+pub(crate) async fn for_each_issue_lifecycle<S: TelemetryStore + ?Sized>(
+    store: &S,
+    query: &IssuesQuery,
+    page_size: usize,
+    mut visit: impl FnMut(IssueLifecycleSummary),
+) -> Result<(), TelemetryStoreError> {
+    let mut pagination = PaginationQuery {
+        limit: Some(page_size),
+        cursor: None,
+    };
+    let mut seen = HashSet::new();
+    loop {
+        let page = store.list_issue_lifecycles(query, &pagination).await?;
+        for lifecycle in page.issues {
+            visit(lifecycle);
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok(());
+        };
+        if next.trim().is_empty() || !seen.insert(next.clone()) {
+            return Err(TelemetryStoreError::Query(
+                "issue lifecycle pagination returned an empty or repeated cursor".into(),
+            ));
+        }
+        pagination.cursor = Some(next);
+    }
+}
 
 /// Read-only query service for `GET /v1/issues` and `GET /v1/issues/{issue_number}/timeline`
 /// per ADR 0007 Sections 5–6.
@@ -131,7 +186,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             return Ok(None);
         };
 
-        let stored_runner = self
+        let mut stored_runner = self
             .store
             .get_issue_events(repo, &summary.issue_trace_id)
             .await?;
@@ -140,29 +195,25 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             .get_issue_github_timeline(repo, issue_number)
             .await?;
 
+        stored_runner.sort_by(|a, b| crate::reconciler::runner_replay_order(&a.record, &b.record));
+        // Later evidence can change durations without changing the immutable SSE record.
+        for event in &mut stored_runner {
+            crate::reconciler::update_reconciled_fields(
+                &mut event.record,
+                &summary,
+                &github_events,
+            );
+        }
         let entries = build_timeline_entries(&stored_runner, &github_events);
+        let followups = crate::followups::for_issue(&stored_runner, repo, issue_number);
         let runner_records: Vec<LogRecord> =
             stored_runner.into_iter().map(|ev| ev.record).collect();
         let stage_breakdown = build_stage_breakdown(&runner_records);
 
-        let earliest_event_ts = entries.first().map(|e| e.ts);
-        let decomposition_created_at = summary
-            .issue_created_at
-            .or(summary.first_claimed_at)
-            .or(earliest_event_ts)
-            .unwrap_or(summary.updated_at);
-
-        let breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
-            issue_created_at: decomposition_created_at,
-            triage_completed_at: summary.triage_completed_at,
-            merged_at: summary.merged_at,
-            closed_at: summary.closed_at,
-            as_of: Some(now),
-            runner_events: runner_records,
-            github_events,
-        });
+        let breakdown = stored_issue_breakdown(&summary, runner_records, github_events, now);
 
         Ok(Some(IssueTimelineResponse {
+            followups,
             // The stored summary can lag newly ingested timeline evidence.
             post_escalation_requeue_ms: breakdown
                 .post_escalation_requeue_ms
@@ -281,18 +332,9 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .get("ai_credits")
             .or_else(|| rec.fields.get("credits"))
             .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        let input_tokens = rec
-            .fields
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = rec
-            .fields
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let input_tokens = rec.fields.get("input_tokens").and_then(Value::as_u64);
+        let output_tokens = rec.fields.get("output_tokens").and_then(Value::as_u64);
 
         let entry =
             by_key
@@ -306,15 +348,27 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
                         invocations: 0,
                         total_duration_ms: 0,
                         total_ai_credits: 0.0,
+                        measured_ai_credits: 0,
                         total_input_tokens: 0,
+                        measured_input_tokens: 0,
                         total_output_tokens: 0,
+                        measured_output_tokens: 0,
                     }
                 });
         entry.invocations = entry.invocations.saturating_add(1);
         entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
-        entry.total_ai_credits += ai_credits;
-        entry.total_input_tokens = entry.total_input_tokens.saturating_add(input_tokens);
-        entry.total_output_tokens = entry.total_output_tokens.saturating_add(output_tokens);
+        if let Some(credits) = ai_credits {
+            entry.total_ai_credits += credits;
+            entry.measured_ai_credits = entry.measured_ai_credits.saturating_add(1);
+        }
+        if let Some(tokens) = input_tokens {
+            entry.total_input_tokens = entry.total_input_tokens.saturating_add(tokens);
+            entry.measured_input_tokens = entry.measured_input_tokens.saturating_add(1);
+        }
+        if let Some(tokens) = output_tokens {
+            entry.total_output_tokens = entry.total_output_tokens.saturating_add(tokens);
+            entry.measured_output_tokens = entry.measured_output_tokens.saturating_add(1);
+        }
     }
 
     by_key.into_values().collect()
@@ -671,6 +725,51 @@ mod tests {
             .await
             .unwrap();
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn stage_breakdown_counts_valid_usage_independently_per_group() {
+        let completion = |id, fields: Value| {
+            make_runner_event(
+                id,
+                "octo/demo",
+                42,
+                "trace-42",
+                "agent-a",
+                Some(Stage::Implementation),
+                events::COPILOT_COMPLETED,
+                dt(8, 30),
+                fields.as_object().unwrap().clone(),
+            )
+        };
+        let rows = build_stage_breakdown(&[
+            completion(
+                "a",
+                json!({"credits": 1.5, "input_tokens": 0, "output_tokens": 9}),
+            ),
+            completion(
+                "b",
+                json!({"ai_credits": 0, "credits": 2, "input_tokens": null, "output_tokens": 0}),
+            ),
+            completion("c", json!({"ai_credits": null, "output_tokens": 4})),
+            completion(
+                "d",
+                json!({"model": "other", "ai_credits": -1, "input_tokens": -2, "output_tokens": "3"}),
+            ),
+            completion("e", json!({"model": "other"})),
+        ]);
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["invocations"], 3);
+        assert_eq!(rows[0]["total_ai_credits"], 1.5);
+        assert_eq!(rows[0]["measured_ai_credits"], 2);
+        assert_eq!(rows[0]["total_input_tokens"], 0);
+        assert_eq!(rows[0]["measured_input_tokens"], 1);
+        assert_eq!(rows[0]["total_output_tokens"], 13);
+        assert_eq!(rows[0]["measured_output_tokens"], 3);
+        assert_eq!(rows[1]["invocations"], 2);
+        assert_eq!(rows[1]["measured_ai_credits"], 0);
+        assert_eq!(rows[1]["measured_input_tokens"], 0);
+        assert_eq!(rows[1]["measured_output_tokens"], 0);
     }
 
     #[test]

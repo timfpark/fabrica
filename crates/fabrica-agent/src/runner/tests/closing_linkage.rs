@@ -161,7 +161,7 @@ async fn assert_tier1c_skips_then_resumes(next_issue: u64, change: fn(&mut FakeG
             head_sha: "b".repeat(40),
         }
     );
-    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 0);
 
     {
         let mut state = github.0.lock().unwrap();
@@ -290,6 +290,76 @@ async fn tier1c_skips_convergence_when_manual_link_is_removed_after_discovery() 
 }
 
 #[tokio::test]
+async fn tier1c_rechecks_issue_link_before_offline_reviewer_escalation() {
+    for replace_link in [false, true] {
+        let head = "a".repeat(40);
+        let mut pr = manually_linked_pr(100, "agent-alpha", &head);
+        pr.labels.push(LABEL_NEEDS_REVIEW.into());
+        let mut review = review_on_head(&head, "CHANGES_REQUESTED");
+        review.author = "agent-beta[bot]".into();
+        let check = make_check(1, "CI", "completed", Some("success"), Some(1));
+        review.submitted_at = check.completed_at;
+        let runtime = FakeRuntime::new();
+        *runtime.now.lock().unwrap() += chrono::Duration::hours(2);
+        let github = FakeGitHub::new(FakeGitHubState {
+            open_prs: vec![pr],
+            issues: HashMap::from([(42, base_issue(42, &["agent-alpha"], &[]))]),
+            pr_reviews: HashMap::from([(100, vec![review])]),
+            check_runs: HashMap::from([(head.clone(), vec![check])]),
+            // Change only the manual link after queue observation, during the timeout check.
+            after_pr_conversation_read: Some(if replace_link {
+                |state| state.open_prs[0].closing_issues = Some(vec![99])
+            } else {
+                |state| state.open_prs[0].closing_issues = Some(vec![])
+            }),
+            ..Default::default()
+        });
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime,
+            RecordingTelemetry::new(),
+        );
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+        {
+            let mut state = github.0.lock().unwrap();
+            assert!(state.after_pr_conversation_read.is_none());
+            assert_eq!(state.posted_comments, []);
+            assert_eq!(state.added_labels, []);
+            assert_eq!(state.removed_labels, []);
+            assert_eq!(state.issues[&42].assignees, ["agent-alpha"]);
+            let pr = &mut state.open_prs[0];
+            assert_eq!(pr.assignees, Vec::<String>::new());
+            assert_eq!(pr.head_sha, head);
+
+            // An independent link still permits escalation on the next poll.
+            if replace_link {
+                pr.head_ref = "issue/42-work".into();
+            } else {
+                pr.body = format!(
+                    "<!-- fabrica:trace v=1 issue=42 trace_id={} claimed_at=2026-12-10T14:00:00Z -->",
+                    compute_issue_trace_id(&runner.ctx.repo, 42)
+                );
+            }
+        }
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 42,
+                reason_code: "changes_requested_awaiting_reviewer".into(),
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn stage6_skips_merge_when_manual_link_is_replaced_during_ci() {
     let (outcome, worktrees) = run_with_changed_manual_link(2, vec![99]).await;
     assert_eq!(worktrees, 1);
@@ -348,11 +418,14 @@ async fn check_stage5_relink(
         FakeRuntime::new(),
         RecordingTelemetry::new(),
     );
-    let outcome = runner.run_once().await.unwrap();
+    let outcome = Box::pin(runner.run_once()).await.unwrap();
     let state = github.0.lock().unwrap();
     assert!(state.closing_issues_on_check.is_empty());
     assert_eq!(outcome, expected);
-    assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        git.reconstructed_worktree_count.load(Ordering::SeqCst),
+        usize::from(expected != CycleOutcome::Idle)
+    );
     assert_eq!(git.live_worktree_count(), 0);
     assert!(git.pushed_branches.lock().unwrap().is_empty());
     assert!(backlog.recorded_mutations.lock().unwrap().is_empty());

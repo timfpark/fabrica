@@ -45,6 +45,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "store_conformance/webhook_api.rs"]
+mod webhook_api;
+#[path = "store_conformance/webhooks.rs"]
+mod webhooks;
+
 const TEST_POSTGRES_URL_ENV: &str = "FABRICA_TEST_POSTGRES_URL";
 
 fn dt(rfc3339: &str) -> DateTime<Utc> {
@@ -122,6 +127,7 @@ fn make_fleet_state(
         agent: agent.to_string(),
         run_id: run_id.to_string(),
         runner_version: "0.1.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         reported_state,
         workflow: WorkflowId::default(),
@@ -2339,6 +2345,7 @@ fn make_fleet_heartbeat_record(
     let hb = RunnerHeartbeatFields {
         state: reported_state,
         runner_version: "0.2.0".to_string(),
+        revision: None,
         host_profile: sample_host_profile(),
         stage_started_at,
         model: Some("gemini-4-neon".to_string()),
@@ -2486,7 +2493,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         "panic:\n  {}\n  stack",
         "e".repeat(MAX_HEARTBEAT_ERROR_BYTES + 32)
     );
-    let hb_active = make_fleet_heartbeat_record(
+    let mut hb_active = make_fleet_heartbeat_record(
         "fp-hb-1",
         svc_repo,
         agent_hb,
@@ -2500,6 +2507,19 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         Some(raw_err.clone()),
         base_ts,
     );
+    hb_active.fields.insert(
+        "revision".into(),
+        serde_json::json!({
+            "build_sha": "aaaaaaaaaaaa",
+            "mode": "auto",
+            "observation": {
+                "default_branch_sha": "b".repeat(40),
+                "observed_at": base_ts,
+                "previous_mismatch_at": base_ts - Duration::seconds(60),
+                "restart_pending": false
+            }
+        }),
+    );
     ingest_fleet_batches(
         &store,
         &mem_store,
@@ -2511,6 +2531,10 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let active_state =
         assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(active_state.max_active_backlog_items, Some(4));
+    assert_eq!(
+        active_state.revision.as_ref().unwrap().build_sha.as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
     assert_eq!(
         active_state.issue_trace_id,
         Some(compute_issue_trace_id(svc_repo, 284))
@@ -2546,6 +2570,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     let idle_state = assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
     assert_eq!(idle_state.stage_started_at, None);
     assert_eq!(idle_state.reported_state, RunnerState::Idle);
+    assert!(idle_state.revision.is_none());
 
     // Scenario B: Takeover grace window across separate batches (previously bypassed on SQLite/PG),
     // followed by takeover strictly past RUN_TAKEOVER_GRACE_SECONDS.
@@ -3743,6 +3768,7 @@ async fn run_atomic_projection_conformance_suite<S: TelemetryStore + 'static>(st
                 fleet_updates.push((seq, view));
             }
             StreamNotification::LifecycleUpdated { .. } => {}
+            StreamNotification::FleetResyncRequired { .. } => panic!("unexpected Fleet resync"),
         }
     }
     assert!(last_hb_seq.is_some());
@@ -4932,7 +4958,7 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
             None,
         )
     };
-    let mut boundary = [
+    let mut boundary = vec![
         trigger("b6", Some(6), None, 13),
         completion("a6", 6),
         completion("c7", 7),
@@ -4945,21 +4971,36 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
         trigger("first7", Some(7), None, 12),
         trigger("first8", Some(8), None, 12),
         trigger("first9", Some(9), None, 12),
+        trigger("first14", Some(14), None, 12),
+        trigger("b14", Some(14), None, 13),
+        trigger("b15", Some(15), Some(115), 13),
+        trigger("b16", Some(16), None, 13),
     ];
-    let mut labels = [
+    let mut timeline = vec![
         milestone("issue", 9, "c9", "unlabeled", 13),
         milestone("issue", 10, "b10", "unlabeled", 13),
         milestone("issue", 8, "a8", "unlabeled", 13),
         milestone("issue", 8, "block8", "labeled", 11),
         milestone("issue", 9, "block9", "labeled", 11),
+        // Only the snapshot is redundant, not the two native closures.
+        milestone("issue", 14, "a14", "closed", 13),
+        milestone("issue", 14, "c14", "closed", 13),
+        milestone("issue", 14, "snapshot:issue:14:closed", "closed", 13),
+        milestone("pr", 115, "c15", "closed", 13),
+        StoredGitHubTimelineEvent {
+            pr_number: Some(116),
+            ..milestone("issue", 15, "snapshot:pr:116:merged", "merged", 13)
+        },
+        milestone("issue", 16, "earlier", "closed", 12),
+        milestone("issue", 16, "snapshot:issue:16:closed", "closed", 14),
     ];
     store
-        .upsert_github_timeline_events(&labels[..2])
+        .upsert_github_timeline_events(&timeline[..2])
         .await
         .unwrap();
     store.ingest_events(&boundary).await.unwrap();
     store
-        .upsert_github_timeline_events(&labels[2..])
+        .upsert_github_timeline_events(&timeline[2..])
         .await
         .unwrap();
     let snapshot = query_escalations(store, repo, None).await.unwrap();
@@ -4970,15 +5011,24 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
         (8, resolved, Unknown),
         (9, Outstanding, resolved),
         (10, Unknown, resolved),
+        (14, resolved, resolved),
     ] {
         let history = &snapshot.items[&Issue(n)];
         assert_eq!(history.previous.len(), 1);
         assert_eq!(history.previous[0].status, before, "issue {n}");
         assert_eq!(history.latest.status, after, "issue {n}");
     }
+    assert_eq!(snapshot.items[&Issue(15)].latest.status, Unknown);
+    assert_eq!(
+        snapshot.items[&Issue(16)].latest.status,
+        Resolved { at: at(14) }
+    );
     boundary.reverse();
-    labels.reverse();
-    store.upsert_github_timeline_events(&labels).await.unwrap();
+    timeline.reverse();
+    store
+        .upsert_github_timeline_events(&timeline)
+        .await
+        .unwrap();
     store.ingest_events(&boundary).await.unwrap();
     assert_eq!(
         query_escalations(store, repo, None).await.unwrap(),
@@ -5001,6 +5051,95 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
     assert_eq!(
         fleet[&(repo.into(), "original".into())],
         (snapshot.items[&Issue(9)].latest.clone().into(), 0)
+    );
+
+    // Put the recurrence between the native and snapshot IDs in both directions.
+    // Issue-only triggers also need the PR timeline position, not just the snapshot.
+    let mut replay = Vec::new();
+    let mut expected = Vec::new();
+    for (offset, native, recurrence, reverse, before, after) in [
+        (0, "a", "m", false, resolved, Unknown),
+        (1, "a", "m", true, resolved, Unknown),
+        (2, "z", "t", false, Unknown, resolved),
+        (3, "z", "t", true, Unknown, resolved),
+    ] {
+        for (issue, pr, trigger_pr) in [
+            (20 + offset, None, None),
+            (30 + offset, Some(130 + offset), Some(130 + offset)),
+            (40 + offset, Some(140 + offset), None),
+        ] {
+            let agent = format!("agent-{issue}");
+            let state = make_fleet_state(repo, &agent, "run", RunnerState::Idle, None, at(14));
+            store.upsert_fleet_state(&state).await.unwrap();
+            let mut triggers = [("first", 12), (recurrence, 13)].map(|(id, minute)| {
+                let mut e = trigger(&format!("{id}-{issue}"), Some(issue), trigger_pr, minute);
+                e.agent.clone_from(&agent);
+                e
+            });
+            let (kind, number, action) = match pr {
+                Some(p) => ("pr", p, "merged"),
+                None => ("issue", issue, "closed"),
+            };
+            let id = format!("snapshot:{kind}:{number}:{action}");
+            let mut facts = [
+                milestone(kind, number, native, action, 13),
+                StoredGitHubTimelineEvent {
+                    pr_number: pr,
+                    ..milestone("issue", issue, &id, action, 13)
+                },
+            ];
+            if reverse {
+                triggers.reverse();
+                facts.reverse();
+            }
+            store.ingest_events(&triggers).await.unwrap();
+            store
+                .upsert_github_timeline_events(&facts[..1])
+                .await
+                .unwrap();
+            if reverse {
+                let fallback = query_escalations(store, repo, None).await.unwrap();
+                let history = &fallback.items[&Issue(issue)];
+                assert_eq!(
+                    (history.previous[0].status, history.latest.status),
+                    (after, before)
+                );
+            }
+            store
+                .upsert_github_timeline_events(&facts[1..])
+                .await
+                .unwrap();
+            replay.extend(facts);
+            expected.push((issue, agent, before, after));
+        }
+    }
+    let snapshot = query_escalations(store, repo, None).await.unwrap();
+    let fleet = store
+        .list_fleet_escalations(Some(repo), None)
+        .await
+        .unwrap();
+    for (issue, agent, before, after) in expected {
+        let history = &snapshot.items[&Issue(issue)];
+        assert_eq!(history.previous.len(), 1);
+        assert_eq!(history.previous[0].status, before, "issue {issue}");
+        assert_eq!(history.latest.status, after, "issue {issue}");
+        assert_eq!(
+            fleet[&(repo.into(), agent)],
+            (history.latest.clone().into(), 0)
+        );
+    }
+    replay.reverse();
+    store.upsert_github_timeline_events(&replay).await.unwrap();
+    assert_eq!(
+        query_escalations(store, repo, None).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store
+            .list_fleet_escalations(Some(repo), None)
+            .await
+            .unwrap(),
+        fleet
     );
     snapshot
 }
@@ -5178,6 +5317,140 @@ async fn fleet_escalations(store: Arc<dyn TelemetryStore>) {
 }
 
 #[tokio::test]
+async fn fleet_read_retry_preserves_sqlite_commit_and_original_counts() {
+    use fabrica_core::escalations::FleetEscalations;
+    use fabrica_core::telemetry_api::{IngestEventsOutcome, IngestResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FaultyStore {
+        inner: SqliteTelemetryStore,
+        writes: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl TelemetryStore for FaultyStore {
+        fabrica_core::delegate_telemetry_store!(
+            self => self.inner, except: [ingest_events, list_fleet_escalations]
+        );
+
+        fn ingest_events<'a>(
+            &'a self,
+            events: &'a [LogRecord],
+        ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.ingest_events(events)
+        }
+
+        fn list_fleet_escalations<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<FleetEscalations, TelemetryStoreError>> {
+            // The watch succeeds; only the first committed snapshot fails.
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Box::pin(async { Err(TelemetryStoreError::Query("read failed".into())) });
+            }
+            self.inner.list_fleet_escalations(repo, agent)
+        }
+    }
+
+    let store = Arc::new(FaultyStore {
+        inner: SqliteTelemetryStore::open_in_memory().unwrap(),
+        writes: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+    });
+    let hub = TelemetryEventHub::new();
+    let mut rx = hub.subscribe();
+    let service = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+    let now = Utc::now();
+    let repo = "test/fleet";
+    let state = make_fleet_state(repo, "a", "run", RunnerState::Idle, None, now);
+    store.upsert_fleet_state(&state).await.unwrap();
+    let trigger = make_event(
+        "trigger",
+        events::ESCALATION_TRIGGERED,
+        repo,
+        "a",
+        now,
+        Some(1),
+        None,
+    );
+    let mut invalid = trigger.clone();
+    invalid.event_id.clear();
+    let request = IngestEventsRequest {
+        events: vec![trigger.clone(), trigger, invalid],
+    };
+    assert_eq!(
+        service.ingest_events(request.clone()).await.unwrap(),
+        IngestResponse {
+            accepted: 1,
+            duplicates: 1,
+            rejected: 1
+        }
+    );
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamNotification::TelemetryEvent(_))
+    ));
+    let StreamNotification::FleetUpdated { view, .. } = rx.try_recv().unwrap() else {
+        panic!("expected committed escalation");
+    };
+    assert_eq!(view.escalation.unwrap().event_id, "trigger");
+    assert_eq!(
+        service.ingest_events(request).await.unwrap(),
+        IngestResponse {
+            accepted: 0,
+            duplicates: 2,
+            rejected: 1
+        }
+    );
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn fleet_ingest_commit_failure_rolls_back_without_notifying() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    let store = Arc::new(SqliteTelemetryStore::open(&path).unwrap());
+    // Fail at COMMIT, after the event and its projections have been written.
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE deferred_check (id INTEGER REFERENCES telemetry_events(seq) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER INSERT ON telemetry_events
+         BEGIN INSERT INTO deferred_check VALUES (-1); END;"
+    ).unwrap();
+    let hub = TelemetryEventHub::new();
+    let rx = hub.subscribe();
+    let service = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+    let event = make_event(
+        "trigger",
+        events::ESCALATION_TRIGGERED,
+        "test/fleet",
+        "a",
+        Utc::now(),
+        Some(1),
+        None,
+    );
+    let error = service
+        .ingest_events(IngestEventsRequest {
+            events: vec![event],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TelemetryStoreError::Query(msg) if msg.contains("failed committing")));
+    assert_eq!(store.latest_event_seq().await.unwrap(), 0);
+    assert!(
+        store
+            .list_fleet_escalations(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
 async fn fleet_escalation_delivery() {
     fleet_escalations(Arc::new(InMemoryTelemetryStore::default())).await;
     let dir = tempfile::tempdir().unwrap();
@@ -5199,6 +5472,128 @@ async fn fleet_escalation_delivery() {
     }
 }
 
+async fn serve_timeline(
+    app: axum::Router,
+) -> (
+    Arc<fabrica_github::timeline::HttpGitHubTimelineClient>,
+    tokio::task::JoinHandle<()>,
+) {
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_github::timeline::HttpGitHubTimelineClient;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpGitHubTimelineClient::from_read_only_token(
+        SecretString::new("github_pat_readonly_test_123"),
+        SecretRedactor::new(),
+    )
+    .unwrap()
+    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (Arc::new(client), server)
+}
+
+#[tokio::test]
+async fn same_time_pr_blocker_store_conformance() {
+    use axum::{Json, Router, routing::get};
+    use fabrica_core::telemetry_api::PhaseBucket;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+
+    let repo = "octo/demo";
+    let start = dt("2026-12-11T10:00:00Z");
+    let tied = start + Duration::minutes(2);
+    let app = Router::new()
+        .route(
+            "/repos/octo/demo/issues/45",
+            get(move || async move {
+                Json(json!({"number":45,"state":"open","created_at":start,"updated_at":tied}))
+            }),
+        )
+        .route(
+            "/repos/octo/demo/issues/45/timeline",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/repos/octo/demo/pulls/71",
+            get(move || async move {
+                Json(json!({"number":71,"state":"open","created_at":start,"updated_at":tied}))
+            }),
+        );
+    let (client, server) = serve_timeline(app).await;
+    let check = async |store: Arc<dyn TelemetryStore>| {
+        let label = |id: &str, action: &str, occurred_at| StoredGitHubTimelineEvent {
+            repo: repo.into(),
+            entity_type: "pr".into(),
+            entity_number: 71,
+            github_event_id: id.into(),
+            event_type: action.into(),
+            actor: None,
+            label_name: Some("needs-human".into()),
+            pr_number: Some(71),
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at,
+        };
+        let link = StoredGitHubTimelineEvent {
+            entity_type: "issue".into(),
+            entity_number: 45,
+            label_name: None,
+            ..label("10", "connected", tied)
+        };
+        // A one-minute wait, then a same-time pair that must not reopen the blocker.
+        // The removal ("2") follows the reapplication ("10") lexically, not numerically.
+        let reapply = label("10", "labeled", tied);
+        let remove = label("2", "unlabeled", tied);
+        store
+            .upsert_github_timeline_events(&[
+                label("8", "labeled", start + Duration::seconds(30)),
+                label("9", "unlabeled", start + Duration::seconds(90)),
+                remove.clone(),
+                reapply.clone(),
+                link.clone(),
+            ])
+            .await
+            .unwrap();
+        let reconciler = GitHubTimelineReconciler::new(
+            store.clone(),
+            client.clone(),
+            ReconcilerConfig::default(),
+        );
+        let issues = IssuesQueryService::new(store.clone());
+        for minute in [4, 5] {
+            let now = start + Duration::minutes(minute);
+            let outcome = reconciler
+                .reconcile_issue(repo, 45, None, now)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.lifecycle.pr_number, Some(71));
+            assert_eq!(outcome.lifecycle.human_wait_ms, 60_000);
+            let timeline = issues
+                .get_issue_timeline(repo, 45, now)
+                .await
+                .unwrap()
+                .unwrap();
+            let wait: u64 = timeline
+                .phase_spans
+                .iter()
+                .filter(|span| span.bucket == PhaseBucket::HumanWait)
+                .map(|span| span.duration_ms)
+                .sum();
+            assert_eq!(wait, 60_000);
+        }
+        let mut joined = store.get_issue_github_timeline(repo, 45).await.unwrap();
+        joined.retain(|event| event.occurred_at == tied);
+        assert_eq!(joined, [link, reapply, remove]);
+    };
+    check(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    check(Arc::new(InMemoryTelemetryStore::default())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn synthetic_cross_reference_store_conformance() {
     check_cross_reference_replay(Arc::new(InMemoryTelemetryStore::default())).await;
@@ -5212,10 +5607,9 @@ async fn synthetic_cross_reference_store_conformance() {
 async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     use axum::{
         Json, Router,
+        extract::Query,
         routing::{get, post},
     };
-    use fabrica_core::secret::{SecretRedactor, SecretString};
-    use fabrica_github::timeline::HttpGitHubTimelineClient;
     use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5245,12 +5639,32 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
 
     let complete = Arc::new(AtomicBool::new(false));
     let available = Arc::clone(&complete);
+    let closed = move |number| {
+        json!({
+            "number": number, "state": "closed",
+            "created_at": at, "closed_at": at, "updated_at": at
+        })
+    };
     let app = Router::new()
         .route(
+            "/repos/octo/demo/issues",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>| async move {
+                    if dt(&params["since"]) < at {
+                        Json(json!([closed(45), closed(47)]))
+                    } else {
+                        Json(json!([]))
+                    }
+                },
+            ),
+        )
+        .route(
             "/repos/octo/demo/issues/45",
-            get(move || async move {
-                Json(json!({"number":45,"state":"open","created_at":at,"updated_at":at}))
-            }),
+            get(move || async move { Json(closed(45)) }),
+        )
+        .route(
+            "/repos/octo/demo/issues/47/timeline",
+            get(|| async { Json(json!([])) }),
         )
         .route(
             "/repos/octo/demo/issues/45/timeline",
@@ -5283,22 +5697,20 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
                 },
             ),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = HttpGitHubTimelineClient::from_read_only_token(
-        SecretString::new("github_pat_readonly_test_123"),
-        SecretRedactor::new(),
-    )
-    .unwrap()
-    .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let reconciler = GitHubTimelineReconciler::new(
-        Arc::clone(&store),
-        Arc::new(client),
-        ReconcilerConfig::default(),
-    );
-    let poll = || reconciler.reconcile_issue(repo, 45, None, at);
+    let (client, server) = serve_timeline(app).await;
+    let reconciler =
+        GitHubTimelineReconciler::new(Arc::clone(&store), client, ReconcilerConfig::default());
     let timeline = || store.get_issue_github_timeline(repo, 45);
-    poll().await.unwrap();
+    let now = at + Duration::minutes(1);
+    let sweep = reconciler
+        .reconcile_sweep(repo, at - Duration::hours(1), now)
+        .await
+        .unwrap();
+    assert_eq!(sweep.issues_reconciled, 2);
+    assert_eq!(sweep.failed_issues, 0);
+    let initial = store.get_issue_lifecycle(repo, 45).await.unwrap().unwrap();
+    assert_eq!(initial.status, IssueLifecycleStatus::Closed);
+    assert!(initial.pr_number.is_some());
     let partial = timeline().await.unwrap();
     assert!(
         partial.contains(&legacy),
@@ -5306,13 +5718,34 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     );
     assert!(partial.iter().any(|row| row.pr_number == Some(72)));
 
+    let later = now + Duration::minutes(5);
+    let next = reconciler
+        .reconcile_sweep(repo, now - Duration::seconds(30), later)
+        .await
+        .unwrap();
+    assert_eq!(next.issues_reconciled, 0);
+    assert_eq!(next.failed_issues, 0);
     complete.store(true, Ordering::SeqCst);
-    for _ in 0..2 {
-        let lifecycle = poll().await.unwrap().unwrap().lifecycle;
+    let retry = reconciler
+        .reconcile_active_issues(repo, later)
+        .await
+        .unwrap();
+    assert_eq!(retry.issues_reconciled, 1);
+    assert_eq!(
+        retry.failed_issues, 0,
+        "do not poll unrelated closed issues"
+    );
+    let assert_repaired = async || {
+        let lifecycle = store.get_issue_lifecycle(repo, 45).await.unwrap().unwrap();
+        assert_eq!(lifecycle.status, IssueLifecycleStatus::Closed);
         assert_eq!(lifecycle.pr_number, None);
         assert_eq!(lifecycle.pr_opened_at, None);
         let events = timeline().await.unwrap();
-        assert_eq!(events.len(), 3, "creation and two distinct references");
+        assert_eq!(
+            events.len(),
+            4,
+            "creation, closure and two distinct references"
+        );
         assert_eq!(
             events
                 .iter()
@@ -5321,7 +5754,17 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
             2
         );
         assert!(events.iter().all(|e| e.pr_number.is_none()));
-    }
+    };
+    assert_repaired().await;
+    let done = reconciler
+        .reconcile_active_issues(repo, later + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(done.issues_reconciled, 0, "a complete read needs no ETag");
+    assert_eq!(done.failed_issues, 0);
+    let poll = || reconciler.reconcile_issue(repo, 45, None, later + Duration::minutes(2));
+    poll().await.unwrap();
+    assert_repaired().await;
     assert_eq!(
         store.get_issue_github_timeline(repo, 46).await.unwrap(),
         [other]
@@ -5347,6 +5790,203 @@ async fn check_cross_reference_replay(store: Arc<dyn TelemetryStore>) {
     server.abort();
 }
 
+async fn followup_queries(store: Arc<dyn TelemetryStore>) {
+    let repo = "test/delivery";
+    let from = dt("2026-12-12T12:00:00Z");
+    let to = from + Duration::hours(1);
+    let query = TimeRangeQuery {
+        repo: Some(repo.into()),
+        agent: Some("author".into()),
+        from: Some(from),
+        to: Some(to),
+    };
+    let kpis = KpisQueryService::new(store.clone());
+    let summary = async |range: &TimeRangeQuery| {
+        let response = kpis.get_kpis_summary(range, to).await.unwrap();
+        serde_json::to_value(response).unwrap()["followups"].clone()
+    };
+    let empty = summary(&query).await;
+    assert_eq!(empty["completions"], 0);
+    assert!(empty["mean_proposed"].is_null());
+    assert!(empty["mean_filed"].is_null());
+    assert!(empty["zero_proposal_fraction"].is_null());
+
+    let completion = |id, number, at, fields: serde_json::Value| {
+        let mut event = make_event(
+            id,
+            events::ISSUE_COMPLETED,
+            repo,
+            "author",
+            at,
+            Some(number),
+            Some(Stage::Followup),
+        );
+        event.fields.clone_from(fields.as_object().unwrap());
+        event
+    };
+    let zero = completion(
+        "zero",
+        1,
+        from,
+        json!({
+            "outcome": "completed", "followup_proposals": 0, "followup_issues_filed": 0,
+            "followup_issue_numbers": [], "followup_filing_outcome": "not_needed"
+        }),
+    );
+    let mut partial = completion(
+        "partial",
+        2,
+        to,
+        json!({
+            "outcome": "completed", "followup_proposals": 2, "followup_issues_filed": 1,
+            "followup_issue_numbers": [21], "followup_filing_outcome": "partial"
+        }),
+    );
+    partial.pr_number = Some(12);
+    let mut duplicate = partial.clone();
+    duplicate.event_id = "repeat".into();
+    duplicate.pr_number = Some(13);
+    let skipped = completion(
+        "skip",
+        3,
+        from,
+        json!({
+            "outcome": "completed_followup_skipped", "followup_proposals": null,
+            "followup_issues_filed": 0, "followup_filing_outcome": "not_attempted"
+        }),
+    );
+    let unknown = completion("unknown", 4, to, json!({"outcome":"completed"}));
+    let reconciled = |id, number| {
+        make_event(
+            id,
+            events::ISSUE_COMPLETED_RECONCILED,
+            repo,
+            "reconciler",
+            to,
+            Some(number),
+            None,
+        )
+    };
+    let mut other_repo = completion("other-repo", 1, to, partial.fields.clone().into());
+    other_repo.repo = "test/other".into();
+    other_repo.issue_trace_id = Some(compute_issue_trace_id(&other_repo.repo, 1));
+    let mut other_author = completion("other-author", 5, to, zero.fields.clone().into());
+    other_author.agent = "other".into();
+    let mut other_workflow = completion("other-workflow", 6, to, zero.fields.clone().into());
+    other_workflow.workflow = WorkflowId::new("other").unwrap();
+    store
+        .ingest_events(&[
+            zero,
+            completion("less-evidence", 1, to, json!({"outcome":"completed"})),
+            partial,
+            duplicate,
+            skipped,
+            unknown,
+            reconciled("later", 2),
+            other_repo,
+            other_author,
+            other_workflow,
+            completion("before", 7, from - Duration::seconds(1), json!({})),
+            completion("after", 8, to + Duration::seconds(1), json!({})),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        summary(&query).await,
+        json!({
+            "completions": 4, "measured_discoveries": 2, "measured_filings": 2,
+            "total_proposed": 2, "total_filed": 1, "mean_proposed": 1.0, "mean_filed": 0.5,
+            "zero_proposals": 1, "zero_proposal_fraction": 0.5,
+            "skipped_or_failed": 1, "unknown_discoveries": 1
+        })
+    );
+    let all = TimeRangeQuery {
+        repo: None,
+        agent: None,
+        ..query.clone()
+    };
+    let combined = summary(&all).await;
+    assert_eq!(combined["completions"], 6);
+    assert_eq!(combined["total_proposed"], 4);
+
+    let legacy = completion(
+        "legacy",
+        9,
+        to,
+        json!({
+            "outcome": "completed", "followup_issues_filed": 2, "followup_issue_numbers": [31, 32]
+        }),
+    );
+    let failed = completion(
+        "failed",
+        10,
+        to,
+        json!({
+            "outcome": "completed", "followup_proposals": 1, "followup_issues_filed": 0,
+            "followup_filing_outcome": "failed"
+        }),
+    );
+    store
+        .ingest_events(&[legacy, failed, reconciled("synthetic", 11)])
+        .await
+        .unwrap();
+    let scoped = summary(&query).await;
+    assert_eq!(scoped["measured_discoveries"], 3);
+    assert_eq!(scoped["measured_filings"], 4);
+    assert_eq!(scoped["total_filed"], 3);
+    assert_eq!(scoped["mean_filed"], 0.75);
+    assert_eq!(summary(&all).await["unknown_discoveries"], 3);
+
+    let issues = IssuesQueryService::new(store.clone());
+    let timeline = async |number| {
+        let lifecycle = make_lifecycle(
+            repo,
+            number,
+            IssueLifecycleStatus::Merged,
+            Some("author"),
+            from,
+        );
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+        let response = issues
+            .get_issue_timeline(repo, number, to)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::to_value(response).unwrap()["followups"].clone()
+    };
+    assert_eq!(timeline(1).await["proposed"], 0);
+    assert_eq!(
+        timeline(2).await,
+        json!({
+            "discovery_outcome": "measured", "proposed": 2, "filed": 1,
+            "filing_outcome": "partial", "issue_numbers": [21]
+        })
+    );
+    assert_eq!(timeline(3).await["discovery_outcome"], "skipped_or_failed");
+    let old = timeline(9).await;
+    assert_eq!(old["discovery_outcome"], "unknown");
+    assert!(old["proposed"].is_null());
+    assert_eq!(old["filed"], 2);
+    assert_eq!(old["issue_numbers"], json!([31, 32]));
+    assert_eq!(timeline(10).await["filing_outcome"], "failed");
+    let synthetic = timeline(11).await;
+    assert_eq!(synthetic["discovery_outcome"], "unknown");
+    assert!(synthetic["filed"].is_null());
+    let with_owner = summary(&query).await;
+    assert_eq!(with_owner["unknown_discoveries"], 3);
+    assert_eq!(with_owner["measured_filings"], 4);
+}
+
+#[tokio::test]
+async fn followup_store_conformance() {
+    followup_queries(Arc::new(InMemoryTelemetryStore::default())).await;
+    followup_queries(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        followup_queries(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+}
+
 #[tokio::test]
 async fn escalation_store_conformance() {
     let expected = escalation_conformance(Arc::new(InMemoryTelemetryStore::default())).await;
@@ -5370,6 +6010,208 @@ async fn escalation_store_conformance() {
         );
         env.teardown().await;
     }
+}
+
+#[tokio::test]
+async fn topology_backfill_store_conformance() {
+    use fabrica_core::telemetry_api::TopologyWrite;
+    use fabrica_telemetry::{GitHubTimelineReconciler, ReconcilerConfig};
+
+    let (client, server) = serve_timeline(axum::Router::new()).await;
+    let check = async |open: &dyn Fn() -> Arc<dyn TelemetryStore>| {
+        let repo = "test/topology";
+        let at = dt("2026-12-14T12:00:00Z");
+        let config = ReconcilerConfig {
+            topology_backfill_limit: 2,
+            ..ReconcilerConfig::for_repos([repo])
+        };
+        let store = open();
+        let mut historical =
+            make_lifecycle(repo, 1, IssueLifecycleStatus::Merged, Some("owner"), at);
+        historical.issue_trace_id = "trace-a".into();
+        historical.rework_ms = 1234;
+        store.upsert_issue_lifecycle(&historical).await.unwrap();
+        let mut empty = make_lifecycle(repo, 2, IssueLifecycleStatus::Closed, None, at);
+        empty.issue_trace_id = "trace-b".into();
+        empty.closed_at = Some(at);
+        store.upsert_issue_lifecycle(&empty).await.unwrap();
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: repo.into(),
+                entity_type: "issue".into(),
+                entity_number: 2,
+                github_event_id: "123".into(),
+                event_type: "labeled".into(),
+                actor: None,
+                label_name: Some("needs-human".into()),
+                pr_number: None,
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: at - Duration::minutes(1),
+            }])
+            .await
+            .unwrap();
+        let mut claim = make_event(
+            "claim",
+            events::WORK_CLAIMED,
+            repo,
+            "agent",
+            at - Duration::minutes(10),
+            Some(1),
+            Some(Stage::Implementation),
+        );
+        claim.issue_trace_id = Some(historical.issue_trace_id.clone());
+        let mut event_only = claim.clone();
+        event_only.event_id = "event-only".into();
+        event_only.issue_number = Some(4);
+        event_only.issue_trace_id = Some("trace-c".into());
+        let mut run = make_event(
+            "first",
+            events::STAGE_TRANSITION,
+            repo,
+            "agent",
+            at,
+            None,
+            None,
+        );
+        run.workflow = WorkflowId::new("pipeline").unwrap();
+        run.fields.insert("workflow_run_id".into(), json!("run"));
+        run.fields.insert("to".into(), json!("gather"));
+        let mut next = run.clone();
+        next.event_id = "second".into();
+        next.ts += Duration::minutes(1);
+        next.fields.insert("to".into(), json!("publish"));
+        let mut foreign = run.clone();
+        foreign.event_id = "foreign".into();
+        foreign.repo = "other/repo".into();
+        store
+            .ingest_events(&[claim, next, foreign, event_only])
+            .await
+            .unwrap();
+        store
+            .ingest_events(std::slice::from_ref(&run))
+            .await
+            .unwrap();
+        let pending = store.list_topology_backfill_units(None, 10).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|u| u.unit_key.as_str())
+                .collect::<Vec<_>>(),
+            ["trace-a", "trace-b", "trace-c", "run", "run"]
+        );
+        let reconciler =
+            GitHubTimelineReconciler::new(store.clone(), client.clone(), config.clone());
+        let cursor = reconciler
+            .backfill_topology(at, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor, pending[1]);
+        assert_eq!(
+            store
+                .topology_backfill_batch(&config.repos, Some(&cursor), 2)
+                .await
+                .unwrap(),
+            [pending[2].clone(), pending[4].clone()]
+        );
+        assert_eq!(
+            store.list_topology_backfill_units(None, 10).await.unwrap(),
+            pending[2..]
+        );
+        let summary = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
+        historical.has_runner_telemetry = true;
+        historical.first_pass_ms = 600_000;
+        assert_eq!(summary, historical);
+        empty.pre_claim_human_wait_ms = 60_000;
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 2).await.unwrap(),
+            Some(empty)
+        );
+        let page = store
+            .query_topology_projections(&TopologyQuery::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.untracked_units_excluded, 1);
+        assert_eq!(page.units.len(), 1);
+        assert_eq!(page.units[0].unit_key, "trace-a");
+        drop(reconciler);
+        drop(store);
+
+        let store = open();
+        let reconciler = GitHubTimelineReconciler::new(store.clone(), client.clone(), config);
+        let query = TopologyQuery {
+            workflow: run.workflow,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(
+                reconciler
+                    .backfill_topology(at, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.list_topology_backfill_units(None, 10).await.unwrap(),
+                pending[3..4]
+            );
+            let trace = store.get_issue_lifecycle(repo, 4).await.unwrap().unwrap();
+            assert_eq!(trace.issue_trace_id, "trace-c");
+            assert!(trace.has_runner_telemetry);
+            let page = store.query_topology_projections(&query, 10).await.unwrap();
+            assert_eq!(page.units.len(), 1);
+            let projected = &page.units[0];
+            assert_eq!(projected.repo, repo);
+            assert_eq!(projected.issue_number, None);
+            assert_eq!(projected.stage_executions[0].wall_clock_ms, 60_000);
+            assert_eq!(projected.transitions[0].to_node, "publish");
+            let mut stale = projected.clone();
+            stale.transitions.clear();
+            assert!(
+                !store
+                    .write_unit_topology_projection(&stale, None, TopologyWrite::Backfill(None))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let mut old = make_lifecycle(repo, 3, IssueLifecycleStatus::Open, None, at);
+        let mut newer = old.clone();
+        newer.owner_agent = Some("newer".into());
+        store.upsert_issue_lifecycle(&newer).await.unwrap();
+        let projection = topology_unit(3, at);
+        let guard = TopologyWrite::Backfill(Some(Box::new(old.clone())));
+        old.has_runner_telemetry = true;
+        assert!(
+            !store
+                .write_unit_topology_projection(&projection, Some(&old), guard)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_issue_lifecycle(repo, 3).await.unwrap(),
+            Some(newer)
+        );
+        assert_eq!(
+            store
+                .list_topology_backfill_units(Some(repo), 10)
+                .await
+                .unwrap()[0]
+                .issue_number,
+            Some(3)
+        );
+    };
+    let memory = Arc::new(InMemoryTelemetryStore::default());
+    check(&|| memory.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backfill.db");
+    check(&|| Arc::new(SqliteTelemetryStore::open(&path).unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(&|| Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -5503,17 +6345,20 @@ fn init_sqlite_schema(conn: &rusqlite::Connection, version: u32) {
 }
 
 async fn init_postgres_schema(pool: &PgPool, version: u32) {
+    // Like the production migrator, keep transaction-scoped locks (0010) valid.
+    let mut tx = pool.begin().await.unwrap();
     for migration in fabrica_telemetry_postgres::MIGRATIONS
         .iter()
         .filter(|m| m.version <= version)
     {
-        pool.execute(migration.sql).await.unwrap();
+        tx.execute(migration.sql).await.unwrap();
         sqlx_core::query::query("INSERT INTO schema_migrations (version) VALUES ($1)")
             .bind(i32::try_from(migration.version).unwrap())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -5563,6 +6408,98 @@ async fn fleet_escalation_upgrade() {
         env.store.migrate().await.unwrap();
         check(&env.store).await;
         env.teardown().await;
+    }
+}
+
+#[tokio::test]
+async fn fleet_escalation_replay_upgrade() {
+    // Issue 1 completed after its trigger. Issue 2's native close precedes the
+    // recurrence; its snapshot must not resolve the same work a second time.
+    const STALE: &str = r#"
+        INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent,
+            repo, run_id, workflow, issue_number, fields_json)
+        VALUES ('b',1,'2026-12-14T12:01:00.000000000Z','info','escalation.triggered',
+                'one','test/replay','run','feature_delivery',1,'{}'),
+               ('c',1,'2026-12-14T12:01:00.000000000Z','info','issue.completed',
+                'closer','test/replay','run','feature_delivery',1,'{}'),
+               ('first',1,'2026-12-14T12:00:00.000000000Z','info','escalation.triggered',
+                'two','test/replay','run','feature_delivery',2,'{}'),
+               ('m',1,'2026-12-14T12:01:00.000000000Z','info','escalation.triggered',
+                'two','test/replay','run','feature_delivery',2,'{}');
+        INSERT INTO github_timeline_events (repo, entity_type, entity_number, github_event_id,
+            event_type, label_name, occurred_at)
+        VALUES ('test/replay','issue',1,'block','labeled','needs-human','2026-12-14T12:00:00.000000000Z'),
+               ('test/replay','issue',2,'a','closed',NULL,'2026-12-14T12:01:00.000000000Z'),
+               ('test/replay','issue',2,'k','labeled','needs-human','2026-12-14T12:01:00.000000000Z'),
+               ('test/replay','issue',2,'snapshot:issue:2:closed','closed',NULL,'2026-12-14T12:01:00.000000000Z');
+        INSERT INTO agent_fleet_state (repo, agent, run_id, runner_version, host_profile_json,
+            reported_state, active_issue_count, polling_interval_seconds, heartbeat_interval_seconds, last_seen_at)
+        VALUES ('test/replay','one','run','1','{}','idle',0,60,30,'2026-12-14T12:02:00.000000000Z'),
+               ('test/replay','two','run','1','{}','idle',0,60,30,'2026-12-14T12:02:00.000000000Z');
+        INSERT INTO fleet_escalations (repo, work_key, issue_number, agent, occurred_at, event_id, outstanding, summary)
+        VALUES ('test/replay',1,1,'one','2026-12-14T12:01:00.000000000Z','b',TRUE,
+                '{"event_id":"b","occurred_at":"2026-12-14T12:01:00Z","issue_number":1,"state":"outstanding"}'),
+               ('test/replay',2,2,'two','2026-12-14T12:01:00.000000000Z','m',FALSE,
+                '{"event_id":"m","occurred_at":"2026-12-14T12:01:00Z","issue_number":2,"state":"resolved","resolved_at":"2026-12-14T12:01:00Z"}');
+    "#;
+
+    async fn check(store: &dyn TelemetryStore) {
+        use DiagnosticTarget::Issue;
+        use EscalationStatus::{Outstanding, Resolved};
+
+        let repo = "test/replay";
+        let fleet = store
+            .list_fleet_escalations(Some(repo), None)
+            .await
+            .unwrap();
+        let history = query_escalations(store, repo, None).await.unwrap();
+        let resolved = Resolved {
+            at: dt("2026-12-14T12:01:00Z"),
+        };
+        assert_eq!(history.items[&Issue(1)].latest.status, resolved);
+        assert_eq!(history.items[&Issue(2)].previous[0].status, resolved);
+        assert_eq!(history.items[&Issue(2)].latest.status, Outstanding);
+        for (issue, agent, count) in [(1, "one", 0), (2, "two", 1)] {
+            assert_eq!(
+                fleet[&(repo.into(), agent.into())],
+                (history.items[&Issue(issue)].latest.clone().into(), count)
+            );
+        }
+    }
+
+    for version in [8, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            init_sqlite_schema(&conn, version);
+            conn.execute_batch(STALE).unwrap();
+        }
+        check(&SqliteTelemetryStore::open(&path).unwrap()).await;
+        // Identical results alone would not catch an unnecessary second rebuild.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_rebuild BEFORE UPDATE ON fleet_escalations
+                 BEGIN SELECT RAISE(ABORT, 'unexpected projection rebuild'); END;",
+            )
+            .unwrap();
+        let reopened = SqliteTelemetryStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.schema_version().await.unwrap(),
+            fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+        );
+        check(&reopened).await;
+
+        if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+            init_postgres_schema(env.store.pool(), version).await;
+            env.store.pool().execute(STALE).await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+                check(&env.store).await;
+            }
+            env.teardown().await;
+        }
     }
 }
 
@@ -5745,7 +6682,7 @@ async fn ci_baseline_contexts_upgrade() {
 async fn sqlite_store_conformance() {
     let store =
         Arc::new(SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store"));
-    run_conformance_suite(store, "sqlite").await;
+    Box::pin(run_conformance_suite(store, "sqlite")).await;
 
     let conwip_store = Arc::new(
         SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for conwip suite"),
@@ -5848,7 +6785,11 @@ async fn postgres_store_conformance() {
         return;
     };
 
-    run_conformance_suite(Arc::new(env.store.clone()), "postgres").await;
+    Box::pin(run_conformance_suite(
+        Arc::new(env.store.clone()),
+        "postgres",
+    ))
+    .await;
 
     if let Some(conwip_env) = IsolatedPostgresSchema::setup().await {
         run_conwip_capacity_conformance_suite(Arc::new(conwip_env.store.clone())).await;

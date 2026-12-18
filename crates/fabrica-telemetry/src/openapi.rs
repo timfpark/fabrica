@@ -1,3 +1,4 @@
+use crate::http::github_webhook::__path_github_webhook_handler;
 use crate::http::{
     __path_get_agent_activity_handler, __path_get_ci_baselines_handler,
     __path_get_command_baselines_handler, __path_get_issue_timeline_handler,
@@ -14,23 +15,28 @@ use crate::stream::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
+use fabrica_core::telemetry::{
+    HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
+    UpdateObservation, WorkflowId,
+};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentActivityResponse, AgentActivityTotals, AgentIssueRole,
     AgentIssueWorkItem, AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary,
     AgentsSummaryResponse, CiBaselineGroup, CiBaselineSample, CiBaselinesResponse,
     CommandBaselineGroup, CommandBaselineSample, CommandBaselinesResponse, ConwipCapacitySummary,
-    DurationDistribution, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse,
+    DurationDistribution, FleetAgentStatus, FleetAgentView, FleetAgentsResponse,
+    FollowupDiscoveryOutcome, FollowupFilingOutcome, FollowupSummary, HealthResponse,
     IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueEscalationFilter,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueLoopSummary, IssueTimelineResponse,
-    IssuesListResponse, KpisSummaryResponse, LocksHealthResponse, PhaseBreakdownSummary,
-    PhaseBucket, PhaseSpan, RepoConwipCapacity, RepoSyncStatus, ReviewEffectivenessGroup,
-    ReviewsEffectivenessResponse, SpanPassKind, StageBreakdownItem, StoredTelemetryEvent,
-    ThroughputBucket, ThroughputBucketUnit, ThroughputSeriesResponse, TimelineEntry,
-    TimelineEntrySource, TopologyEdgeKind, TopologyLoopKind, WorkflowLoopCycleItem,
+    IssueFollowups, IssueLifecycleStatus, IssueLifecycleSummary, IssueLoopSummary,
+    IssueTimelineResponse, IssuesListResponse, KpisSummaryResponse, LocksHealthResponse,
+    PhaseBreakdownSummary, PhaseBucket, PhaseSpan, RepoConwipCapacity, RepoSyncStatus,
+    ReviewEffectivenessGroup, ReviewsEffectivenessResponse, SpanPassKind, StageBreakdownItem,
+    StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit, ThroughputSeriesResponse,
+    TimelineEntry, TimelineEntrySource, TopologyEdgeKind, TopologyLoopKind, WorkflowLoopCycleItem,
     WorkflowTransitionItem,
 };
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use fabrica_core::webhook::GitHubWakeup;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 struct SecurityAddon;
@@ -38,6 +44,13 @@ struct SecurityAddon;
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "github_webhook_hmac",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-Hub-Signature-256",
+                "Per-delivery sha256=<hex HMAC-SHA256 of the exact request body>. Never send the App secret.",
+            ))),
+        );
         components.add_security_scheme(
             "bearer_auth",
             SecurityScheme::Http(
@@ -59,10 +72,11 @@ impl Modify for SecurityAddon {
     info(
         title = "Fabrica Telemetry API",
         version = "1.0.0",
-        description = "Observability ingestion, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009)."
+        description = "Observability ingestion, optional GitHub App webhooks, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009, 0024)."
     ),
     paths(
         health_handler,
+        github_webhook_handler,
         ingest_events_handler,
         ingest_metrics_handler,
         ingest_ndjson_handler,
@@ -105,12 +119,21 @@ impl Modify for SecurityAddon {
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
+            FollowupDiscoveryOutcome,
+            FollowupFilingOutcome,
+            FollowupSummary,
+            RevisionStatus,
+            RunnerRevision,
+            UpdateMode,
+            UpdateObservation,
+            GitHubWakeup,
             HealthResponse,
             HostProfile,
             IngestEventsRequest,
             IngestMetricsRequest,
             IngestResponse,
             IssueEscalationFilter,
+            IssueFollowups,
             IssueLifecycleStatus,
             IssueLifecycleSummary,
             IssueLoopSummary,
@@ -152,6 +175,7 @@ impl Modify for SecurityAddon {
     modifiers(&SecurityAddon),
     tags(
         (name = "health", description = "Service liveness and storage/reconciler status"),
+        (name = "webhooks", description = "Opt-in signed GitHub App deliveries"),
         (name = "ingestion", description = "Idempotent telemetry event and metric ingestion"),
         (name = "fleet", description = "Live agent fleet liveness views"),
         (name = "agents", description = "Cross-repo and single-repo agent roster and activity drill-down"),
@@ -160,7 +184,7 @@ impl Modify for SecurityAddon {
         (name = "locks", description = "Backlog lock acquisition, contention, staleness, and wait/hold distributions"),
         (name = "reviews", description = "Peer review effectiveness grouped by author and reviewer models"),
         (name = "baselines", description = "Rolling pre-merge and post-merge command and CI duration baselines"),
-        (name = "stream", description = "Live Server-Sent Events (SSE) stream with Last-Event-ID replay")
+        (name = "stream", description = "Server-Sent Events (SSE) with bounded dashboard replay or live-only GitHub wakeups")
     )
 )]
 pub struct TelemetryApiDoc;

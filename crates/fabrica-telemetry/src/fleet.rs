@@ -9,10 +9,19 @@ pub use fabrica_core::telemetry_api::{
     RUN_TAKEOVER_GRACE_SECONDS, UNKNOWN_RUNNER_VERSION, project_fleet_event, project_fleet_events,
     project_fleet_states, sort_fleet_events, unknown_host_profile,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-// A published absence is distinct from an agent the hub has never published.
-type PublishedAgents = BTreeMap<String, Option<(FleetEscalationSummary, u64)>>;
+#[derive(Debug, Default)]
+pub(crate) struct PublishedAgents {
+    // A published absence is distinct from an agent the hub has never published.
+    views: BTreeMap<String, Option<(FleetEscalationSummary, u64)>>,
+    refresh: BTreeSet<String>,
+    refresh_all: bool,
+}
+
 pub(crate) type PublishedFleet = BTreeMap<String, PublishedAgents>;
 
 fn project_view(
@@ -40,6 +49,105 @@ struct RepoChanges {
     before: Option<FleetEscalations>,
     seq: Option<i64>,
     heartbeats: BTreeMap<String, Option<i64>>,
+}
+
+struct FleetSnapshot {
+    escalations: FleetEscalations,
+    updates: BTreeMap<String, Option<i64>>,
+    states: Vec<AgentFleetStateRecord>,
+}
+
+struct SnapshotFailure {
+    operation: &'static str,
+    agents: Option<BTreeSet<String>>,
+}
+
+impl SnapshotFailure {
+    fn warn(&self, attempt: u8, action: &str) {
+        // Neither store errors nor caller-provided identifiers are safe to log.
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "level": "warn",
+                "event": "telemetry.fleet_publish_failed",
+                "operation": self.operation,
+                "attempt": attempt,
+                "action": action,
+            })
+        );
+    }
+}
+
+impl RepoChanges {
+    async fn snapshot<S: TelemetryStore + ?Sized>(
+        &self,
+        store: &S,
+        repo: &str,
+        latest: &PublishedAgents,
+    ) -> Result<FleetSnapshot, SnapshotFailure> {
+        let agent = if self.heartbeats.len() == 1 && self.before.is_none() {
+            self.heartbeats.keys().next().map(String::as_str)
+        } else {
+            None
+        };
+        let escalations = store
+            .list_fleet_escalations(Some(repo), agent)
+            .await
+            .map_err(|_| SnapshotFailure {
+                operation: "list_fleet_escalations",
+                agents: self
+                    .before
+                    .is_none()
+                    .then(|| self.heartbeats.keys().cloned().collect()),
+            })?;
+        let mut updates = self.heartbeats.clone();
+        let refresh_all = self.before.is_some() && latest.refresh_all;
+        if let Some(before) = &self.before
+            && !refresh_all
+        {
+            // A concurrent publisher may have shown a different projection even
+            // if this write restored `before`. Include removals and transfers.
+            for agent in before
+                .keys()
+                .chain(escalations.keys())
+                .map(|(_, agent)| agent)
+                .chain(latest.views.keys())
+                .chain(&latest.refresh)
+            {
+                let key = (repo.to_owned(), agent.clone());
+                let baseline = latest
+                    .views
+                    .get(agent)
+                    .map_or_else(|| before.get(&key), Option::as_ref);
+                if latest.refresh.contains(agent) || baseline != escalations.get(&key) {
+                    let seq = updates.entry(agent.clone()).or_default();
+                    *seq = (*seq).max(self.seq);
+                }
+            }
+        }
+        let states = if updates.is_empty() && !refresh_all {
+            Vec::new()
+        } else {
+            store
+                .list_fleet_agents(Some(repo), agent)
+                .await
+                .map_err(|_| SnapshotFailure {
+                    operation: "list_fleet_agents",
+                    agents: (!refresh_all).then(|| updates.keys().cloned().collect()),
+                })?
+        };
+        if refresh_all {
+            for state in &states {
+                let seq = updates.entry(state.agent.clone()).or_default();
+                *seq = (*seq).max(self.seq);
+            }
+        }
+        Ok(FleetSnapshot {
+            escalations,
+            updates,
+            states,
+        })
+    }
 }
 
 impl FleetChanges {
@@ -73,62 +181,60 @@ impl FleetChanges {
         self,
         store: &S,
         hub: &TelemetryEventHub,
-    ) -> Result<(), TelemetryStoreError> {
+    ) {
         for (repo, changes) in self.repos {
-            let updates = changes.heartbeats;
-            let before = changes.before.as_ref();
             // Read committed snapshots under the hub lock so concurrent publishers
             // cannot send a previously read, stale view after a newer one.
             let mut published = hub.fleet_publish.lock().await;
             if hub.subscriber_count() == 0 {
                 // A later subscriber starts from REST, not the previous audience's views.
                 published.clear();
-                return Ok(());
+                return;
             }
-            let agent = if updates.len() == 1 && before.is_none() {
-                updates.keys().next().map(String::as_str)
-            } else {
-                None
-            };
-            let mut current = store.list_fleet_escalations(Some(&repo), agent).await?;
-            // Even if the write restored `before`, an overlapping watch or
-            // heartbeat may have shown subscribers a different projection.
             let latest = published.entry(repo.clone()).or_default();
-            if updates.is_empty()
-                && before == Some(&current)
-                && latest.iter().all(|(agent, last)| {
-                    last.as_ref() == current.get(&(repo.clone(), agent.clone()))
-                })
-            {
-                continue;
+            let mut result = changes.snapshot(store, &repo, latest).await;
+            if let Err(failure) = result {
+                failure.warn(1, "retry");
+                result = changes.snapshot(store, &repo, latest).await;
             }
-            let now = Utc::now();
-            for state in store.list_fleet_agents(Some(&repo), agent).await? {
-                let key = (repo.clone(), state.agent.clone());
-                let changed = before.is_some_and(|old| {
-                    let baseline = latest
-                        .get(&state.agent)
-                        .map_or_else(|| old.get(&key), Option::as_ref);
-                    baseline != current.get(&key)
-                });
-                let heartbeat = updates.get(&state.agent).copied();
-                if !changed && heartbeat.is_none() {
+            let mut snapshot = match result {
+                Ok(snapshot) => snapshot,
+                Err(failure) => {
+                    failure.warn(2, "resync");
+                    // REST can show a state between an overlapping watch's reads.
+                    // Neither the old broadcast nor `before` is then a safe baseline.
+                    match &failure.agents {
+                        Some(agents) => latest.refresh.extend(agents.iter().cloned()),
+                        None => latest.refresh_all = true,
+                    }
+                    let seq = changes
+                        .seq
+                        .max(changes.heartbeats.values().copied().flatten().max());
+                    hub.publish_fleet_resync(seq, repo, failure.agents);
                     continue;
                 }
-                let seq = if changed {
-                    changes.seq.max(heartbeat.flatten())
-                } else {
-                    heartbeat.flatten()
+            };
+            let now = Utc::now();
+            for state in snapshot.states {
+                let Some(&seq) = snapshot.updates.get(&state.agent) else {
+                    continue;
                 };
-                let projection = current.get(&key).cloned();
-                if !hub.publish_fleet_updated(seq, project_view(&state, now, &mut current)) {
+                let view = project_view(&state, now, &mut snapshot.escalations);
+                let projection = view
+                    .escalation
+                    .clone()
+                    .map(|e| (e, view.outstanding_escalation_count));
+                if !hub.publish_fleet_updated(seq, view) {
                     published.clear();
-                    return Ok(());
+                    return;
                 }
-                latest.insert(state.agent, projection);
+                latest.refresh.remove(&state.agent);
+                latest.views.insert(state.agent, projection);
+            }
+            if changes.before.is_some() {
+                latest.refresh_all = false;
             }
         }
-        Ok(())
     }
 }
 
@@ -186,15 +292,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[tokio::test]
-    async fn failed_fleet_read_leaves_the_change_pending_for_retry() {
+    async fn failed_fleet_read_retries_before_acknowledging_without_another_heartbeat() {
         use crate::stream::StreamNotification;
         use crate::test_support::sample_log_record;
         use fabrica_core::telemetry::events;
 
         let store = Arc::new(InMemoryTelemetryStore::new());
         let hub = TelemetryEventHub::new();
-        let mut rx = hub.subscribe();
-        let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub);
+        let ingestion = TelemetryIngestionService::new(store.clone()).with_event_hub(hub.clone());
         let now = dt("2026-12-11T12:00:00Z");
         let trigger = sample_log_record("trigger", events::ESCALATION_TRIGGERED, now);
         let heartbeat = sample_heartbeat_event(
@@ -214,22 +319,34 @@ mod tests {
             })
             .await
             .unwrap();
+        // Subscribe after the heartbeat: there is no previous broadcast baseline.
+        let mut rx = hub.subscribe();
         let request = IngestEventsRequest {
             events: vec![trigger],
         };
-        store.fail_next_fleet_agents("read failed");
-        assert!(ingestion.ingest_events(request.clone()).await.is_err());
+        store.fail_fleet_agent_reads(1);
+        assert_eq!(
+            ingestion
+                .ingest_events(request.clone())
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamNotification::TelemetryEvent(_))
+        ));
+        let StreamNotification::FleetUpdated { seq, view } = rx.try_recv().unwrap() else {
+            panic!("expected the committed Fleet view");
+        };
+        assert_eq!(seq, Some(2));
+        assert_eq!(view.escalation.unwrap().event_id, "trigger");
         assert_eq!(
             ingestion.ingest_events(request).await.unwrap().duplicates,
             1
         );
-        let mut frames = Vec::new();
-        while let Ok(notification) = rx.try_recv() {
-            if let StreamNotification::FleetUpdated { view, .. } = notification {
-                frames.push(view.escalation.map(|e| e.event_id));
-            }
-        }
-        assert_eq!(frames, [None, Some("trigger".into())]);
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]

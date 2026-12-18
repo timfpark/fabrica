@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - tools
@@ -41,7 +41,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 
 `tools/setup` is the zero-binary shell fallback to [`fabrica init`](../docs/cli.md#fabrica-init). It idempotently provisions a GitHub repository resolved from the `origin` Git remote when the `fabrica` binary is unavailable:
 
-1. Ensures the [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels and [ADR 0023](../docs/adrs/0023-native-merge-and-branch-updates.md) pending PR index exist without overwriting existing labels or enabling delegated delivery.
+1. Ensures the [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels and [ADR 0023](../docs/adrs/0023-native-merge-and-branch-updates.md) pending PR index exist without overwriting existing labels. Creating `fabrica:pending` does not enable delegated delivery, and creating `needs-decomposition` does not enable [split proposals](../docs/operations.md#approve-a-proposed-split).
 2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md), [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
 
 If a single open `fabrica:backlog` issue already exists, the script leaves its contents untouched and pins it if needed. If multiple open `fabrica:backlog` issues exist, the script exits with an error instead of creating another duplicate. Repository-tracked configuration lives in [.fabrica/config.yml](../.fabrica/config.yml) and human-filed issue templates live in [.github/ISSUE_TEMPLATE/](../.github/ISSUE_TEMPLATE/).
@@ -54,6 +54,7 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 | `fabrica:pending`     | `#0e8a16` | Indexes pull requests awaiting delivery reconciliation               |
 | `needs-review`        | `#fbca04` | Pull request awaits Stage 4 peer review                              |
 | `needs-clarification` | `#d93f0b` | Specification needs human answers or decomposition before claiming   |
+| `needs-decomposition` | `#7057ff` | Request agent-assisted issue decomposition                           |
 | `needs-human`         | `#b60205` | Requires human intervention, close confirmation, or manual merge     |
 | `needs-triage`        | `#5319e7` | New or follow-up issue awaiting human triage before entering backlog |
 | `require-human-merge` | `#e99695` | Forces Stage 6 to stop at the human merge gate before merging        |
@@ -147,16 +148,21 @@ The wrapper honors `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR`. Relative target 
 
 ## `tools/run-agent`
 
-`tools/run-agent` is a self-contained development-time supervisor script for running local Fabrica Issue Agents directly from `main` prior to adopting versioned releases:
+`tools/run-agent` supervises local agents from the fetched default branch (`origin/HEAD`, falling back to `main`). It never pulls into the contributor's checkout. Local commits, staged files and uncommitted edits stay in place, even on a feature branch or detached `HEAD`.
 
-1. Launches `fabrica run --exit-on-main-update` so the running agent checks `origin/main` at each safe phase or idle boundary without interrupting active work.
-2. When `origin/main` has not moved, the agent stays running continuously with zero restart overhead.
-3. When `origin/main` advances, the agent finishes its current phase, exits with code `75`, and `tools/run-agent` acquires a local atomic update lock (`<git-common-dir>/fabrica-run-agent-update.lock`), fast-forward pulls `main` (skipping safely if the checkout is dirty or on a feature branch), builds and caches an immutable per-SHA release binary (`target/fabrica-agent-bins/fabrica-<sha>`), and restarts cleanly.
-4. Multiple concurrent local agents (for example Alejandro and Beatriz) can safely share the same checkout without `git pull` races or overwriting each other's running binaries.
-5. Fails fast without retrying when `fabrica run` exits with code `78` (duplicate same-host `(repo, agent)` runner instance lock conflict).
-6. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
+1. At startup and on restart, supervisors serialize fetch and build under `<git-common-dir>/fabrica-run-agent-update.lock`. Each fetch pins the selected branch to a commit. On a cache miss, Cargo builds in a clean, temporary detached worktree using that commit's pinned toolchain.
+2. The supervisor checks `fabrica version` before publishing or reusing the immutable binary. It starts the agent in the caller's directory with the full commit as `--update-baseline-sha` and the Fabrica checkout as `--update-repo-dir`. `--once` skips update polling.
+3. The agent checks for updates only between phases or idle polls. Exit `75` requests a fresh fetch; exit `78` stops without retry because another runner holds the identity. `SIGINT` and `SIGTERM` are forwarded to the child.
 
-Cargo builds in the Fabrica checkout so Rustup selects Fabrica's pinned toolchain. The agent runs in the caller's working directory. The wrapper honors `CARGO_BUILD_TARGET` and resolves relative `CARGO_TARGET_DIR` paths, including the per-SHA cache, from the caller's directory. If a build fails, the supervisor retries without caching or launching a stale binary.
+The automatic build directory is `<git-common-dir>/fabrica-run-agent`, or `$CARGO_TARGET_DIR/fabrica-run-agent` when set. Relative target paths resolve from the caller's directory. `CARGO_BUILD_TARGET` is honored. The supervisor keeps up to five release binaries under `fabrica-agent-bins/` there. `--no-pull` instead builds the local checkout using the original Cargo target and cache, stages dirty builds privately, and disables automatic updates.
+
+### Migrating and verifying local supervisors
+
+1. Let active work finish, stop the old supervisors with `SIGTERM` and wait for their children to exit. Run the updated script from a trusted Fabrica checkout (use a fresh clone if you have local edits). Keep the same working directory, agent identities and arguments. No reset, cache migration or lease deletion is needed. The first automatic build uses a separate cache.
+2. Match the `Verified origin/main at <full-sha>: <path>` line to `Starting agent run` and run `"<path>" version` using that exact binary. Its commit must match the first 12 characters of the logged SHA. Compare the full SHA with `git ls-remote origin refs/heads/main` in the Fabrica checkout, substituting your branch as needed. A newer remote tip is picked up at the next safe boundary. The contributor's `HEAD` is not the running revision.
+3. On fetch failure, check Git access and the selected branch with `git ls-remote`. On build failure, check the Cargo diagnostic, pinned toolchain and free disk space. The supervisor retries after `--retry-delay` without launching a fallback. Do not use `--no-pull` to recover an automatic fleet.
+
+Build worktrees are removed after successful and failed builds. After a hard kill, stop all supervisors sharing the clone and check `git worktree list --porcelain`. For a confirmed abandoned, detached `fabrica-run-agent.<suffix>` under the temporary directory, inspect `git -C "<path>" status` and use `git worktree remove "<path>"` from the Fabrica checkout. Never force removal of an unfamiliar or modified tree. Leave agent task worktrees and the interactive checkout alone. See [ADR 0033](../docs/adrs/0033-isolated-supervisor-builds.md).
 
 ### Run-agent prerequisites
 
@@ -176,7 +182,7 @@ eval "$(./tools/cli pool env --name alejandro)"
 # Forward additional flags to `fabrica run`
 ./tools/run-agent --agent beatriz -- --repo owner/name --log-format json
 
-# Run without pulling main (disables update restarts)
+# Develop from local files instead of the fetched branch (disables update restarts)
 ./tools/run-agent --agent beatriz --no-pull --log-format pretty
 ```
 
@@ -261,7 +267,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
    * **Filename-to-frontmatter title parity:** each ADR's YAML `title` starts with `ADR NNNN:` matching its filename prefix.
    * **Decision summary:** each ADR has a `## Decision summary` section with content before the next top-level or second-level heading or the end of the file. HTML comments and fenced code do not count as headings or content.
-   * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
+   * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file. `ADR` must be the first column. `Subsystems` and `Status` can appear in either order anywhere after it. Each required header must occur exactly once. Escaped pipes (`\|`) stay inside their cells.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
 8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture, Rust command selection and launcher builds (skipped when explicit Markdown path arguments are passed).

@@ -5,6 +5,7 @@ import { cx } from "../lib/cx";
 import {
   formatCompactUtc,
   formatDurationMs,
+  formatLoopLabel,
   formatPercent,
   formatStageLabel,
 } from "../lib/format";
@@ -41,21 +42,6 @@ const PASS_LABELS = {
   intra_phase_loop: "Intra-phase retry",
 };
 
-function loopLabel(loopId: string): string {
-  switch (loopId) {
-    case "review_feedback":
-      return "Review feedback";
-    case "ci_fix":
-      return "CI repair";
-    case "conflict_resolution":
-      return "Conflict resolution";
-    case "local_check_retry":
-      return "Local check retry";
-    default:
-      return loopId;
-  }
-}
-
 function passLabel({
   passKind,
   loopId,
@@ -63,7 +49,7 @@ function passLabel({
 }: PhaseGanttSelection): string {
   const pass = passKind === null ? "Pass not recorded" : PASS_LABELS[passKind];
   if (loopId === null) return pass;
-  const name = loopLabel(loopId);
+  const name = formatLoopLabel(loopId);
   const number = loopCycle === null ? "" : ` #${loopCycle}`;
   return `${pass} · ${name}${number}${name === loopId ? "" : ` (${loopId})`}`;
 }
@@ -493,7 +479,7 @@ function TraceTimeline({
                 }
                 aria-hidden="true"
               />
-              {loopLabel(loopId)}
+              {formatLoopLabel(loopId)}
             </li>
           ))}
           {layout.humanPauseCount > 0 ? (

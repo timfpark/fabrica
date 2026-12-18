@@ -98,7 +98,8 @@ pub struct SharedOverrides {
     #[arg(long)]
     pub log_format: Option<LogFormat>,
 
-    /// Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`).
+    /// Repeat for every automated pool login, including `GH_TOKEN` machine users, never human reviewers.
+    /// Replaces `FABRICA_TRUSTED_AGENT_LOGINS` and `agents.trusted_logins`.
     #[arg(long = "trusted-agent-login", value_name = "LOGIN")]
     pub trusted_agent_logins: Vec<String>,
 }
@@ -135,6 +136,10 @@ pub struct RunArgs {
     /// Run a single poll/preflight cycle and exit.
     #[arg(long)]
     pub once: bool,
+
+    /// Private HTTPS origin for idle and CI wakeups (requires `FABRICA_TELEMETRY_READ_TOKEN`; ignored with `--once`).
+    #[arg(long, value_name = "ORIGIN")]
+    pub wakeup_url: Option<String>,
 
     /// Check `origin/main` at each safe phase/idle boundary and exit with code 75 when
     /// `origin/main` advances ahead of the running binary's baseline commit (used by `tools/run-agent`).
@@ -296,6 +301,14 @@ pub struct PoolProvisionArgs {
     /// Skip provisioning the shared read-only context App for live read-only `gh` in Copilot stages.
     #[arg(long)]
     pub skip_readonly: bool,
+
+    /// HTTPS delivery URL for a new shared read-only App (requires --webhook-secret-file).
+    #[arg(long)]
+    pub webhook_url: Option<String>,
+
+    /// New absolute output path outside Git for the generated mode-0600 webhook secret.
+    #[arg(long)]
+    pub webhook_secret_file: Option<PathBuf>,
 
     /// Register GitHub Apps under an organization instead of your personal account.
     #[arg(long)]

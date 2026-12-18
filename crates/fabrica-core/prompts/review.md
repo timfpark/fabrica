@@ -21,10 +21,13 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
   * `non_blocking`: reserve strictly for rare, substantive informational notes that do not require another commit. When `verdict` is `"approve"`, any `non_blocking` findings are folded into the review summary body rather than posted as inline threads.
 * Use `verdict: "approve"` **only** when there are **zero** `blocking` findings.
 * Use `verdict: "request_changes"` when there is **at least one** `blocking` finding.
-* **Re-reviews:** When prior review threads are present below, scope your review to verifying prior fixes/dispositions and checking for newly introduced regressions. Do not repeat already-addressed points, contradict earlier rounds, or introduce unrelated optional nits.
+* **Re-reviews:** Limit re-review to prior fixes and dispositions and any newly introduced regressions. For each prior finding, verify every requested change against the current head, including prose requests and regression tests. An applied suggestion alone is not proof. Keep a blocking finding open if any required part is missing. Do not repeat already-addressed points, contradict earlier rounds, or introduce unrelated optional nits.
 * Pin each finding to exact `path`, `line`, optional `end_line`, and `side` (`RIGHT` or `LEFT`, defaulting to `RIGHT`).
 * Keep `comment` and optional `suggestion` as prose. Do not write GitHub suggestion fences or Fabrica markers; the runner adds them after validation.
-* Use optional `suggested_code` only for a small, unambiguous mechanical fix (such as a typo, lint, missing import, or simple guard) within one `RIGHT` diff hunk. Otherwise omit it or use `null`.
+* Use `suggested_code` only for a small, unambiguous mechanical fix where applying one `RIGHT` diff hunk alone resolves the entire finding. Stage 5a may apply it automatically.
+  * If the fix also requires regression tests, another hunk or another file, omit `suggested_code` and describe the full fix in prose (`suggestion`) for normal Stage 5a feedback.
+  * Example: If adding a missing import is the only change needed, supply the corrected import block in `suggested_code`.
+  * Counterexample: If a matcher needs both a correction and regression tests, describe the correction and the cases to test in prose. Do not suggest just the matcher change.
   * Supply the exact replacement for `line` through `end_line` inclusive (just `line` if omitted), preserving indentation without Markdown wrappers or diff prefixes.
   * Target at most 25 lines. The replacement must be non-empty, change the selected lines, and fit within 40 lines and 4096 bytes. For a deletion, include a surviving context line or use prose.
 * You may inspect full files in the local read-only worktree and query CI check statuses via read-only `gh` if configured.

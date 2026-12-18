@@ -200,6 +200,49 @@ async fn claim_review(checks: Vec<CheckRunInfo>) -> Arc<RecordingTelemetry> {
 }
 
 #[tokio::test]
+async fn review_ci_holds_partial_evidence_then_discards_a_shrinking_submission() {
+    let mut state = stage4_final_check_state();
+    state.final_publish_error = None;
+    let head = state.open_prs[0].head_sha.clone();
+    let mut complete = green_ci();
+    complete.push(status(
+        2,
+        "Deploy",
+        Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 0).unwrap(),
+    ));
+    let mut partial = green_ci();
+    partial.push(make_check(3, "Deploy", "completed", Some("success"), None));
+    complete.extend_from_slice(&partial[1..]);
+    state.check_runs_sequence.insert(
+        head,
+        VecDeque::from([partial.clone(), complete.clone(), complete, partial]),
+    );
+    let telemetry = RecordingTelemetry::new();
+    let github = FakeGitHub::new(state);
+    let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+    runner.config.review.wait_for_ci = true;
+    runner.config.reconciliation.ci = Some(fabrica_core::config::ReviewCiPolicy::Expected(vec![
+        CiContext {
+            kind: CiCheckKind::CommitStatus,
+            name: "deploy".into(),
+        },
+    ]));
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(github.0.lock().unwrap().posted_comments, []);
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::CI_RUN_COMPLETED)
+    );
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewDiscardedStale { .. }
+    ));
+    assert_eq!(github.0.lock().unwrap().submitted_reviews, []);
+}
+
+#[tokio::test]
 async fn tier2_status_only_claim_keeps_queue_wait_without_ci_interval() {
     let end = Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 30).unwrap();
     let telemetry = claim_review(vec![status(3, "Deploy", end)]).await;

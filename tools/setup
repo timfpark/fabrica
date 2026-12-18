@@ -5,12 +5,13 @@ readonly BACKLOG_LABEL="fabrica:backlog"
 readonly BACKLOG_TITLE="Backlog"
 
 # ADR 0002 coordination labels (name|hex_color|description).
-# Keep aligned with `fabrica init` and `fabrica onboard`.
+# Keep aligned with ADR_0002_LABELS in crates/fabrica-core/src/init.rs.
 readonly -a LIFECYCLE_LABELS=(
   "fabrica:backlog|1d76db|Identifies the open central Backlog Issue"
   "fabrica:pending|0e8a16|Indexes pull requests awaiting delivery reconciliation"
   "needs-review|fbca04|Pull request awaits Stage 4 peer review"
   "needs-clarification|d93f0b|Specification needs human answers or decomposition before claiming"
+  "needs-decomposition|7057ff|Request agent-assisted issue decomposition"
   "needs-human|b60205|Requires human intervention, close confirmation, or manual merge"
   "needs-triage|5319e7|New or follow-up issue awaiting human triage before entering backlog"
   "require-human-merge|e99695|Forces Stage 6 to stop at the human merge gate before merging"
@@ -27,8 +28,8 @@ Usage: tools/setup [options]
 
 Provision a GitHub repository for Fabrica:
   1. Ensure all coordination labels exist (fabrica:backlog, fabrica:pending,
-     needs-review, needs-clarification, needs-human, needs-triage,
-     require-human-merge, and blocked).
+     needs-review, needs-clarification, needs-decomposition, needs-human,
+     needs-triage, require-human-merge, and blocked).
   2. Ensure the central Backlog Issue exists with an empty work-item table,
      the 'fabrica:backlog' label, and pinned status.
 

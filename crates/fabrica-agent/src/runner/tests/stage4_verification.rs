@@ -341,9 +341,11 @@ async fn stage4_verification_requires_live_approval_claim_and_head_through_dismi
             "wrong_sha" => submitted.commit_id = Some("c".repeat(40)),
             "pause" => state.labels_during_review_submit = Some(vec![LABEL_NEEDS_HUMAN.into()]),
             "push" => {
+                // Keep the head through setup, launch, submission and dismissal, then push.
                 state.pr_head_sha_on_get.insert(
                     60,
                     VecDeque::from([
+                        "a".repeat(40),
                         "a".repeat(40),
                         "a".repeat(40),
                         "a".repeat(40),
@@ -517,6 +519,60 @@ async fn stage5a_requeues_addressed_pool_blocker_after_interrupted_feedback_desp
     let state = github.0.lock().unwrap();
     assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
     assert_eq!(state.dismissals.len(), 0);
+}
+
+#[tokio::test]
+async fn stage4_verification_holds_oversized_review_once_and_recovers_on_requeue() {
+    let mut state = review_state();
+    state.approval_on_submit = Some(approval("agent-alpha"));
+    let github = FakeGitHub::new(state);
+    let git = FakeGitWorkspace::new();
+    let actual = {
+        let mut snapshot = git.pr_diff.lock().unwrap();
+        snapshot
+            .unified_diff
+            .push_str(&"+0123456789abcdef\n".repeat(7800));
+        snapshot.unified_diff.len()
+    };
+    let mut runner = substitute(&github, git.clone(), vec![]);
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewFailed {
+            escalated: true,
+            ..
+        }
+    ));
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(git.live_worktree_count(), 0);
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.dismissals.len(), 0);
+        assert_eq!(state.open_prs[0].assignees.len(), 0);
+        assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_HUMAN]);
+        assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
+        assert_eq!(state.posted_comments.len(), 1);
+        let diagnostic = &state.posted_comments[0].1;
+        for text in ["pr_diff", &actual.to_string(), "131072", "needs-review"] {
+            assert!(diagnostic.contains(text), "{diagnostic}");
+        }
+        assert!(!diagnostic.contains("fabrica:attempt"));
+        state.open_prs[0].labels = vec![LABEL_NEEDS_REVIEW.into()];
+        state.issues.get_mut(&12).unwrap().labels.clear();
+    }
+
+    *git.refreshed_config_yaml.lock().unwrap() = Some(
+        "version: 1\nreview: {wait_for_ci: false}\nprompts: {budgets: {pr_diff_bytes: 80000}}\n"
+            .into(),
+    );
+    let mut recovered = substitute(&github, git, vec![verify_folded()]);
+    assert!(matches!(
+        recovered.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted { .. }
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 1);
+    assert_eq!(state.dismissals.len(), 1);
 }
 
 #[tokio::test]

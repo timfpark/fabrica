@@ -1,11 +1,15 @@
 use crate::agent::{
-    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN,
-    LABEL_NEEDS_REVIEW, has_any_label_ci,
+    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
     AuthorAssociation, CommentMarkerRejection, MarkerError, PrConversationComment,
     comment_has_verified_author_feedback_marker, is_valid_marker_value, is_valid_sha40,
     latest_author_feedback_marker_at,
+};
+use crate::config::{
+    BranchUpdatePolicy, CiContext, FabricaConfig, GitHubCheckRunsMode, MergeMode,
+    ReconciliationConfig, ReviewCiPolicy, TestValidityMode,
 };
 use crate::diagnostics::is_bot_login;
 use crate::marker::{
@@ -195,6 +199,7 @@ pub enum MergeOriginMainResult {
     AlreadyUpToDate,
     MergedCleanly { new_head_sha: String },
     Conflicts { conflict_files: Vec<String> },
+    NonTextualConflicts,
 }
 
 // ---------- CI Check Summarization & Failure Attribution ----------
@@ -203,6 +208,8 @@ pub enum MergeOriginMainResult {
 pub enum CiReadMode {
     Poll,
     Uncached,
+    /// Uncached, with no permission fallback for explicitly configured CI evidence.
+    RequireComplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +218,9 @@ pub enum CiCheckStatus {
     Passed,
     Pending,
     Failed,
+    Missing,
+    NotRequired,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,12 +250,11 @@ pub fn is_check_failing_conclusion(conclusion: Option<&str>) -> bool {
 }
 
 pub fn is_fabrica_managed_check(check: &CheckRunInfo) -> bool {
-    check.kind == CiCheckKind::CheckRun
-        && check
-            .name
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("fabrica/")
+    check.kind == CiCheckKind::CheckRun && is_fabrica_check_name(&check.name)
+}
+
+pub fn is_fabrica_check_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("fabrica/")
 }
 
 pub fn filter_external_ci_checks(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
@@ -287,24 +296,16 @@ fn is_newer_check_run(candidate: &CheckRunInfo, existing: &CheckRunInfo) -> bool
     cand_key > exist_key
 }
 
-/// Evaluates check runs on a commit SHA.
-/// Per ADR 0002, zero configured checks are treated as passing.
+/// Evaluates observed checks without inferring repository policy from an empty result.
 pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
-    let latest = latest_check_runs_by_name(checks);
-    if latest.is_empty() {
-        return CiChecksSummary {
-            status: CiCheckStatus::Passed,
-            has_any_failure: false,
-            all_terminal: true,
-            total_checks: 0,
-            failed_checks: Vec::new(),
-        };
-    }
+    summarize_latest(&latest_check_runs_by_name(checks))
+}
 
+fn summarize_latest(latest: &[&CheckRunInfo]) -> CiChecksSummary {
     let mut all_terminal = true;
     let mut failed_checks = Vec::new();
-    for check in &latest {
-        if !is_check_completed(check) {
+    for check in latest {
+        if !is_check_completed(check) || check.conclusion.is_none() {
             all_terminal = false;
         } else if is_check_failing_conclusion(check.conclusion.as_deref()) {
             failed_checks.push((*check).clone());
@@ -312,7 +313,9 @@ pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
     }
 
     let has_any_failure = !failed_checks.is_empty();
-    let status = if !all_terminal {
+    let status = if latest.is_empty() {
+        CiCheckStatus::Missing
+    } else if !all_terminal {
         CiCheckStatus::Pending
     } else if has_any_failure {
         CiCheckStatus::Failed
@@ -327,6 +330,66 @@ pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
         total_checks: latest.len(),
         failed_checks,
     }
+}
+
+fn valid_ci_result(check: &CheckRunInfo) -> bool {
+    if check.name.trim().is_empty() {
+        return false;
+    }
+    if !is_check_completed(check) {
+        return true;
+    }
+    let Some(conclusion) = check.conclusion.as_deref() else {
+        return false;
+    };
+    let conclusion = conclusion.trim().to_ascii_lowercase();
+    match check.kind {
+        CiCheckKind::CheckRun => {
+            is_check_passing_conclusion(Some(&conclusion))
+                || matches!(
+                    conclusion.as_str(),
+                    "failure"
+                        | "cancelled"
+                        | "timed_out"
+                        | "action_required"
+                        | "stale"
+                        | "startup_failure"
+                )
+        }
+        CiCheckKind::CommitStatus => matches!(conclusion.as_str(), "success" | "failure" | "error"),
+    }
+}
+
+/// Contexts can start late or vanish between discovery and submission. Only a new
+/// head resets this lower bound; a previous result can never supply a missing pass.
+pub fn summarize_head_ci(
+    checks: &[CheckRunInfo],
+    policy: &ReconciliationConfig,
+    observed: &mut BTreeSet<CiContext>,
+) -> CiChecksSummary {
+    let latest = latest_check_runs_by_name(checks);
+    let mut summary = summarize_latest(&latest);
+    let current: BTreeSet<_> = latest
+        .iter()
+        .map(|check| CiContext {
+            kind: check.kind,
+            name: check.name.trim().to_ascii_lowercase(),
+        })
+        .collect();
+    observed.extend(current.iter().cloned());
+    let no_ci = policy.ci == Some(ReviewCiPolicy::None);
+    if (no_ci && !observed.is_empty()) || latest.iter().any(|check| !valid_ci_result(check)) {
+        summary.status = CiCheckStatus::Unavailable;
+        summary.has_any_failure = false;
+        summary.failed_checks.clear();
+    } else if no_ci {
+        summary.status = CiCheckStatus::NotRequired;
+    } else if summary.status == CiCheckStatus::Passed
+        && (!observed.is_subset(&current) || !policy.satisfied_by(&current))
+    {
+        summary.status = CiCheckStatus::Missing;
+    }
+    summary
 }
 
 /// Computes non-negative check run duration in milliseconds (`completed_at - started_at`),
@@ -1053,13 +1116,16 @@ pub fn build_stage5a_feedback_entries(
             let _ = write!(loc, ", start_side={}", side(start));
         }
         let _ = writeln!(body, "Thread `{}` ({loc}):", thread.id);
+        let mut inline_comment_starts = Vec::with_capacity(thread.comments.len());
         for c in &thread.comments {
+            inline_comment_starts.push(body.len());
             let _ = writeln!(body, "- @{}:\n{}", c.author, c.body);
         }
         thread_entries.push(CommentEntry {
             id: thread.id.clone(),
             resolved: false,
             body,
+            inline_comment_starts,
         });
     }
 
@@ -1069,14 +1135,14 @@ pub fn build_stage5a_feedback_entries(
         }
         let syn_id = format!("review:{}", rev.id);
         expected_ids.push(syn_id.clone());
-        thread_entries.push(CommentEntry {
-            id: syn_id.clone(),
-            resolved: false,
-            body: format!(
+        thread_entries.push(CommentEntry::new(
+            syn_id.clone(),
+            false,
+            format!(
                 "Review `{syn_id}` by @{} (CHANGES_REQUESTED):\n{}",
                 rev.author, rev.body
             ),
-        });
+        ));
     }
 
     FeedbackReviewEntries {
@@ -1097,11 +1163,7 @@ fn format_pr_review_thread_entry(thread: &PrReviewThread) -> CommentEntry {
     for c in &thread.comments {
         let _ = writeln!(body, "- @{}: {}", c.author, c.body);
     }
-    CommentEntry {
-        id: thread.id.clone(),
-        resolved: thread.is_resolved,
-        body,
-    }
+    CommentEntry::new(thread.id.clone(), thread.is_resolved, body)
 }
 
 fn format_pr_review_body_entry(review: &PrReview, resolved: bool) -> Option<CommentEntry> {
@@ -1116,14 +1178,14 @@ fn format_pr_review_body_entry(review: &PrReview, resolved: bool) -> Option<Comm
     } else {
         state.as_str()
     };
-    Some(CommentEntry {
-        id: id.clone(),
+    Some(CommentEntry::new(
+        id.clone(),
         resolved,
-        body: format!(
+        format!(
             "Review `{id}` by @{} ({state_label}):\n{trimmed_body}",
             review.author
         ),
-    })
+    ))
 }
 
 fn is_stage5a_feedback_summary_comment(
@@ -1141,15 +1203,15 @@ fn is_stage5a_feedback_summary_comment(
 }
 
 fn format_feedback_summary_entry(comment: &PrConversationComment) -> CommentEntry {
-    CommentEntry {
-        id: format!("pr-comment:{}", comment.id),
-        resolved: true,
-        body: format!(
+    CommentEntry::new(
+        format!("pr-comment:{}", comment.id),
+        true,
+        format!(
             "PR feedback summary by @{}:\n{}",
             comment.author_login,
             comment.body.trim()
         ),
-    }
+    )
 }
 
 /// Read-only Stage 5a history, newest activity first, with undated items last.
@@ -1253,17 +1315,121 @@ pub fn build_stage7_followup_review_entries(
     let mut entries: Vec<CommentEntry> =
         threads.iter().map(format_pr_review_thread_entry).collect();
     for c in pr_comments {
-        entries.push(CommentEntry {
-            id: format!("pr-comment:{}", c.id),
-            resolved: true,
-            body: format!("PR comment by @{}: {}", c.author_login, c.body),
-        });
+        entries.push(CommentEntry::new(
+            format!("pr-comment:{}", c.id),
+            true,
+            format!("PR comment by @{}: {}", c.author_login, c.body),
+        ));
     }
     entries.extend(build_review_body_entries(reviews, true));
     entries
 }
 
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
+
+/// Discovery hints only. Re-evaluate on live state before promotion; foreground
+/// work also requires the live issue and verified linkage. Not a merge gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoredPrDecision {
+    Hold(AuthoredPrHold),
+    WaitForCi,
+    WaitForPeer,
+    EligibleForPromotion,
+    Foreground(ForegroundReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoredPrHold {
+    NotAuthor,
+    NotOpen,
+    WrongBaseBranch,
+    NeedsHuman,
+    NeedsClarification,
+    StaleHead,
+    DraftLifecycleDisabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundReason {
+    OffReviewQueue,
+    CiFailure,
+    BaseSync,
+}
+
+fn pr_hold(pr: &AgentPullRequest) -> Option<AuthoredPrHold> {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        Some(AuthoredPrHold::NotOpen)
+    } else if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN]) {
+        Some(AuthoredPrHold::NeedsHuman)
+    } else {
+        None
+    }
+}
+
+pub fn authored_pr_hold(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> Option<AuthoredPrHold> {
+    if !pr.is_authored_by(agent_login) {
+        return Some(AuthoredPrHold::NotAuthor);
+    }
+    if pr.base_ref != default_branch {
+        return Some(AuthoredPrHold::WrongBaseBranch);
+    }
+    if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_CLARIFICATION]) {
+        return Some(AuthoredPrHold::NeedsClarification);
+    }
+    pr_hold(pr)
+}
+
+pub fn review_ci_ready(ci: &CiChecksSummary, wait_for_ci: bool) -> bool {
+    !wait_for_ci
+        || matches!(
+            ci.status,
+            CiCheckStatus::Passed | CiCheckStatus::NotRequired
+        )
+}
+
+pub fn evaluate_authored_pr(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+    checked_head: &str,
+    ci: &CiChecksSummary,
+    draft_lifecycle_enabled: bool,
+    wait_for_ci: bool,
+) -> AuthoredPrDecision {
+    if let Some(reason) = authored_pr_hold(pr, agent_login, default_branch) {
+        return AuthoredPrDecision::Hold(reason);
+    }
+    if !pr.head_sha.eq_ignore_ascii_case(checked_head) {
+        return AuthoredPrDecision::Hold(AuthoredPrHold::StaleHead);
+    }
+    if is_authored_pr_actionable(pr, ci) {
+        return AuthoredPrDecision::Foreground(if ci.has_any_failure {
+            ForegroundReason::CiFailure
+        } else {
+            ForegroundReason::OffReviewQueue
+        });
+    }
+    if pr.is_draft && !draft_lifecycle_enabled {
+        return AuthoredPrDecision::Hold(AuthoredPrHold::DraftLifecycleDisabled);
+    }
+    if should_promote_draft_pr_in_tier1c(
+        pr,
+        agent_login,
+        default_branch,
+        ci,
+        draft_lifecycle_enabled,
+    ) {
+        AuthoredPrDecision::EligibleForPromotion
+    } else if pr.is_draft || !review_ci_ready(ci, wait_for_ci) {
+        AuthoredPrDecision::WaitForCi
+    } else {
+        AuthoredPrDecision::WaitForPeer
+    }
+}
 
 /// Tier 1 priority 1: Resume only a still-eligible peer PR assigned to this agent.
 pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> bool {
@@ -1277,34 +1443,36 @@ pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> b
 /// Tier 1 priority 3: Authored PR is actionable when `needs-review` is absent OR CI has failed
 /// on the current head SHA (skipping PRs waiting on CI or peer review so the author can service Tier 2).
 pub fn is_authored_pr_actionable(pr: &AgentPullRequest, ci_summary: &CiChecksSummary) -> bool {
-    if !pr.state.eq_ignore_ascii_case("open") || has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
-    {
-        return false;
-    }
-    !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure
+    pr_hold(pr).is_none()
+        && (!has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure)
 }
 
 fn is_in_review_queue(pr: &AgentPullRequest) -> bool {
-    pr.state.eq_ignore_ascii_case("open")
+    pr_hold(pr).is_none() && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+}
+
+/// Screen the PR before consulting Draft support or fetching CI.
+pub fn is_draft_promotion_candidate(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    default_branch: &str,
+) -> bool {
+    pr.is_draft
+        && authored_pr_hold(pr, agent_login, default_branch).is_none()
         && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
-        && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
 }
 
 /// Tier 1c: Only the author may promote a queued Draft after CI passes on `pr.head_sha`.
 pub fn should_promote_draft_pr_in_tier1c(
     pr: &AgentPullRequest,
     agent_login: &str,
+    default_branch: &str,
     ci_summary: &CiChecksSummary,
     draft_pr_lifecycle: bool,
 ) -> bool {
     draft_pr_lifecycle
-        && pr.is_draft
-        && is_in_review_queue(pr)
-        && pr
-            .author
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(agent_login))
-        && ci_summary.status == CiCheckStatus::Passed
+        && is_draft_promotion_candidate(pr, agent_login, default_branch)
+        && review_ci_ready(ci_summary, true)
 }
 
 /// Tier 2: Ready peer PR with `needs-review` and without `needs-human`.
@@ -1315,6 +1483,16 @@ pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) 
             .author
             .as_deref()
             .is_some_and(|a| !a.eq_ignore_ascii_case(agent_login))
+}
+
+/// A claim or review for a particular head cannot follow the PR across a push.
+pub fn is_current_peer_pr_candidate(
+    pr: &AgentPullRequest,
+    agent_login: &str,
+    expected_head: &str,
+) -> bool {
+    is_peer_pr_candidate_for_tier2(pr, agent_login)
+        && pr.head_sha.eq_ignore_ascii_case(expected_head)
 }
 
 // ---------- Bot-safe PR review claim markers (ADR 0006) ----------
@@ -1683,12 +1861,14 @@ pub fn is_pr_behind_or_conflicted(
 
 /// GitHub may still be computing either field. An explicit sync requirement takes precedence.
 pub fn is_pr_mergeability_unknown(detail: &AgentPullRequestDetail) -> bool {
-    (detail.mergeable.is_none()
-        || detail
-            .mergeable_state
-            .as_deref()
-            .is_some_and(|state| state.trim().eq_ignore_ascii_case("unknown")))
-        && !is_pr_github_behind_or_conflicted(detail)
+    !is_pr_github_behind_or_conflicted(detail)
+        && (detail.mergeable.is_none()
+            || !detail.mergeable_state.as_deref().is_some_and(|state| {
+                matches!(
+                    state.trim().to_ascii_lowercase().as_str(),
+                    "clean" | "unstable" | "blocked" | "draft" | "has_hooks"
+                )
+            }))
 }
 
 /// Returns whether the branch is behind by ancestry alone and Stage 5c can skip the sync.
@@ -1718,6 +1898,85 @@ pub fn needs_stage5c_sync(
         return false;
     }
     stage6_base_sync_required || is_pr_mergeability_unknown(detail)
+}
+
+/// Default-branch tip and its ancestry relative to the exact PR head, not a checkout's HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage5cTarget {
+    pub sha: String,
+    pub is_ancestor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage5cRequirement {
+    Normal,
+    DirectBaseRejected,
+    BeforeQueueAdmission,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage5cSync {
+    Skip,
+    Local,
+    ServerFirst,
+    Exhausted,
+}
+
+fn confirmed_behind(detail: &AgentPullRequestDetail) -> bool {
+    detail.mergeable == Some(true)
+        && detail
+            .mergeable_state
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("behind"))
+}
+
+fn queue_can_combine(detail: &AgentPullRequestDetail, mode: MergeMode) -> bool {
+    mode == MergeMode::MergeQueue && confirmed_behind(detail)
+}
+
+/// Only an explicit update requirement blocks review. A merge queue can combine
+/// a clean behind head; ancestry and inconclusive results alone are not conflicts.
+pub fn needs_pre_review_sync(detail: &AgentPullRequestDetail, mode: MergeMode) -> bool {
+    is_pr_github_behind_or_conflicted(detail) && !queue_can_combine(detail, mode)
+}
+
+/// Plan a repair on the pinned head. A skipped repair is never permission to merge.
+pub fn plan_stage5c_sync(
+    detail: &AgentPullRequestDetail,
+    target: &Stage5cTarget,
+    requirement: Stage5cRequirement,
+    config: &FabricaConfig,
+    sync_attempts: u32,
+) -> Stage5cSync {
+    if (requirement == Stage5cRequirement::Normal && queue_can_combine(detail, config.merge.mode))
+        || !needs_stage5c_sync(
+            detail,
+            target.is_ancestor,
+            requirement != Stage5cRequirement::Normal,
+        )
+    {
+        return Stage5cSync::Skip;
+    }
+    if sync_attempts >= config.limits.max_sync_attempts {
+        return Stage5cSync::Exhausted;
+    }
+    let clean = detail.mergeable == Some(true)
+        && !is_pr_github_behind_or_conflicted(detail)
+        && !is_pr_mergeability_unknown(detail);
+    if config.merge.update_branch == BranchUpdatePolicy::ServerFirst
+        && (confirmed_behind(detail) || clean)
+        && !target.is_ancestor
+        && is_valid_sha40(&target.sha)
+        && is_valid_sha40(&detail.pr.head_sha)
+        && !detail.pr.is_fork
+        && config.checks.local_command.is_none()
+        && config.checks.github_check_runs.mode != GitHubCheckRunsMode::Enforce
+        && config.checks.test_validity.mode == TestValidityMode::Off
+    {
+        Stage5cSync::ServerFirst
+    } else {
+        Stage5cSync::Local
+    }
 }
 
 // ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
@@ -2234,6 +2493,7 @@ pub fn format_ci_inherited_from_main_comment(failing_checks: &[String], main_ref
 pub fn format_sync_comment(
     conflict_resolution: Option<&ConflictResolutionOutput>,
     default_branch: &str,
+    verified_local_checks: bool,
     marker_line: &str,
 ) -> String {
     let branch = if default_branch.trim().is_empty() {
@@ -2258,10 +2518,12 @@ pub fn format_sync_comment(
             let _ = writeln!(out);
         }
     } else {
-        let _ = writeln!(
-            out,
-            "Merged `origin/{branch}` cleanly with no conflicts and verified local checks before pushing.\n"
-        );
+        let _ = writeln!(out, "Merged `origin/{branch}` cleanly with no conflicts.\n");
+    }
+    if verified_local_checks {
+        out.push_str("Verified local checks before pushing.\n\n");
+    } else {
+        out.push_str("Skipped local checks (`checks.local_command: null`).\n\n");
     }
     let _ = writeln!(out, "{marker_line}");
     out
@@ -2398,9 +2660,63 @@ mod tests {
     }
 
     #[test]
-    fn summarize_check_runs_treats_zero_checks_as_passing_and_deduplicates_latest() {
+    fn review_ci_requires_complete_passing_contexts_or_explicit_no_ci() {
+        let mut observed = BTreeSet::new();
+        let mut policy = ReconciliationConfig {
+            ci: Some(ReviewCiPolicy::Expected(vec![
+                CiContext {
+                    kind: CiCheckKind::CheckRun,
+                    name: " build ".into(),
+                },
+                CiContext {
+                    kind: CiCheckKind::CommitStatus,
+                    name: "Build".into(),
+                },
+            ])),
+            ..Default::default()
+        };
+        let run = check("Build", "completed", Some("skipped"), 1);
+        let classify = |checks: &[CheckRunInfo], observed: &mut BTreeSet<CiContext>| {
+            summarize_head_ci(checks, &policy, observed).status
+        };
+        assert_eq!(
+            classify(&[check("Build", "in_progress", None, 1)], &mut observed),
+            CiCheckStatus::Pending
+        );
+        assert_eq!(
+            classify(std::slice::from_ref(&run), &mut observed),
+            CiCheckStatus::Missing
+        );
+        for (conclusion, expected) in [
+            (None, CiCheckStatus::Pending),
+            (Some("failure"), CiCheckStatus::Failed),
+            (Some("success"), CiCheckStatus::Passed),
+            (Some("neutral"), CiCheckStatus::Unavailable),
+        ] {
+            assert_eq!(
+                classify(
+                    &[run.clone(), commit_status("BUILD", conclusion, 2)],
+                    &mut observed
+                ),
+                expected
+            );
+        }
+        policy.ci = Some(ReviewCiPolicy::None);
+        observed.clear();
+        assert_eq!(
+            summarize_head_ci(&[], &policy, &mut observed).status,
+            CiCheckStatus::NotRequired
+        );
+        assert_eq!(
+            summarize_head_ci(&[run], &policy, &mut observed).status,
+            CiCheckStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn summarize_check_runs_distinguishes_missing_and_deduplicates_latest() {
         let empty = summarize_check_runs(&[]);
-        assert_eq!(empty.status, CiCheckStatus::Passed);
+        assert_eq!(empty.status, CiCheckStatus::Missing);
         assert!(empty.all_terminal);
         assert!(!empty.has_any_failure);
 
@@ -4272,11 +4588,12 @@ index 1111111..2222222 100644
     #[test]
     fn format_sync_comment_uses_configured_default_branch() {
         let marker = "<!-- fabrica:attempt:test -->";
-        let clean = format_sync_comment(None, "master", marker);
+        let clean = format_sync_comment(None, "master", true, marker);
         assert!(clean.contains("`origin/master`"));
         assert!(!clean.contains("`origin/main`"));
 
-        let fallback = format_sync_comment(None, "   ", marker);
+        let fallback = format_sync_comment(None, "   ", false, marker);
+        assert!(fallback.contains("Skipped local checks"));
         assert!(fallback.contains("`origin/main`"));
 
         let resolved = ConflictResolutionOutput {
@@ -4293,7 +4610,7 @@ index 1111111..2222222 100644
             pr_summary_bullets: Some(vec!["Keep both dependencies".to_string()]),
             blocking_reason: None,
         };
-        let conflict_comment = format_sync_comment(Some(&resolved), "trunk", marker);
+        let conflict_comment = format_sync_comment(Some(&resolved), "trunk", true, marker);
         assert!(conflict_comment.contains("`origin/trunk`"));
         assert!(conflict_comment.contains("### Resolved Conflicts"));
         assert!(conflict_comment.contains("- **PR metadata updated:** summary\n"));
@@ -4868,12 +5185,105 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn authored_discovery_requires_the_resolved_default_branch() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        let ci = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
+        let decide = |pr: &AgentPullRequest| {
+            evaluate_authored_pr(pr, "agent-alpha", "trunk", SHA_1, &ci, true, true)
+        };
+        let held = AuthoredPrDecision::Hold(AuthoredPrHold::WrongBaseBranch);
+        assert_eq!(decide(&pr), held);
+        pr.is_draft = true;
+        pr.labels.push("needs-review".into());
+        assert!(!is_draft_promotion_candidate(&pr, "agent-alpha", "trunk"));
+        assert_eq!(decide(&pr), held);
+        pr.base_ref = "trunk".into();
+        assert_eq!(decide(&pr), AuthoredPrDecision::EligibleForPromotion);
+    }
+
+    #[test]
+    fn authored_discovery_distinguishes_waits_from_foreground_rework() {
+        use AuthoredPrDecision::{Foreground, WaitForCi, WaitForPeer};
+
+        let mut pr = detail_with_mergeability(None, None).pr;
+        let build = check("build", "in_progress", None, 1);
+        let pending = summarize_check_runs(std::slice::from_ref(&build));
+        let mixed = summarize_check_runs(&[build, check("lint", "completed", Some("failure"), 2)]);
+        let decide = |pr: &AgentPullRequest, ci: &CiChecksSummary, wait| {
+            evaluate_authored_pr(pr, "agent-alpha", "main", SHA_1, ci, false, wait)
+        };
+        assert_eq!(
+            decide(&pr, &pending, true),
+            Foreground(ForegroundReason::OffReviewQueue)
+        );
+        pr.labels.push("needs-review".into());
+        assert_eq!(decide(&pr, &summarize_check_runs(&[]), true), WaitForCi);
+        assert_eq!(decide(&pr, &pending, true), WaitForCi);
+        assert_eq!(decide(&pr, &pending, false), WaitForPeer);
+        pr.is_draft = true;
+        assert_eq!(
+            decide(&pr, &mixed, true),
+            Foreground(ForegroundReason::CiFailure)
+        );
+    }
+
+    #[test]
+    fn authored_discovery_rechecks_draft_eligibility_on_the_checked_head() {
+        use AuthoredPrDecision::{EligibleForPromotion, Hold, WaitForCi, WaitForPeer};
+
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.is_draft = true;
+        pr.labels.push("Needs-Review".into());
+        let green = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
+        let decide = |pr: &AgentPullRequest, enabled| {
+            evaluate_authored_pr(pr, "AGENT-ALPHA", "main", SHA_1, &green, enabled, false)
+        };
+        assert_eq!(decide(&pr, true), EligibleForPromotion);
+        assert_eq!(
+            decide(&pr, false),
+            Hold(AuthoredPrHold::DraftLifecycleDisabled)
+        );
+        let pending = summarize_check_runs(&[check("ci", "in_progress", None, 1)]);
+        assert_eq!(
+            evaluate_authored_pr(&pr, "agent-alpha", "main", SHA_1, &pending, true, false),
+            WaitForCi
+        );
+        pr.is_draft = false;
+        assert_eq!(decide(&pr, true), WaitForPeer);
+        pr.is_draft = true;
+        pr.head_sha = SHA_2.into();
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::StaleHead));
+        pr.head_sha = SHA_1.into();
+        pr.labels.push("Needs-Human".into());
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::NeedsHuman));
+        pr.labels.pop();
+        pr.author = None;
+        assert_eq!(decide(&pr, true), Hold(AuthoredPrHold::NotAuthor));
+    }
+
+    #[test]
+    fn peer_discovery_requires_a_current_queued_peer_and_respects_ci_opt_out() {
+        let mut pr = detail_with_mergeability(None, None).pr;
+        pr.labels.push("needs-review".into());
+        let current = |pr: &AgentPullRequest| is_current_peer_pr_candidate(pr, "agent-beta", SHA_1);
+        assert!(current(&pr));
+        assert!(!is_current_peer_pr_candidate(&pr, "agent-alpha", SHA_1));
+        assert!(!is_current_peer_pr_candidate(&pr, "agent-beta", SHA_2));
+        assert!(!review_ci_ready(&summarize_check_runs(&[]), true));
+        let failed = summarize_check_runs(&[check("ci", "completed", Some("failure"), 1)]);
+        assert!(!review_ci_ready(&failed, true));
+        assert!(review_ci_ready(&failed, false));
+        pr.is_draft = true;
+        assert!(!current(&pr));
+    }
+
+    #[test]
     fn draft_pr_selection_keeps_needs_review_authoritative_for_peers_and_authors() {
         let mut pr = detail_with_mergeability(None, None).pr;
         pr.assignees.push("agent-beta".into());
         let passed = summarize_check_runs(&[check("ci", "completed", Some("success"), 1)]);
         let promote = |pr: &AgentPullRequest| {
-            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", &passed, true)
+            should_promote_draft_pr_in_tier1c(pr, "AGENT-ALPHA", "main", &passed, true)
         };
         for (labels, queued) in [
             (vec![], false),
@@ -4898,10 +5308,16 @@ index 1111111..2222222 100644
         pr.is_draft = true;
         pr.labels.push("needs-review".into());
         let promote = |pr: &AgentPullRequest, login, checks: &[CheckRunInfo], enabled| {
-            should_promote_draft_pr_in_tier1c(pr, login, &summarize_check_runs(checks), enabled)
+            should_promote_draft_pr_in_tier1c(
+                pr,
+                login,
+                "main",
+                &summarize_check_runs(checks),
+                enabled,
+            )
         };
         let author = "agent-alpha";
-        assert!(promote(&pr, author, &[], true));
+        assert!(!promote(&pr, author, &[], true));
         assert!(!promote(&pr, "agent-beta", &[], true));
         assert!(!promote(&pr, author, &[], false));
         for ci in [
@@ -4916,7 +5332,7 @@ index 1111111..2222222 100644
 
     #[test]
     fn needs_stage5c_sync_skips_ancestry_only_sync_unless_stage6b_rejected_the_head() {
-        for state in [Some("clean"), Some("unstable"), None] {
+        for state in [Some("clean"), Some("unstable")] {
             let clean = detail_with_mergeability(Some(true), state);
             assert!(!is_pr_github_behind_or_conflicted(&clean));
             assert!(is_ancestry_only_stage5c_sync(&clean, false, false));
@@ -4935,6 +5351,9 @@ index 1111111..2222222 100644
             (None, None),
             (None, Some("clean")),
             (None, Some("unknown")),
+            (Some(true), None),
+            (Some(true), Some(" ")),
+            (Some(true), Some("unrecognized")),
             (Some(true), Some(" UNKNOWN ")),
         ] {
             let detail = detail_with_mergeability(mergeable, state);
@@ -4943,6 +5362,74 @@ index 1111111..2222222 100644
             assert!(!needs_stage5c_sync(&detail, true, false));
             assert!(!needs_stage5c_sync(&detail, true, true));
         }
+    }
+
+    #[test]
+    fn stage5c_selects_only_required_updates_and_respects_queue_admission() {
+        use Stage5cRequirement::{BeforeQueueAdmission, DirectBaseRejected, Normal};
+        use Stage5cSync::{Exhausted, Local, ServerFirst, Skip};
+
+        let mut cfg = FabricaConfig::default();
+        cfg.merge.update_branch = BranchUpdatePolicy::ServerFirst;
+        cfg.checks.local_command = None;
+        let mut pr = detail_with_mergeability(Some(true), Some("clean"));
+        pr.pr.base_ref = "trunk".into();
+        let plan =
+            |pr: &AgentPullRequestDetail, cfg: &FabricaConfig, required, ancestor, attempts| {
+                let target = Stage5cTarget {
+                    sha: SHA_2.into(),
+                    is_ancestor: ancestor,
+                };
+                plan_stage5c_sync(pr, &target, required, cfg, attempts)
+            };
+        let limit = cfg.limits.max_sync_attempts;
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Skip);
+        assert_eq!(plan(&pr, &cfg, DirectBaseRejected, false, 0), ServerFirst);
+        assert_eq!(plan(&pr, &cfg, DirectBaseRejected, true, 0), Skip);
+        pr.mergeable_state = Some("behind".into());
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), ServerFirst);
+        assert_eq!(plan(&pr, &cfg, Normal, true, 0), Local);
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Exhausted);
+        cfg.merge.mode = MergeMode::MergeQueue;
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Skip);
+        assert_eq!(plan(&pr, &cfg, BeforeQueueAdmission, false, 0), ServerFirst);
+        pr.mergeable = None;
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        pr.mergeable = Some(false);
+        assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        assert_eq!(plan(&pr, &cfg, Normal, false, limit), Exhausted);
+        pr.mergeable = Some(true);
+        for state in [Some("dirty"), Some("conflicting"), Some("unknown"), None] {
+            pr.mergeable_state = state.map(str::to_owned);
+            assert_eq!(plan(&pr, &cfg, Normal, false, 0), Local);
+        }
+    }
+
+    #[test]
+    fn stage5c_server_first_never_bypasses_pre_push_obligations() {
+        let pr = detail_with_mergeability(Some(true), Some("behind"));
+        let target = Stage5cTarget {
+            sha: SHA_2.into(),
+            is_ancestor: false,
+        };
+        let plan = |cfg: &FabricaConfig| {
+            plan_stage5c_sync(&pr, &target, Stage5cRequirement::Normal, cfg, 0)
+        };
+        let mut cfg = FabricaConfig::default();
+        cfg.merge.update_branch = BranchUpdatePolicy::ServerFirst;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
+        cfg.checks.local_command = None;
+        cfg.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
+        cfg.checks.github_check_runs.mode = GitHubCheckRunsMode::Auto;
+        for mode in [TestValidityMode::Advisory, TestValidityMode::Enforce] {
+            cfg.checks.test_validity.mode = mode;
+            assert_eq!(plan(&cfg), Stage5cSync::Local);
+        }
+        cfg.checks.test_validity.mode = TestValidityMode::Off;
+        assert_eq!(plan(&cfg), Stage5cSync::ServerFirst);
+        cfg.merge.update_branch = BranchUpdatePolicy::Local;
+        assert_eq!(plan(&cfg), Stage5cSync::Local);
     }
 
     #[test]

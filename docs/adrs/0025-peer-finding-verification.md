@@ -10,7 +10,7 @@ subsystems:
 
 ## Decision summary
 
-* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (Stage 4 re-review), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (conditional review input and output), and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (explicit pool trust for substitute verification); amended 2026-12-17 by [ADR 0027](./0027-trusted-peer-re-review.md).
+* Status: Accepted (2026-12-17); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (Stage 4 re-review), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (conditional review input and output), and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (explicit pool trust for substitute verification); amended 2026-12-17 by [ADR 0027](./0027-trusted-peer-re-review.md); amended 2026-12-18 by [ADR 0029](./0029-bounded-peer-verification.md).
 * Subsystems: `agent`, `repo`
 * An independent Stage 4 peer must explain each active objection from another trusted pool reviewer against the exact PR head. Neither a resolved thread, a feedback disposition, an applied suggestion nor an approval count proves a fix.
 * Publish the evidence in the commit-pinned review. Verification alone leaves the original request active. [ADR 0027](./0027-trusted-peer-re-review.md) governs routing and targeted dismissal by the same substitute.

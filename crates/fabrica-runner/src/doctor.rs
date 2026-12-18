@@ -11,7 +11,7 @@ use fabrica_core::diagnostics::{
     parse_tool_version, probe_copilot_help, validate_read_only_token,
 };
 use fabrica_core::governance::{RulesetAudit, audit_branch_rules};
-use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::secret::{SecretRedactor, SecretString, TELEMETRY_READ_TOKEN_ENV};
 use fabrica_git::worktree::{
     DEFAULT_BRANCH_NAME, GitTokenProvider, resolve_local_default_branch, resolve_repo_root,
 };
@@ -552,6 +552,7 @@ where
             !matches!(
                 c.name.as_str(),
                 "config"
+                    | "merge_policy"
                     | "runner_min_version"
                     | "model_diversity"
                     | "decomposition_model_diversity"
@@ -634,7 +635,7 @@ where
         (Some(cfg), Some(repo), Ok(branch)) => {
             check_rulesets(&gh_client, repo, branch, cfg, agent_app_id).await
         }
-        (_, _, result) => CheckResult {
+        (_, _, result) => vec![CheckResult {
             name: "rulesets_audit".into(),
             status: CheckStatus::Fail,
             detail: result
@@ -642,9 +643,9 @@ where
                 .err()
                 .cloned()
                 .unwrap_or_else(|| "cannot audit rules without valid configuration".into()),
-        },
+        }],
     };
-    checks.push(rulesets);
+    checks.extend(rulesets);
     let resolved_default_branch = online_branch.ok();
 
     if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
@@ -831,7 +832,7 @@ async fn check_rulesets<E: GhExecutor>(
     branch: &str,
     cfg: &FabricaConfig,
     agent_app_id: Option<u64>,
-) -> CheckResult {
+) -> Vec<CheckResult> {
     let name = "rulesets_audit".to_string();
     let rules = match gh.get_branch_rules(repo, branch).await {
         Ok(rules) => rules,
@@ -843,11 +844,11 @@ async fn check_rulesets<E: GhExecutor>(
                 Some(RulesetForbidden::Permission) => "verify contents: read access",
                 None => "effective rules unavailable",
             };
-            return CheckResult {
+            return vec![CheckResult {
                 name,
                 status: CheckStatus::Fail,
                 detail: format!("{branch}: {reason}: {err}"),
-            };
+            }];
         }
     };
     let mut audit = audit_branch_rules(cfg, &rules);
@@ -867,11 +868,31 @@ async fn check_rulesets<E: GhExecutor>(
     let mut messages = audit.errors;
     messages.extend(audit.warnings);
     messages.extend(audit.details);
-    CheckResult {
+    let audit_result = CheckResult {
         name,
         status,
         detail: messages.join("; "),
-    }
+    };
+    let result = gh
+        .delivery_evidence(repo, branch, &cfg.merge, rules)
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|evidence| evidence.check(cfg, branch));
+    let (status, detail) = match result {
+        Ok(()) => (
+            CheckStatus::Pass,
+            format!("verified target, operations and actor grants on {branch}"),
+        ),
+        Err(reason) => (CheckStatus::Fail, format!("{branch}: {reason}")),
+    };
+    vec![
+        audit_result,
+        CheckResult {
+            name: "delivery_capabilities".into(),
+            status,
+            detail,
+        },
+    ]
 }
 
 async fn inspect_rulesets<E: GhExecutor>(
@@ -984,7 +1005,7 @@ fn draft_sensitive_workflow(root: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
     out.push(CheckResult {
         name: "config".to_string(),
         status: CheckStatus::Pass,
@@ -999,6 +1020,24 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
                 .config
                 .resolved_model(fabrica_core::stage::Stage::Review),
         ),
+    });
+
+    let merge = &loaded.config.merge;
+    let (status, detail) = match merge.check_runner_support() {
+        Ok(()) => (
+            CheckStatus::Pass,
+            format!(
+                "merge.mode: {}, merge.update_branch: {}",
+                serde_json::json!(merge.mode),
+                serde_json::json!(merge.update_branch)
+            ),
+        ),
+        Err(detail) => (CheckStatus::Fail, detail.into()),
+    };
+    out.push(CheckResult {
+        name: "merge_policy".into(),
+        status,
+        detail,
     });
 
     match loaded.config.check_runner_min_version(runner_semver) {
@@ -1147,7 +1186,7 @@ fn evaluate_trusted_agent_logins_check(actor_login: &str, config: &FabricaConfig
             name,
             status: CheckStatus::Pass,
             detail: format!(
-                "authenticated as non-[bot] actor @{actor_login} (no explicit agents.trusted_logins peer allowlist required)"
+                "@{actor_login} has no configured peers; this is valid for a single agent. In a multi-agent GH_TOKEN pool, list all automated peers (not human reviewers) in agents.trusted_logins, FABRICA_TRUSTED_AGENT_LOGINS or repeated --trusted-agent-login flags for re-review and human-only routing"
             ),
         }
     }
@@ -1159,7 +1198,12 @@ async fn check_cli_version(
     min_required: Version,
 ) -> CheckResult {
     let name = format!("{binary}_version");
-    let output = match Command::new(binary).args(args).output().await {
+    let output = match Command::new(binary)
+        .args(args)
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
+        .output()
+        .await
+    {
         Ok(o) => o,
         Err(e) => {
             return CheckResult {
@@ -1206,7 +1250,12 @@ async fn check_cli_version(
 
 async fn check_copilot_help_flags(options: CopilotProbeOptions) -> CheckResult {
     let name = "copilot_flags".to_string();
-    let output = match Command::new("copilot").arg("--help").output().await {
+    let output = match Command::new("copilot")
+        .arg("--help")
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
+        .output()
+        .await
+    {
         Ok(o) => o,
         Err(e) => {
             return CheckResult {
@@ -1542,6 +1591,7 @@ async fn resolve_target_repo<E: GhExecutor>(
 
 pub(crate) async fn parse_origin_remote_repo(repo_dir: &Path) -> Option<String> {
     let out = Command::new("git")
+        .env_remove(TELEMETRY_READ_TOKEN_ENV)
         .arg("-C")
         .arg(repo_dir)
         .args(["remote", "get-url", "origin"])
@@ -1866,7 +1916,7 @@ mod tests {
         std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
         std::fs::write(
             seed.join(".fabrica/config.yml"),
-            "version: 1\nrepo: acme/demo\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
+            "version: 1\nrepo: acme/demo\nmerge: {mode: merge_queue}\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
         )
         .unwrap();
         run_git(&seed, &["add", ".fabrica/config.yml"]);
@@ -1905,6 +1955,15 @@ mod tests {
         .await;
 
         assert_eq!(outcome.report.default_branch.as_deref(), Some("master"));
+        let policy: Vec<_> = outcome
+            .report
+            .checks
+            .iter()
+            .filter(|c| c.name == "merge_policy")
+            .collect();
+        assert_eq!(policy.len(), 1);
+        assert_eq!(policy[0].status, CheckStatus::Fail);
+        assert!(policy[0].detail.contains("merge_queue"));
         assert!(
             outcome
                 .report
@@ -2315,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers_or_non_bot() {
+    fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers() {
         let empty_cfg = FabricaConfig::default();
 
         let bot_no_peers =
@@ -2339,8 +2398,26 @@ mod tests {
             evaluate_trusted_agent_logins_check("acme-agent-alejandro[bot]", &pool_cfg);
         assert_eq!(bot_with_peer.status, CheckStatus::Pass);
         assert!(bot_with_peer.detail.contains("1 trusted peer"));
+    }
 
-        let human_no_peers = evaluate_trusted_agent_logins_check("agent-alpha", &empty_cfg);
-        assert_eq!(human_no_peers.status, CheckStatus::Pass);
+    #[test]
+    fn trusted_agent_logins_check_explains_machine_user_pools_without_requiring_peers() {
+        let mut config = FabricaConfig::default();
+        for logins in [vec![], vec!["Agent-Alpha".to_string()]] {
+            config.agents.trusted_logins = logins;
+            let check = evaluate_trusted_agent_logins_check("agent-alpha", &config);
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert!(check.detail.contains("single agent"));
+            assert!(check.detail.contains("multi-agent GH_TOKEN"));
+            assert!(check.detail.contains("all automated peers"));
+            assert!(check.detail.contains("not human reviewers"));
+            assert!(check.detail.contains("agents.trusted_logins"));
+        }
+
+        config.agents.trusted_logins = vec!["Agent-Alpha".to_string(), "agent-beta".to_string()];
+        let check = evaluate_trusted_agent_logins_check("agent-alpha", &config);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.detail.contains("1 trusted peer"));
+        assert!(!check.detail.contains("single agent"));
     }
 }

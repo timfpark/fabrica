@@ -533,6 +533,17 @@ pub struct NeedsHumanUnlabelEvent {
     pub created_at: DateTime<Utc>,
 }
 
+impl NeedsHumanUnlabelEvent {
+    pub fn is_authorized_reset(&self, pr_author: &str, policy: &TrustedActorPolicy) -> bool {
+        self.label == NEEDS_HUMAN_LABEL
+            && !self.actor_login.trim().is_empty()
+            && !self.actor_login.eq_ignore_ascii_case(pr_author)
+            && self.actor_has_write_permission
+            && !is_bot_login(&self.actor_login)
+            && !policy.is_in_trusted_pool(&self.actor_login)
+    }
+}
+
 /// Effective deduplicated attempt counts for a PR after applying ADR 0016 trust verification,
 /// author/peer role filtering, `needs-human` reset windowing, and SHA/comment deduplication.
 #[derive(Debug, Clone, PartialEq)]
@@ -560,11 +571,7 @@ pub fn evaluate_pr_attempt_counts(
 ) -> PrAttemptCountsEvaluation {
     let reset_at = timeline_events
         .iter()
-        .filter(|ev| ev.label == NEEDS_HUMAN_LABEL)
-        .filter(|ev| !ev.actor_login.eq_ignore_ascii_case(pr_author))
-        .filter(|ev| ev.actor_has_write_permission)
-        .filter(|ev| !is_bot_login(&ev.actor_login))
-        .filter(|ev| !policy.is_in_trusted_pool(&ev.actor_login))
+        .filter(|ev| ev.is_authorized_reset(pr_author, policy))
         .filter(|ev| {
             !bot_exclusions
                 .iter()

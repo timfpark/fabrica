@@ -41,11 +41,7 @@ pub fn render(
         .issue_comments
         .into_iter()
         .enumerate()
-        .map(|(i, body)| CommentEntry {
-            id: (i + 1).to_string(),
-            resolved: false,
-            body,
-        })
+        .map(|(i, body)| CommentEntry::new((i + 1).to_string(), false, body))
         .collect();
     fixture.changed_files.append(&mut ctx.changed_files);
     ctx.changed_files = fixture.changed_files;

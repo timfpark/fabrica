@@ -1,6 +1,6 @@
 use crate::backlog::{BacklogCoordinator, BacklogMutationOutcome};
 use crate::backlog_lock::{LockRuntime, SystemLockRuntime};
-use crate::gh::{GhClient, GhError, GhExecutor, GhIssue, GhPullRequest};
+use crate::gh::{GhClient, GhError, GhExecutor, GhIssue, GhPullRequest, IssueCreation};
 use crate::prerequisites::PrerequisiteResolver;
 use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
@@ -8,12 +8,14 @@ use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
-    IssueAssignmentEvent, MergePullRequestResult, ReviewRequestOutcome,
+    IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
+    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, Tier1Backlog,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
-    BacklogMutation, ClaimConwipLimit, DependencySource, PrerequisiteStateEvaluation,
-    WorkGraphCapabilities, evaluate_live_prerequisite_state, parse_backlog_document,
+    BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
+    PrerequisiteStateEvaluation, WorkGraphCapabilities, evaluate_live_prerequisite_state,
+    parse_backlog_document,
 };
 use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
@@ -29,7 +31,7 @@ use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
 use serde_json::{Map, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -37,6 +39,8 @@ pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
     let author = raw.author();
     AgentIssue {
         number: raw.number,
+        database_id: raw.id,
+        issue_type: raw.issue_type.map(|t| t.name),
         title: raw.title,
         body: raw.body.unwrap_or_default(),
         state: raw.state,
@@ -195,6 +199,25 @@ impl<E: GhExecutor> GitHubAgentAdapter<E> {
 }
 
 impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
+    fn delivery_evidence<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        config: &'a FabricaConfig,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryEvidence, AgentPortError>> {
+        Box::pin(async move {
+            let rules = self
+                .gh
+                .get_branch_rules(repo, branch)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            self.gh
+                .delivery_evidence(repo, branch, &config.merge, rules)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn get_parent_chain<'a>(
         &'a self,
         repo: &'a str,
@@ -208,15 +231,15 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
-    fn latest_label_actor<'a>(
+    fn latest_label_application<'a>(
         &'a self,
         repo: &'a str,
         issue_number: u64,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Option<fabrica_core::routing::Actor>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Option<LabelApplication>, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .latest_label_actor(repo, issue_number, label)
+                .latest_label_application(repo, issue_number, label)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
@@ -530,7 +553,15 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .get_pr_uncached(repo, pr_number)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            Ok(map_pr_detail(raw))
+            let same_repo = [&raw.head, &raw.base].iter().all(|reference| {
+                reference
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+            });
+            let mut detail = map_pr_detail(raw);
+            detail.pr.is_fork = !same_repo;
+            Ok(detail)
         })
     }
 
@@ -652,6 +683,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .get_needs_human_unlabel_events(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn needs_human_history<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<NeedsHumanEvent>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .needs_human_history(repo, number)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
@@ -780,6 +824,81 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn close_superseded_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .close_issue_with_reason(repo, issue_number, "not_planned")
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn list_decomposition_candidates<'a>(
+        &'a self,
+        repo: &'a str,
+        posted: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+        Box::pin(async move {
+            let issues = self
+                .gh
+                .list_decomposition_candidates(repo, posted)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            Ok(issues.into_iter().map(map_issue).collect())
+        })
+    }
+
+    fn create_decomposition_child<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        issue_type: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .create_issue_with_options(
+                    repo,
+                    title,
+                    body,
+                    labels,
+                    IssueCreation {
+                        issue_type,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn apply_issue_link<'a>(
+        &'a self,
+        repo: &'a str,
+        link: IssueLinkMutation,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            match link {
+                IssueLinkMutation::AddSubIssue { parent, child_id } => {
+                    self.gh.add_sub_issue(repo, parent, child_id).await
+                }
+                IssueLinkMutation::AddBlockedBy { issue, blocker_id } => {
+                    self.gh.add_blocked_by(repo, issue, blocker_id).await
+                }
+                IssueLinkMutation::RemoveBlockedBy { issue, blocker_id } => {
+                    self.gh.remove_blocked_by(repo, issue, blocker_id).await
+                }
+            }
+            .map(|_| ())
+            .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn create_issue<'a>(
         &'a self,
         repo: &'a str,
@@ -841,6 +960,25 @@ impl<E: GhExecutor> GitHubBacklogAdapter<E, SystemLockRuntime> {
 }
 
 impl<E: GhExecutor, R: LockRuntime + Clone> GitHubBacklogAdapter<E, R> {
+    fn report_schema_error(
+        &self,
+        corr: &CorrelationContext,
+        backlog_issue_number: u64,
+        error: &BacklogSchemaError,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("backlog_issue".to_string(), json!(backlog_issue_number));
+        fields.insert("reason_code".to_string(), json!(error.reason_code()));
+        fields.insert("details".to_string(), json!(error.details()));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Error,
+            events::BACKLOG_SCHEMA_ERROR,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn with_runtime(
         gh: Arc<GhClient<E>>,
@@ -880,7 +1018,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         repo: &'a str,
         target: &'a BacklogTarget,
         label: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Vec<LabeledBacklogItem>, AgentPortError>> {
         Box::pin(async move {
             let backlog = require_issue_target(target)?;
             let (issues, _) = self
@@ -891,7 +1029,10 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             if issues.is_empty() {
                 return Ok(Vec::new());
             }
-            let numbers: BTreeSet<_> = issues.into_iter().map(|issue| issue.number).collect();
+            let mut labeled: BTreeMap<_, _> = issues
+                .into_iter()
+                .map(|issue| (issue.number, issue.labels))
+                .collect();
             let issue = self
                 .gh
                 .get_issue(repo, backlog)
@@ -904,12 +1045,13 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             };
             Ok(doc
                 .valid_rows()
-                .filter(|(_, row)| {
-                    row.issue_number != backlog && numbers.contains(&row.issue_number)
-                })
-                .map(|(_, row)| EligibleBacklogItem {
-                    issue_number: row.issue_number,
-                    subsystems: row.subsystems.clone(),
+                .filter(|(_, row)| row.issue_number != backlog)
+                .filter_map(|(_, row)| {
+                    let labels = labeled.remove(&row.issue_number)?;
+                    Some(LabeledBacklogItem {
+                        row: row.clone(),
+                        labels: labels.into_iter().map(|label| label.name).collect(),
+                    })
                 })
                 .collect())
         })
@@ -951,17 +1093,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             let doc = match parse_backlog_document(&body, Some(repo)) {
                 Ok(doc) => doc,
                 Err(schema_err) => {
-                    let mut fields = Map::new();
-                    fields.insert("backlog_issue".to_string(), json!(backlog_issue_number));
-                    fields.insert("reason_code".to_string(), json!(schema_err.reason_code()));
-                    fields.insert("details".to_string(), json!(schema_err.details()));
-                    self.telemetry.emit(LogRecord::new(
-                        LogLevel::Error,
-                        events::BACKLOG_SCHEMA_ERROR,
-                        corr,
-                        Utc::now(),
-                        fields,
-                    ));
+                    self.report_schema_error(corr, backlog_issue_number, &schema_err);
                     return Ok(BacklogScanResult::MarkdownSchemaError(schema_err));
                 }
             };
@@ -1086,12 +1218,12 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         })
     }
 
-    fn list_owned_backlog_issues<'a>(
+    fn tier1_backlog<'a>(
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
         owner_login: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<Tier1Backlog, AgentPortError>> {
         Box::pin(async move {
             let backlog_issue_number = require_issue_target(target)?;
             let issue = self
@@ -1100,33 +1232,20 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
             let body = issue.body.unwrap_or_default();
-            let Ok(doc) = parse_backlog_document(&body, Some(repo)) else {
-                return Ok(Vec::new());
-            };
-            let normalized_owner = owner_login.trim().trim_start_matches('@');
-            let mut owned = Vec::new();
-            for row in &doc.rows {
-                let Some(conwip_owner) = row.conwip_owner.as_deref() else {
-                    continue;
-                };
-                if !conwip_owner
-                    .trim()
-                    .trim_start_matches('@')
-                    .eq_ignore_ascii_case(normalized_owner)
-                {
-                    continue;
-                }
-                if let Some(issue_number) = row.parsed_issue_number() {
-                    let subsystems = doc
-                        .find_valid_row(issue_number)
-                        .map_or_default(|(_, _, v)| v.subsystems.clone());
-                    owned.push(EligibleBacklogItem {
-                        issue_number,
-                        subsystems,
-                    });
+            match parse_backlog_document(&body, Some(repo)) {
+                Ok(doc) => Ok(Tier1Backlog::from_document(&doc, owner_login)),
+                Err(error) => {
+                    let corr = CorrelationContext {
+                        repo: repo.into(),
+                        agent: self.holder.clone(),
+                        run_id: self.run_id.clone(),
+                        ..Default::default()
+                    };
+                    self.report_schema_error(&corr, backlog_issue_number, &error);
+                    // Without a usable table, existing PRs can still resume by authorship.
+                    Ok(Tier1Backlog::default())
                 }
             }
-            Ok(owned)
         })
     }
 
@@ -1315,13 +1434,11 @@ mod tests {
             .list_labeled_backlog_items("example-org/example-repo", &target, "needs-clarification")
             .await
             .unwrap();
-        assert_eq!(
-            labeled,
-            [EligibleBacklogItem {
-                issue_number: 14,
-                subsystems: vec!["core".into()]
-            }]
-        );
+        assert_eq!(labeled.len(), 1);
+        assert_eq!(labeled[0].row.issue_number, 14);
+        assert_eq!(labeled[0].row.subsystems, ["core"]);
+        assert_eq!(labeled[0].row.outcome, "Blocked");
+        assert_eq!(labeled[0].labels, ["needs-clarification"]);
     }
 
     #[tokio::test]
@@ -1401,6 +1518,10 @@ mod tests {
                         }
                     },
                     "i100": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    },
+                    "i101": {
                         "__typename": "Issue", "state": "OPEN", "stateReason": null,
                         "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
                     }

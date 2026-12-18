@@ -1,3 +1,22 @@
+.explanations {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.explanations section {
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.explanations p {
+  margin: var(--space-2) 0 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
 .spanBadge {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
