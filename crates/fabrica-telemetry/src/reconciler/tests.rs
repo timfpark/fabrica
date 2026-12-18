@@ -72,6 +72,7 @@ struct MockGitHubState {
     issue_snapshots: HashMap<(String, u64), (GitHubIssueSnapshot, String)>,
     issue_errors: HashMap<(String, u64), GitHubTimelineClientError>,
     pr_snapshots: HashMap<(String, u64), (GitHubPrSnapshot, String)>,
+    pr_not_modified: usize,
     timelines: HashMap<(String, u64), (Vec<StoredGitHubTimelineEvent>, String)>,
     timeline_errors: HashMap<(String, u64), GitHubTimelineClientError>,
     recent_issues: HashMap<String, (Vec<GitHubIssueSnapshot>, String)>,
@@ -236,6 +237,7 @@ impl GitHubTimelineClient for MockGitHubTimelineClient {
                 return Err(GitHubTimelineClientError::Request("not found".to_string()));
             };
             if etag == Some(current_etag.as_str()) {
+                st.pr_not_modified += 1;
                 return Ok(ConditionalResponse::NotModified);
             }
             Ok(ConditionalResponse::Modified {
@@ -2137,20 +2139,7 @@ async fn authoritative_connected_pr_reconciles_merge_without_runner_events() {
         }],
         "\"tl-21\"",
     );
-    client.set_pr_snapshot(
-        "octo/demo",
-        GitHubPrSnapshot {
-            number: 223,
-            state: "closed".to_string(),
-            created_at: dt("2026-12-11T10:00:00Z"),
-            merged_at: Some(dt("2026-12-11T11:00:00Z")),
-            merged_by: Some("maintainer".to_string()),
-            merge_commit_sha: Some("ffffffffffffffffffffffffffffffffffffffff".to_string()),
-            closed_at: Some(dt("2026-12-11T11:00:00Z")),
-            updated_at: dt("2026-12-11T11:00:00Z"),
-        },
-        "\"pr-223\"",
-    );
+    client.set_pr_snapshot("octo/demo", merged_pr_snapshot(), "\"pr-223\"");
 
     let reconciler = GitHubTimelineReconciler::new(
         Arc::clone(&store),
@@ -2186,6 +2175,144 @@ async fn authoritative_connected_pr_reconciles_merge_without_runner_events() {
     );
     assert_eq!(second.lifecycle.merged_at, Some(dt("2026-12-11T11:00:00Z")));
     assert_eq!(second.lifecycle.merged_by.as_deref(), Some("maintainer"));
+}
+
+fn merged_pr_snapshot() -> GitHubPrSnapshot {
+    let merged = dt("2026-12-11T11:00:00Z");
+    GitHubPrSnapshot {
+        number: 223,
+        state: "closed".into(),
+        created_at: dt("2026-12-11T10:00:00Z"),
+        merged_at: Some(merged),
+        merged_by: Some("maintainer".into()),
+        merge_commit_sha: Some("f".repeat(40)),
+        closed_at: Some(merged),
+        updated_at: merged,
+    }
+}
+
+async fn reconcile_link(
+    reconciler: &GitHubTimelineReconciler<LifecycleStoreSpy, MockGitHubTimelineClient>,
+    issue: u64,
+    pr: Option<u64>,
+) -> IssueLifecycleSummary {
+    let repo = "octo/demo";
+    let link = StoredGitHubTimelineEvent {
+        repo: repo.into(),
+        entity_type: "issue".into(),
+        entity_number: issue,
+        github_event_id: format!("xref-{issue}"),
+        event_type: if pr.is_some() {
+            "connected".into()
+        } else {
+            "cross-referenced".into()
+        },
+        actor: None,
+        label_name: None,
+        pr_number: pr,
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: dt("2026-12-11T10:30:00Z"),
+    };
+    reconciler
+        .client
+        .set_timeline(repo, issue, vec![link], &format!("timeline-{pr:?}"));
+    reconciler
+        .reconcile_issue(
+            repo,
+            issue,
+            Some(&open_snapshot(issue)),
+            dt("2026-12-11T11:05:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .lifecycle
+}
+
+fn assert_merged_pr(lifecycle: &IssueLifecycleSummary) {
+    let pr = merged_pr_snapshot();
+    assert_eq!(lifecycle.pr_number, Some(pr.number));
+    assert_eq!(lifecycle.pr_opened_at, Some(pr.created_at));
+    assert_eq!(lifecycle.merged_at, pr.merged_at);
+    assert_eq!(lifecycle.merged_by, pr.merged_by);
+    assert_eq!(lifecycle.status, IssueLifecycleStatus::Merged);
+}
+
+#[tokio::test]
+async fn cached_pr_snapshot_populates_each_linked_issue_and_keeps_conditional_polling() {
+    let reconciler = spy_reconciler();
+    reconciler
+        .client
+        .set_pr_snapshot("octo/demo", merged_pr_snapshot(), "merged");
+    for issue in [21, 22, 22] {
+        assert_merged_pr(&reconcile_link(&reconciler, issue, Some(223)).await);
+    }
+    assert!(reconciler.client.state.lock().unwrap().pr_not_modified > 0);
+}
+
+#[tokio::test]
+async fn cached_pr_snapshot_restores_a_previously_rejected_link() {
+    let reconciler = spy_reconciler();
+    reconciler
+        .client
+        .set_pr_snapshot("octo/demo", merged_pr_snapshot(), "merged");
+    assert_merged_pr(&reconcile_link(&reconciler, 21, Some(223)).await);
+
+    let rejected = reconcile_link(&reconciler, 21, None).await;
+    assert_eq!(rejected.pr_number, None);
+    assert_eq!(rejected.pr_opened_at, None);
+    assert_eq!(rejected.merged_at, None);
+    assert_eq!(rejected.merged_by, None);
+    assert_eq!(rejected.status, IssueLifecycleStatus::Open);
+
+    assert_merged_pr(&reconcile_link(&reconciler, 21, Some(223)).await);
+}
+
+#[tokio::test]
+async fn cached_pr_snapshot_advances_independently_for_each_issue() {
+    let reconciler = spy_reconciler();
+    let repo = "octo/demo";
+    let opened = dt("2026-12-11T09:30:00Z");
+    let open = GitHubPrSnapshot {
+        number: 223,
+        state: "open".into(),
+        created_at: merged_pr_snapshot().created_at,
+        merged_at: None,
+        merged_by: None,
+        merge_commit_sha: None,
+        closed_at: None,
+        updated_at: dt("2026-12-11T10:00:00Z"),
+    };
+    reconciler
+        .client
+        .set_pr_snapshot(repo, open.clone(), "open");
+    let lifecycle = reconcile_link(&reconciler, 22, Some(223)).await;
+    assert_eq!(lifecycle.status, IssueLifecycleStatus::AwaitingReview);
+
+    // Issue 21 observes the merge before issue 22 refreshes its open PR.
+    reconciler
+        .client
+        .set_pr_snapshot(repo, merged_pr_snapshot(), "merged");
+    for issue in [21, 22] {
+        assert_merged_pr(&reconcile_link(&reconciler, issue, Some(223)).await);
+    }
+
+    reconciler.client.set_pr_snapshot(
+        repo,
+        GitHubPrSnapshot {
+            number: 224,
+            created_at: opened,
+            ..open
+        },
+        "open",
+    );
+    let changed = reconcile_link(&reconciler, 22, Some(224)).await;
+    assert_eq!(changed.pr_number, Some(224));
+    assert_eq!(changed.pr_opened_at, Some(opened));
+    assert_eq!(changed.merged_at, None);
+    assert_eq!(changed.merged_by, None);
+    assert_eq!(changed.status, IssueLifecycleStatus::AwaitingReview);
 }
 
 fn pre_seeded_backlog_lifecycle(repo: &str, issue_number: u64) -> IssueLifecycleSummary {
