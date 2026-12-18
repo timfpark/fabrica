@@ -1,5 +1,5 @@
 ---
-title: "ADR 0031: Delivery Efficiency Analytics and Incremental Topology Rollout"
+title: "ADR 0032: Delivery Efficiency Analytics and Incremental Topology Rollout"
 description: Define how Issues and Factory Metrics measure delivery, effort, cost, quality and delays before introducing a workflow catalog
 ms.date: 2026-12-18
 ms.topic: concept
