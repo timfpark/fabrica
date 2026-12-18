@@ -348,7 +348,7 @@ async fn check_stage5_relink(
         FakeRuntime::new(),
         RecordingTelemetry::new(),
     );
-    let outcome = runner.run_once().await.unwrap();
+    let outcome = Box::pin(runner.run_once()).await.unwrap();
     let state = github.0.lock().unwrap();
     assert!(state.closing_issues_on_check.is_empty());
     assert_eq!(outcome, expected);

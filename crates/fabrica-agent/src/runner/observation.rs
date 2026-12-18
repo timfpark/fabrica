@@ -524,6 +524,9 @@ impl Sweep<'_> {
             }
             AuthoredPrDecision::WaitForCi => ("wait", "ci"),
             AuthoredPrDecision::WaitForPeer => ("wait", "peer"),
+            AuthoredPrDecision::Foreground(ForegroundReason::BaseSync) => {
+                ("foreground", "base_sync")
+            }
             AuthoredPrDecision::Foreground(ForegroundReason::CiFailure) => {
                 ("foreground", "ci_failure")
             }
