@@ -292,6 +292,12 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 
 Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
 
+**Receiver availability:** The [router library](../crates/fabrica-telemetry/README.md) supports signed deliveries. The shipped `fabrica-telemetry-api` does not yet run a receipt drainer and leaves ingress disabled. Verify that `POST /v1/webhooks/github` returns `404` on the private listener. Do not expose the service or enable delivery to it.
+
+For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
+
+Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
+
 **New read-only App:** Prepare an HTTPS receiver and a private output directory outside Git first. Preview the subscription, then repeat without `--dry-run` and confirm creation and installation in GitHub. Omit `--readonly-only` to provision writers too; their hooks remain inactive.
 
 ```bash

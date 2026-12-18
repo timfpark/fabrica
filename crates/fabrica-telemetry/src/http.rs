@@ -46,6 +46,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use utoipa::{IntoParams, ToSchema};
 
+pub(crate) mod github_webhook;
+pub use github_webhook::{GitHubWebhookReceiver, WebhookOutcomeCounts};
+
 /// Maximum HTTP request body size accepted by ingestion endpoints (8 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -213,6 +216,8 @@ pub struct TelemetryServerConfig {
     pub stream_heartbeat_interval: Duration,
     /// Optional shared live notification hub (created automatically when `None`).
     pub event_hub: Option<TelemetryEventHub>,
+    /// No webhook route is installed unless an App receiver is supplied.
+    pub github_webhook: Option<Arc<GitHubWebhookReceiver>>,
     /// Optional graceful-shutdown signal (`true` when shutdown is requested) used to close
     /// active `GET /v1/stream/events` streams so `axum::serve(...).with_graceful_shutdown(...)`
     /// can exit cleanly.
@@ -228,6 +233,7 @@ impl std::fmt::Debug for TelemetryServerConfig {
             .field("stream_replay_window", &self.stream_replay_window)
             .field("stream_heartbeat_interval", &self.stream_heartbeat_interval)
             .field("event_hub", &self.event_hub)
+            .field("github_webhook_enabled", &self.github_webhook.is_some())
             .field("shutdown_present", &self.shutdown.is_some())
             .finish()
     }
@@ -242,6 +248,7 @@ impl Default for TelemetryServerConfig {
             stream_replay_window: DEFAULT_REPLAY_WINDOW,
             stream_heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             event_hub: None,
+            github_webhook: None,
             shutdown: None,
         }
     }
@@ -567,10 +574,13 @@ fn write_rejection_warning(mut writer: impl std::io::Write, warning: &serde_json
 fn build_router_with_warning_sink(
     store: Arc<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
-    redactor: SecretRedactor,
+    mut redactor: SecretRedactor,
     config: TelemetryServerConfig,
     warning_sink: impl Fn(serde_json::Value) + Send + Sync + 'static,
 ) -> Router {
+    if let Some(receiver) = &config.github_webhook {
+        redactor.register(&receiver.secret);
+    }
     let event_hub = config.event_hub.unwrap_or_default();
     let ingestion = TelemetryIngestionService::new(Arc::clone(&store))
         .with_redactor(redactor.clone())
@@ -640,11 +650,18 @@ fn build_router_with_warning_sink(
             require_read_auth,
         ));
 
-    let v1_routes = Router::new()
+    let mut v1_routes = Router::new()
         .route("/health", get(health_handler))
         .nest("/ingest", ingest_routes)
         .merge(read_routes)
         .fallback(v1_not_found_handler);
+
+    if let Some(receiver) = config.github_webhook {
+        v1_routes = v1_routes.route(
+            "/webhooks/github",
+            post(github_webhook::github_webhook_handler).layer(axum::Extension(receiver)),
+        );
+    }
 
     Router::new()
         .nest("/v1", v1_routes)

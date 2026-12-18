@@ -199,13 +199,50 @@ pub fn normalize_webhook(
     header: &str,
     body: &[u8],
 ) -> Result<Option<WebhookReceipt>, MalformedWebhook> {
-    let payload: Payload = serde_json::from_slice(body).map_err(|_| MalformedWebhook)?;
-    let Some(event) = payload.event(header)? else {
+    let Some(delivery) = decode_webhook(header, body)? else {
         return Ok(None);
     };
-    let installation_id = payload.installation.ok_or(MalformedWebhook)?.id;
-    let repository = payload.repository.ok_or(MalformedWebhook)?;
+    normalize_delivery(delivery)
+}
+
+/// Keep the signed source available for authorization even for ignored actions
+/// and repository-scoped pings. Only a repository-free ping has no source.
+pub(crate) struct RepositoryWebhook {
+    pub installation_id: NonZeroU64,
+    pub repository_id: NonZeroU64,
+    pub repo: String,
+    event: Option<WebhookEvent>,
+    payload: Payload,
+}
+
+pub(crate) fn decode_webhook(
+    header: &str,
+    body: &[u8],
+) -> Result<Option<RepositoryWebhook>, MalformedWebhook> {
+    let mut payload: Payload = serde_json::from_slice(body).map_err(|_| MalformedWebhook)?;
+    let event = payload.event(header)?;
+    if event.is_none() && payload.repository.is_none() {
+        return Ok(None);
+    }
+    let installation_id = payload.installation.take().ok_or(MalformedWebhook)?.id;
+    let repository = payload.repository.take().ok_or(MalformedWebhook)?;
     validate_repo_slug(&repository.full_name).map_err(|_| MalformedWebhook)?;
+    Ok(Some(RepositoryWebhook {
+        installation_id,
+        repository_id: repository.id,
+        repo: repository.full_name,
+        event,
+        payload,
+    }))
+}
+
+pub(crate) fn normalize_delivery(
+    delivery: RepositoryWebhook,
+) -> Result<Option<WebhookReceipt>, MalformedWebhook> {
+    let Some(event) = delivery.event else {
+        return Ok(None);
+    };
+    let payload = delivery.payload;
     let action = payload
         .action
         .filter(|a| !a.trim().is_empty())
@@ -216,7 +253,7 @@ pub fn normalize_webhook(
 
     let mut facts = Vec::new();
     let mut requires_refresh = false;
-    let repo = repository.full_name;
+    let repo = delivery.repo;
     let wakeup = if let Some(ci) = payload
         .check_run
         .or(payload.check_suite)
@@ -232,7 +269,7 @@ pub fn normalize_webhook(
                 return Ok(None);
             }
         }
-        let pr = ci.unambiguous_pr(repository.id);
+        let pr = ci.unambiguous_pr(delivery.repository_id);
         GitHubWakeup::new(repo, WakeupKind::Ci, None, pr, ci.head_sha)
     } else {
         let (thread, is_pr, number, head_sha) = if let Some(issue) = payload.issue {
@@ -291,8 +328,8 @@ pub fn normalize_webhook(
     }
     .map_err(|_| MalformedWebhook)?;
     Ok(Some(WebhookReceipt {
-        installation_id,
-        repository_id: repository.id,
+        installation_id: delivery.installation_id,
+        repository_id: delivery.repository_id,
         event,
         action,
         wakeup,

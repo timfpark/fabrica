@@ -604,6 +604,11 @@ dependencies = [
  "chrono",
  "fabrica-core",
  "futures-core",
+ "futures-util",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "mime",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -611,6 +616,7 @@ dependencies = [
  "tokio",
  "tower",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
