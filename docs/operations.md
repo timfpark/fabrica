@@ -255,6 +255,15 @@ On the next eligible fix, compare `## Prior finding verification` in the substit
 
 For `denied_or_unsupported`, report the repository, PR, review ID and `status_code` to the operator. For `unknown`, `stale` or `already_superseded`, inspect the PR timeline and refresh the head and **all** review pages. A new push, newer request or absent review is not proof of dismissal. Do not retry the write, switch targets or resolve conversations as a substitute. Bring the original reviewer back to re-review any remaining request, or have an authorized human reconcile it. With no active claim, `polling.blocking_reviewer_timeout_seconds` still bounds the wait. Restarting the substitute does not replay an approval as dismissal authority.
 
+### Recovering a paused peer verification
+
+`review_verification_unrenderable` means the substitute could not start a complete review. The runner removes `needs-review`, places `needs-human` on the PR and attempts the same hold on the linked issue. Check both labels. No approval or dismissal occurred. Restarting the runner or increasing `limits.max_review_failures` does not fix the input.
+
+1. Compare the PR diagnostic with the latest head. Check the full review and reply inventory, trusted reviewer roster and built-in review template (appendices are supported, replacement is not). Never delete evidence to fit. If the inventory cannot be verified, involve the original reviewer or an authorized human.
+2. For overflow, compare required and allowed UTF-8 bytes. Under [ADR 0029](./adrs/0029-bounded-peer-verification.md), substitute reviews allow twice `prompts.budgets.pr_diff_bytes` (131,072 by default). Framed targets and history share `comments_bytes` (49,152). The complete prompt must still fit `total_prompt_bytes` (196,608). Split the change or review the indicated budget on the trusted default branch against the model's capacity. Deploy updated runners across the pool before requeueing.
+3. Confirm the PR is Ready, the latest head has green CI and no unrelated hold or live claim remains. Restore `needs-review` on the PR. Have a non-author human outside the pool with write access or higher clear `needs-human` on the linked issue and then the PR. The PR removal resets the retry window, including failures recorded by older runners. Keep the issue open and preserve author ownership.
+4. Verify a fresh claim and commit-pinned review on that head. For substitution, check the published evidence and [dismissal results](#review-dismissal-access). A new push or a cleared hold is not approval.
+
 ### Cross-model family diversity
 
 By default, implementation and all other non-review stages inherit `models.default: gpt-6.3-astra`. Independent peer code review uses `models.review: gemini-4-neon`. Existing configuration files are not rewritten. To adopt these defaults, set those two values in `.fabrica/config.yml` and remove any stage overrides you no longer need.
