@@ -78,6 +78,16 @@ async function waitForRouteSettled(
   ).toBeVisible();
   await expect(page.getByText(/^Loading /)).toHaveCount(0);
 
+  if (route.path === "/") {
+    await page
+      .getByRole("button", { name: /Show \d+ outstanding handoff/ })
+      .first()
+      .click();
+    await expect(
+      page.getByRole("list", { name: "Outstanding handoffs" }),
+    ).toBeVisible();
+  }
+
   if (route.isKpisView === true) {
     await expect(page.getByTestId("conwip-capacity-bar")).toBeVisible();
     await expect(page.getByTestId("throughput-bar-chart")).toBeVisible();
