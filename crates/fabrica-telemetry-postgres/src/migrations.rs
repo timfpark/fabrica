@@ -101,10 +101,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0017_active_throughput",
         sql: include_str!("../migrations/0017_active_throughput.sql"),
     },
+    Migration {
+        version: 18,
+        name: "0018_delivery_cost",
+        sql: include_str!("../migrations/0018_delivery_cost.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "0019_rework_backfill",
+        sql: include_str!("../migrations/0019_rework_backfill.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 17;
+pub const LATEST_SCHEMA_VERSION: u32 = 19;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.

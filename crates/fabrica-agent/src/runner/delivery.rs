@@ -2,12 +2,17 @@
 
 use super::wakeup::{Poll, PollWait};
 use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
+use fabrica_core::agent::{AgentPortError, DeferralEvidence, EligibleBacklogItem, GitHubAgentPort};
+use fabrica_core::config::EffectiveConflictPolicy;
 use fabrica_core::telemetry::RunnerState;
+use std::time::Duration;
 
 mod checkpoint;
+mod ejection;
 mod pending;
 mod recovery;
 pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
+pub use ejection::{QueueCause, QueueEjection, QueueFailure};
 pub(super) use pending::Pending;
 pub use recovery::Continuation;
 
@@ -19,6 +24,43 @@ pub enum Mode {
     Once,
     Continuous,
     UntilMainUpdate { baseline_sha: Option<String> },
+}
+
+/// Call before taking the lease, only after mandatory eligibility reads succeed.
+/// `None` keeps human priority. Errors abandon the preference; any rate-limit
+/// delay has already been observed, without retrying the optional read.
+pub async fn check_deferral(
+    github: &dyn GitHubAgentPort,
+    repo: &str,
+    policy: EffectiveConflictPolicy,
+    eligible: &[EligibleBacklogItem],
+    winner: u64,
+) -> Result<Option<DeferralEvidence>, AgentPortError> {
+    let Some(skipped) = DeferralEvidence::skipped(policy, eligible, winner) else {
+        return Ok(None);
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut readings = Vec::with_capacity(skipped.len());
+        for row in skipped {
+            let Some(reading) = github.deferral_triage(repo, row.issue_number).await? else {
+                return Ok(None);
+            };
+            if !reading.within_limit(policy) {
+                return Ok(None);
+            }
+            readings.push((row.issue_number, reading));
+        }
+        Ok(DeferralEvidence::verify(
+            repo, policy, eligible, winner, &readings,
+        ))
+    })
+    .await
+    .map_err(|_| AgentPortError::GitHub("deferral triage lookup timed out after 15s".into()))?;
+    // The lookup deadline must not truncate GitHub's Retry-After.
+    if let Err(AgentPortError::GitHubBackoff(delay)) = &result {
+        tokio::time::sleep(*delay).await;
+    }
+    result
 }
 
 /// Run one foreground cycle or reselect from GitHub until shutdown or a safe update exit.

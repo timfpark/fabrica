@@ -18,8 +18,14 @@ use std::sync::LazyLock;
 use uuid::Uuid;
 
 mod revision;
+mod security_review;
 pub use revision::{
     RevisionStatus, RevisionTracker, RunnerRevision, UpdateMode, UpdateObservation,
+};
+pub use security_review::{
+    DeduplicationReason, FindingCap, FindingTarget, SecurityReviewEvent, SecurityReviewFailure,
+    SecurityReviewPhase, SecurityReviewSink, SecurityReviewSkip, VerificationCounts,
+    WatermarkBackend,
 };
 
 /// Default workflow identifier applied when a producer omits `workflow`.
@@ -55,6 +61,10 @@ impl WorkflowId {
     /// Returns the default `feature_delivery` workflow identifier.
     pub fn feature_delivery() -> Self {
         Self(DEFAULT_WORKFLOW.to_string())
+    }
+
+    pub fn security_review() -> Self {
+        Self(crate::topology::SECURITY_REVIEW_WORKFLOW.into())
     }
 
     /// Returns `true` if `s` matches `^[a-z][a-z0-9_-]*$`.
@@ -528,6 +538,16 @@ pub struct CopilotUsage {
 }
 
 impl CopilotUsage {
+    /// Decode credits from stored event fields, not the broader CLI usage-file format.
+    #[must_use]
+    pub fn event_credits(fields: &Map<String, Value>) -> Option<f64> {
+        fields
+            .get("ai_credits")
+            .or_else(|| fields.get("credits"))
+            .and_then(Value::as_f64)
+            .filter(|credits| credits.is_finite() && *credits >= 0.0)
+    }
+
     /// Returns `true` when no usage metric fields were extracted.
     pub const fn is_empty(&self) -> bool {
         self.input_tokens.is_none()
@@ -985,6 +1005,18 @@ pub fn fields_from_serialize<T: Serialize>(payload: &T) -> Map<String, Value> {
 
 /// Canonical ADR 0003 & ADR 0007 event catalog names.
 pub mod events {
+    pub const SECURITY_REVIEW_STARTED: &str = "security_review.started";
+    pub const SECURITY_REVIEW_SCAN_COMPLETED: &str = "security_review.scan_completed";
+    pub const SECURITY_REVIEW_VERIFY_COMPLETED: &str = "security_review.verify_completed";
+    pub const SECURITY_REVIEW_FINDING_FILED: &str = "security_review.finding_filed";
+    pub const SECURITY_REVIEW_FINDING_DEDUPLICATED: &str = "security_review.finding_deduplicated";
+    pub const SECURITY_REVIEW_FINDING_RATE_LIMITED: &str = "security_review.finding_rate_limited";
+    pub const SECURITY_REVIEW_FILING_BLOCKED: &str = "security_review.filing_blocked";
+    pub const SECURITY_REVIEW_WATERMARK_UPDATED: &str = "security_review.watermark_updated";
+    pub const SECURITY_REVIEW_WATERMARK_RESET: &str = "security_review.watermark_reset";
+    pub const SECURITY_REVIEW_SKIPPED: &str = "security_review.skipped";
+    pub const SECURITY_REVIEW_COMPLETED: &str = "security_review.completed";
+    pub const SECURITY_REVIEW_FAILED: &str = "security_review.failed";
     pub const DECOMPOSITION_STARTED: &str = "decomposition.started";
     pub const DECOMPOSITION_CRITIQUE_COMPLETED: &str = "decomposition.critique_completed";
     pub const DECOMPOSITION_PROPOSED: &str = "decomposition.proposed";
@@ -1480,6 +1512,8 @@ impl PrerequisiteAnomalySource {
 pub struct BacklogPrerequisiteAnomalyFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_issue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_number: Option<u64>,
     pub prerequisite_ref: String,
     pub reason_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2409,12 +2443,14 @@ mod tests {
 
         let anomaly_native = BacklogPrerequisiteAnomalyFields {
             backlog_issue: Some(1),
+            project_number: None,
             prerequisite_ref: "#42".to_string(),
             reason_code: "closed_not_planned".to_string(),
             cycle_path: None,
             source: Some(PrerequisiteAnomalySource::NativeBlockedBy),
         };
         let anomaly_val = serde_json::to_value(&anomaly_native).unwrap();
+        assert!(anomaly_val.get("project_number").is_none());
         assert_eq!(anomaly_val[event_fields::SOURCE], "native_blocked_by");
         assert_eq!(
             serde_json::from_value::<BacklogPrerequisiteAnomalyFields>(anomaly_val).unwrap(),
@@ -2429,6 +2465,21 @@ mod tests {
         });
         let legacy: BacklogPrerequisiteAnomalyFields = serde_json::from_value(legacy_val).unwrap();
         assert_eq!(legacy.source, None);
+    }
+
+    #[test]
+    fn prerequisite_anomaly_preserves_project_and_legacy_payloads() {
+        for payload in [
+            serde_json::json!({
+                "project_number": 9, "prerequisite_ref": "#42",
+                "reason_code": "closed_duplicate", "source": "native_blocked_by"
+            }),
+            serde_json::json!({"prerequisite_ref": "#7", "reason_code": "missing_issue"}),
+        ] {
+            let anomaly: BacklogPrerequisiteAnomalyFields =
+                serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(anomaly).unwrap(), payload);
+        }
     }
 
     #[test]

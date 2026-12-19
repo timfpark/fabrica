@@ -65,6 +65,8 @@ const INFRA_FLAKE_LOG_MARKERS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPullRequestDetail {
     pub pr: AgentPullRequest,
+    #[serde(default)]
+    pub base_sha: String,
     pub mergeable: Option<bool>,
     pub mergeable_state: Option<String>,
     pub review_decision: Option<String>,
@@ -5171,6 +5173,7 @@ index 1111111..2222222 100644
         mergeable_state: Option<&str>,
     ) -> AgentPullRequestDetail {
         AgentPullRequestDetail {
+            base_sha: "b".repeat(40),
             pr: AgentPullRequest {
                 number: 411,
                 closing_issues: None,

@@ -36,7 +36,7 @@ pub enum Command {
     /// Run startup health checks (tool versions, Copilot flags, auth decoupling, config, Backlog discovery).
     Doctor(DoctorArgs),
 
-    /// Preview a stage prompt from origin/<default> or an offline local fixture (ADR 0003).
+    /// Preview a stage prompt from origin/<default>, the worktree or an offline fixture.
     RenderPrompt(RenderPromptArgs),
 
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
@@ -231,6 +231,12 @@ pub struct VersionArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PromptSource {
+    Origin,
+    Worktree,
+}
+
 #[derive(Debug, Args)]
 pub struct RenderPromptArgs {
     #[command(flatten)]
@@ -247,6 +253,10 @@ pub struct RenderPromptArgs {
     /// Optional pull request number for PR-scoped stages.
     #[arg(long)]
     pub pr: Option<u64>,
+
+    /// Read guides and prompt overrides from origin/<default> or the local worktree (non-production).
+    #[arg(long, value_enum, default_value = "origin", conflicts_with = "fixture")]
+    pub source: PromptSource,
 
     /// Non-production preview: read issue JSON and local guides/ADRs with built-in templates.
     #[arg(long, value_name = "PATH")]

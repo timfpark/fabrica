@@ -28,6 +28,7 @@ import {
 } from "../../lib/format";
 import { isPositiveInteger } from "../../lib/githubLinks";
 import { buildAgentPath, buildTabHref } from "../../lib/routes";
+import { useCoalescedRefresh } from "../../lib/useCoalescedRefresh";
 import { useShell } from "../../shell/ShellContext";
 import {
   formatAiCredits,
@@ -68,6 +69,7 @@ interface IssueDetailState extends TimelineFetchResult {
 }
 
 const TRACE_RELOAD_DEBOUNCE_MS = 250;
+const TRACE_RELOAD_MAX_WAIT_MS = 1_000;
 const EMPTY_LOOP_CYCLES: readonly LoopCycle[] = [];
 const EMPTY_ENTRIES: ReadonlyArray<TimelineEntry> = [];
 
@@ -217,8 +219,6 @@ export function IssueDetailPage() {
   const activeErrorMessage = isCurrentLoaded ? detailState.errorMessage : null;
   const isLoading = currentIssueKey !== null && !isCurrentLoaded;
 
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
   const awaitingCompletionRef = useRef(true);
 
   useEffect(() => {
@@ -230,48 +230,32 @@ export function IssueDetailPage() {
         !activeEntries.some((entry) => entry.event === "issue.completed"));
   }, [activeSummary, timeline, activeEntries]);
 
-  const applyTimelineResult = useCallback(
-    (
-      requestSeq: number,
-      targetKey: string,
-      result: TimelineFetchResult,
-    ): void => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      setDetailState((prev) => {
-        const retain = result.errorMessage !== null && prev?.key === targetKey;
-        return {
-          key: targetKey,
-          ...result,
-          data: retain ? prev.data : result.data,
-        };
-      });
-    },
-    [],
-  );
-
-  const loadTimeline = useCallback((): Promise<void> => {
-    if (issueNumber === null || repo === null || currentIssueKey === null) {
-      return Promise.resolve();
-    }
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentIssueKey;
-    return fetchIssueTimeline(repo, issueNumber).then((result) => {
-      applyTimelineResult(requestSeq, targetKey, result);
-    });
-  }, [issueNumber, repo, currentIssueKey, applyTimelineResult]);
+  const { refresh: loadTimeline, schedule: scheduleReload } =
+    useCoalescedRefresh(
+      issueNumber === null || repo === null || currentIssueKey === null
+        ? null
+        : {
+            scopeKey: currentIssueKey,
+            debounceMs: TRACE_RELOAD_DEBOUNCE_MS,
+            maxWaitMs: TRACE_RELOAD_MAX_WAIT_MS,
+            load: () => fetchIssueTimeline(repo, issueNumber),
+            onResult: (result) => {
+              setDetailState((prev) => {
+                const retain =
+                  result.errorMessage !== null && prev?.key === currentIssueKey;
+                return {
+                  key: currentIssueKey,
+                  ...result,
+                  data: retain ? prev.data : result.data,
+                };
+              });
+            },
+          },
+    );
 
   useEffect(() => {
-    activeRef.current = true;
-    if (currentIssueKey !== null) {
-      void loadTimeline();
-    }
-    return () => {
-      activeRef.current = false;
-    };
-  }, [currentIssueKey, loadTimeline]);
+    void loadTimeline();
+  }, [loadTimeline]);
 
   useEffect(() => {
     if (issueNumber === null || repo === null) {
@@ -292,14 +276,7 @@ export function IssueDetailPage() {
     if (issueNumber === null || repo === null) {
       return undefined;
     }
-    let reloadTimer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleReload = () => {
-      clearTimeout(reloadTimer);
-      reloadTimer = setTimeout(() => {
-        void loadTimeline();
-      }, TRACE_RELOAD_DEBOUNCE_MS);
-    };
-    const unsubscribe = subscribeToStream((frame) => {
+    return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
         const { record } = frame.data;
         if (
@@ -334,11 +311,7 @@ export function IssueDetailPage() {
         scheduleReload();
       }
     });
-    return () => {
-      clearTimeout(reloadTimer);
-      unsubscribe();
-    };
-  }, [issueNumber, repo, currentIssueKey, subscribeToStream, loadTimeline]);
+  }, [issueNumber, repo, currentIssueKey, subscribeToStream, scheduleReload]);
 
   const handleRetry = useCallback(() => {
     setDetailState(null);

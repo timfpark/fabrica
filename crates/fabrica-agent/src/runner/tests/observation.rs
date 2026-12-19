@@ -261,11 +261,18 @@ impl ObservationPort for Reads {
                 "stall" => return std::future::pending().await,
                 _ => {}
             }
+            let base_moved = self.scenario == Some("base_race") && !pr.is_draft;
+            let merge_state = if self.scenario == Some("behind") {
+                "behind"
+            } else {
+                "clean"
+            };
             Ok(PromotionSnapshot {
                 detail: fabrica_core::convergence::AgentPullRequestDetail {
+                    base_sha: if base_moved { "c" } else { "b" }.repeat(40),
                     pr,
                     mergeable: Some(self.scenario != Some("conflict")),
-                    mergeable_state: Some("clean".into()),
+                    mergeable_state: Some(merge_state.into()),
                     review_decision: matches!(
                         self.scenario,
                         Some("prior_head_request" | "current_head_request")
@@ -274,7 +281,7 @@ impl ObservationPort for Reads {
                     created_at: None,
                 },
                 default_branch: "main".into(),
-                base_sha: "a".repeat(40),
+                base_sha: if base_moved { "c" } else { "b" }.repeat(40),
                 issue_open: true,
                 issue_labels: if self.scenario == Some("issue_hold") {
                     vec!["needs-clarification".into()]
@@ -497,6 +504,7 @@ async fn ready_within_one_minute_during_unrelated_ten_minute_stage() {
         assert_eq!(reads.start.unwrap().elapsed().as_secs(), 600);
         assert_eq!(reads.writes.load(Ordering::SeqCst), 1, "{scenario}");
         assert_eq!(reads.fences.load(Ordering::SeqCst), 2);
+        assert!(is_peer_pr_candidate_for_tier2(&reads.pr(2), "agent-beta"));
         let records = log.events();
         let changes: Vec<_> = records
             .iter()
@@ -534,6 +542,7 @@ async fn enabled_promotion_fails_closed_on_live_ineligibility_and_ambiguous_writ
         "link",
         "author",
         "conflict",
+        "behind",
         "missing",
         "human",
         "no_trace",
@@ -545,6 +554,7 @@ async fn enabled_promotion_fails_closed_on_live_ineligibility_and_ambiguous_writ
         "blocking",
         "current_head_request",
         "race",
+        "base_race",
         "ambiguous",
         "unsupported",
     ] {
@@ -555,9 +565,14 @@ async fn enabled_promotion_fails_closed_on_live_ineligibility_and_ambiguous_writ
         runner.run_loop().await.unwrap();
         let expected = usize::from(matches!(
             scenario,
-            "race" | "ambiguous" | "unsupported" | "vanished"
+            "race" | "base_race" | "ambiguous" | "unsupported" | "vanished"
         ));
         assert_eq!(reads.writes.load(Ordering::SeqCst), expected, "{scenario}");
+        if scenario == "base_race" {
+            assert!(log.events().iter().any(|r| {
+                r.pr_number == Some(2) && r.fields.get("reason") == Some(&json!("promotion_race"))
+            }));
+        }
         assert!(
             !log.events()
                 .iter()
@@ -661,6 +676,10 @@ async fn enabled_once_uses_the_same_live_fence_and_never_replays_ready() {
         }
         let expected = usize::from(matches!(scenario, "success" | "prior_head_request"));
         assert_eq!(reads.writes.load(Ordering::SeqCst), expected, "{scenario}");
+        assert_eq!(
+            is_peer_pr_candidate_for_tier2(&reads.pr(2), "agent-beta"),
+            expected == 1
+        );
         assert_eq!(github.0.lock().unwrap().draft_transitions, []);
         assert_eq!(
             log.events()

@@ -718,6 +718,125 @@ async fn reconciler_respects_explicit_allowlist_vs_dynamic_sqlite_discovery() {
 }
 
 #[tokio::test]
+async fn fleet_escalation_pages_require_read_auth_and_exact_scope() {
+    use reqwest::StatusCode;
+    use serde_json::{Value, json};
+
+    async fn page(request: reqwest::RequestBuilder) -> Value {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    let store = SqliteTelemetryStore::open(&path).unwrap();
+    let now = Utc::now() - ChronoDuration::days(90);
+    let mut triggers = Vec::new();
+    let mut labels = Vec::new();
+    for n in 1..=501 {
+        let mut trigger = LogRecord::new(
+            LogLevel::Info,
+            events::ESCALATION_TRIGGERED,
+            &CorrelationContext {
+                repo: "octo/demo".into(),
+                agent: "a[bot]".into(),
+                pr_number: Some(n),
+                ..Default::default()
+            },
+            now,
+            serde_json::Map::new(),
+        );
+        trigger.event_id = format!("trigger-{n:03}");
+        trigger.fields.insert("url".into(), json!("private"));
+        triggers.push(trigger);
+        labels.push(StoredGitHubTimelineEvent {
+            repo: "octo/demo".into(),
+            entity_type: "pr".into(),
+            entity_number: n,
+            github_event_id: format!("hold-{n}"),
+            event_type: "labeled".into(),
+            label_name: Some("needs-human".into()),
+            actor: None,
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: now,
+        });
+    }
+    store.ingest_events(&triggers).await.unwrap();
+    store.upsert_github_timeline_events(&labels).await.unwrap();
+    let bind = format!("127.0.0.1:{}", free_loopback_port());
+    let _server = spawn_api_server(
+        &bind,
+        &path,
+        &[],
+        &[
+            ("FABRICA_TELEMETRY_INGEST_TOKEN", "ingest-secret"),
+            ("FABRICA_TELEMETRY_READ_TOKEN", "read-secret"),
+        ],
+    );
+    wait_until_healthy(&format!("http://{bind}")).await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("http://{bind}/v1/fleet/escalations");
+    let scope = "repo=octo/demo&agent=a%5Bbot%5D";
+    let read = |query: &str| {
+        client
+            .get(format!("{endpoint}?{query}"))
+            .bearer_auth("read-secret")
+    };
+    let request = client.get(format!("{endpoint}?{scope}"));
+    assert_eq!(
+        request.try_clone().unwrap().send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request
+            .bearer_auth("ingest-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let empty = page(read("repo=octo/demo&agent=other")).await;
+    assert_eq!(empty, json!({"items": [], "total": 0, "issue_count": 0}));
+    let first = page(read("repo=%20octo/demo&agent=a%5Bbot%5D%20")).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 50);
+    assert_eq!(first["total"], 501);
+    assert_eq!(first["issue_count"], 0);
+    assert!(!first.to_string().contains("private"));
+    let large = page(read(&format!("{scope}&limit=999"))).await;
+    assert_eq!(large["items"].as_array().unwrap().len(), 500);
+    let cursor = large["next_cursor"].as_str().unwrap();
+    let last = page(read(scope).query(&[("cursor", cursor)])).await;
+    assert_eq!(last["total"], 501);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["items"][0]["pr_number"], 1);
+    assert!(last.get("next_cursor").is_none());
+    for query in [
+        "agent=a",
+        "repo=octo/demo",
+        "repo=%20&agent=a",
+        "repo=octo/demo&agent=%20",
+        "repo=a&repo=b&agent=a",
+        "repo=a&agent=a&agent=b",
+        "repo=a&agent=a&limit=abc",
+        "repo=a&agent=a&limit=0",
+        "repo=a&agent=a&cursor=",
+        "repo=a&agent=a&cursor=invalid",
+        &format!("repo=octo/demo&agent=b&cursor={cursor}"),
+        &format!("repo=octo/other&agent=a%5Bbot%5D&cursor={cursor}"),
+    ] {
+        assert_eq!(
+            read(query).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn reconciles_original_escalation_threads_through_github_and_sqlite() {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::IntoResponse;
@@ -2396,6 +2515,7 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -2444,6 +2564,7 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -2677,6 +2798,7 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 1_200_000,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -3400,6 +3522,7 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 0,
         unattributed_gap_ms: 300_000,
         rework_ms: 450_000,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 250_000,
         rework_remote_ci_wait_ms: 100_000,
         rework_peer_review_queue_wait_ms: 100_000,
@@ -3445,6 +3568,7 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 1_200_000,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -3490,6 +3614,7 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -4034,6 +4159,7 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -4084,6 +4210,7 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 0,
             unattributed_gap_ms: 300_000,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -4134,6 +4261,7 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 34_200_000,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -4263,6 +4391,7 @@ async fn kpis_summary_and_fleet_http_expose_conwip_capacity_across_single_multi_
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -4506,6 +4635,23 @@ async fn kpis_summary_and_fleet_http_expose_conwip_capacity_across_single_multi_
     assert_eq!(scoped.conwip_capacity.active_conwip, 3);
     assert_eq!(scoped.conwip_capacity.max_active_backlog_items, Some(2));
     assert!(scoped.conwip_capacity.over_capacity);
+
+    for (query, expected) in [
+        ("", &all_kpis.conwip_capacity),
+        ("?repo=octo%2Falpha", &scoped.conwip_capacity),
+    ] {
+        let capacity: serde_json::Value = client
+            .get(format!("http://{addr}/v1/kpis/conwip{query}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(capacity, json!(expected));
+    }
 
     // 4. Existing endpoints remain intact
     let _: LocksHealthResponse = client

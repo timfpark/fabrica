@@ -19,14 +19,18 @@ import {
 } from "../../components";
 import { cx } from "../../lib/cx";
 import { formatDurationMs, formatPercent } from "../../lib/format";
+import { useCoalescedRefresh } from "../../lib/useCoalescedRefresh";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import {
+  buildKpisQuery,
   buildKpisScopeKey,
   CONWIP_SSE_DEBOUNCE_MS,
   CONWIP_SSE_MAX_WAIT_MS,
   formatCredits,
   formatInteger,
   formatTokensPerMerge,
+  kpiSnapshot,
   sortEscalations,
   sumEscalations,
 } from "./kpiHelpers";
@@ -36,58 +40,45 @@ import { ReviewEffectivenessPanel } from "./ReviewEffectivenessPanel";
 import { ThroughputPanel } from "./ThroughputPanel";
 import styles from "./KpisPage.module.css";
 
-interface KpisSummaryState {
-  readonly key: string;
-  readonly summary: KpisSummaryResponse | null;
-  readonly error: string | null;
-}
-
 interface ConwipCapacityState {
-  readonly key: string;
+  readonly repo: string | null;
   readonly capacity: ConwipCapacitySummary | null;
   readonly error: string | null;
 }
 
-async function fetchKpisSummary(
-  repo: string | null,
-  agent: string | null,
-  from: string,
-  to: string,
-): Promise<{
-  readonly data: KpisSummaryResponse | null;
+interface ConwipResult {
+  readonly data: ConwipCapacitySummary | null;
   readonly notFound: boolean;
-  readonly error: string | null;
-}> {
-  const query: { repo?: string; agent?: string; from?: string; to?: string } = {
-    from,
-    to,
-  };
-  if (repo !== null) {
-    query.repo = repo;
-  }
-  if (agent !== null) {
-    query.agent = agent;
-  }
+  readonly errorMessage: string | null;
+}
 
+async function fetchLiveConwip(repo: string | null): Promise<ConwipResult> {
   try {
-    const result = await apiClient.GET("/v1/kpis/summary", {
-      params: { query },
+    const result = await apiClient.GET("/v1/kpis/conwip", {
+      params: { query: repo === null ? {} : { repo } },
     });
-    if (result.data !== undefined) {
-      return { data: result.data, notFound: false, error: null };
-    }
-    return {
-      data: null,
-      notFound: result.response.status === 404,
-      error: `Unable to load KPI summary (HTTP ${result.response.status})`,
-    };
+    return kpiSnapshot(result, "CONWIP capacity");
   } catch {
     return {
       data: null,
       notFound: false,
-      error: "Unable to reach /v1/kpis/summary telemetry endpoint",
+      errorMessage: "Unable to reach /v1/kpis/conwip telemetry endpoint",
     };
   }
+}
+
+function nextConwipState(
+  prev: ConwipCapacityState | null,
+  repo: string | null,
+  result: ConwipResult,
+): ConwipCapacityState {
+  const retainPrevious =
+    result.errorMessage !== null && !result.notFound && prev?.repo === repo;
+  return {
+    repo,
+    capacity: retainPrevious ? prev.capacity : result.data,
+    error: result.errorMessage,
+  };
 }
 
 function FollowupsPanel({
@@ -161,234 +152,89 @@ export function KpisPage() {
     subscribeToRefresh,
   } = useShell();
 
-  const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
-
-  const [summaryState, setSummaryState] = useState<KpisSummaryState | null>(
-    null,
-  );
   const [conwipState, setConwipState] = useState<ConwipCapacityState | null>(
     null,
   );
 
-  const isCurrentScope = summaryState?.key === currentScopeKey;
-  const summary = isCurrentScope ? summaryState.summary : null;
-  const summaryError = isCurrentScope ? summaryState.error : null;
-  const isLoading = !isCurrentScope;
-
-  const isConwipCurrentScope = conwipState?.key === currentScopeKey;
+  const { repo } = filters;
+  const isConwipCurrentScope = conwipState?.repo === repo;
+  if (conwipState !== null && !isConwipCurrentScope) {
+    setConwipState(null);
+  }
   const conwipCapacity = isConwipCurrentScope ? conwipState.capacity : null;
   const conwipError = isConwipCurrentScope ? conwipState.error : null;
   const isConwipLoading = !isConwipCurrentScope;
 
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-  const conwipRequestSeqRef = useRef<number>(0);
-  const conwipInFlightRef = useRef<{
-    readonly key: string;
-    readonly seq: number;
-  } | null>(null);
-  const conwipPendingRefreshRef = useRef<boolean>(false);
-  const conwipDebounceTimerRef = useRef<number | null>(null);
-  const conwipMaxWaitTimerRef = useRef<number | null>(null);
+  const {
+    refresh: refreshLiveConwip,
+    schedule: scheduleConwipRefresh,
+    getIdleSequence: getConwipSequence,
+  } = useCoalescedRefresh({
+    scopeKey: JSON.stringify(repo),
+    debounceMs: CONWIP_SSE_DEBOUNCE_MS,
+    maxWaitMs: CONWIP_SSE_MAX_WAIT_MS,
+    load: () => fetchLiveConwip(repo),
+    onResult: (result) => {
+      setConwipState((prev) => nextConwipState(prev, repo, result));
+    },
+  });
 
-  const clearConwipTimers = useCallback((): void => {
-    if (conwipDebounceTimerRef.current !== null) {
-      window.clearTimeout(conwipDebounceTimerRef.current);
-      conwipDebounceTimerRef.current = null;
-    }
-    if (conwipMaxWaitTimerRef.current !== null) {
-      window.clearTimeout(conwipMaxWaitTimerRef.current);
-      conwipMaxWaitTimerRef.current = null;
-    }
-  }, []);
-
-  const refreshLiveConwip = useCallback(async (): Promise<void> => {
-    const targetKey = currentScopeKey;
-    if (
-      conwipInFlightRef.current !== null &&
-      conwipInFlightRef.current.key === targetKey
-    ) {
-      conwipPendingRefreshRef.current = true;
-      return;
-    }
-
-    let shouldFetch = true;
-    while (shouldFetch) {
-      shouldFetch = false;
-      clearConwipTimers();
-      conwipPendingRefreshRef.current = false;
-      const conwipSeq = conwipRequestSeqRef.current + 1;
-      conwipRequestSeqRef.current = conwipSeq;
-      conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
-      const { from, to } = getTimeBounds();
-
-      let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
-      try {
-        result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
-      } finally {
-        if (conwipInFlightRef.current?.seq === conwipSeq) {
-          conwipInFlightRef.current = null;
-        }
-      }
-
-      if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
-        return;
-      }
-
+  const conwipAtSummaryStart = useRef<number | null>(null);
+  const {
+    data: summary,
+    errorMessage: summaryError,
+    isLoading,
+    refresh: loadKpis,
+    retry: handleRetry,
+  } = useScopedSnapshot({
+    scopeKey: buildKpisScopeKey(filters),
+    subscribeToRefresh,
+    networkErrorMessage: "Unable to reach /v1/kpis/summary telemetry endpoint",
+    load: async () => {
+      conwipAtSummaryStart.current = getConwipSequence();
+      const result = await apiClient.GET("/v1/kpis/summary", {
+        params: { query: buildKpisQuery(filters, getTimeBounds()) },
+      });
+      return kpiSnapshot(result, "KPI summary");
+    },
+    onResult: (result, kind) => {
+      // Only the latest summary reaches here. An overlapping live read owns Band 1.
+      const sequence = conwipAtSummaryStart.current;
+      if (sequence === null || sequence !== getConwipSequence()) return;
       setConwipState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            capacity: result.data.conwip_capacity ?? null,
-            error: null,
-          };
+        // Filter changes only hydrate missing capacity.
+        if (
+          kind === "initial" &&
+          prev?.repo === repo &&
+          prev.capacity !== null
+        ) {
+          return prev;
         }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          capacity: retainPrevious ? prev.capacity : null,
-          error: result.error,
-        };
+        return nextConwipState(prev, repo, {
+          ...result,
+          data: result.data?.conwip_capacity ?? null,
+        });
       });
-
-      if (conwipPendingRefreshRef.current) {
-        conwipPendingRefreshRef.current = false;
-        shouldFetch = true;
-      }
-    }
-  }, [
-    clearConwipTimers,
-    currentScopeKey,
-    filters.repo,
-    filters.agent,
-    getTimeBounds,
-  ]);
-
-  const loadKpis = useCallback(async (): Promise<void> => {
-    clearConwipTimers();
-    conwipPendingRefreshRef.current = false;
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const conwipSeq = conwipRequestSeqRef.current + 1;
-    conwipRequestSeqRef.current = conwipSeq;
-    const targetKey = currentScopeKey;
-    conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
-    const { from, to } = getTimeBounds();
-
-    let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
-    try {
-      result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
-    } finally {
-      if (conwipInFlightRef.current?.seq === conwipSeq) {
-        conwipInFlightRef.current = null;
-      }
-    }
-
-    if (!activeRef.current) {
-      return;
-    }
-    if (requestSeqRef.current === requestSeq) {
-      setSummaryState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            summary: result.data,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          summary: retainPrevious ? prev.summary : null,
-          error: result.error,
-        };
-      });
-    }
-    if (conwipRequestSeqRef.current === conwipSeq) {
-      setConwipState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            capacity: result.data.conwip_capacity ?? null,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          capacity: retainPrevious ? prev.capacity : null,
-          error: result.error,
-        };
-      });
-      if (conwipPendingRefreshRef.current) {
-        conwipPendingRefreshRef.current = false;
-        void refreshLiveConwip();
-      }
-    }
-  }, [
-    clearConwipTimers,
-    currentScopeKey,
-    filters.repo,
-    filters.agent,
-    getTimeBounds,
-    refreshLiveConwip,
-  ]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadKpis();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-      conwipRequestSeqRef.current += 1;
-      conwipInFlightRef.current = null;
-      conwipPendingRefreshRef.current = false;
-      clearConwipTimers();
-    };
-  }, [loadKpis, clearConwipTimers]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadKpis();
-    });
-  }, [subscribeToRefresh, loadKpis]);
+    },
+    onRetry: () => {
+      setConwipState((prev) =>
+        prev?.repo === repo && prev.capacity !== null
+          ? { ...prev, error: null }
+          : null,
+      );
+      void telemetry.refresh();
+    },
+  });
 
   useEffect(() => {
     let completionTimer: number | undefined;
-    const flushConwipRefresh = (): void => {
-      clearConwipTimers();
-      void refreshLiveConwip();
-    };
-
-    const scheduleConwipRefresh = (): void => {
-      if (conwipDebounceTimerRef.current !== null) {
-        window.clearTimeout(conwipDebounceTimerRef.current);
-      }
-      conwipDebounceTimerRef.current = window.setTimeout(
-        flushConwipRefresh,
-        CONWIP_SSE_DEBOUNCE_MS,
-      );
-      if (conwipMaxWaitTimerRef.current === null) {
-        conwipMaxWaitTimerRef.current = window.setTimeout(
-          flushConwipRefresh,
-          CONWIP_SSE_MAX_WAIT_MS,
-        );
-      }
-    };
-
     const unsubscribe = subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
         const { record } = frame.data;
         if (
           completionTimer === undefined &&
           ISSUE_COMPLETION_EVENTS.has(record.event) &&
-          (filters.repo === null || record.repo === filters.repo) &&
+          (repo === null || record.repo === repo) &&
           (filters.agent === null ||
             record.agent === filters.agent ||
             record.event === "issue.completed_reconciled")
@@ -400,20 +246,12 @@ export function KpisPage() {
         }
         return;
       }
-      if (frame.type === SSE_EVENT_FLEET_UPDATED) {
-        if (filters.repo !== null && frame.data.agent.repo !== filters.repo) {
-          return;
-        }
-        scheduleConwipRefresh();
-        return;
-      }
-      if (frame.type === SSE_EVENT_LIFECYCLE_UPDATED) {
-        if (
-          filters.repo !== null &&
-          frame.data.lifecycle.repo !== filters.repo
-        ) {
-          return;
-        }
+      if (
+        (frame.type === SSE_EVENT_FLEET_UPDATED &&
+          (repo === null || frame.data.agent.repo === repo)) ||
+        (frame.type === SSE_EVENT_LIFECYCLE_UPDATED &&
+          (repo === null || frame.data.lifecycle.repo === repo))
+      ) {
         scheduleConwipRefresh();
       }
     });
@@ -421,40 +259,17 @@ export function KpisPage() {
     return () => {
       unsubscribe();
       window.clearTimeout(completionTimer);
-      clearConwipTimers();
     };
-  }, [
-    subscribeToStream,
-    filters.repo,
-    filters.agent,
-    loadKpis,
-    refreshLiveConwip,
-    clearConwipTimers,
-  ]);
-
-  const handleRetry = useCallback(() => {
-    setSummaryState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.summary !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    setConwipState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    void loadKpis();
-    void telemetry.refresh();
-  }, [currentScopeKey, loadKpis, telemetry]);
+  }, [subscribeToStream, repo, filters.agent, loadKpis, scheduleConwipRefresh]);
 
   const handleConwipRetry = useCallback(() => {
     setConwipState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+      prev?.repo === repo && prev.capacity !== null
         ? { ...prev, error: null }
         : null,
     );
     void refreshLiveConwip();
-  }, [currentScopeKey, refreshLiveConwip]);
+  }, [repo, refreshLiveConwip]);
 
   const sortedEscalations = useMemo(
     () =>
@@ -522,14 +337,16 @@ export function KpisPage() {
             <StateNotice
               kind="loading"
               title="Loading live floor capacity"
-              description="Fetching repository-scoped CONWIP utilization from /v1/kpis/summary."
+              description="Fetching repository-scoped CONWIP utilization."
             />
           ) : conwipCapacity === null && conwipError !== null ? (
             <StateNotice
               kind="error"
               title="Unable to load live floor capacity"
               description={conwipError}
-              {...(summary !== null ? { onRetry: handleConwipRetry } : {})}
+              {...(isLoading || summary !== null
+                ? { onRetry: handleConwipRetry }
+                : {})}
             />
           ) : conwipCapacity !== null ? (
             <div className={styles["sectionStack"]}>

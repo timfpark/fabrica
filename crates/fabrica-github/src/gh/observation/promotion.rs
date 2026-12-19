@@ -5,6 +5,7 @@ use fabrica_core::agent::{
     AgentPortError, AgentPullRequest, DraftEvent, DraftEventKind, LABEL_NEEDS_REVIEW,
     PromotionSnapshot,
 };
+use fabrica_core::attempt::is_valid_sha40;
 use fabrica_core::backlog::parse_backlog_document;
 use fabrica_core::convergence::AgentPullRequestDetail;
 use fabrica_core::marker::ActorUserType;
@@ -17,7 +18,8 @@ const QUERY: &str = r"query($owner: String!, $name: String!, $number: Int!, $bac
     backlog: issue(number: $backlog) @include(if: $bot) { number body }
     pullRequest(number: $number) {
       id number title body state isDraft author { __typename login }
-      headRefName headRefOid headRepository { nameWithOwner } baseRefName baseRefOid
+      headRefName headRefOid headRepository { nameWithOwner }
+      baseRefName baseRef { name target { oid } }
       mergeable mergeStateStatus reviewDecision autoMergeRequest { enabledAt } mergeQueueEntry { id }
       labels(first: 100) { totalCount nodes { name } }
       latestOpinionatedReviews(first: 100) { totalCount nodes { state commit { oid } } }
@@ -124,20 +126,20 @@ fn history(connection: &Value) -> Option<Vec<DraftEvent>> {
     Some(events)
 }
 
-#[test]
-fn promotion_snapshot_binds_bot_history_to_the_live_backlog_and_unique_closing_issue() {
-    let repo = "example/demo";
+#[cfg(test)]
+fn promotion_data(repo: &str) -> Value {
     let bot = json!({"__typename":"Bot","login":"agent-alpha"});
     let backlog = "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n\
                            |---|-----------|------------|-------|---------|--------------|\n\
                            | 22 | #22 Change | `agent` | `@agent-alpha[bot]` | PR #2 | None |";
-    let mut data = json!({
-        "defaultBranchRef": {"name":"main","target":{"oid":"base"}},
+    let base = json!({"name":"main","target":{"oid":"b".repeat(40)}});
+    json!({
+        "defaultBranchRef": base,
         "backlog":{"number":1,"body":backlog},
         "pullRequest":{
             "number":2, "id":"PR_2", "isDraft":true, "title":"Change", "body":"Closes #22",
             "state":"OPEN", "author":bot, "headRefName":"issue/22-work", "headRefOid":"head",
-            "headRepository":{"nameWithOwner":repo}, "baseRefName":"main", "baseRefOid":"base",
+            "headRepository":{"nameWithOwner":repo}, "baseRefName":"main", "baseRef":base,
             "mergeable":"MERGEABLE", "mergeStateStatus":"DRAFT", "reviewDecision":null,
             "autoMergeRequest":null, "mergeQueueEntry":null,
             "labels":{"totalCount":1,"nodes":[{"name":"needs-review"}]},
@@ -153,7 +155,46 @@ fn promotion_snapshot_binds_bot_history_to_the_live_backlog_and_unique_closing_i
                  "id":"conversion","createdAt":"2026-12-01T00:01:00Z"}
             ]}
         }
-    });
+    })
+}
+
+#[test]
+fn promotion_snapshot_uses_the_live_tip_after_a_clean_default_branch_advance() {
+    let repo = "example/demo";
+    let mut data = promotion_data(repo);
+    data["pullRequest"]["baseRefOid"] = json!("a".repeat(40));
+    let snapshot = parse(&data, repo, Some(1)).expect("both live refs point at the new tip");
+    assert_eq!(snapshot.base_sha, "b".repeat(40));
+}
+
+#[test]
+fn promotion_snapshot_requires_matching_live_default_target_evidence() {
+    let repo = "example/demo";
+    let mut data = promotion_data(repo);
+    data["pullRequest"]["baseRefOid"] = json!("b".repeat(40));
+    for (path, value) in [
+        ("/pullRequest/baseRef", Value::Null),
+        ("/defaultBranchRef", Value::Null),
+        ("/pullRequest/baseRef/target/oid", Value::Null),
+        ("/defaultBranchRef/target/oid", Value::Null),
+        ("/pullRequest/baseRef/target/oid", json!("c".repeat(40))),
+        ("/pullRequest/baseRef/name", json!("release")),
+        ("/pullRequest/baseRefName", json!("release")),
+        ("/defaultBranchRef/name", json!("release")),
+    ] {
+        let mut invalid = data.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(parse(&invalid, repo, Some(1)).is_none(), "{path}");
+    }
+    data["pullRequest"]["baseRef"]["target"]["oid"] = json!("bad");
+    data["defaultBranchRef"]["target"]["oid"] = json!("bad");
+    assert!(parse(&data, repo, Some(1)).is_none());
+}
+
+#[test]
+fn promotion_snapshot_binds_bot_history_to_the_live_backlog_and_unique_closing_issue() {
+    let repo = "example/demo";
+    let mut data = promotion_data(repo);
     let evidence = parse(&data, repo, Some(1)).unwrap();
     assert_eq!(evidence.backlog_owner.as_deref(), Some("agent-alpha[bot]"));
     assert!(evidence.detail.pr.is_authored_by("agent-alpha[bot]"));
@@ -171,7 +212,16 @@ fn promotion_snapshot_binds_bot_history_to_the_live_backlog_and_unique_closing_i
 fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnapshot> {
     let pr = &data["pullRequest"];
     let target = &data["defaultBranchRef"];
-    if target["target"]["oid"].as_str()? != pr["baseRefOid"].as_str()? {
+    // baseRefOid can predate a clean advance. Fence Ready on the live branch tip.
+    let base = &pr["baseRef"];
+    let branch = base["name"].as_str()?;
+    let tip = base["target"]["oid"].as_str()?;
+    if branch.trim().is_empty()
+        || branch != pr["baseRefName"].as_str()?
+        || branch != target["name"].as_str()?
+        || !is_valid_sha40(tip)
+        || tip != target["target"]["oid"].as_str()?
+    {
         return None;
     }
     let closing = &pr["closingIssuesReferences"];
@@ -201,6 +251,7 @@ fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnap
     }
     Some(PromotionSnapshot {
         detail: AgentPullRequestDetail {
+            base_sha: tip.into(),
             pr: AgentPullRequest {
                 number: pr["number"].as_u64()?,
                 node_id: Some(pr["id"].as_str()?.into()),
@@ -211,7 +262,7 @@ fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnap
                 state: pr["state"].as_str()?.into(),
                 head_ref: pr["headRefName"].as_str()?.into(),
                 head_sha: head.into(),
-                base_ref: pr["baseRefName"].as_str()?.into(),
+                base_ref: branch.into(),
                 author_user_type: Some(ActorUserType::from_github_str(author.typename.as_deref()?)),
                 author: Some(author.into_login()),
                 is_fork: !pr["headRepository"]["nameWithOwner"]
@@ -229,8 +280,8 @@ fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnap
             review_decision: pr.get("reviewDecision")?.as_str().map(str::to_owned),
             created_at: None,
         },
-        default_branch: target["name"].as_str()?.into(),
-        base_sha: pr["baseRefOid"].as_str()?.into(),
+        default_branch: branch.into(),
+        base_sha: tip.into(),
         issue_open: issue["state"] == "OPEN",
         issue_labels: names(&issue["labels"], "name")?,
         assignees: names(&issue["assignees"], "login")?,

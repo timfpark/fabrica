@@ -1,5 +1,5 @@
 use chrono::{DateTime, TimeZone, Utc};
-use fabrica_core::backlog::{BacklogMutation, parse_backlog_document};
+use fabrica_core::backlog::{BacklogMutation, BacklogTarget, parse_backlog_document};
 use fabrica_core::config::{LocksConfig, LogFormat, LogLevel};
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
@@ -173,7 +173,8 @@ async fn composes_core_github_and_observability_for_stage1_scan_and_locked_stage
 
     // Step 1: Stage 1 read-only scan
     let doc = parse_backlog_document(backlog_before, Some(repo)).unwrap();
-    let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &logger, corr.clone())
+    let target = BacklogTarget::Issue { issue_number: 1 };
+    let mut resolver = PrerequisiteResolver::new(&gh, repo, &target, &logger, corr.clone())
         .with_dependency_source(fabrica_core::backlog::DependencySource::Table);
     let report = resolver.evaluate_backlog(&doc).await.unwrap();
     assert_eq!(report.active_owner_count, 1);

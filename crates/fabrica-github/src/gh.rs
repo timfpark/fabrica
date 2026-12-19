@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
     LABEL_NEEDS_REVIEW, LabelApplication, MergePullRequestResult, NeedsHumanEvent,
-    ReviewRequestOutcome, ReviewWaitHistory,
+    ReviewRequestOutcome, ReviewWaitHistory, TriageObservation,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -27,7 +27,7 @@ use fabrica_core::http::{
 use fabrica_core::init::InitActionStatus;
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::output::DiffSide;
-use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
+use fabrica_core::routing::{Actor, NEEDS_TRIAGE_LABEL, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
@@ -44,6 +44,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 mod delivery;
+mod ejection;
 mod observation;
 mod pending;
 
@@ -252,6 +253,9 @@ pub enum GhError {
 
     #[error("GitHub API returned HTTP {status_code}: {message}")]
     ApiStatus { status_code: u16, message: String },
+
+    #[error("GitHub rate pressure: backoff {0:?}")]
+    DeferralBackoff(Duration),
 
     #[error("GitHub API pagination error: {0}")]
     Pagination(String),
@@ -963,6 +967,31 @@ struct RawTimelineEvent {
     created_at: Option<DateTime<Utc>>,
 }
 
+/// GitHub timelines are oldest first. Select the last transition before
+/// inspecting its timestamp so an undated removal cannot revive an older one.
+fn latest_triage_removal(events: &[RawTimelineEvent]) -> Option<DateTime<Utc>> {
+    for event in events.iter().rev() {
+        let kind = event
+            .event
+            .as_deref()
+            .filter(|kind| !kind.trim().is_empty())?;
+        if !matches!(kind, "labeled" | "unlabeled") {
+            continue;
+        }
+        let name = &event.label.as_ref()?.name;
+        if name.trim().is_empty() || name.trim() != name {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(NEEDS_TRIAGE_LABEL) {
+            if kind == "labeled" || event.actor.as_ref()?.login.trim().is_empty() {
+                return None;
+            }
+            return event.created_at;
+        }
+    }
+    None
+}
+
 /// Ignore unrelated activity, but never skip a malformed transition and use an older interval.
 fn review_eligible_since(
     events: &[RawTimelineEvent],
@@ -1173,6 +1202,7 @@ enum RequestPolicy<'a> {
     AppendOnly,
     CheckRunWrite,
     SingleAttempt,
+    Deferral,
     Observation,
 }
 
@@ -1459,6 +1489,7 @@ impl<E: GhExecutor> GhClient<E> {
             RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
             RequestPolicy::CheckRunWrite
             | RequestPolicy::AppendOnly
+            | RequestPolicy::Deferral
             | RequestPolicy::Observation
             | RequestPolicy::SingleAttempt => &[],
         };
@@ -1502,6 +1533,7 @@ impl<E: GhExecutor> GhClient<E> {
                 let redacted_payload = match policy {
                     RequestPolicy::Standard { .. }
                     | RequestPolicy::AppendOnly
+                    | RequestPolicy::Deferral
                     | RequestPolicy::Observation
                     | RequestPolicy::SingleAttempt => self.redact(&serialized),
                     RequestPolicy::CheckRunWrite => serialized,
@@ -1569,6 +1601,9 @@ impl<E: GhExecutor> GhClient<E> {
                     Some(transient_backoff(attempt))
                 };
                 if let Some(d) = delay {
+                    if matches!(policy, RequestPolicy::Deferral) {
+                        return Err(GhError::DeferralBackoff(d));
+                    }
                     self.sleep(d).await;
                 }
                 continue;
@@ -1637,6 +1672,9 @@ impl<E: GhExecutor> GhClient<E> {
                 attempt,
                 jitter,
             ) {
+                if matches!(policy, RequestPolicy::Deferral) {
+                    return Err(GhError::DeferralBackoff(delay));
+                }
                 self.sleep(delay).await;
             }
 
@@ -2644,6 +2682,25 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
+    /// Only the lease coordinator may retry after checking a fresh write fence.
+    pub(crate) async fn update_issue_body_once(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<GhApiResponse, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let body = serde_json::json!({ "body": self.redact(body_markdown) });
+        self.request(
+            "PATCH",
+            &endpoint,
+            Some(&body),
+            false,
+            RequestPolicy::SingleAttempt,
+        )
+        .await
+    }
+
     /// Resolves the repository's default branch name via `GET /repos/{owner}/{repo}`.
     pub async fn get_repo_default_branch(&self, repo: &str) -> Result<String, GhError> {
         let endpoint = format!("/repos/{repo}");
@@ -2830,6 +2887,48 @@ impl<E: GhExecutor> GhClient<E> {
         }
     }
 
+    /// Publish an orphan (create only) or a direct child of the expected tip.
+    /// A conflicting create or rejected fast-forward returns `false`, never a force update.
+    pub(crate) async fn publish_git_ref_once(
+        &self,
+        repo: &str,
+        ref_name: &str,
+        sha: &str,
+        create_only: bool,
+    ) -> Result<bool, GhError> {
+        let (method, endpoint, body, success) = if create_only {
+            (
+                "POST",
+                format!("/repos/{repo}/git/refs"),
+                serde_json::json!({"ref": ref_name, "sha": sha}),
+                201,
+            )
+        } else {
+            (
+                "PATCH",
+                format!("/repos/{repo}/git/{ref_name}"),
+                serde_json::json!({"sha": sha, "force": false}),
+                200,
+            )
+        };
+        match self
+            .write_git_ref_once(method, &endpoint, Some(&body))
+            .await
+        {
+            Ok(status) if status == success => Ok(true),
+            Ok(422)
+            | Err(GhError::ApiStatus {
+                status_code: 409, ..
+            }) => Ok(false),
+            Ok(404) if !create_only => Ok(false),
+            Ok(status_code) => Err(GhError::ApiStatus {
+                status_code,
+                message: "unexpected Git ref response".into(),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Atomically attempts to create a Git ref via `POST /repos/{owner}/{repo}/git/refs`,
     /// distinguishing HTTP `201 Created` from HTTP `422 Unprocessable Entity` contention.
     pub async fn create_git_ref(
@@ -2934,6 +3033,54 @@ impl<E: GhExecutor> GhClient<E> {
                         created_at: event.created_at,
                     })
             }))
+    }
+
+    pub(crate) async fn issue_triage_timestamp(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<DateTime<Utc>>, GhError> {
+        Ok(latest_triage_removal(
+            &self.uncached_timeline(repo, number).await?,
+        ))
+    }
+
+    /// One request per bypassed issue. A second page could contain a newer
+    /// removal, so never use the first page of a paginated timeline alone.
+    pub(crate) async fn deferral_triage(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<TriageObservation>, GhError> {
+        if self
+            .observation_quota
+            .lock()
+            .expect("quota lock")
+            .under_pressure()
+        {
+            return Err(GhError::ApiStatus {
+                status_code: 429,
+                message: "deferral lookup deferred under GitHub rate pressure".into(),
+            });
+        }
+        let endpoint = format!("/repos/{repo}/issues/{number}/timeline?per_page=100");
+        let response = self
+            .request("GET", &endpoint, None, false, RequestPolicy::Deferral)
+            .await?;
+        if response.status_code != 200 || response.link.is_some() {
+            return Err(GhError::Pagination("incomplete triage history".into()));
+        }
+        let Some(server_date) = response.server_date else {
+            return Ok(None);
+        };
+        let events: Vec<RawTimelineEvent> = serde_json::from_str(&response.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(
+            latest_triage_removal(&events).map(|triaged_at| TriageObservation {
+                triaged_at,
+                server_date,
+            }),
+        )
     }
 
     /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
@@ -3060,6 +3207,25 @@ impl<E: GhExecutor> GhClient<E> {
         let body = serde_json::json!({ "body": self.redact(body_markdown) });
         self.api_request("POST", &endpoint, Some(&body), false)
             .await
+    }
+
+    pub(crate) async fn comment_issue_once(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<(), GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments");
+        let body = serde_json::json!({ "body": self.redact(body_markdown) });
+        self.request(
+            "POST",
+            &endpoint,
+            Some(&body),
+            false,
+            RequestPolicy::SingleAttempt,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional
@@ -4823,6 +4989,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 mod tests {
     mod delivery;
     mod dismissal;
+    mod ejection;
     mod pending;
     mod runner_lease;
 
@@ -6722,6 +6889,101 @@ X-RateLimit-Remaining: 4990\r\n\
     fn check_client(responses: Vec<GhCommandOutput>) -> GhClient<MockGhExecutor> {
         GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
             .without_sleep()
+    }
+
+    #[tokio::test]
+    async fn deferral_uses_the_latest_removal_and_never_falls_back_to_an_older_one() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let events = serde_json::json!([
+            {"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"one"},"created_at":"2026-12-13T10:00:00Z"},
+            {"event":"labeled","label":{"name":"needs-triage"},"created_at":"2026-12-13T11:00:00Z"},
+            {"event":"unlabeled","label":{"name":"Needs-Triage"},"actor":{"login":"two"},"created_at":"2026-12-13T18:59:59Z"},
+            {"event":"unlabeled","label":{"name":"other"},"created_at":"2026-12-13T19:00:00Z"}
+        ]);
+        let mut missing = events.clone();
+        missing[2]["created_at"] = serde_json::Value::Null;
+        let valid = http_200_with_headers("", &events.to_string());
+        let invalid = http_200_with_headers("", &missing.to_string());
+        let client = Arc::new(check_client(vec![
+            valid.clone(),
+            invalid.clone(),
+            valid,
+            invalid,
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let reading = adapter
+            .deferral_triage("example/demo", 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reading.server_date.to_rfc3339(),
+            "2026-12-13T19:00:00+00:00"
+        );
+        assert_eq!(reading.triaged_at.to_rfc3339(), "2026-12-13T18:59:59+00:00");
+        assert_eq!(
+            adapter.deferral_triage("example/demo", 7).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            adapter
+                .get_issue_triage_timestamp("example/demo", 7)
+                .await
+                .unwrap(),
+            Some(reading.triaged_at)
+        );
+        assert_eq!(
+            adapter
+                .get_issue_triage_timestamp("example/demo", 7)
+                .await
+                .unwrap(),
+            None
+        );
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| call.args[3] == "GET"
+            && !call.args.iter().any(|arg| arg.starts_with("If-None-Match"))));
+    }
+
+    #[tokio::test]
+    async fn deferral_never_retries_or_uses_partial_undated_or_throttled_history() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::{AgentPortError, GitHubAgentPort};
+
+        let body = r#"[{"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"one"},"created_at":"2026-12-13T10:00:00Z"}]"#;
+        for response in [
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/issues/7/timeline?page=2>; rel=\"next\"\r\n",
+                body,
+            ),
+            http_200_with_headers("X-RateLimit-Remaining: 1\r\n", body),
+            GhCommandOutput {
+                status_code: 0,
+                stdout: format!("HTTP/2.0 200 OK\r\n\r\n{body}"),
+                stderr: String::new(),
+            },
+        ] {
+            let client = check_client(vec![response]);
+            assert!(!matches!(
+                client.deferral_triage("example/demo", 7).await,
+                Ok(Some(_))
+            ));
+            assert_eq!(client.executor.calls.lock().unwrap().len(), 1);
+        }
+        let client = Arc::new(check_client(vec![GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}".into(),
+            stderr: String::new(),
+        }]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        assert!(matches!(
+            adapter.deferral_triage("example/demo", 7).await,
+            Err(AgentPortError::GitHubBackoff(delay)) if delay >= Duration::from_secs(60)
+        ));
+        assert!(adapter.deferral_triage("example/demo", 8).await.is_err());
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -9016,30 +9278,34 @@ X-RateLimit-Remaining: 4990\r\n\
 
     #[tokio::test]
     async fn sub_issue_attachment_uses_database_id_and_only_accepts_same_parent_duplicates() {
-        let client = check_client(vec![
-            http_200_with_headers("", "{}"),
-            pr_rejected(422, "Issue is already a sub-issue of this parent"),
-            pr_rejected(422, "Issue is already a sub-issue of another parent"),
-            pr_rejected(422, "Invalid sub_issue_id"),
-            pr_rejected(403, "Forbidden"),
-        ]);
+        let client = check_client(vec![http_200_with_headers("", "{}")]);
         assert!(
             client
                 .add_sub_issue("example/demo", 42, 9001)
                 .await
                 .unwrap()
         );
-        assert!(
-            !client
-                .add_sub_issue("example/demo", 42, 9001)
-                .await
-                .unwrap()
-        );
-        for expected in [422, 422, 403] {
-            assert!(matches!(
-                client.add_sub_issue("example/demo", 42, 9002).await,
-                Err(GhError::ApiStatus { status_code, .. }) if status_code == expected
-            ));
+        for message in [
+            "Issue is already a sub-issue of this parent",
+            "Issue may not contain duplicate sub-issues",
+            "Issue may not contain duplicate sub-issues and Sub issue may only have one parent",
+        ] {
+            let client = check_client(vec![pr_rejected(422, message)]);
+            let result = client.add_sub_issue("example/demo", 42, 9001).await;
+            assert!(matches!(result, Ok(false)), "{message}: {result:?}");
+        }
+        for (expected, message) in [
+            (422, "Issue is already a sub-issue of another parent"),
+            (422, "Sub issue may only have one parent"),
+            (422, "Invalid sub_issue_id"),
+            (403, "Forbidden"),
+        ] {
+            let client = check_client(vec![pr_rejected(expected, message)]);
+            let result = client.add_sub_issue("example/demo", 42, 9002).await;
+            assert!(
+                matches!(result, Err(GhError::ApiStatus { status_code, .. }) if status_code == expected),
+                "{message}: {result:?}"
+            );
         }
         let calls = client.executor.calls.lock().unwrap();
         assert_eq!(calls[0].args[3], "POST");

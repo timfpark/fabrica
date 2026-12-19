@@ -1,11 +1,24 @@
+use super::extract::store_error_response;
+use super::ingest::RejectionWindow;
 use super::*;
+use crate::ingestion::{RejectionCounts, RejectionReason};
 use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, header};
-use chrono::Duration as ChronoDuration;
+use axum::http::{Method, StatusCode, header};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use fabrica_core::secret::SecretString;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::RunnerState;
-use std::net::{IpAddr, Ipv4Addr};
+use fabrica_core::telemetry_api::{
+    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse, HealthResponse,
+    IngestEventsRequest, IngestResponse, IssueTimelineResponse, IssuesListResponse,
+    KpisSummaryResponse, LocksHealthResponse, TelemetryStoreError, ThroughputBucketUnit,
+    ThroughputSeriesResponse,
+};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::Instant;
 use tower::ServiceExt;
 
 fn loopback_addr() -> SocketAddr {
@@ -277,6 +290,77 @@ async fn router_handles_health_ingest_fleet_auth_and_404() {
 }
 
 #[tokio::test]
+async fn read_queries_preserve_filter_and_validation_boundaries() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let heartbeat = sample_heartbeat_event(
+        "filter-heartbeat",
+        "octo/demo",
+        "agent-a",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        None,
+        30,
+        Utc::now(),
+    );
+    TelemetryIngestionService::new(store.clone())
+        .ingest_events(IngestEventsRequest {
+            events: vec![heartbeat],
+        })
+        .await
+        .unwrap();
+    let app = build_telemetry_router(
+        store,
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig::default(),
+    );
+    for (uri, expected) in [
+        ("/v1/fleet/agents?repo=%20&agent=%20", 1),
+        (
+            "/v1/fleet/agents?repo=%20octo/demo%20&agent=%20agent-a%20",
+            1,
+        ),
+        ("/v1/fleet/agents?repo=octo/other&agent=%20", 0),
+        ("/v1/fleet/agents?repo=%20&agent=agent-b", 0),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let fleet: FleetAgentsResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fleet.agents.len(), expected, "{uri}");
+    }
+
+    for (uri, code) in [
+        ("/v1/issues?cursor=not-a-cursor", "validation_error"),
+        ("/v1/issues?limit=invalid", "invalid_query"),
+        (
+            "/v1/issues?from=2026-12-12T00:00:00Z&to=2026-12-11T00:00:00Z",
+            "validation_error",
+        ),
+        (
+            "/v1/agents/agent-a/activity?from=2026-12-12T00:00:00Z&to=2026-12-11T00:00:00Z",
+            "invalid_query",
+        ),
+        ("/v1/kpis/active-throughput?agent=%20", "validation_error"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ApiErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.error, code, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn agents_routes_return_json_error_on_malformed_query_and_path_params() {
     let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
     let policy = TelemetryAuthConfig {
@@ -386,6 +470,7 @@ async fn issues_and_timeline_routes_enforce_auth_validation_and_404() {
                 human_wait_ms: 0,
                 unattributed_gap_ms: 0,
                 rework_ms: 0,
+                rework_unavailable: false,
                 rework_active_agent_execution_ms: 0,
                 rework_remote_ci_wait_ms: 0,
                 rework_peer_review_queue_wait_ms: 0,
@@ -614,7 +699,7 @@ async fn kpis_and_locks_routes_enforce_auth_and_validation() {
     );
 
     // Unauthorized without token or with ingest token
-    for uri in ["/v1/kpis/summary", "/v1/locks/health"] {
+    for uri in ["/v1/kpis/summary", "/v1/kpis/conwip", "/v1/locks/health"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -675,6 +760,24 @@ async fn kpis_and_locks_routes_enforce_auth_and_validation() {
     let kpis: KpisSummaryResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(kpis.merged_prs, 0);
     assert_eq!(kpis.credits_per_merge, None);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/kpis/conwip?repo=octo/demo")
+                .header("authorization", "Bearer read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!(kpis.conwip_capacity)
+    );
 
     let resp = app
         .oneshot(
@@ -808,6 +911,7 @@ async fn fleet_stream_and_ingest_routes_return_json_error_on_extractor_rejection
         ),
         ("/v1/issues/7/timeline?repo=a&repo=b", "invalid_query"),
         ("/v1/kpis/summary?repo=a&repo=b", "invalid_query"),
+        ("/v1/kpis/conwip?repo=a&repo=b", "invalid_query"),
     ];
 
     for (uri, expected_error) in query_and_path_cases {
@@ -1070,6 +1174,7 @@ async fn kpis_throughput_route_enforces_auth_filters_zero_fills_and_rejects_over
                 human_wait_ms: 0,
                 unattributed_gap_ms: 0,
                 rework_ms: 0,
+                rework_unavailable: false,
                 rework_active_agent_execution_ms: 0,
                 rework_remote_ci_wait_ms: 0,
                 rework_peer_review_queue_wait_ms: 0,

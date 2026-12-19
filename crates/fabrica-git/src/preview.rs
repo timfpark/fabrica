@@ -1,10 +1,10 @@
-//! Read-only fixture inputs for `render-prompt`. Deliberately not an `OriginMainReader`.
+//! Read-only worktree inputs for `render-prompt`. Deliberately not an `OriginMainReader`.
 
 use crate::origin_main::candidate_agent_paths;
 use fabrica_core::agent::{
     extract_decision_summary, extract_subsystems_from_issue_body, select_relevant_adr_paths,
 };
-use fabrica_core::prompt::{AdrSummaryEntry, ScopedGuideSources};
+use fabrica_core::prompt::{AdrSummaryEntry, PromptContext, PromptOverrides, ScopedGuideSources};
 use fabrica_core::stage::{ReasoningStage, Stage};
 use std::fs;
 use std::io::ErrorKind;
@@ -17,6 +17,41 @@ pub struct PreviewGuides {
     pub scoped: Option<ScopedGuideSources>,
 }
 
+impl PreviewGuides {
+    pub fn apply_to(self, ctx: &mut PromptContext) {
+        ctx.agents_guide = self.agents_guide.unwrap_or_default();
+        ctx.adr_index = self.adr_index.unwrap_or_default();
+        ctx.relevant_adrs = self.relevant_adrs;
+        ctx.scoped_guide_sources = self.scoped;
+    }
+}
+
+fn is_repo_relative(path: &str) -> bool {
+    !path.trim().is_empty()
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+}
+
+pub fn load_preview_overrides(
+    root: &Path,
+    prompts_dir: &str,
+    stage: ReasoningStage,
+) -> Result<PromptOverrides, String> {
+    let dir = prompts_dir.trim_end_matches('/');
+    if !is_repo_relative(dir) {
+        return Err("prompts.dir must be a repository-relative directory without '.', '..' or '.git' components, using '/' separators".into());
+    }
+    let key = stage.as_str();
+    Ok(PromptOverrides {
+        replace_template: read_optional(root, &format!("{dir}/{key}.md"))?,
+        common_append: read_optional(root, &format!("{dir}/common.append.md"))?,
+        stage_append: read_optional(root, &format!("{dir}/{key}.append.md"))?,
+    })
+}
+
 pub fn load_preview_guides(
     root: &Path,
     stage: impl Into<ReasoningStage>,
@@ -24,13 +59,7 @@ pub fn load_preview_guides(
     changed_files: &[String],
 ) -> Result<PreviewGuides, String> {
     for (i, path) in changed_files.iter().enumerate() {
-        if path.trim().is_empty()
-            || path.contains(['\\', ':'])
-            || path.chars().any(char::is_control)
-            || path
-                .split('/')
-                .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
-        {
+        if !is_repo_relative(path) {
             return Err(format!(
                 "changed_files[{i}] must be a repository-relative file path without '.' or '..' components, using '/' separators"
             ));

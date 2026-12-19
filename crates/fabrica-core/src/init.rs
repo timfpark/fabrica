@@ -15,7 +15,7 @@ pub struct LabelSpec {
     pub description: &'static str,
 }
 
-/// Complete ADR 0002 coordination label set (kept aligned with `tools/setup`).
+/// Complete ADR 0002 coordination label set.
 pub const ADR_0002_LABELS: &[LabelSpec] = &[
     LabelSpec {
         name: "fabrica:backlog",
@@ -253,17 +253,6 @@ mod tests {
         let parsed = parse_backlog_document(STARTER_BACKLOG_ISSUE_BODY, Some("acme/demo"))
             .expect("starter backlog body must parse");
         assert_eq!(parsed.rows.len(), 0);
-    }
-
-    #[test]
-    fn coordination_labels_match_shell_setup() {
-        let setup = include_str!("../../../tools/setup");
-        for label in ADR_0002_LABELS {
-            assert!(setup.contains(&format!(
-                "\"{}|{}|{}\"",
-                label.name, label.color, label.description
-            )));
-        }
     }
 
     #[test]

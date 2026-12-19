@@ -1,3 +1,27 @@
+//! Storage-independent telemetry ingestion, reconciliation and queries.
+//!
+//! The `fabrica-telemetry-api` binary injects implementations of
+//! [`fabrica_core::telemetry_api::TelemetryStore`] and
+//! [`fabrica_core::telemetry_api::GitHubTimelineClient`], plus optional
+//! [`UiAssetSource`] assets. Prefer crate-root imports where available:
+//!
+//! * Serve HTTP with [`build_telemetry_router`] and [`TelemetryServerConfig`].
+//!   Use [`TelemetryAuthConfig`] for access policy and [`openapi_json`] for the schema.
+//! * Share a [`TelemetryEventHub`] between [`TelemetryIngestionService`],
+//!   [`GitHubTimelineReconciler`] and the server for live updates and SSE replay.
+//! * Query snapshots and history with [`FleetLivenessService`], [`query_escalations`],
+//!   [`AgentAnalyticsService`] and [`IssuesQueryService`]. For metrics use
+//!   [`KpisQueryService`], [`ReviewEffectivenessService`], [`LocksHealthQueryService`]
+//!   and [`BaselineProjectorService`].
+//!
+//! Public module paths remain supported. Import [`http::KpisThroughputQuery`]
+//! and [`kpis::active::ActiveThroughputQuery`] from their modules. For GitHub
+//! deliveries use [`GitHubWebhookReceiver`] at the HTTP boundary and
+//! [`webhook::normalize_webhook`] only after authentication.
+//!
+//! The `test-support` feature exposes `fabrica_telemetry::InMemoryTelemetryStore`
+//! for external tests; production consumers do not need it.
+
 pub mod agents;
 pub mod baselines;
 mod copilot_usage;
@@ -12,6 +36,7 @@ mod lifecycle_queries;
 pub mod locks;
 mod merges;
 pub mod openapi;
+mod query;
 pub mod reconciler;
 pub mod reviews;
 pub mod stream;

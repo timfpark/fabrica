@@ -3,7 +3,8 @@ use crate::query::{
     u64_to_i64,
 };
 use fabrica_core::escalations::{
-    FleetEscalationState, FleetEscalationSummary, FleetEscalations, derive_fleet_escalation,
+    FleetEscalationPage, FleetEscalationQuery, FleetEscalationState, FleetEscalationSummary,
+    FleetEscalations, derive_fleet_escalation,
 };
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{IssueLifecycleMap, TelemetryStoreError};
@@ -64,6 +65,7 @@ pub(crate) async fn backfill(
             tx,
             row.try_get("repo").map_err(error)?,
             row.try_get("work_key").map_err(error)?,
+            true,
         )
         .await?;
     }
@@ -83,7 +85,7 @@ pub(crate) async fn refresh(
                 WHERE repo = $1 AND entity_type = 'issue' AND event_type = 'merged' AND pr_number = $2)"
     ).bind(repo).bind(number).bind(pr).fetch_all(&mut **tx).await.map_err(error)?;
     for row in rows {
-        project(tx, repo, row.try_get("work_key").map_err(error)?).await?;
+        project(tx, repo, row.try_get("work_key").map_err(error)?, false).await?;
     }
     Ok(())
 }
@@ -92,6 +94,7 @@ async fn project(
     tx: &mut Transaction<'_, Postgres>,
     repo: &str,
     key: i64,
+    legacy_lifecycle: bool,
 ) -> Result<(), TelemetryStoreError> {
     let row = query(
         "SELECT * FROM telemetry_events WHERE event_id =
@@ -131,14 +134,19 @@ async fn project(
     ).bind(repo).bind(issue).bind(pr).fetch_all(&mut **tx).await.map_err(error)?
         .iter().map(row_to_github_timeline_event).collect::<Result<Vec<_>, _>>()?;
     let mut lifecycles = IssueLifecycleMap::new();
+    // Migrations 0008 and 0010 replay escalations before 0019 adds the marker.
+    let lifecycle_sql = if legacy_lifecycle {
+        "SELECT *, FALSE AS rework_unavailable FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2"
+    } else {
+        "SELECT * FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2"
+    };
     if let Some(n) = issue
-        && let Some(row) =
-            query("SELECT * FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2")
-                .bind(repo)
-                .bind(n)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(error)?
+        && let Some(row) = query(lifecycle_sql)
+            .bind(repo)
+            .bind(n)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(error)?
     {
         let lc = row_to_issue_lifecycle(&row)?;
         lifecycles.insert((lc.repo.clone(), lc.issue_number), lc);
@@ -179,4 +187,47 @@ pub(crate) async fn list(
         );
     }
     Ok(result)
+}
+
+pub(crate) async fn page(
+    pool: &PgPool,
+    request: FleetEscalationQuery,
+) -> Result<FleetEscalationPage, TelemetryStoreError> {
+    let rows = query(
+        "WITH counts AS (
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE work_key > 0) AS issue_count
+            FROM fleet_escalations WHERE repo = $1 AND agent = $2 AND outstanding
+         ), page AS (
+            SELECT occurred_at, event_id, summary FROM fleet_escalations
+            WHERE repo = $1 AND agent = $2 AND outstanding
+              AND (occurred_at, event_id) < (COALESCE($3, 'infinity'::timestamptz), $4)
+            ORDER BY occurred_at DESC, event_id DESC LIMIT $5
+         )
+         SELECT total, issue_count, event_id, summary FROM counts LEFT JOIN page ON TRUE
+         ORDER BY occurred_at DESC, event_id DESC",
+    )
+    .bind(&request.repo)
+    .bind(&request.agent)
+    .bind(request.before.as_ref().map(|(at, _)| *at))
+    .bind(request.before.as_ref().map(|(_, id)| id.as_str()))
+    .bind(i64::try_from(request.fetch_limit()).map_err(error)?)
+    .fetch_all(pool)
+    .await
+    .map_err(error)?;
+    let first = rows.first().ok_or_else(|| error("missing counts"))?;
+    let total = i64_to_u64(first.try_get("total").map_err(error)?, "total")?;
+    let issue_count = i64_to_u64(first.try_get("issue_count").map_err(error)?, "issue_count")?;
+    let mut items = Vec::new();
+    for row in rows {
+        if row
+            .try_get::<Option<&str>, _>("event_id")
+            .map_err(error)?
+            .is_some()
+        {
+            let Json(summary): Json<FleetEscalationSummary> =
+                row.try_get("summary").map_err(error)?;
+            items.push(summary);
+        }
+    }
+    request.finish(items, total, issue_count)
 }

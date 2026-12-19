@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { Link } from "react-router";
 import { apiClient } from "../../api/client";
 import {
@@ -11,6 +11,8 @@ import {
 } from "../../components";
 import { formatCompactUtc, formatRelativeTime } from "../../lib/format";
 import { buildAgentPath } from "../../lib/routes";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
+import type { SnapshotResult } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import {
   countRosterByStatus,
@@ -22,25 +24,13 @@ import {
 import type { AgentRosterSummary } from "./agentHelpers";
 import styles from "./AgentsPage.module.css";
 
-interface AgentsSnapshotResult {
-  readonly agents: ReadonlyArray<AgentRosterSummary> | null;
-  readonly notFound: boolean;
-  readonly errorMessage: string | null;
-}
-
-interface AgentsRosterState {
-  readonly key: string;
-  readonly agents: ReadonlyArray<AgentRosterSummary>;
-  readonly errorMessage: string | null;
-}
-
 const EMPTY_AGENTS: ReadonlyArray<AgentRosterSummary> = [];
 
 async function fetchAgentsRoster(
   repo: string | null,
   from: string,
   to: string,
-): Promise<AgentsSnapshotResult> {
+): Promise<SnapshotResult<ReadonlyArray<AgentRosterSummary>>> {
   const query: { repo?: string; from?: string; to?: string } = {
     from,
     to,
@@ -49,29 +39,17 @@ async function fetchAgentsRoster(
     query.repo = repo;
   }
 
-  try {
-    const result = await apiClient.GET("/v1/agents", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return {
-        agents: result.data.agents,
-        notFound: false,
-        errorMessage: null,
-      };
-    }
-    return {
-      agents: null,
-      notFound: result.response.status === 404,
-      errorMessage: `Unable to load agent roster (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      agents: null,
-      notFound: false,
-      errorMessage: "Unable to reach /v1/agents telemetry endpoint",
-    };
+  const result = await apiClient.GET("/v1/agents", {
+    params: { query },
+  });
+  if (result.data !== undefined) {
+    return { data: result.data.agents, notFound: false, errorMessage: null };
   }
+  return {
+    data: null,
+    notFound: result.response.status === 404,
+    errorMessage: `Unable to load agent roster (HTTP ${result.response.status})`,
+  };
 }
 
 export function AgentsPage() {
@@ -90,73 +68,22 @@ export function AgentsPage() {
     [filters.repo, filters.window, filters.from, filters.to],
   );
 
-  const [rosterState, setRosterState] = useState<AgentsRosterState | null>(
-    null,
-  );
-
-  const isCurrentLoaded = rosterState?.key === currentScopeKey;
-  const activeAgents = isCurrentLoaded ? rosterState.agents : EMPTY_AGENTS;
-  const activeErrorMessage = isCurrentLoaded ? rosterState.errorMessage : null;
-  const isLoading = !isCurrentLoaded;
-
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-
-  const applySnapshot = useCallback(
-    (
-      requestSeq: number,
-      targetKey: string,
-      snapshot: AgentsSnapshotResult,
-    ): void => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      setRosterState((prev) => {
-        if (snapshot.agents !== null) {
-          return {
-            key: targetKey,
-            agents: snapshot.agents,
-            errorMessage: null,
-          };
-        }
-        const retainPrevious = !snapshot.notFound && prev?.key === targetKey;
-        return {
-          key: targetKey,
-          agents: retainPrevious ? prev.agents : EMPTY_AGENTS,
-          errorMessage: snapshot.errorMessage,
-        };
-      });
+  const {
+    data,
+    errorMessage: activeErrorMessage,
+    isLoading,
+    retry: handleRetry,
+  } = useScopedSnapshot({
+    scopeKey: currentScopeKey,
+    load: () => {
+      const { from, to } = getTimeBounds();
+      return fetchAgentsRoster(filters.repo, from, to);
     },
-    [],
-  );
-
-  const loadRoster = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentScopeKey;
-    const { from, to } = getTimeBounds();
-    return fetchAgentsRoster(filters.repo, from, to).then((snapshot) => {
-      applySnapshot(requestSeq, targetKey, snapshot);
-    });
-  }, [currentScopeKey, filters.repo, getTimeBounds, applySnapshot]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadRoster();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-    };
-  }, [loadRoster]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadRoster();
-    });
-  }, [subscribeToRefresh, loadRoster]);
+    networkErrorMessage: "Unable to reach /v1/agents telemetry endpoint",
+    subscribeToRefresh,
+    onRetry: () => void telemetry.refresh(),
+  });
+  const activeAgents = data ?? EMPTY_AGENTS;
 
   const sortedAgents = useMemo(
     () => sortAgentRoster(activeAgents),
@@ -166,16 +93,6 @@ export function AgentsPage() {
     () => countRosterByStatus(activeAgents),
     [activeAgents],
   );
-
-  const handleRetry = useCallback(() => {
-    setRosterState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.agents.length > 0
-        ? { ...prev, errorMessage: null }
-        : null,
-    );
-    void loadRoster();
-    void telemetry.refresh();
-  }, [currentScopeKey, loadRoster, telemetry]);
 
   return (
     <div className={styles["page"]}>

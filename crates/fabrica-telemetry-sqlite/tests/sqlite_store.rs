@@ -138,6 +138,7 @@ fn make_lifecycle(
         human_wait_ms: 0,
         unattributed_gap_ms: 600_000,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -1599,8 +1600,7 @@ async fn migration_0004_phase_rework_subtotals_upgrades_v3_lifecycle_rows() {
                     repo: Some("octo/alpha".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1699,7 +1699,7 @@ async fn migration_0005_issue_lifecycle_recency_indexes_upgrades_v4_db() {
                     ..Default::default()
                 },
                 statuses: vec![IssueLifecycleStatus::Merged],
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1740,6 +1740,7 @@ async fn get_issue_lifecycles_batch_chunks_large_key_sets_and_enforces_repo_isol
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,

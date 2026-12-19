@@ -452,7 +452,7 @@ mod onboard {
     };
     use serde_json::json;
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, Write};
     use std::net::TcpListener;
     use std::path::Path;
     use std::process::Stdio;
@@ -495,10 +495,12 @@ mod onboard {
     }
 
     fn run(cmd: &mut Command, input: &str, success: bool) -> String {
+        // Preserve the order of stderr diagnostics and stdout launch instructions.
+        let mut output = tempfile::tempfile().unwrap();
         let mut child = cmd
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap())
             .spawn()
             .unwrap();
         child
@@ -507,13 +509,11 @@ mod onboard {
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.status.success(), success, "{text}");
+        let status = child.wait().unwrap();
+        output.rewind().unwrap();
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        assert_eq!(status.success(), success, "{text}");
         assert!(!text.contains("synthetic-operator-secret"));
         text
     }
@@ -844,7 +844,7 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
             .split_once("read-only readonly (")
             .unwrap()
             .1
-            .split_once("Launch ready")
+            .split_once("Decline broader changes.")
             .unwrap()
             .0;
         assert!(context.contains("statuses: read missing") && !context.contains("checks: write"));
@@ -858,6 +858,49 @@ printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FAB
                 .unwrap()
                 .contains("POST /repos/")
         );
+    }
+
+    #[test]
+    fn handoff_groups_redacted_doctor_warnings_even_when_a_required_check_fails() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged_with(
+            dir,
+            "backlog: {dependency_source: table}\nmodels: {implementation: gpt-synthetic-operator-secret, review: gpt-test}\n",
+        );
+        provisioned(dir, &mut cmd);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        fs::write(dir.join("legacy-grants"), "").unwrap();
+        let ids = [1, 3, 4];
+        for failure in [None, Some("carlos")] {
+            let text = handoff(dir, &mut cmd, ids, failure);
+            let diagnostics = if failure.is_some() {
+                assert!(text.contains("doctor failed for carlos (rulesets_audit)"));
+                text.as_str()
+            } else {
+                let (before, launch) = text.split_once("Launch ready").unwrap();
+                assert!(!launch.contains("doctor warning"));
+                execute_blocks(dir, launch, ids, false);
+                before
+            };
+            for (check, detail) in [
+                ("read_only_github_credential", "statuses: read missing"),
+                ("model_diversity", "gpt-[REDACTED]"),
+            ] {
+                assert_eq!(diagnostics.matches(&format!("({check})")).count(), 1);
+                assert!(diagnostics.lines().any(|line| {
+                    line.starts_with(&format!(
+                        "doctor warning for alejandro, carlos, fernanda ({check}):"
+                    )) && line.contains(detail)
+                }));
+            }
+            for id in ids {
+                let name = APPS[id - 1];
+                assert!(diagnostics.contains(&format!(
+                    "doctor warning for {name} (checks_write): @team-{name}[bot]: checks: write missing"
+                )));
+            }
+        }
     }
 
     #[test]

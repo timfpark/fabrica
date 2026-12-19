@@ -644,6 +644,7 @@ async fn verify_agents(
         .ok()
         .filter(|v| !v.trim().is_empty());
     let mut blocks = String::new();
+    let mut warnings = BTreeMap::<_, Vec<String>>::new();
     let mut failed = false;
     for (name, agent) in &pool.agents {
         let peers = pool
@@ -683,23 +684,10 @@ async fn verify_agents(
                 .await;
         let report = outcome.report;
         let login = format!("{}[bot]", agent.app_slug);
-        for check in &report.checks {
-            let status = match check.status {
-                CheckStatus::Fail => "failed",
-                CheckStatus::Warn
-                    if matches!(
-                        check.name.as_str(),
-                        "backlog_dependency_source"
-                            | "checks_write"
-                            | "statuses_read"
-                            | "read_only_github_credential"
-                            | "draft_pr_workflows"
-                    ) =>
-                {
-                    "warning"
-                }
-                _ => continue,
-            };
+        for check in report.checks {
+            if check.status == CheckStatus::Pass {
+                continue;
+            }
             // The identity preview routes upgrades to the actual App owner and installation.
             let detail = match (check.name.as_str(), &check.status) {
                 ("checks_write", _) => {
@@ -712,15 +700,22 @@ async fn verify_agents(
                     "@{}[bot]: statuses: read missing for read-only context",
                     context.app_slug
                 ),
-                _ => check.detail.clone(),
+                _ => check.detail,
             };
             let detail = redactor.redact(&outcome.redactor.redact(&detail));
-            eprintln!(
-                "doctor {status} for {} ({}): {}",
-                redactor.redact(name),
-                check.name,
-                detail.escape_debug()
-            );
+            if check.status == CheckStatus::Warn {
+                warnings
+                    .entry((check.name, detail))
+                    .or_default()
+                    .push(redactor.redact(name));
+            } else {
+                eprintln!(
+                    "doctor failed for {} ({}): {}",
+                    redactor.redact(name),
+                    check.name,
+                    detail.escape_debug()
+                );
+            }
         }
         if !report.ok {
             failed = true;
@@ -754,6 +749,13 @@ async fn verify_agents(
                 }
             }
         }
+    }
+    for ((check, detail), names) in warnings {
+        eprintln!(
+            "doctor warning for {} ({check}): {}",
+            names.join(", "),
+            detail.escape_debug()
+        );
     }
     if failed {
         return Err("fix the reported preflight checks and select the same pool and names");

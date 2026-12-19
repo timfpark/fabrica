@@ -6,6 +6,8 @@ import {
 } from "../../api/stream";
 import type { TelemetryStreamEvent } from "../../api/stream";
 import { StateNotice, StatusPill } from "../../components";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
+import type { SnapshotResult } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import { FleetAgentCard } from "./FleetAgentCard";
 import {
@@ -22,25 +24,13 @@ import type { FleetAgentView, FleetScopeFilter } from "./fleetHelpers";
 import styles from "./FleetPage.module.css";
 import { LiveEventTail } from "./LiveEventTail";
 
-interface FleetSnapshotResult {
-  readonly agents: ReadonlyArray<FleetAgentView> | null;
-  readonly notFound: boolean;
-  readonly errorMessage: string | null;
-}
-
-interface FleetSnapshotState {
-  readonly key: string;
-  readonly agents: ReadonlyArray<FleetAgentView>;
-  readonly errorMessage: string | null;
-}
-
 const EMPTY_AGENTS: ReadonlyArray<FleetAgentView> = [];
 
 function overlayFleetUpdates(
   agents: ReadonlyArray<FleetAgentView>,
-  updates: ReadonlyMap<string, FleetAgentView> | null,
+  updates: ReadonlyMap<string, FleetAgentView>,
 ): ReadonlyArray<FleetAgentView> {
-  if (updates === null || updates.size === 0) {
+  if (updates.size === 0) {
     return agents;
   }
   const byKey = new Map(
@@ -55,7 +45,8 @@ function overlayFleetUpdates(
 async function fetchFleetSnapshot(
   repo: string | null,
   agent: string | null,
-): Promise<FleetSnapshotResult> {
+  updates: ReadonlyMap<string, FleetAgentView>,
+): Promise<SnapshotResult<ReadonlyArray<FleetAgentView>>> {
   const query: { repo?: string; agent?: string } = {};
   if (repo !== null) {
     query.repo = repo;
@@ -64,29 +55,21 @@ async function fetchFleetSnapshot(
     query.agent = agent;
   }
 
-  try {
-    const result = await apiClient.GET("/v1/fleet/agents", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return {
-        agents: result.data.agents,
-        notFound: false,
-        errorMessage: null,
-      };
-    }
+  const result = await apiClient.GET("/v1/fleet/agents", {
+    params: { query },
+  });
+  if (result.data !== undefined) {
     return {
-      agents: null,
-      notFound: result.response.status === 404,
-      errorMessage: `Unable to load fleet agents (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      agents: null,
+      data: overlayFleetUpdates(result.data.agents, updates),
       notFound: false,
-      errorMessage: "Unable to reach /v1/fleet/agents telemetry endpoint",
+      errorMessage: null,
     };
   }
+  return {
+    data: null,
+    notFound: result.response.status === 404,
+    errorMessage: `Unable to load fleet agents (HTTP ${result.response.status})`,
+  };
 }
 
 export function FleetPage() {
@@ -108,9 +91,6 @@ export function FleetPage() {
     [filters.repo, filters.agent],
   );
 
-  const [snapshotState, setSnapshotState] = useState<FleetSnapshotState | null>(
-    null,
-  );
   const [tailEvents, setTailEvents] = useState<
     ReadonlyArray<TelemetryStreamEvent>
   >([]);
@@ -118,83 +98,37 @@ export function FleetPage() {
 
   if (trackedScope.repo !== scope.repo || trackedScope.agent !== scope.agent) {
     setTrackedScope(scope);
-    setSnapshotState(null);
     setTailEvents((previous) => filterLiveTailEventsByScope(previous, scope));
   }
 
-  const isCurrentLoaded = snapshotState?.key === currentScopeKey;
-  const activeAgents = isCurrentLoaded ? snapshotState.agents : EMPTY_AGENTS;
-  const activeErrorMessage = isCurrentLoaded
-    ? snapshotState.errorMessage
-    : null;
-  const isLoading = !isCurrentLoaded;
-
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
   const pendingUpdatesRef = useRef<Map<string, FleetAgentView> | null>(null);
-
-  const applySnapshot = useCallback(
-    (
-      requestSeq: number,
-      targetKey: string,
-      snapshot: FleetSnapshotResult,
-    ): void => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      const updates = pendingUpdatesRef.current;
-      pendingUpdatesRef.current = null;
-      setSnapshotState((prev) => {
-        if (snapshot.agents !== null) {
-          return {
-            key: targetKey,
-            agents: overlayFleetUpdates(snapshot.agents, updates),
-            errorMessage: null,
-          };
+  const {
+    data,
+    errorMessage: activeErrorMessage,
+    isLoading,
+    retry: handleRetry,
+    mutateData,
+  } = useScopedSnapshot({
+    scopeKey: currentScopeKey,
+    load: async () => {
+      // Only the newest request owns the buffer for frames received in flight.
+      const updates = new Map<string, FleetAgentView>();
+      pendingUpdatesRef.current = updates;
+      try {
+        return await fetchFleetSnapshot(scope.repo, scope.agent, updates);
+      } finally {
+        if (pendingUpdatesRef.current === updates) {
+          pendingUpdatesRef.current = null;
         }
-        const retainPrevious =
-          !snapshot.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          agents: retainPrevious ? prev.agents : EMPTY_AGENTS,
-          errorMessage: snapshot.errorMessage,
-        };
-      });
-    },
-    [],
-  );
-
-  const loadFleet = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    pendingUpdatesRef.current = new Map();
-    const targetKey = currentScopeKey;
-    return fetchFleetSnapshot(filters.repo, filters.agent).then((snapshot) => {
-      applySnapshot(requestSeq, targetKey, snapshot);
-    });
-  }, [currentScopeKey, filters.repo, filters.agent, applySnapshot]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadFleet();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-      pendingUpdatesRef.current = null;
-    };
-  }, [loadFleet]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
       }
-      void loadFleet();
-    });
-  }, [subscribeToRefresh, loadFleet]);
+    },
+    networkErrorMessage: "Unable to reach /v1/fleet/agents telemetry endpoint",
+    subscribeToRefresh,
+    onRetry: () => void telemetry.refresh(),
+  });
+  const activeAgents = data ?? EMPTY_AGENTS;
 
   useEffect(() => {
-    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
@@ -203,15 +137,7 @@ export function FleetPage() {
             fleetAgentKey(updated.repo, updated.agent),
             updated,
           );
-          setSnapshotState((prev) => {
-            if (prev === null || prev.key !== targetKey) {
-              return prev;
-            }
-            return {
-              ...prev,
-              agents: upsertFleetAgent(prev.agents, updated, scope),
-            };
-          });
+          mutateData((agents) => upsertFleetAgent(agents, updated, scope));
         }
         return;
       }
@@ -227,7 +153,7 @@ export function FleetPage() {
         }
       }
     });
-  }, [subscribeToStream, scope, currentScopeKey]);
+  }, [subscribeToStream, scope, mutateData]);
 
   const statusCounts = useMemo(
     () => countByFleetStatus(activeAgents),
@@ -238,16 +164,6 @@ export function FleetPage() {
     [activeAgents],
   );
   const showRepoBadge = filters.repo === null;
-
-  const handleRetry = useCallback(() => {
-    setSnapshotState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.agents.length > 0
-        ? { ...prev, errorMessage: null }
-        : null,
-    );
-    void loadFleet();
-    void telemetry.refresh();
-  }, [currentScopeKey, loadFleet, telemetry]);
 
   const handleClearTail = useCallback(() => {
     setTailEvents([]);

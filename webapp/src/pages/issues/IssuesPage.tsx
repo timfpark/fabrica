@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useId, useMemo } from "react";
 import { Link, useSearchParams } from "react-router";
 import { apiClient } from "../../api/client";
 import type { components, paths } from "../../api/client";
@@ -22,10 +15,11 @@ import {
   StateNotice,
 } from "../../components";
 import { cx } from "../../lib/cx";
-import type { TimeBounds } from "../../lib/filters";
 import { formatDurationMs, formatRelativeTime } from "../../lib/format";
 import { isPositiveInteger } from "../../lib/githubLinks";
 import { buildAgentPath, buildIssuePath } from "../../lib/routes";
+import { usePaginatedSnapshot } from "../../lib/usePaginatedSnapshot";
+import type { PageResult } from "../../lib/usePaginatedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import { formatAiCredits } from "../agents/agentHelpers";
 import {
@@ -52,26 +46,8 @@ import type {
   AgentRoleFilter,
   IssueLifecycleStatus,
   IssueLifecycleSummary,
-  IssuesListResponse,
 } from "./issueHelpers";
 import styles from "./IssuesPage.module.css";
-
-interface IssuesFetchResult {
-  readonly data: IssuesListResponse | null;
-  readonly notFound: boolean;
-  readonly errorMessage: string | null;
-}
-
-interface IssuesPageState {
-  readonly key: string;
-  readonly snapshotSeq: number;
-  readonly issues: ReadonlyArray<IssueLifecycleSummary>;
-  readonly nextCursor: string | null;
-  readonly snapshotBounds: TimeBounds | null;
-  readonly isLoadingMore: boolean;
-  readonly errorMessage: string | null;
-  readonly loadMoreError: string | null;
-}
 
 const EMPTY_ISSUES: ReadonlyArray<IssueLifecycleSummary> = [];
 const ESCALATION_EVENTS = new Set([
@@ -81,22 +57,6 @@ const ESCALATION_EVENTS = new Set([
   "pr.merged",
   "pr.merged_reconciled",
 ]);
-
-function issuesErrorState(
-  key: string,
-  errorMessage: string | null,
-): IssuesPageState {
-  return {
-    key,
-    snapshotSeq: 0,
-    issues: EMPTY_ISSUES,
-    nextCursor: null,
-    snapshotBounds: null,
-    isLoadingMore: false,
-    errorMessage,
-    loadMoreError: null,
-  };
-}
 
 const STATUS_BADGE_CLASSES: Readonly<
   Record<IssueLifecycleStatus, string | undefined>
@@ -119,7 +79,7 @@ async function fetchIssuesPage(params: {
   readonly from: string;
   readonly to: string;
   readonly cursor: string | null;
-}): Promise<IssuesFetchResult> {
+}): Promise<PageResult<ReadonlyArray<IssueLifecycleSummary>>> {
   const query: NonNullable<paths["/v1/issues"]["get"]["parameters"]["query"]> =
     {
       from: params.from,
@@ -151,16 +111,17 @@ async function fetchIssuesPage(params: {
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, notFound: false, errorMessage: null };
+      return {
+        data: result.data.issues,
+        nextCursor: result.data.next_cursor ?? null,
+      };
     }
     return {
-      data: null,
       notFound: result.response.status === 404,
       errorMessage: `Unable to load issues (HTTP ${result.response.status})`,
     };
   } catch {
     return {
-      data: null,
       notFound: false,
       errorMessage: "Unable to reach /v1/issues telemetry endpoint",
     };
@@ -221,141 +182,36 @@ export function IssuesPage() {
     ],
   );
 
-  const [pageState, setPageState] = useState<IssuesPageState | null>(null);
-
-  const isCurrentLoaded = pageState?.key === currentScopeKey;
-  const activeSnapshotSeq = isCurrentLoaded ? pageState.snapshotSeq : 0;
-  const activeIssues = isCurrentLoaded ? pageState.issues : EMPTY_ISSUES;
-  const activeNextCursor = isCurrentLoaded ? pageState.nextCursor : null;
-  const activeSnapshotBounds = isCurrentLoaded
-    ? pageState.snapshotBounds
-    : null;
-  const activeIsLoadingMore = isCurrentLoaded ? pageState.isLoadingMore : false;
-  const activeErrorMessage = isCurrentLoaded ? pageState.errorMessage : null;
-  const activeLoadMoreError = isCurrentLoaded ? pageState.loadMoreError : null;
-  const isLoading = !isCurrentLoaded;
-
-  const activeRef = useRef<boolean>(true);
-  const currentScopeKeyRef = useRef<string>(currentScopeKey);
-  const requestSeqRef = useRef<number>(0);
-  const appliedSnapshotSeqRef = useRef<number>(0);
-  const loadMoreSeqRef = useRef<number>(0);
-  const outstandingTimerRef = useRef<number | undefined>(undefined);
-  const outstandingRequestRef = useRef<{ pending: boolean } | null>(null);
-
-  const applyFirstPage = useCallback(
-    (
-      requestSeq: number,
-      targetKey: string,
-      bounds: TimeBounds,
-      result: IssuesFetchResult,
-    ): void => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      const { data, errorMessage } = result;
-      let nextSnapshotSeq: number | null = null;
-      if (data !== null) {
-        appliedSnapshotSeqRef.current += 1;
-        nextSnapshotSeq = appliedSnapshotSeqRef.current;
-      }
-      setPageState((prev) => {
-        if (data !== null && nextSnapshotSeq !== null) {
-          return {
-            key: targetKey,
-            snapshotSeq: nextSnapshotSeq,
-            issues: data.issues,
-            nextCursor: data.next_cursor ?? null,
-            snapshotBounds: bounds,
-            isLoadingMore: false,
-            errorMessage: null,
-            loadMoreError: null,
-          };
-        }
-        if (!result.notFound && prev?.key === targetKey) {
-          return { ...prev, errorMessage };
-        }
-        return issuesErrorState(targetKey, errorMessage);
-      });
-    },
-    [],
-  );
-
-  const loadFirstPage = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentScopeKey;
-    const bounds = getTimeBounds();
-    return fetchIssuesPage({
-      repo: filters.repo,
-      status: statusFilter,
-      escalation: escalationFilter,
-      agent: filters.agent,
-      role: roleFilter,
-      from: bounds.from,
-      to: bounds.to,
-      cursor: null,
-    }).then((result) => {
-      applyFirstPage(requestSeq, targetKey, bounds, result);
-    });
-  }, [
-    currentScopeKey,
-    filters.repo,
-    statusFilter,
-    escalationFilter,
-    filters.agent,
-    roleFilter,
+  const {
+    data,
+    nextCursor: activeNextCursor,
+    isLoading,
+    isLoadingMore: activeIsLoadingMore,
+    errorMessage: activeErrorMessage,
+    loadMoreError: activeLoadMoreError,
+    loadMore: handleLoadMore,
+    retry,
+    updateData,
+    scheduleRefresh,
+  } = usePaginatedSnapshot({
+    scopeKey: currentScopeKey,
     getTimeBounds,
-    applyFirstPage,
-  ]);
-
-  const loadIssues = useCallback(async (): Promise<void> => {
-    if (escalationFilter === null) {
-      return loadFirstPage();
-    }
-
-    // A shell refresh or retry also covers any burst still in its 250 ms window.
-    window.clearTimeout(outstandingTimerRef.current);
-    outstandingTimerRef.current = undefined;
-    if (outstandingRequestRef.current !== null) {
-      outstandingRequestRef.current.pending = true;
-      return;
-    }
-
-    const request = { pending: false };
-    outstandingRequestRef.current = request;
-    do {
-      request.pending = false;
-      await loadFirstPage();
-      if (outstandingRequestRef.current !== request) {
-        return;
-      }
-    } while (request.pending);
-    outstandingRequestRef.current = null;
-  }, [escalationFilter, loadFirstPage]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    currentScopeKeyRef.current = currentScopeKey;
-    void loadIssues();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-      appliedSnapshotSeqRef.current += 1;
-      outstandingRequestRef.current = null;
-      window.clearTimeout(outstandingTimerRef.current);
-      outstandingTimerRef.current = undefined;
-    };
-  }, [currentScopeKey, loadIssues]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadIssues();
-    });
-  }, [subscribeToRefresh, loadIssues]);
+    subscribeToRefresh,
+    fetchPage: ({ from, to }, cursor) =>
+      fetchIssuesPage({
+        repo: filters.repo,
+        status: statusFilter,
+        escalation: escalationFilter,
+        agent: filters.agent,
+        role: roleFilter,
+        from,
+        to,
+        cursor,
+      }),
+    append: appendPaginatedIssues,
+    ...(escalationFilter !== null ? { coalesceMs: 250 } : {}),
+  });
+  const activeIssues = data ?? EMPTY_ISSUES;
 
   useEffect(() => {
     if (escalationFilter !== null) {
@@ -369,20 +225,11 @@ export function IssuesPage() {
                 ESCALATION_EVENTS.has(frame.data.record.event)
               ? frame.data.record.repo
               : null;
-        if (
-          repo === null ||
-          (filters.repo !== null && repo !== filters.repo) ||
-          outstandingTimerRef.current !== undefined ||
-          outstandingRequestRef.current?.pending
-        ) {
-          return;
+        if (repo !== null && (filters.repo === null || repo === filters.repo)) {
+          scheduleRefresh();
         }
-        outstandingTimerRef.current = window.setTimeout(() => {
-          void loadIssues();
-        }, 250);
       });
     }
-    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type !== SSE_EVENT_LIFECYCLE_UPDATED) {
         return;
@@ -391,26 +238,14 @@ export function IssuesPage() {
       if (filters.repo !== null && updated.repo !== filters.repo) {
         return;
       }
-      setPageState((prev) => {
-        if (prev === null || prev.key !== targetKey) {
-          return prev;
-        }
-        const nextIssues = updateVisibleIssueSummary(prev.issues, updated);
-        if (nextIssues === prev.issues) {
-          return prev;
-        }
-        return {
-          ...prev,
-          issues: nextIssues,
-        };
-      });
+      updateData((prev) => updateVisibleIssueSummary(prev, updated));
     });
   }, [
     subscribeToStream,
     filters.repo,
-    currentScopeKey,
     escalationFilter,
-    loadIssues,
+    scheduleRefresh,
+    updateData,
   ]);
 
   const handleStatusChange = useCallback(
@@ -491,102 +326,10 @@ export function IssuesPage() {
     handleStatusChange(ALL_ISSUE_STATUSES_PARAM);
   }, [handleStatusChange]);
 
-  const handleLoadMore = useCallback((): void => {
-    if (
-      !isCurrentLoaded ||
-      activeSnapshotSeq === 0 ||
-      activeSnapshotSeq !== appliedSnapshotSeqRef.current ||
-      activeNextCursor === null ||
-      activeNextCursor.length === 0 ||
-      activeIsLoadingMore
-    ) {
-      return;
-    }
-    const targetKey = currentScopeKey;
-    const snapshotSeq = activeSnapshotSeq;
-    const loadMoreSeq = loadMoreSeqRef.current + 1;
-    loadMoreSeqRef.current = loadMoreSeq;
-    const bounds = activeSnapshotBounds ?? getTimeBounds();
-    const cursor = activeNextCursor;
-
-    setPageState((prev) =>
-      prev !== null &&
-      prev.key === targetKey &&
-      prev.snapshotSeq === snapshotSeq
-        ? { ...prev, isLoadingMore: true, loadMoreError: null }
-        : prev,
-    );
-
-    void fetchIssuesPage({
-      repo: filters.repo,
-      status: statusFilter,
-      escalation: escalationFilter,
-      agent: filters.agent,
-      role: roleFilter,
-      from: bounds.from,
-      to: bounds.to,
-      cursor,
-    }).then((result) => {
-      if (
-        !activeRef.current ||
-        currentScopeKeyRef.current !== targetKey ||
-        appliedSnapshotSeqRef.current !== snapshotSeq
-      ) {
-        return;
-      }
-      const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
-      const { data, errorMessage } = result;
-      setPageState((prev) => {
-        if (
-          prev === null ||
-          prev.key !== targetKey ||
-          prev.snapshotSeq !== snapshotSeq
-        ) {
-          return prev;
-        }
-        if (data !== null) {
-          return {
-            ...prev,
-            issues: appendPaginatedIssues(prev.issues, data.issues),
-            nextCursor: data.next_cursor ?? null,
-            loadMoreError: null,
-            isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
-          };
-        }
-        if (result.notFound) {
-          return issuesErrorState(targetKey, errorMessage);
-        }
-        return {
-          ...prev,
-          loadMoreError: errorMessage ?? "Unable to load more issue lifecycles",
-          isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
-        };
-      });
-    });
-  }, [
-    isCurrentLoaded,
-    activeSnapshotSeq,
-    activeNextCursor,
-    activeIsLoadingMore,
-    currentScopeKey,
-    activeSnapshotBounds,
-    filters.repo,
-    statusFilter,
-    escalationFilter,
-    filters.agent,
-    roleFilter,
-    getTimeBounds,
-  ]);
-
-  const handleRetry = useCallback(() => {
-    setPageState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.issues.length > 0
-        ? { ...prev, errorMessage: null }
-        : null,
-    );
-    void loadIssues();
+  const handleRetry = () => {
+    retry(activeIssues.length > 0);
     void telemetry.refresh();
-  }, [currentScopeKey, loadIssues, telemetry]);
+  };
 
   const showRepoColumn = filters.repo === null;
   const hasLocalFilters =

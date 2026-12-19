@@ -253,7 +253,7 @@ async fn rerun_timeout(failures: Vec<CheckRunInfo>, polls: [Vec<CheckRunInfo>; 3
     let sequence = state.check_runs_sequence.get_mut(&sha).unwrap();
     sequence.push_back(failures); // Still failing when main recovers.
     sequence.extend(polls);
-    assert_rerun_timeout(state, &sha, 6).await
+    Box::pin(assert_rerun_timeout(state, &sha, 6)).await
 }
 
 async fn assert_rerun_timeout(

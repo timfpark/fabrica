@@ -26,6 +26,13 @@ pub(super) struct Quota {
 }
 
 impl Quota {
+    pub(super) fn under_pressure(&self) -> bool {
+        self.resume.is_some_and(|at| at > Instant::now())
+            || self
+                .rest
+                .is_some_and(|n| n <= fabrica_core::http::LOW_RATE_LIMIT_THRESHOLD)
+    }
+
     pub(super) fn record(
         &mut self,
         limit: &RateLimitInfo,

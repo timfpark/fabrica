@@ -4,8 +4,10 @@ use crate::agent::{LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN};
 use crate::stage::StageId;
 use crate::telemetry::{DiagnosticComment, DiagnosticTarget, EscalationCheck, LogRecord, events};
 use crate::telemetry_api::{
-    IssueLifecycleMap, IssueLifecycleStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    IssueLifecycleMap, IssueLifecycleStatus, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStoreError,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +84,95 @@ impl From<Escalation> for FleetEscalationSummary {
 
 /// Selected work and outstanding work count, keyed by (repository, triggering agent).
 pub type FleetEscalations = BTreeMap<(String, String), (FleetEscalationSummary, u64)>;
+
+/// Confirmed outstanding handoffs for one repository and triggering agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FleetEscalationPage {
+    pub items: Vec<FleetEscalationSummary>,
+    /// All outstanding work in this scope, including earlier pages.
+    pub total: u64,
+    /// Work with an original issue number across the entire matching set.
+    pub issue_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+pub struct FleetEscalationQuery {
+    pub repo: String,
+    pub agent: String,
+    pub before: Option<(DateTime<Utc>, String)>,
+    limit: usize,
+}
+
+impl FleetEscalationQuery {
+    pub fn new(
+        repo: &str,
+        agent: &str,
+        pagination: &PaginationQuery,
+    ) -> Result<Self, TelemetryStoreError> {
+        let (repo, agent) = (repo.trim(), agent.trim());
+        if repo.is_empty() || agent.is_empty() || repo.contains('\0') || agent.contains('\0') {
+            return Err(TelemetryStoreError::Validation(
+                "repo and agent must be nonblank and contain no NUL characters".into(),
+            ));
+        }
+        let limit = pagination.limit.unwrap_or(50).min(500);
+        if limit == 0 {
+            return Err(TelemetryStoreError::Validation(
+                "limit must be positive".into(),
+            ));
+        }
+        let before = if let Some(cursor) = &pagination.cursor {
+            let invalid =
+                || TelemetryStoreError::Validation("invalid Fleet escalation cursor".into());
+            let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+            let (r, a, at, id): (String, String, DateTime<Utc>, String) =
+                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if r != repo || a != agent || id.trim().is_empty() || id.contains('\0') {
+                return Err(invalid());
+            }
+            Some((at, id))
+        } else {
+            None
+        };
+        Ok(Self {
+            repo: repo.into(),
+            agent: agent.into(),
+            before,
+            limit,
+        })
+    }
+
+    /// Fetch one extra row to detect another page without counting the remaining suffix.
+    pub fn fetch_limit(&self) -> usize {
+        self.limit + 1
+    }
+
+    pub fn finish(
+        self,
+        mut items: Vec<FleetEscalationSummary>,
+        total: u64,
+        issue_count: u64,
+    ) -> Result<FleetEscalationPage, TelemetryStoreError> {
+        let next_cursor = if items.len() > self.limit {
+            items.truncate(self.limit);
+            let last = &items[self.limit - 1];
+            let key = (self.repo, self.agent, last.occurred_at, &last.event_id);
+            let bytes = serde_json::to_vec(&key)
+                .map_err(|e| TelemetryStoreError::Query(format!("encoding Fleet cursor: {e}")))?;
+            Some(URL_SAFE_NO_PAD.encode(bytes))
+        } else {
+            None
+        };
+        Ok(FleetEscalationPage {
+            items,
+            total,
+            issue_count,
+            next_cursor,
+        })
+    }
+}
 
 pub fn affects_escalations(event: &str) -> bool {
     matches!(

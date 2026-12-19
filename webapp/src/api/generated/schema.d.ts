@@ -98,6 +98,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fleet/escalations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists current outstanding handoffs, newest trigger first, without a time window. */
+        get: operations["list_fleet_escalations_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/health": {
         parameters: {
             query?: never;
@@ -218,6 +235,27 @@ export interface paths {
          *     Feature delivery only. No model filter: overlapping commands have no unique model.
          */
         get: operations["get_active_throughput_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/kpis/conwip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns live CONWIP capacity for one or all repositories.
+         * @description The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,
+         *     independent of agent and time filters.
+         */
+        get: operations["get_kpis_conwip_handler"];
         put?: never;
         post?: never;
         delete?: never;
@@ -714,6 +752,21 @@ export interface components {
         };
         FleetAgentsResponse: {
             agents: components["schemas"]["FleetAgentView"][];
+        };
+        /** @description Confirmed outstanding handoffs for one repository and triggering agent. */
+        FleetEscalationPage: {
+            /**
+             * Format: int64
+             * @description Work with an original issue number across the entire matching set.
+             */
+            issue_count: number;
+            items: components["schemas"]["FleetEscalationSummary"][];
+            next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description All outstanding work in this scope, including earlier pages.
+             */
+            total: number;
         };
         /** @enum {string} */
         FleetEscalationState: "outstanding" | "resolved" | "unknown";
@@ -1747,6 +1800,62 @@ export interface operations {
             };
         };
     };
+    list_fleet_escalations_handler: {
+        parameters: {
+            query: {
+                /** @description Exact nonblank `owner/name` repository. */
+                repo: string;
+                /** @description Exact nonblank login of the triggering agent. */
+                agent: string;
+                /** @description Positive page size (default 50, capped at 500). */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the same repository and agent. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Outstanding work and full-scope counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetEscalationPage"];
+                };
+            };
+            /** @description Invalid query or cursor */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     health_handler: {
         parameters: {
             query?: never;
@@ -2194,6 +2303,59 @@ export interface operations {
                 };
             };
             /** @description Invalid scope, stale cursor, or more than 90 days / 366 buckets */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_kpis_conwip_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live repository capacity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConwipCapacitySummary"];
+                };
+            };
+            /** @description Invalid query parameters */
             400: {
                 headers: {
                     [name: string]: unknown;

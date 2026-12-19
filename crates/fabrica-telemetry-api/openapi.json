@@ -600,6 +600,102 @@
         ]
       }
     },
+    "/v1/fleet/escalations": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Lists current outstanding handoffs, newest trigger first, without a time window.",
+        "operationId": "list_fleet_escalations_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Exact nonblank `owner/name` repository.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Exact nonblank login of the triggering agent.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Positive page size (default 50, capped at 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the same repository and agent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outstanding work and full-scope counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetEscalationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/health": {
       "get": {
         "tags": [
@@ -1288,6 +1384,75 @@
           },
           "400": {
             "description": "Invalid scope, stale cursor, or more than 90 days / 366 buckets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/kpis/conwip": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns live CONWIP capacity for one or all repositories.",
+        "description": "The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,\nindependent of agent and time filters.",
+        "operationId": "get_kpis_conwip_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live repository capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConwipCapacitySummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
             "content": {
               "application/json": {
                 "schema": {
@@ -3235,6 +3400,41 @@
             "items": {
               "$ref": "#/components/schemas/FleetAgentView"
             }
+          }
+        }
+      },
+      "FleetEscalationPage": {
+        "type": "object",
+        "description": "Confirmed outstanding handoffs for one repository and triggering agent.",
+        "required": [
+          "items",
+          "total",
+          "issue_count"
+        ],
+        "properties": {
+          "issue_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Work with an original issue number across the entire matching set.",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetEscalationSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All outstanding work in this scope, including earlier pages.",
+            "minimum": 0
           }
         }
       },

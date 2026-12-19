@@ -31,7 +31,7 @@ static ADR_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid ADR reference regex")
 });
 
-const LOCKFILE_BASENAMES: &[&str] = &[
+pub const LOCKFILE_BASENAMES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -1915,7 +1915,7 @@ fn strip_binary_and_lockfile_diffs(raw_diff: &str) -> String {
 }
 
 /// Tail-preserving per failing job so final errors, assertions, and stack traces survive.
-fn format_ci_logs_with_budget(
+pub fn format_ci_logs_with_budget(
     jobs: &[FailedJobLog],
     budget_bytes: usize,
 ) -> (String, Option<TruncationRecord>) {
@@ -2754,6 +2754,7 @@ mod tests {
             pr_diff_bytes: 300,
             ci_logs_bytes: 140,
             total_prompt_bytes: 196_608,
+            ..Default::default()
         };
 
         let ci_rendered =

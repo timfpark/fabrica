@@ -1362,6 +1362,7 @@ async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -1410,6 +1411,7 @@ async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -1440,8 +1442,8 @@ async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
                     agent: Some("agent-b[bot]".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1456,8 +1458,8 @@ async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
                     agent: Some("agent-b[bot]".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Reviewer),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1475,6 +1477,7 @@ async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
                 },
                 statuses: vec![IssueLifecycleStatus::Merged],
                 role: Some(AgentRoleFilter::Author),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )

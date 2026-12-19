@@ -1,8 +1,8 @@
 use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use chrono::Utc;
 use fabrica_core::backlog::{
-    BacklogDocument, CycleAnomaly, DependencySource, IssueStateReason, LiveIssueState,
-    PrerequisiteAnomalyReason, PrerequisiteRef, PrerequisiteStateEvaluation,
+    BacklogDocument, BacklogTarget, CycleAnomaly, DependencySource, IssueStateReason,
+    LiveIssueState, PrerequisiteAnomalyReason, PrerequisiteRef, PrerequisiteStateEvaluation,
     detect_prerequisite_cycles, evaluate_live_prerequisite_state,
 };
 use fabrica_core::config::LogLevel;
@@ -56,7 +56,7 @@ pub struct BacklogEligibilityReport {
 pub struct PrerequisiteResolver<'a, E: GhExecutor> {
     gh: &'a GhClient<E>,
     repo: String,
-    backlog_issue_number: u64,
+    target: BacklogTarget,
     dependency_source: DependencySource,
     telemetry: &'a dyn TelemetrySink,
     corr: CorrelationContext,
@@ -68,14 +68,14 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
     pub fn new(
         gh: &'a GhClient<E>,
         repo: impl Into<String>,
-        backlog_issue_number: u64,
+        target: &BacklogTarget,
         telemetry: &'a dyn TelemetrySink,
         corr: CorrelationContext,
     ) -> Self {
         Self {
             gh,
             repo: repo.into(),
-            backlog_issue_number,
+            target: target.clone(),
             dependency_source: DependencySource::Merged,
             telemetry,
             corr,
@@ -486,10 +486,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         for (row, malformed) in doc.malformed_rows() {
             malformed_row_count += 1;
             let mut fields = Map::new();
-            fields.insert(
-                "backlog_issue".to_string(),
-                json!(self.backlog_issue_number),
-            );
+            self.target.insert_telemetry_fields(&mut fields);
             fields.insert("row_index".to_string(), json!(row.raw.row_index));
             fields.insert("raw_issue".to_string(), json!(malformed.raw_issue));
             fields.insert(
@@ -586,10 +583,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         corr.issue_number = Some(issue_number);
 
         let mut fields = Map::new();
-        fields.insert(
-            "backlog_issue".to_string(),
-            json!(self.backlog_issue_number),
-        );
+        self.target.insert_telemetry_fields(&mut fields);
         fields.insert("prerequisite_ref".to_string(), json!(prerequisite_ref));
         fields.insert("reason_code".to_string(), json!(reason.as_str()));
         if let Some(path) = cycle_path {
@@ -622,10 +616,12 @@ fn check_graph_size(count: usize) -> Result<(), GhError> {
 mod tests {
     use super::*;
     use crate::gh::GhCommandOutput;
-    use fabrica_core::backlog::parse_backlog_document;
+    use fabrica_core::backlog::{ProjectOwner, parse_backlog_document};
     use fabrica_core::secret::SecretRedactor;
     use std::path::Path;
     use std::sync::Mutex;
+
+    const ISSUE_TARGET: BacklogTarget = BacklogTarget::Issue { issue_number: 1 };
 
     struct RecordingSink {
         records: Mutex<Vec<LogRecord>>,
@@ -778,7 +774,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr)
             .with_dependency_source(DependencySource::Table);
         let report = resolver.evaluate_backlog(&doc).await.unwrap();
 
@@ -828,6 +824,54 @@ mod tests {
         }));
         // Normal OPEN prerequisite (#11 -> #102) must NOT emit an anomaly event!
         assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(11)));
+    }
+
+    #[tokio::test]
+    async fn scan_warnings_identify_only_the_configured_backlog_target() {
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(
+            "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Missing blocker | `core` | | | #20 |
+| 11 | #11 Malformed | `core` | | | TBD |
+",
+            Some(repo),
+        )
+        .unwrap();
+        let executor = MapExecutor {
+            responses: HashMap::new(),
+            called_endpoints: Mutex::new(Vec::new()),
+        };
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+        for (target, key, number, absent) in [
+            (ISSUE_TARGET, "backlog_issue", 1, "project_number"),
+            (
+                BacklogTarget::ProjectV2 {
+                    owner: ProjectOwner::Organization("example-org".into()),
+                    number: 9,
+                },
+                "project_number",
+                9,
+                "backlog_issue",
+            ),
+        ] {
+            let sink = RecordingSink::new();
+            PrerequisiteResolver::new(&gh, repo, &target, &sink, CorrelationContext::default())
+                .with_dependency_source(DependencySource::Table)
+                .evaluate_backlog(&doc)
+                .await
+                .unwrap();
+            let records = sink.records();
+            for event in [
+                events::BACKLOG_ROW_MALFORMED,
+                events::BACKLOG_PREREQUISITE_ANOMALY,
+            ] {
+                let record = records.iter().find(|r| r.event == event).unwrap();
+                assert_eq!(record.fields[key], number);
+                assert!(!record.fields.contains_key(absent));
+            }
+        }
     }
 
     struct GraphqlOnlyExecutor {
@@ -900,8 +944,9 @@ mod tests {
             (DependencySource::Table, 5, vec![10]),
             (DependencySource::Native, 3, vec![10, 11]),
         ] {
-            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
-                .with_dependency_source(source);
+            let mut resolver =
+                PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr.clone())
+                    .with_dependency_source(source);
             resolver.prefetch_for_backlog(&doc).await.unwrap();
             assert_eq!(resolver.cached_issue_count(), cached);
             let report = resolver.evaluate_backlog(&doc).await.unwrap();
@@ -952,8 +997,13 @@ mod tests {
             };
             let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
             let sink = RecordingSink::new();
-            let mut resolver =
-                PrerequisiteResolver::new(&gh, repo, 1, &sink, CorrelationContext::default());
+            let mut resolver = PrerequisiteResolver::new(
+                &gh,
+                repo,
+                &ISSUE_TARGET,
+                &sink,
+                CorrelationContext::default(),
+            );
             if prefetch {
                 resolver.prefetch_for_backlog(&doc).await.unwrap();
             }
@@ -1014,8 +1064,13 @@ mod tests {
         };
         let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
         let sink = RecordingSink::new();
-        let mut resolver =
-            PrerequisiteResolver::new(&gh, repo, 1, &sink, CorrelationContext::default());
+        let mut resolver = PrerequisiteResolver::new(
+            &gh,
+            repo,
+            &ISSUE_TARGET,
+            &sink,
+            CorrelationContext::default(),
+        );
         resolver.prefetch_for_backlog(&doc).await.unwrap();
         let report = resolver.evaluate_backlog(&doc).await.unwrap();
         assert_eq!(report.eligible_issues, [20]);
@@ -1139,7 +1194,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr)
             .with_dependency_source(DependencySource::Merged);
         resolver.prefetch_for_backlog(&doc).await.unwrap();
         let report = resolver.evaluate_backlog(&doc).await.unwrap();
@@ -1257,8 +1312,9 @@ mod tests {
             )
             .without_sleep();
             let sink = RecordingSink::new();
-            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
-                .with_dependency_source(DependencySource::Merged);
+            let mut resolver =
+                PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr.clone())
+                    .with_dependency_source(DependencySource::Merged);
             resolver.prefetch_for_backlog(&doc).await.unwrap();
             let report = resolver.evaluate_backlog(&doc).await.unwrap();
 
@@ -1297,8 +1353,9 @@ mod tests {
             )
             .without_sleep();
             let sink = RecordingSink::new();
-            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
-                .with_dependency_source(DependencySource::Table);
+            let mut resolver =
+                PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr.clone())
+                    .with_dependency_source(DependencySource::Table);
             resolver.prefetch_for_backlog(&doc).await.unwrap();
             let report = resolver.evaluate_backlog(&doc).await.unwrap();
 
@@ -1320,7 +1377,7 @@ mod tests {
             )
             .without_sleep();
             let sink = RecordingSink::new();
-            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, &ISSUE_TARGET, &sink, corr)
                 .with_dependency_source(DependencySource::Native);
             resolver.prefetch_for_backlog(&doc).await.unwrap();
             let report = resolver.evaluate_backlog(&doc).await.unwrap();

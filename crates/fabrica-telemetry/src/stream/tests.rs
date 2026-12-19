@@ -160,6 +160,7 @@ fn sample_lifecycle(repo: &str, issue_number: u64, owner: Option<&str>) -> Issue
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Link } from "react-router";
 import { ExternalGitHubLink, RepoBadge, StatusPill } from "../../components";
 import {
@@ -16,6 +17,7 @@ import {
   truncateError,
 } from "./fleetHelpers";
 import type { FleetAgentView } from "./fleetHelpers";
+import { OutstandingHandoffs } from "./OutstandingHandoffs";
 
 export interface FleetAgentCardProps {
   readonly entry: FleetAgentView;
@@ -71,6 +73,10 @@ export function FleetAgentCard({
   searchParams,
   onSelectRepo,
 }: FleetAgentCardProps) {
+  const agentLink = useRef<HTMLAnchorElement>(null);
+  const outstanding =
+    entry.outstanding_escalation_count ??
+    (entry.escalation?.state === "outstanding" ? 1 : 0);
   const shouldTick =
     (entry.status === "active" || entry.status === "stale") &&
     entry.stage_started_at !== undefined &&
@@ -103,6 +109,7 @@ export function FleetAgentCard({
       <header className={styles["header"]}>
         <div className={styles["identity"]}>
           <Link
+            ref={agentLink}
             to={buildAgentPath(entry.agent, searchParams)}
             className={styles["agentLink"]}
           >
@@ -240,6 +247,18 @@ export function FleetAgentCard({
           key={entry.escalation.resolved_at ?? entry.escalation.occurred_at}
           entry={entry}
           summary={entry.escalation}
+        />
+      ) : null}
+      {outstanding > 0 ? (
+        <OutstandingHandoffs
+          key={JSON.stringify([
+            entry.repo,
+            entry.agent,
+            searchParams.toString(),
+          ])}
+          entry={entry}
+          count={outstanding}
+          agentLink={agentLink}
           searchParams={searchParams}
         />
       ) : null}

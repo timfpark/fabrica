@@ -1,6 +1,9 @@
 use crate::convert::{format_ts, i64_to_u64, opt_u64_to_i64};
 use crate::store::{decode_github_timeline_row, decode_issue_lifecycle_row, decode_stored_event};
-use fabrica_core::escalations::{FleetEscalationState, FleetEscalations, derive_fleet_escalation};
+use fabrica_core::escalations::{
+    FleetEscalationPage, FleetEscalationQuery, FleetEscalationState, FleetEscalations,
+    derive_fleet_escalation,
+};
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{IssueLifecycleMap, TelemetryStoreError};
 use rusqlite::{Connection, Transaction, params};
@@ -44,6 +47,7 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<(), TelemetryStoreError> 
             tx,
             row.get_ref(0).map_err(error)?.as_str().map_err(error)?,
             row.get(1).map_err(error)?,
+            true,
         )?;
     }
     Ok(())
@@ -66,12 +70,17 @@ pub(crate) fn refresh(
         .map_err(error)?;
     let mut rows = stmt.query(params![repo, number, pr]).map_err(error)?;
     while let Some(row) = rows.next().map_err(error)? {
-        project(tx, repo, row.get(0).map_err(error)?)?;
+        project(tx, repo, row.get(0).map_err(error)?, false)?;
     }
     Ok(())
 }
 
-fn project(tx: &Transaction<'_>, repo: &str, key: i64) -> Result<(), TelemetryStoreError> {
+fn project(
+    tx: &Transaction<'_>,
+    repo: &str,
+    key: i64,
+    legacy_lifecycle: bool,
+) -> Result<(), TelemetryStoreError> {
     let mut stmt = tx
         .prepare_cached(
             "SELECT * FROM telemetry_events WHERE event_id =
@@ -114,9 +123,13 @@ fn project(tx: &Transaction<'_>, repo: &str, key: i64) -> Result<(), TelemetrySt
     }
     let mut lifecycles = IssueLifecycleMap::new();
     if let Some(n) = issue {
-        let mut stmt = tx
-            .prepare_cached("SELECT * FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2")
-            .map_err(error)?;
+        // Migrations 0008 and 0010 replay escalations before 0019 adds the marker.
+        let lifecycle_sql = if legacy_lifecycle {
+            "SELECT *, FALSE AS rework_unavailable FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2"
+        } else {
+            "SELECT * FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2"
+        };
+        let mut stmt = tx.prepare_cached(lifecycle_sql).map_err(error)?;
         let mut rows = stmt.query(params![repo, n]).map_err(error)?;
         if let Some(row) = rows.next().map_err(error)? {
             let lc = decode_issue_lifecycle_row(row)?;
@@ -158,4 +171,51 @@ pub(crate) fn list(
         );
     }
     Ok(result)
+}
+
+pub(crate) fn page(
+    conn: &mut Connection,
+    request: FleetEscalationQuery,
+) -> Result<FleetEscalationPage, TelemetryStoreError> {
+    let tx = conn.transaction().map_err(error)?;
+    let (total, issue_count) = tx
+        .query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE work_key > 0)
+             FROM fleet_escalations WHERE repo = ?1 AND agent = ?2 AND outstanding = 1",
+            params![request.repo, request.agent],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(error)?;
+    let mut items = Vec::new();
+    {
+        let seek = if request.before.is_some() {
+            "AND (occurred_at, event_id) < (?4, ?5)"
+        } else {
+            ""
+        };
+        let mut stmt = tx
+            .prepare_cached(&format!(
+                "SELECT summary FROM fleet_escalations
+                 WHERE repo = ?1 AND agent = ?2 AND outstanding = 1 {seek}
+                 ORDER BY occurred_at DESC, event_id DESC LIMIT ?3"
+            ))
+            .map_err(error)?;
+        let mut rows = match &request.before {
+            Some((at, id)) => stmt.query(params![
+                request.repo,
+                request.agent,
+                request.fetch_limit(),
+                format_ts(*at),
+                id
+            ]),
+            None => stmt.query(params![request.repo, request.agent, request.fetch_limit()]),
+        }
+        .map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let summary = row.get_ref(0).map_err(error)?.as_str().map_err(error)?;
+            items.push(serde_json::from_str(summary).map_err(error)?);
+        }
+    }
+    tx.commit().map_err(error)?;
+    request.finish(items, total, issue_count)
 }

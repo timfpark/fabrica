@@ -1,13 +1,6 @@
-use crate::http::github_webhook::__path_github_webhook_handler;
 use crate::http::{
-    __path_get_active_throughput_handler, __path_get_agent_activity_handler,
-    __path_get_ci_baselines_handler, __path_get_command_baselines_handler,
-    __path_get_issue_timeline_handler, __path_get_kpis_summary_handler,
-    __path_get_kpis_throughput_handler, __path_get_locks_health_handler,
-    __path_get_reviews_effectiveness_handler, __path_health_handler, __path_ingest_events_handler,
-    __path_ingest_metrics_handler, __path_ingest_ndjson_handler, __path_list_agents_handler,
-    __path_list_fleet_agents_handler, __path_list_issues_handler, __path_stream_events_handler,
-    ApiErrorResponse,
+    ApiErrorResponse, agents, baselines, github_webhook, health, ingest, issues, kpis, reviews,
+    stream,
 };
 use crate::kpis::active::{
     ActiveBucketUnit, ActiveContributor, ActiveSamples, ActiveThroughputBucket,
@@ -18,7 +11,9 @@ use crate::stream::{
     TelemetryStreamEvent,
 };
 use fabrica_core::config::LogLevel;
-use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
+use fabrica_core::escalations::{
+    FleetEscalationPage, FleetEscalationState, FleetEscalationSummary,
+};
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{
     HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
@@ -80,24 +75,26 @@ impl Modify for SecurityAddon {
         description = "Observability ingestion, optional GitHub App webhooks, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009, 0024)."
     ),
     paths(
-        health_handler,
-        github_webhook_handler,
-        ingest_events_handler,
-        ingest_metrics_handler,
-        ingest_ndjson_handler,
-        list_fleet_agents_handler,
-        list_agents_handler,
-        get_agent_activity_handler,
-        list_issues_handler,
-        get_issue_timeline_handler,
-        get_kpis_summary_handler,
-        get_kpis_throughput_handler,
-        get_active_throughput_handler,
-        get_locks_health_handler,
-        get_reviews_effectiveness_handler,
-        get_command_baselines_handler,
-        get_ci_baselines_handler,
-        stream_events_handler,
+        health::health_handler,
+        github_webhook::github_webhook_handler,
+        ingest::ingest_events_handler,
+        ingest::ingest_metrics_handler,
+        ingest::ingest_ndjson_handler,
+        agents::list_fleet_agents_handler,
+        agents::list_fleet_escalations_handler,
+        agents::list_agents_handler,
+        agents::get_agent_activity_handler,
+        issues::list_issues_handler,
+        issues::get_issue_timeline_handler,
+        kpis::get_kpis_summary_handler,
+        kpis::get_kpis_conwip_handler,
+        kpis::get_kpis_throughput_handler,
+        kpis::get_active_throughput_handler,
+        health::get_locks_health_handler,
+        reviews::get_reviews_effectiveness_handler,
+        baselines::get_command_baselines_handler,
+        baselines::get_ci_baselines_handler,
+        stream::stream_events_handler,
     ),
     components(
         schemas(
@@ -129,6 +126,7 @@ impl Modify for SecurityAddon {
             FleetAgentStatus,
             FleetAgentView,
             FleetAgentsResponse,
+            FleetEscalationPage,
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
@@ -268,6 +266,14 @@ mod tests {
                 .is_none()
         );
         assert!(parsed["paths"]["/v1/kpis/summary"]["get"].is_object());
+        let conwip = &parsed["paths"]["/v1/kpis/conwip"]["get"];
+        assert_eq!(conwip["parameters"].as_array().unwrap().len(), 1);
+        assert_eq!(conwip["parameters"][0]["name"], "repo");
+        assert_eq!(conwip["parameters"][0]["required"], false);
+        assert_eq!(
+            conwip["responses"]["200"]["content"]["application/json"]["schema"],
+            schemas["KpisSummaryResponse"]["properties"]["conwip_capacity"]
+        );
         assert!(parsed["paths"]["/v1/kpis/throughput"]["get"].is_object());
         assert!(parsed["paths"]["/v1/locks/health"]["get"].is_object());
         assert!(parsed["paths"]["/v1/reviews/effectiveness"]["get"].is_object());

@@ -12,6 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+mod security_review;
+pub use security_review::{
+    DisclosureMode, RepositoryVisibility, SecurityReviewConfig, SecurityReviewSchedule,
+    SecurityScopeMode, SecuritySeverity,
+};
+
 /// Distinguishes an omitted YAML key from an explicit `null` or concrete value.
 #[derive(Debug, Default)]
 enum Nullable<T> {
@@ -410,12 +416,31 @@ impl Default for IssueTypesConfig {
     }
 }
 
+/// Requested Tier 3 priority policy (ADR 0035).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogConflictPolicy {
+    #[default]
+    Off,
+    Prefer,
+}
+
+/// Backend-aware policy shared by selection and the in-lock recheck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveConflictPolicy {
+    Off,
+    Prefer { max_deferral_age: chrono::TimeDelta },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogConfig {
     #[serde(default)]
     pub backend: BacklogBackend,
     #[serde(default)]
     pub dependency_source: DependencySource,
+    #[serde(default)]
+    pub conflict_policy: BacklogConflictPolicy,
+    pub max_deferral_age_seconds: Option<u64>,
     pub label: String,
     pub issue: Option<u64>,
     #[serde(default)]
@@ -429,11 +454,38 @@ impl Default for BacklogConfig {
         Self {
             backend: BacklogBackend::Issue,
             dependency_source: DependencySource::Merged,
+            conflict_policy: BacklogConflictPolicy::Off,
+            max_deferral_age_seconds: None,
             label: "fabrica:backlog".to_string(),
             issue: None,
             project_v2: ProjectV2BacklogConfig::default(),
             issue_types: IssueTypesConfig::default(),
         }
+    }
+}
+
+impl BacklogConfig {
+    pub fn effective_conflict_policy(&self) -> Result<EffectiveConflictPolicy, ConfigError> {
+        if self.conflict_policy == BacklogConflictPolicy::Off {
+            return Ok(EffectiveConflictPolicy::Off);
+        }
+        // Validate the opt-in even if this backend cannot honor it.
+        let max_deferral_age = self
+            .max_deferral_age_seconds
+            .filter(|&seconds| seconds > 0)
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .and_then(chrono::TimeDelta::try_seconds)
+            .ok_or_else(|| ConfigError::InvalidValue {
+                field: "backlog.max_deferral_age_seconds".into(),
+                message: format!(
+                    "backlog.conflict_policy 'prefer' requires whole seconds between 1 and {}",
+                    chrono::TimeDelta::MAX.num_seconds()
+                ),
+            })?;
+        Ok(match self.backend {
+            BacklogBackend::Issue => EffectiveConflictPolicy::Prefer { max_deferral_age },
+            BacklogBackend::ProjectV2 => EffectiveConflictPolicy::Off,
+        })
     }
 }
 
@@ -539,6 +591,8 @@ pub struct ModelsConfig {
     pub followup: Option<String>,
     pub decomposition: Option<String>,
     pub decomposition_critique: Option<String>,
+    pub security_scan: Option<String>,
+    pub security_verify: Option<String>,
 }
 
 impl Default for ModelsConfig {
@@ -554,11 +608,32 @@ impl Default for ModelsConfig {
             followup: None,
             decomposition: None,
             decomposition_critique: None,
+            security_scan: None,
+            security_verify: None,
         }
     }
 }
 
 impl ModelsConfig {
+    pub fn security_scan_model(&self) -> &str {
+        self.security_scan.as_deref().unwrap_or(&self.default)
+    }
+
+    pub fn security_verify_model(&self) -> &str {
+        self.security_verify
+            .as_deref()
+            .unwrap_or_else(|| self.resolve(Stage::Review))
+    }
+
+    fn override_all(&mut self, model: &str) {
+        model.clone_into(&mut self.default);
+        self.security_scan = None;
+        self.security_verify = None;
+        for stage in ReasoningStage::all() {
+            self.set_stage_override(stage, None);
+        }
+    }
+
     pub fn stage_override(&self, stage: impl Into<ReasoningStage>) -> Option<&str> {
         match stage.into() {
             ReasoningStage::Decomposition => self.decomposition.as_deref(),
@@ -614,6 +689,8 @@ pub struct ReasoningEffortConfig {
     pub followup: Option<ReasoningEffort>,
     pub decomposition: Option<ReasoningEffort>,
     pub decomposition_critique: Option<ReasoningEffort>,
+    pub security_scan: Option<ReasoningEffort>,
+    pub security_verify: Option<ReasoningEffort>,
 }
 
 impl ReasoningEffortConfig {
@@ -658,7 +735,9 @@ impl ReasoningEffortConfig {
     }
 
     pub fn has_any_configured(&self) -> bool {
-        ReasoningStage::all().any(|stage| self.resolve(stage).is_some())
+        self.security_scan.is_some()
+            || self.security_verify.is_some()
+            || ReasoningStage::all().any(|stage| self.resolve(stage).is_some())
     }
 }
 
@@ -1035,12 +1114,14 @@ impl Default for CopilotConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PromptBudgetsConfig {
     pub issue_body_bytes: usize,
     pub comments_bytes: usize,
     pub adrs_bytes: usize,
     pub scoped_guides_bytes: usize,
     pub pr_diff_bytes: usize,
+    pub security_diff_bytes: usize,
     pub ci_logs_bytes: usize,
     pub total_prompt_bytes: usize,
 }
@@ -1053,6 +1134,7 @@ impl Default for PromptBudgetsConfig {
             adrs_bytes: 32_768,
             scoped_guides_bytes: 32_768,
             pr_diff_bytes: 65_536,
+            security_diff_bytes: 65_536,
             ci_logs_bytes: 49_152,
             total_prompt_bytes: 196_608,
         }
@@ -1086,6 +1168,8 @@ pub struct TimeoutsConfig {
     pub followup_seconds: u64,
     pub decomposition_seconds: u64,
     pub decomposition_critique_seconds: u64,
+    pub security_scan_seconds: u64,
+    pub security_verify_seconds: u64,
 }
 
 impl Default for TimeoutsConfig {
@@ -1100,6 +1184,8 @@ impl Default for TimeoutsConfig {
             followup_seconds: 300,
             decomposition_seconds: 600,
             decomposition_critique_seconds: 300,
+            security_scan_seconds: 900,
+            security_verify_seconds: 600,
         }
     }
 }
@@ -1276,6 +1362,8 @@ pub struct FabricaConfig {
     pub backlog: BacklogConfig,
     #[serde(default)]
     pub decomposition: DecompositionConfig,
+    #[serde(default)]
+    pub security_review: SecurityReviewConfig,
     pub models: ModelsConfig,
     pub reasoning_effort: ReasoningEffortConfig,
     pub context_tier: ContextTierConfig,
@@ -1302,6 +1390,7 @@ impl Default for FabricaConfig {
             agents: AgentsConfig::default(),
             backlog: BacklogConfig::default(),
             decomposition: DecompositionConfig::default(),
+            security_review: SecurityReviewConfig::default(),
             models: ModelsConfig::default(),
             reasoning_effort: ReasoningEffortConfig::default(),
             context_tier: ContextTierConfig::default(),
@@ -1330,6 +1419,7 @@ struct RawFabricaConfig {
     agents: Option<RawAgentsConfig>,
     backlog: Option<RawBacklogConfig>,
     decomposition: Option<DecompositionConfig>,
+    security_review: Option<SecurityReviewConfig>,
     models: Option<RawModelsConfig>,
     reasoning_effort: Option<RawReasoningEffortConfig>,
     context_tier: Option<RawContextTierConfig>,
@@ -1361,6 +1451,9 @@ struct RawAgentsConfig {
 struct RawBacklogConfig {
     backend: Option<BacklogBackend>,
     dependency_source: Option<DependencySource>,
+    #[serde(default)]
+    conflict_policy: BacklogConflictPolicy,
+    max_deferral_age_seconds: Option<u64>,
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     issue: Nullable<u64>,
@@ -1415,6 +1508,8 @@ struct RawModelsConfig {
     followup: Nullable<String>,
     decomposition: Option<String>,
     decomposition_critique: Option<String>,
+    security_scan: Option<String>,
+    security_verify: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1437,6 +1532,8 @@ struct RawReasoningEffortConfig {
     followup: Nullable<ReasoningEffort>,
     decomposition: Option<ReasoningEffort>,
     decomposition_critique: Option<ReasoningEffort>,
+    security_scan: Option<ReasoningEffort>,
+    security_verify: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1543,6 +1640,7 @@ struct RawPromptBudgetsConfig {
     adrs_bytes: Option<usize>,
     scoped_guides_bytes: Option<usize>,
     pr_diff_bytes: Option<usize>,
+    security_diff_bytes: Option<usize>,
     ci_logs_bytes: Option<usize>,
     total_prompt_bytes: Option<usize>,
 }
@@ -1564,6 +1662,8 @@ struct RawTimeoutsConfig {
     followup_seconds: Option<u64>,
     decomposition_seconds: Option<u64>,
     decomposition_critique_seconds: Option<u64>,
+    security_scan_seconds: Option<u64>,
+    security_verify_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1784,7 +1884,7 @@ pub enum ConfigError {
     RunnerVersionTooOld { current: Version, required: Version },
 }
 
-/// Controls whether YAML-level `agents.trusted_logins` may contribute trusted peers (ADR 0016).
+/// Controls whether YAML may supply trusted peers, security review, reconciliation and backlog preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfigTrustSource {
     /// YAML originates from a trusted source (`origin/<default>` or an explicit operator `--config` file).
@@ -1808,8 +1908,8 @@ impl FabricaConfig {
         Self::load_from_yaml_str_with_trust_source(yaml, ConfigTrustSource::TrustedYaml, env, cli)
     }
 
-    /// Parses `.fabrica/config.yml` YAML with explicit ADR 0016 trust-source isolation for
-    /// `agents.trusted_logins`, then applies `env` and `cli` overrides in strict precedence order.
+    /// Parses `.fabrica/config.yml` with explicit trust-source isolation, then applies
+    /// `env` and `cli` overrides in strict precedence order.
     pub fn load_from_yaml_str_with_trust_source(
         yaml: Option<&str>,
         trust_source: ConfigTrustSource,
@@ -1826,6 +1926,7 @@ impl FabricaConfig {
             }
             config.version = version;
             if trust_source == ConfigTrustSource::TrustedYaml {
+                config.security_review = raw.security_review.take().unwrap_or_default();
                 config.reconciliation = raw.reconciliation.take().unwrap_or_default();
                 config.reconciliation.required_names =
                     crate::init::onboard::required_contexts(raw_yaml)
@@ -1902,6 +2003,10 @@ impl FabricaConfig {
         }
 
         if let Some(backlog) = raw.backlog {
+            if trust_source == ConfigTrustSource::TrustedYaml {
+                self.backlog.conflict_policy = backlog.conflict_policy;
+                self.backlog.max_deferral_age_seconds = backlog.max_deferral_age_seconds;
+            }
             if let Some(backend) = backlog.backend {
                 self.backlog.backend = backend;
             }
@@ -1969,6 +2074,8 @@ impl FabricaConfig {
         if let Some(models) = raw.models {
             self.models.decomposition = models.decomposition;
             self.models.decomposition_critique = models.decomposition_critique;
+            self.models.security_scan = models.security_scan;
+            self.models.security_verify = models.security_verify;
             if let Some(default) = models.default {
                 self.models.default = default;
             }
@@ -1988,6 +2095,8 @@ impl FabricaConfig {
         if let Some(re) = raw.reasoning_effort {
             self.reasoning_effort.decomposition = re.decomposition;
             self.reasoning_effort.decomposition_critique = re.decomposition_critique;
+            self.reasoning_effort.security_scan = re.security_scan;
+            self.reasoning_effort.security_verify = re.security_verify;
             re.default.apply_to(&mut self.reasoning_effort.default);
             re.readiness.apply_to(&mut self.reasoning_effort.readiness);
             re.implementation
@@ -2182,6 +2291,9 @@ impl FabricaConfig {
                 if let Some(v) = b.pr_diff_bytes {
                     self.prompts.budgets.pr_diff_bytes = v;
                 }
+                if let Some(v) = b.security_diff_bytes {
+                    self.prompts.budgets.security_diff_bytes = v;
+                }
                 if let Some(v) = b.ci_logs_bytes {
                     self.prompts.budgets.ci_logs_bytes = v;
                 }
@@ -2218,6 +2330,12 @@ impl FabricaConfig {
             }
             if let Some(v) = timeouts.decomposition_critique_seconds {
                 self.timeouts.decomposition_critique_seconds = v;
+            }
+            if let Some(v) = timeouts.security_scan_seconds {
+                self.timeouts.security_scan_seconds = v;
+            }
+            if let Some(v) = timeouts.security_verify_seconds {
+                self.timeouts.security_verify_seconds = v;
             }
         }
 
@@ -2285,10 +2403,7 @@ impl FabricaConfig {
 
         // Per ADR 0003: FABRICA_MODEL_<STAGE> > FABRICA_MODEL > models.<stage> > models.default.
         if let Some(global_model) = &env.model {
-            self.models.default.clone_from(global_model);
-            for stage in ReasoningStage::all() {
-                self.models.set_stage_override(stage, None);
-            }
+            self.models.override_all(global_model);
         }
         for (&stage, model) in &env.stage_models {
             self.models.set_stage_override(stage, Some(model.clone()));
@@ -2297,10 +2412,10 @@ impl FabricaConfig {
         // Per ADR 0003: FABRICA_REASONING_EFFORT_<STAGE> > FABRICA_REASONING_EFFORT >
         // reasoning_effort.<stage> > reasoning_effort.default.
         if let Some(global_effort) = env.reasoning_effort {
-            self.reasoning_effort.default = Some(global_effort);
-            for stage in ReasoningStage::all() {
-                self.reasoning_effort.set_stage_override(stage, None);
-            }
+            self.reasoning_effort = ReasoningEffortConfig {
+                default: Some(global_effort),
+                ..Default::default()
+            };
         }
         for (&stage, &effort) in &env.stage_reasoning_efforts {
             self.reasoning_effort
@@ -2343,16 +2458,13 @@ impl FabricaConfig {
             self.repo = Some(repo.clone());
         }
         if let Some(model) = &cli.model {
-            self.models.default.clone_from(model);
-            for stage in ReasoningStage::all() {
-                self.models.set_stage_override(stage, None);
-            }
+            self.models.override_all(model);
         }
         if let Some(effort) = cli.reasoning_effort {
-            self.reasoning_effort.default = Some(effort);
-            for stage in ReasoningStage::all() {
-                self.reasoning_effort.set_stage_override(stage, None);
-            }
+            self.reasoning_effort = ReasoningEffortConfig {
+                default: Some(effort),
+                ..Default::default()
+            };
         }
         if let Some(tier) = cli.context_tier {
             self.context_tier.default = Some(tier);
@@ -2390,6 +2502,7 @@ impl FabricaConfig {
             normalize_trusted_login("agents.trusted_logins", login)?;
         }
 
+        self.backlog.effective_conflict_policy()?;
         if self.backlog.label.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 field: "backlog.label".to_string(),
@@ -2507,12 +2620,19 @@ impl FabricaConfig {
             });
         }
         self.decomposition.validate()?;
-        for stage in ReasoningStage::all() {
-            if let Some(model) = self.models.stage_override(stage)
+        self.security_review.validate()?;
+        for (name, model) in ReasoningStage::all()
+            .map(|stage| (stage.as_str(), self.models.stage_override(stage)))
+            .chain([
+                ("security_scan", self.models.security_scan.as_deref()),
+                ("security_verify", self.models.security_verify.as_deref()),
+            ])
+        {
+            if let Some(model) = model
                 && model.trim().is_empty()
             {
                 return Err(ConfigError::InvalidValue {
-                    field: format!("models.{}", stage.as_str()),
+                    field: format!("models.{name}"),
                     message: "must not be empty when specified".to_string(),
                 });
             }
@@ -2652,6 +2772,10 @@ impl FabricaConfig {
             self.prompts.budgets.pr_diff_bytes,
         )?;
         require_positive_usize(
+            "prompts.budgets.security_diff_bytes",
+            self.prompts.budgets.security_diff_bytes,
+        )?;
+        require_positive_usize(
             "prompts.budgets.ci_logs_bytes",
             self.prompts.budgets.ci_logs_bytes,
         )?;
@@ -2660,6 +2784,14 @@ impl FabricaConfig {
             self.prompts.budgets.total_prompt_bytes,
         )?;
 
+        require_positive_u64(
+            "timeouts.security_scan_seconds",
+            self.timeouts.security_scan_seconds,
+        )?;
+        require_positive_u64(
+            "timeouts.security_verify_seconds",
+            self.timeouts.security_verify_seconds,
+        )?;
         for stage in ReasoningStage::all() {
             require_positive_u64(
                 &format!("timeouts.{}_seconds", stage.as_str()),
@@ -2954,6 +3086,89 @@ fn require_positive_f64(field: &str, value: f64) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn security_review_is_opt_in_and_inherits_models() {
+        let load = |settings: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\n{settings}")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let cfg = load("models: {default: draft, review: peer}").unwrap();
+        assert!(!cfg.security_review.enabled);
+        assert!(cfg.security_review.redact_public_logs);
+        assert_eq!(cfg.models.security_scan_model(), "draft");
+        assert_eq!(cfg.models.security_verify_model(), "peer");
+        assert_eq!(cfg.prompts.budgets.security_diff_bytes, 65_536);
+        let yaml = r"
+security_review:
+  enabled: true
+  schedule: {interval_hours: null, on_release_tag: true}
+  max_findings_per_run: 10
+models: {security_scan: first, security_verify: second}
+reasoning_effort: {security_scan: low, security_verify: high}
+timeouts: {security_verify_seconds: 120}
+prompts: {budgets: {security_diff_bytes: 4096}}";
+        let cfg = load(yaml).unwrap();
+        assert!(cfg.security_review.enabled);
+        assert_eq!(cfg.security_review.schedule.interval_hours, None);
+        assert_eq!(cfg.security_review.schedule.min_interval_hours, 24);
+        assert_eq!(cfg.models.security_scan_model(), "first");
+        assert_eq!(cfg.models.security_verify_model(), "second");
+        assert_eq!(
+            cfg.reasoning_effort.security_verify,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(cfg.timeouts.security_scan_seconds, 900);
+        assert_eq!(cfg.timeouts.security_verify_seconds, 120);
+        assert_eq!(cfg.prompts.budgets.security_diff_bytes, 4096);
+        let fallback = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(&format!("version: 1\n{yaml}")),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &EnvOverrides::default(),
+            &CliOverrides {
+                model: Some("override".into()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!fallback.security_review.enabled);
+        assert_eq!(fallback.models.security_scan_model(), "override");
+        assert_eq!(fallback.models.security_verify_model(), "override");
+        assert_eq!(fallback.reasoning_effort.security_scan, None);
+        assert_eq!(fallback.reasoning_effort.security_verify, None);
+        for invalid in [
+            "security_review: {max_findings_per_run: 11}",
+            "security_review: {schedule: {release_tag_pattern: '['}}",
+            "security_review: {schedule: {min_interval_hours: 0}}",
+            "security_review: {max_credits_per_run: -1}",
+            "timeouts: {security_scan_seconds: 0}",
+            "models: {security_verify: ' '}",
+            "prompts: {budgets: {security_diff_bytes: 0}}",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn security_review_checks_disclosure_against_live_visibility() {
+        use RepositoryVisibility::{Private, Public};
+        let mut cfg = SecurityReviewConfig::default();
+        cfg.validate_visibility(Public).unwrap();
+        cfg.validate_visibility(Private).unwrap();
+        cfg.disclosure_mode = DisclosureMode::IssueOnly;
+        assert!(cfg.validate_visibility(Public).is_err());
+        cfg.validate_visibility(Private).unwrap();
+        cfg.disclosure_mode = DisclosureMode::AdvisoryOnly;
+        cfg.validate_visibility(Public).unwrap();
+        assert!(cfg.validate_visibility(Private).is_err());
+        cfg.disclosure_mode = DisclosureMode::Auto;
+        cfg.private_repo_use_issues = false;
+        assert!(cfg.validate_visibility(Private).is_err());
+    }
 
     #[test]
     fn decomposition_defaults_and_guardrails() {
@@ -3996,6 +4211,11 @@ backlog:
         .unwrap();
         assert_eq!(cfg.backlog.backend, BacklogBackend::Issue);
         assert_eq!(cfg.backlog.dependency_source, DependencySource::Merged);
+        assert_eq!(
+            cfg.backlog.effective_conflict_policy().unwrap(),
+            EffectiveConflictPolicy::Off
+        );
+        assert_eq!(cfg.backlog.max_deferral_age_seconds, None);
         assert_eq!(cfg.backlog.label, "custom:backlog");
         assert_eq!(cfg.backlog.issue, Some(42));
         assert_eq!(cfg.backlog.project_v2.number, None);
@@ -4022,7 +4242,95 @@ backlog:
         let decoded: BacklogConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.backend, BacklogBackend::Issue);
         assert_eq!(decoded.dependency_source, DependencySource::Merged);
+        assert_eq!(decoded.conflict_policy, BacklogConflictPolicy::Off);
         assert_eq!(decoded.issue, Some(1));
+    }
+
+    #[test]
+    fn backlog_config_preference_requires_trusted_opt_in_and_issue_backend() {
+        let load = |settings: &str, source| {
+            FabricaConfig::load_from_yaml_str_with_trust_source(
+                Some(&format!(
+                    "version: 1\nbacklog:\n  {settings}\n  max_deferral_age_seconds: 37\n"
+                )),
+                source,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap()
+            .backlog
+        };
+        let trusted = ConfigTrustSource::TrustedYaml;
+        let prefer = load("conflict_policy: prefer", trusted);
+        assert_eq!(
+            prefer.effective_conflict_policy().unwrap(),
+            EffectiveConflictPolicy::Prefer {
+                max_deferral_age: chrono::TimeDelta::seconds(37)
+            }
+        );
+        let project = load(
+            "conflict_policy: prefer\n  backend: project_v2\n  project_v2: {number: 7}",
+            trusted,
+        );
+        assert_eq!(project.conflict_policy, BacklogConflictPolicy::Prefer);
+        assert_eq!(project.dependency_source, DependencySource::Native);
+        for backlog in [
+            project,
+            load("conflict_policy: off", trusted),
+            load("label: custom:backlog", trusted),
+            load(
+                "conflict_policy: prefer",
+                ConfigTrustSource::UntrustedLocalFallback,
+            ),
+        ] {
+            assert_eq!(
+                backlog.effective_conflict_policy().unwrap(),
+                EffectiveConflictPolicy::Off
+            );
+        }
+    }
+
+    #[test]
+    fn backlog_config_rejects_unknown_policy_and_invalid_preference_limits() {
+        let error = |settings: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\nbacklog:\n  {settings}\n")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        for policy in ["strict", "null", "true"] {
+            let message = error(&format!("conflict_policy: {policy}"));
+            assert!(message.contains("backlog.conflict_policy"), "{message}");
+        }
+        for age in [
+            "null",
+            "0",
+            "-1",
+            "1.5",
+            "9223372036854775807",
+            "18446744073709551616",
+        ] {
+            let message = error(&format!(
+                "conflict_policy: prefer\n  max_deferral_age_seconds: {age}"
+            ));
+            assert!(
+                message.contains("backlog.max_deferral_age_seconds"),
+                "{message}"
+            );
+        }
+        for settings in [
+            "conflict_policy: prefer",
+            "conflict_policy: prefer\n  backend: project_v2\n  project_v2: {number: 7}",
+        ] {
+            let message = error(settings);
+            assert!(
+                message.contains("backlog.max_deferral_age_seconds") && message.contains("prefer"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

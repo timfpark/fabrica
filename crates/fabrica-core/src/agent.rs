@@ -2,12 +2,13 @@ use crate::attempt::{
     MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
 };
 use crate::backlog::{
-    BacklogDocument, BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason,
-    RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
+    BacklogDocument, BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
+    IssueStateReason, RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells,
+    unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
-use crate::config::{FabricaConfig, MergeStrategy};
+use crate::config::{EffectiveConflictPolicy, FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiReadMode, MergeOriginMainResult,
     PrDiffSnapshot, PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome,
@@ -18,8 +19,8 @@ use crate::copilot::{
     ThrashingAlert, dirty_worktree_prefix,
 };
 use crate::delivery::{
-    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
-    NativeFields,
+    DeliveryBranch, DeliveryCheck, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr,
+    DeliveryRun, DeliveryScan, NativeFields,
 };
 use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
@@ -279,6 +280,124 @@ pub struct EligibleBacklogItem {
     pub subsystems: Vec<String>,
 }
 
+/// Latest verified needs-triage removal and the GitHub Date of the same read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriageObservation {
+    pub triaged_at: DateTime<Utc>,
+    pub server_date: DateTime<Utc>,
+}
+
+impl TriageObservation {
+    pub fn within_limit(self, policy: EffectiveConflictPolicy) -> bool {
+        let age = self.server_date - self.triaged_at;
+        matches!(policy, EffectiveConflictPolicy::Prefer { max_deferral_age }
+            if age >= chrono::TimeDelta::zero() && age < max_deferral_age)
+    }
+}
+
+/// ADR 0035 age evidence, not authority to claim. Only the oldest removal can
+/// reach the limit first; keep its time rather than a host-local expiry timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferralEvidence {
+    repo: String,
+    policy: EffectiveConflictPolicy,
+    eligible: Vec<EligibleBacklogItem>,
+    winner: u64,
+    oldest: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+}
+
+impl DeferralEvidence {
+    /// Input is the complete, live-eligible window in priority order, not raw backlog rows.
+    pub fn skipped(
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+    ) -> Option<&[EligibleBacklogItem]> {
+        let EffectiveConflictPolicy::Prefer { max_deferral_age } = policy else {
+            return None;
+        };
+        if max_deferral_age <= chrono::TimeDelta::zero() || !(2..=5).contains(&eligible.len()) {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        if eligible
+            .iter()
+            .any(|row| row.issue_number == 0 || !seen.insert(row.issue_number))
+        {
+            return None;
+        }
+        let index = eligible.iter().position(|row| row.issue_number == winner)?;
+        (index > 0).then_some(&eligible[..index])
+    }
+
+    pub fn verify(
+        repo: &str,
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+        readings: &[(u64, TriageObservation)],
+    ) -> Option<Self> {
+        let skipped = Self::skipped(policy, eligible, winner)?;
+        if readings.len() != skipped.len()
+            || readings
+                .iter()
+                .zip(skipped)
+                .any(|((number, reading), row)| {
+                    *number != row.issue_number || !reading.within_limit(policy)
+                })
+        {
+            return None;
+        }
+        let observed_at = readings.last()?.1.server_date;
+        let oldest = readings
+            .iter()
+            .map(|(_, reading)| reading.triaged_at)
+            .min()?;
+        if readings
+            .windows(2)
+            .any(|pair| pair[0].1.server_date > pair[1].1.server_date)
+        {
+            return None;
+        }
+        let evidence = Self {
+            repo: repo.to_owned(),
+            policy,
+            eligible: eligible.to_vec(),
+            winner,
+            oldest,
+            observed_at,
+        };
+        evidence.current_at(observed_at).then_some(evidence)
+    }
+
+    fn current_at(&self, now: DateTime<Utc>) -> bool {
+        now >= self.observed_at
+            && TriageObservation {
+                triaged_at: self.oldest,
+                server_date: now,
+            }
+            .within_limit(self.policy)
+    }
+
+    /// Repeat at every write fence, including verification retries. Supply the
+    /// raw server Date, never a lock runtime's local fallback.
+    pub fn permits(
+        &self,
+        repo: &str,
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+        server_date: Option<DateTime<Utc>>,
+    ) -> bool {
+        self.repo == repo
+            && self.policy == policy
+            && self.eligible == eligible
+            && self.winner == winner
+            && server_date.is_some_and(|now| self.current_at(now))
+    }
+}
+
 /// Ownership and priority from one backlog read, independent of Tier 3 claim eligibility.
 #[derive(Debug, Default)]
 pub struct Tier1Backlog {
@@ -340,9 +459,34 @@ pub struct BacklogScanSnapshot {
     pub malformed_row_count: usize,
 }
 
+/// Owner identities and tags from the same document as the eligibility scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BacklogOwners(pub Vec<(String, EligibleBacklogItem)>);
+
+impl BacklogOwners {
+    pub fn from_document(doc: &BacklogDocument) -> Self {
+        Self(
+            doc.rows
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.conwip_owner.clone()?,
+                        EligibleBacklogItem {
+                            issue_number: row.parsed_issue_number()?,
+                            subsystems: row
+                                .as_valid()
+                                .map_or_default(|valid| valid.subsystems.clone()),
+                        },
+                    ))
+                })
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BacklogScanResult {
-    Ready(BacklogScanSnapshot),
+    Ready(BacklogScanSnapshot, BacklogOwners),
     MarkdownSchemaError(BacklogSchemaError),
     BackendError {
         reason_code: String,
@@ -493,6 +637,9 @@ pub enum AgentPortError {
     #[error("GitHub operation failed: {0}")]
     GitHub(String),
 
+    #[error("GitHub rate pressure: backoff {0:?}")]
+    GitHubBackoff(Duration),
+
     #[error("Backlog operation failed: {0}")]
     Backlog(String),
 
@@ -517,6 +664,73 @@ pub fn is_issue_eligible_for_tier3_claim(issue: &AgentIssue) -> bool {
         && !issue.is_pull_request
         && issue.assignees.is_empty()
         && !issue.has_any_label(TIER3_BLOCKING_LABELS)
+}
+
+/// Maximum number of live-eligible issues to gather for ADR 0035.
+pub const TIER3_PREFERENCE_WINDOW: usize = 5;
+
+/// A proposal, not a claim. The caller must check every bypassed row's age
+/// before choosing `proposed` over `first`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tier3Choice<'a> {
+    pub first: &'a EligibleBacklogItem,
+    pub proposed: &'a EligibleBacklogItem,
+    pub bypassed: &'a [EligibleBacklogItem],
+}
+
+/// Rank already eligible rows in human order. `owned` must include all owned
+/// backlog issues from the same snapshot (including this agent's, not PR-only
+/// work). Pass `None` for incomplete evidence, `Some(&[])` for known empty.
+pub fn rank_tier3_candidates<'a>(
+    policy: EffectiveConflictPolicy,
+    eligible: &'a [EligibleBacklogItem],
+    owned: Option<&[EligibleBacklogItem]>,
+) -> Option<Tier3Choice<'a>> {
+    let first = eligible.first()?;
+    let index = match (policy, owned) {
+        (EffectiveConflictPolicy::Prefer { .. }, Some(owned)) => {
+            preferred_tier3_index(eligible, owned).unwrap_or(0)
+        }
+        (EffectiveConflictPolicy::Off, _) | (_, None) => 0,
+    };
+    Some(Tier3Choice {
+        first,
+        proposed: &eligible[index],
+        bypassed: &eligible[..index],
+    })
+}
+
+fn preferred_tier3_index(
+    eligible: &[EligibleBacklogItem],
+    owned: &[EligibleBacklogItem],
+) -> Option<usize> {
+    let tags = |item: &EligibleBacklogItem| {
+        let keys: BTreeSet<_> = item
+            .subsystems
+            .iter()
+            .filter_map(|tag| usable_subsystem_tag(tag))
+            .map(str::to_lowercase)
+            .collect();
+        (!keys.is_empty()).then_some(keys)
+    };
+    let mut by_issue = BTreeMap::<u64, BTreeSet<String>>::new();
+    for item in owned {
+        by_issue
+            .entry(item.issue_number)
+            .or_default()
+            .extend(tags(item)?);
+    }
+
+    let mut best = (usize::MAX, 0);
+    for (index, item) in eligible.iter().take(TIER3_PREFERENCE_WINDOW).enumerate() {
+        let candidate = tags(item)?;
+        let score = by_issue
+            .values()
+            .filter(|active| !candidate.is_disjoint(active))
+            .count();
+        best = best.min((score, index));
+    }
+    Some(best.1)
 }
 
 /// Evaluates live individual issue eligibility inside `refs/fabrica/locks/backlog` for
@@ -675,7 +889,7 @@ pub fn pr_body_links_issue_authoritatively(
 pub fn is_issue_eligible_for_tier1_resume(
     issue: &AgentIssue,
     agent_login: &str,
-    backlog_issue_number: u64,
+    backlog_issue_number: Option<u64>,
 ) -> bool {
     let ownership_ok = if crate::diagnostics::is_bot_login(agent_login) {
         // `[bot]` actors own issues via the central Backlog Issue Owner column (ADR 0006)
@@ -687,7 +901,7 @@ pub fn is_issue_eligible_for_tier1_resume(
 
     issue.is_open()
         && !issue.is_pull_request
-        && issue.number != backlog_issue_number
+        && Some(issue.number) != backlog_issue_number
         && ownership_ok
         && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
 }
@@ -698,7 +912,7 @@ pub fn is_issue_eligible_for_tier1_resume(
 pub fn is_issue_resumable_in_tier1(
     issue: &AgentIssue,
     agent_login: &str,
-    backlog_issue_number: u64,
+    backlog_issue_number: Option<u64>,
     open_prs: &[AgentPullRequest],
     repo: &str,
     policy: &TrustedActorPolicy,
@@ -707,8 +921,7 @@ pub fn is_issue_resumable_in_tier1(
         return false;
     }
 
-    let backlog_issue = (backlog_issue_number > 0).then_some(backlog_issue_number);
-    find_open_linked_pr(open_prs, issue.number, repo, backlog_issue, policy).is_none()
+    find_open_linked_pr(open_prs, issue.number, repo, backlog_issue_number, policy).is_none()
 }
 
 /// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
@@ -717,7 +930,19 @@ pub fn count_extra_conwip_pr_items(
     scan: &BacklogScanSnapshot,
     open_prs: &[AgentPullRequest],
 ) -> usize {
-    let mut extra_pr_issues: BTreeSet<u64> = BTreeSet::new();
+    count_extra_conwip_items(scan, open_prs, &BTreeSet::new())
+}
+
+/// Count pending deliveries and open PRs once, without changing the scanned owner inventory.
+pub fn count_extra_conwip_items(
+    scan: &BacklogScanSnapshot,
+    open_prs: &[AgentPullRequest],
+    pending: &BTreeSet<u64>,
+) -> usize {
+    let mut extra_pr_issues: BTreeSet<_> = pending
+        .difference(&scan.active_owner_issues)
+        .copied()
+        .collect();
     for pr in open_prs {
         if !pr.state.eq_ignore_ascii_case("open") {
             continue;
@@ -1049,6 +1274,17 @@ fn strip_adr_comments(mut line: &str, in_comment: &mut bool) -> String {
     visible
 }
 
+fn usable_subsystem_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim().trim_matches('`').trim();
+    (!tag.is_empty()
+        && !tag.eq_ignore_ascii_case("_No response_")
+        && !tag.eq_ignore_ascii_case("none")
+        && !tag.eq_ignore_ascii_case("n/a")
+        && !matches!(tag, "-" | "—")
+        && !tag.contains(['\r', '\n', '`']))
+    .then_some(tag)
+}
+
 pub(crate) fn normalize_issue_subsystems<'a>(
     values: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
@@ -1056,16 +1292,8 @@ pub(crate) fn normalize_issue_subsystems<'a>(
     values
         .into_iter()
         .flat_map(|value| value.split([',', ';']))
-        .map(|tag| tag.trim().trim_matches('`').trim())
-        .filter(|tag| {
-            !tag.is_empty()
-                && !tag.eq_ignore_ascii_case("_No response_")
-                && !tag.eq_ignore_ascii_case("none")
-                && !tag.eq_ignore_ascii_case("n/a")
-                && !matches!(*tag, "-" | "—")
-                && !tag.contains(['\r', '\n', '`'])
-                && seen.insert(tag.to_ascii_lowercase())
-        })
+        .filter_map(usable_subsystem_tag)
+        .filter(|tag| seen.insert(tag.to_ascii_lowercase()))
         .map(str::to_owned)
         .collect()
 }
@@ -1638,6 +1866,39 @@ pub trait GitHubAgentPort: Send + Sync {
         Box::pin(async { Err(AgentPortError::GitHub("delivery branch unavailable".into())) })
     }
 
+    /// Uncached, complete checks with provider identity, verified against the requested SHA.
+    fn delivery_checks<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+        _include_statuses: bool,
+    ) -> BoxFuture<'a, Result<Vec<DeliveryCheck>, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery checks unavailable".into())) })
+    }
+
+    /// Verify the repository, revision, run ID and every job's attempt before returning.
+    fn delivery_run<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+        _run_id: u64,
+    ) -> BoxFuture<'a, Result<DeliveryRun, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery run unavailable".into())) })
+    }
+
+    /// Full, redacted log for a specific job, never the latest run's aggregate log.
+    fn delivery_job_log<'a>(
+        &'a self,
+        _repo: &'a str,
+        _job_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::GitHub(
+                "delivery job log unavailable".into(),
+            ))
+        })
+    }
+
     fn delivery_is_ancestor<'a>(
         &'a self,
         _repo: &'a str,
@@ -1713,6 +1974,13 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>>;
 
+    /// One uncached, single-attempt timeline read outside the backlog lease.
+    fn deferral_triage<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>>;
+
     fn add_issue_assignees<'a>(
         &'a self,
         repo: &'a str,
@@ -1747,6 +2015,16 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    /// Never replay an ambiguous POST. Reconcile from conversation history first.
+    fn comment_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        self.comment_issue(repo, issue_number, body)
+    }
 
     /// Post once, returning the REST comment ID when available from that write.
     /// A successful write without metadata must not be retried or looked up.
@@ -1801,7 +2079,7 @@ pub trait GitHubAgentPort: Send + Sync {
         &'a self,
         repo: &'a str,
         issue_number: u64,
-        backlog_issue_number: u64,
+        backlog_issue_number: Option<u64>,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>>;
 
@@ -2005,6 +2283,29 @@ pub trait GitHubAgentPort: Send + Sync {
     }
 }
 
+/// Feature delivery rechecks its decision against the exact document being
+/// patched. No I/O is allowed between the server-time fence and the write.
+pub trait Tier3ClaimGuard: Sync {
+    fn revalidate<'a>(
+        &'a self,
+        scan: &'a BacklogScanSnapshot,
+        owners: &'a BacklogOwners,
+    ) -> BoxFuture<'a, Result<Option<ClaimConwipLimit>, AgentPortError>>;
+
+    fn permits_write(&self, server_date: Option<DateTime<Utc>>) -> bool;
+}
+
+#[derive(Clone, Copy)]
+pub enum ClaimCheck<'a> {
+    Priority { extra_pr_only_count: usize },
+    Guarded(&'a dyn Tier3ClaimGuard),
+}
+
+/// Live Stage 6 evidence fence for an unowned handoff row.
+pub trait HandoffGuard: Sync {
+    fn revalidate(&self) -> BoxFuture<'_, Result<bool, AgentPortError>>;
+}
+
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
     /// Open issues with this label on valid rows, regardless of claim eligibility.
@@ -2039,19 +2340,39 @@ pub trait BacklogPort: Send + Sync {
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
 
-    /// Applies a Stage 1 Tier 3 `BacklogMutation::Claim` with the Stage 1 scan's count of
-    /// open `issue/<n>-...` PRs whose issue is not owned in the backlog so the coordinator
-    /// enforces `limits.max_active_backlog_items` atomically inside `refs/fabrica/locks/backlog`.
+    /// Recheck the held PR and issue under the lease before each outcome change.
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        _repo: &'a str,
+        _target: &'a BacklogTarget,
+        _config: &'a FabricaConfig,
+        _mutation: &'a BacklogMutation,
+        _guard: &'a dyn HandoffGuard,
+        _corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::Backlog(
+                "guarded handoffs unsupported".into(),
+            ))
+        })
+    }
+
+    /// Applies a Stage 1 Tier 3 claim with the ordinary PR-only count or a
+    /// mandatory recheck under the backlog lease (ADR 0035).
     fn apply_claim_mutation<'a>(
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
-        extra_pr_only_count: usize,
+        check: ClaimCheck<'a>,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-        let _ = extra_pr_only_count;
+        if matches!(check, ClaimCheck::Guarded(_)) {
+            return Box::pin(async {
+                Err(AgentPortError::Backlog("guarded claims unsupported".into()))
+            });
+        }
         self.apply_mutation(repo, target, config, mutation, corr)
     }
 
@@ -2394,6 +2715,99 @@ mod tests {
         assert!(!is_issue_eligible_for_tier3_claim(&closed));
     }
 
+    const PREFER: EffectiveConflictPolicy = EffectiveConflictPolicy::Prefer {
+        max_deferral_age: chrono::TimeDelta::seconds(60),
+    };
+
+    fn backlog_item(issue_number: u64, tags: &[&str]) -> EligibleBacklogItem {
+        EligibleBacklogItem {
+            issue_number,
+            subsystems: tags.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn tier3_ranking_counts_issues_not_owners_or_tags_and_stops_at_five() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 11 | #11 One | `API`, `db`, `UI` | @agent-alpha | | None |
+| 12 | #12 Two | `api`, `db` | @agent-alpha | | None |
+| 13 | #13 Three | `api`, `cli` | @agent-alpha | | None |
+";
+        let doc = crate::backlog::parse_backlog_document(body, None).unwrap();
+        let mut owned = Tier1Backlog::from_document(&doc, "agent-alpha").owned;
+        // Scores [3, 2, 1, 1, 3]; the sixth issue would score zero.
+        let mut eligible = [
+            backlog_item(60, &["api"]),
+            backlog_item(50, &["DB"]),
+            backlog_item(40, &["ui", "UI"]),
+            backlog_item(30, &["cli"]),
+            backlog_item(20, &["api", "db"]),
+            backlog_item(10, &["docs"]),
+        ];
+        for _ in 0..3 {
+            assert_eq!(
+                rank_tier3_candidates(PREFER, &eligible, Some(&owned)),
+                Some(Tier3Choice {
+                    first: &eligible[0],
+                    proposed: &eligible[2],
+                    bypassed: &eligible[..2],
+                })
+            );
+            owned.rotate_left(1);
+        }
+        eligible.swap(4, 5);
+        eligible[5].subsystems.clear();
+        let choice = rank_tier3_candidates(PREFER, &eligible, Some(&owned)).unwrap();
+        assert_eq!(choice.proposed.issue_number, 10);
+        assert_eq!(choice.bypassed, &eligible[..4]);
+    }
+
+    #[test]
+    fn tier3_ranking_deduplicates_owned_issues_and_keeps_priority_on_ties() {
+        let eligible = [backlog_item(9, &["a"]), backlog_item(2, &["b", "c"])];
+        let owned = [
+            backlog_item(11, &["a"]),
+            backlog_item(12, &["B", "C"]),
+            backlog_item(12, &["b"]),
+            backlog_item(13, &["a"]),
+        ];
+        let tied = rank_tier3_candidates(PREFER, &eligible, Some(&owned[..3])).unwrap();
+        assert_eq!(tied.proposed, &eligible[0]);
+        assert_eq!(tied.bypassed, []);
+        let choice = rank_tier3_candidates(PREFER, &eligible, Some(&owned)).unwrap();
+        assert_eq!(choice.proposed, &eligible[1]);
+        assert_eq!(choice.bypassed, &eligible[..1]);
+        assert_eq!(rank_tier3_candidates(PREFER, &[], Some(&owned)), None);
+    }
+
+    #[test]
+    fn tier3_ranking_falls_back_for_off_or_incomplete_evidence() {
+        let eligible = [
+            backlog_item(1, &["api"]),
+            backlog_item(2, &["docs"]),
+            backlog_item(3, &[" ", "None", "-"]),
+        ];
+        let owned = [backlog_item(4, &["api"]), backlog_item(5, &[])];
+        let complete = Some(&owned[..1]);
+        let candidates = &eligible[..2];
+        let preferred = rank_tier3_candidates(PREFER, candidates, complete).unwrap();
+        assert_eq!(preferred.proposed, &eligible[1]);
+        for (policy, rows, inventory) in [
+            (EffectiveConflictPolicy::Off, candidates, complete),
+            (PREFER, candidates, None),
+            (PREFER, candidates, Some(&owned[..])),
+            (PREFER, &eligible[..], complete),
+            (PREFER, candidates, Some(&[][..])),
+        ] {
+            let choice = rank_tier3_candidates(policy, rows, inventory).unwrap();
+            assert_eq!(choice.first, &eligible[0]);
+            assert_eq!(choice.proposed, choice.first);
+            assert_eq!(choice.bypassed, []);
+        }
+    }
+
     #[test]
     fn tier1_ranks_valid_rows_independently_of_ownership_and_prerequisites() {
         let body = "\
@@ -2427,7 +2841,7 @@ mod tests {
         assert!(is_issue_resumable_in_tier1(
             &make_issue(11, &["enhancement"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2436,7 +2850,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(10, &[], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2444,7 +2858,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(12, &[], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2453,7 +2867,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-clarification"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2461,7 +2875,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-human"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2470,7 +2884,15 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(1, &["fabrica:backlog"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
+            &open_prs,
+            "octo/demo",
+            &policy,
+        ));
+        assert!(is_issue_resumable_in_tier1(
+            &make_issue(1, &[], &["agent-alpha"]),
+            "agent-alpha",
+            None,
             &open_prs,
             "octo/demo",
             &policy,
@@ -3414,7 +3836,7 @@ _No response_
         assert!(is_issue_resumable_in_tier1(
             &make_issue(331, &[], &[]),
             "timfpark-agent-alejandro[bot]",
-            1,
+            Some(1),
             &prs,
             "octo/demo",
             &policy,
@@ -3422,7 +3844,7 @@ _No response_
         assert!(is_issue_resumable_in_tier1(
             &make_issue(332, &[], &[]),
             "timfpark-agent-alejandro[bot]",
-            1,
+            Some(1),
             &prs,
             "octo/demo",
             &policy,

@@ -6,14 +6,15 @@ use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
-    BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
-    CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
-    IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
-    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, ReviewWaitHistory, Tier1Backlog,
+    BacklogOwners, BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClaimCheck,
+    ClosedBacklogItem, CreatedIssue, CreatedPullRequest, DraftTransitionOutcome,
+    EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent, IssueLinkMutation,
+    LabelApplication, LabeledBacklogItem, MergePullRequestResult, NeedsHumanEvent,
+    ReviewRequestOutcome, ReviewWaitHistory, Tier1Backlog, TriageObservation,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
-    BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
+    BacklogDocument, BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
     PrerequisiteStateEvaluation, WorkGraphCapabilities, evaluate_live_prerequisite_state,
     parse_backlog_document,
 };
@@ -26,11 +27,11 @@ use fabrica_core::convergence::{
 };
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::delivery::{
-    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
-    NativeFields,
+    DeliveryBranch, DeliveryCheck, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr,
+    DeliveryRun, DeliveryScan, NativeFields,
 };
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
-use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
+use fabrica_core::routing::HumanOwnerResolution;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
@@ -103,6 +104,7 @@ fn map_pr_detail(raw: GhPullRequest) -> AgentPullRequestDetail {
     let review_decision = raw.review_decision.clone();
     let created_at = raw.created_at;
     AgentPullRequestDetail {
+        base_sha: raw.base.sha.clone(),
         pr: map_pr(raw),
         mergeable,
         mergeable_state,
@@ -272,6 +274,47 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .delivery_branch(repo, branch, commit)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_checks<'a>(
+        &'a self,
+        repo: &'a str,
+        sha: &'a str,
+        include_statuses: bool,
+    ) -> BoxFuture<'a, Result<Vec<DeliveryCheck>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_checks(repo, sha, include_statuses)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_run<'a>(
+        &'a self,
+        repo: &'a str,
+        sha: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<DeliveryRun, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_run(repo, sha, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_job_log<'a>(
+        &'a self,
+        repo: &'a str,
+        job_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_job_log(repo, job_id)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
@@ -454,17 +497,26 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>> {
         Box::pin(async move {
-            let events = self
-                .gh
-                .get_issue_unlabel_events(repo, issue_number)
+            self.gh
+                .issue_triage_timestamp(repo, issue_number)
                 .await
-                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            let latest = events
-                .into_iter()
-                .filter(|ev| ev.label.eq_ignore_ascii_case(NEEDS_TRIAGE_LABEL))
-                .filter_map(|ev| ev.created_at)
-                .max();
-            Ok(latest)
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn deferral_triage<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .deferral_triage(repo, issue_number)
+                .await
+                .map_err(|e| match e {
+                    GhError::DeferralBackoff(delay) => AgentPortError::GitHubBackoff(delay),
+                    other => AgentPortError::GitHub(other.to_string()),
+                })
         })
     }
 
@@ -536,6 +588,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.comment_issue_with_id(repo, issue_number, body).await?;
             Ok(())
+        })
+    }
+
+    fn comment_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .comment_issue_once(repo, issue_number, body)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 
@@ -644,7 +710,7 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         &'a self,
         repo: &'a str,
         issue_number: u64,
-        backlog_issue_number: u64,
+        backlog_issue_number: Option<u64>,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
         Box::pin(async move {
@@ -1092,6 +1158,30 @@ impl<E: GhExecutor> GitHubBacklogAdapter<E, SystemLockRuntime> {
 }
 
 impl<E: GhExecutor, R: LockRuntime + Clone> GitHubBacklogAdapter<E, R> {
+    fn coordinator(
+        &self,
+        repo: &str,
+        target: &BacklogTarget,
+        config: &FabricaConfig,
+        corr: &CorrelationContext,
+    ) -> Result<BacklogCoordinator<'_, E, R>, AgentPortError> {
+        Ok(BacklogCoordinator::with_runtime(
+            &self.gh,
+            repo,
+            require_issue_target(target)?,
+            self.default_branch.clone(),
+            config.locks.clone(),
+            self.holder.clone(),
+            self.run_id.clone(),
+            self.telemetry.as_ref(),
+            self.metrics.as_ref(),
+            corr.clone(),
+            self.runtime.clone(),
+        )
+        .with_dependency_source(config.backlog.dependency_source)
+        .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder)))
+    }
+
     fn report_schema_error(
         &self,
         corr: &CorrelationContext,
@@ -1140,6 +1230,54 @@ fn require_issue_target(target: &BacklogTarget) -> Result<u64, AgentPortError> {
             "GitHubBacklogAdapter only supports BacklogTarget::Issue, got {target}"
         ))),
     }
+}
+
+pub(crate) async fn scan_document<E: GhExecutor>(
+    mut resolver: PrerequisiteResolver<'_, E>,
+    doc: &BacklogDocument,
+) -> Result<BacklogScanSnapshot, GhError> {
+    resolver.prefetch_for_backlog(doc).await?;
+    let report = resolver.evaluate_backlog(doc).await?;
+    let mut closed_items = Vec::new();
+    let mut closed_issue_numbers = BTreeSet::new();
+    for (_, valid) in doc.valid_rows() {
+        let live_state = resolver.resolve_issue_state(valid.issue_number).await?;
+        if matches!(
+            evaluate_live_prerequisite_state(&live_state),
+            PrerequisiteStateEvaluation::Satisfied
+        ) {
+            closed_issue_numbers.insert(valid.issue_number);
+            closed_items.push(ClosedBacklogItem {
+                issue_number: valid.issue_number,
+                had_owner: valid.owner.is_some(),
+                outcome: valid.outcome.clone(),
+            });
+        }
+    }
+    let active_owner_issues = doc
+        .rows
+        .iter()
+        .filter(|r| r.conwip_owner.is_some())
+        .filter_map(fabrica_core::backlog::BacklogRow::parsed_issue_number)
+        .collect();
+    let eligible_items = report
+        .eligible_issues
+        .into_iter()
+        .filter(|issue_number| !closed_issue_numbers.contains(issue_number))
+        .map(|issue_number| EligibleBacklogItem {
+            issue_number,
+            subsystems: doc
+                .find_valid_row(issue_number)
+                .map_or_default(|(_, _, v)| v.subsystems.clone()),
+        })
+        .collect();
+    Ok(BacklogScanSnapshot {
+        active_owner_count: report.active_owner_count,
+        active_owner_issues,
+        eligible_items,
+        closed_items,
+        malformed_row_count: report.malformed_row_count,
+    })
 }
 
 impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
@@ -1230,72 +1368,21 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 }
             };
 
-            let mut resolver = PrerequisiteResolver::new(
+            let resolver = PrerequisiteResolver::new(
                 &self.gh,
                 repo,
-                backlog_issue_number,
+                target,
                 self.telemetry.as_ref(),
                 corr.clone(),
             )
             .with_dependency_source(dependency_source);
-            resolver
-                .prefetch_for_backlog(&doc)
+            let scan = scan_document(resolver, &doc)
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
-            let report = resolver
-                .evaluate_backlog(&doc)
-                .await
-                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
-
-            let mut closed_items = Vec::new();
-            let mut closed_issue_numbers = BTreeSet::new();
-            for (_, valid) in doc.valid_rows() {
-                let live_state = resolver
-                    .resolve_issue_state(valid.issue_number)
-                    .await
-                    .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
-                if matches!(
-                    evaluate_live_prerequisite_state(&live_state),
-                    PrerequisiteStateEvaluation::Satisfied
-                ) {
-                    closed_issue_numbers.insert(valid.issue_number);
-                    closed_items.push(ClosedBacklogItem {
-                        issue_number: valid.issue_number,
-                        had_owner: valid.owner.is_some(),
-                        outcome: valid.outcome.clone(),
-                    });
-                }
-            }
-
-            let active_owner_issues: BTreeSet<u64> = doc
-                .rows
-                .iter()
-                .filter(|r| r.conwip_owner.is_some())
-                .filter_map(fabrica_core::backlog::BacklogRow::parsed_issue_number)
-                .collect();
-
-            let eligible_items = report
-                .eligible_issues
-                .into_iter()
-                .filter(|issue_number| !closed_issue_numbers.contains(issue_number))
-                .map(|issue_number| {
-                    let subsystems = doc
-                        .find_valid_row(issue_number)
-                        .map_or_default(|(_, _, v)| v.subsystems.clone());
-                    EligibleBacklogItem {
-                        issue_number,
-                        subsystems,
-                    }
-                })
-                .collect();
-
-            Ok(BacklogScanResult::Ready(BacklogScanSnapshot {
-                active_owner_count: report.active_owner_count,
-                active_owner_issues,
-                eligible_items,
-                closed_items,
-                malformed_row_count: report.malformed_row_count,
-            }))
+            Ok(BacklogScanResult::Ready(
+                scan,
+                BacklogOwners::from_document(&doc),
+            ))
         })
     }
 
@@ -1307,7 +1394,35 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-        self.apply_claim_mutation(repo, target, config, mutation, 0, corr)
+        self.apply_claim_mutation(
+            repo,
+            target,
+            config,
+            mutation,
+            ClaimCheck::Priority {
+                extra_pr_only_count: 0,
+            },
+            corr,
+        )
+    }
+
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        guard: &'a dyn fabrica_core::agent::HandoffGuard,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async move {
+            self.coordinator(repo, target, config, corr)?
+                .with_handoff_guard(guard)
+                .apply_mutation(mutation)
+                .await
+                .map(map_mutation_outcome)
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))
+        })
     }
 
     fn apply_claim_mutation<'a>(
@@ -1316,31 +1431,21 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
-        extra_pr_only_count: usize,
+        check: ClaimCheck<'a>,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
         Box::pin(async move {
-            let backlog_issue_number = require_issue_target(target)?;
-            let mut coordinator = BacklogCoordinator::with_runtime(
-                &self.gh,
-                repo,
-                backlog_issue_number,
-                self.default_branch.clone(),
-                config.locks.clone(),
-                self.holder.clone(),
-                self.run_id.clone(),
-                self.telemetry.as_ref(),
-                self.metrics.as_ref(),
-                corr.clone(),
-                self.runtime.clone(),
-            )
-            .with_dependency_source(config.backlog.dependency_source)
-            .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder));
+            let mut coordinator = self.coordinator(repo, target, config, corr)?;
             if matches!(mutation, BacklogMutation::Claim { .. }) {
-                coordinator = coordinator.with_claim_conwip(ClaimConwipLimit {
-                    max_active_backlog_items: config.limits.max_active_backlog_items as usize,
-                    extra_pr_only_count,
-                });
+                coordinator = match check {
+                    ClaimCheck::Priority {
+                        extra_pr_only_count,
+                    } => coordinator.with_claim_conwip(ClaimConwipLimit {
+                        max_active_backlog_items: config.limits.max_active_backlog_items as usize,
+                        extra_pr_only_count,
+                    }),
+                    ClaimCheck::Guarded(guard) => coordinator.with_claim_guard(guard),
+                };
             }
             let outcome = coordinator
                 .apply_mutation(mutation)
@@ -1529,9 +1634,19 @@ mod tests {
             .await
             .unwrap();
 
-        let BacklogScanResult::Ready(snapshot) = result else {
+        let BacklogScanResult::Ready(snapshot, owners) = result else {
             panic!("expected BacklogScanResult::Ready");
         };
+        assert_eq!(
+            owners.0,
+            [(
+                "agent-alpha".into(),
+                EligibleBacklogItem {
+                    issue_number: 11,
+                    subsystems: vec!["core".into()],
+                }
+            )]
+        );
 
         // Only #10 and #13 are eligible open/non-reconcilable unclaimed rows (#12 is closed completed/null so excluded).
         let eligible_numbers: Vec<u64> = snapshot
@@ -1696,7 +1811,7 @@ mod tests {
                 Some("main".to_string()),
             );
 
-            let BacklogScanResult::Ready(snapshot) = adapter
+            let BacklogScanResult::Ready(snapshot, _) = adapter
                 .scan_backlog(repo, &target, source, &corr)
                 .await
                 .unwrap()

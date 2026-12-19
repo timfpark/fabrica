@@ -4,11 +4,7 @@ use serde_json::{Map, Value};
 /// Decode stored `copilot.completed` fields, not the broader CLI usage-file format.
 pub(crate) fn decode(fields: &Map<String, Value>) -> CopilotUsage {
     CopilotUsage {
-        ai_credits: fields
-            .get("ai_credits")
-            .or_else(|| fields.get("credits"))
-            .and_then(Value::as_f64)
-            .filter(|credits| credits.is_finite() && *credits >= 0.0),
+        ai_credits: CopilotUsage::event_credits(fields),
         input_tokens: fields.get("input_tokens").and_then(Value::as_u64),
         output_tokens: fields.get("output_tokens").and_then(Value::as_u64),
         ..Default::default()

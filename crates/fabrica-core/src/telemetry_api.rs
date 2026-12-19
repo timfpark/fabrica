@@ -31,6 +31,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 
+mod issues_cursor;
+pub use issues_cursor::{IssuesCursor, LegacyIssuesCursor};
+
 /// Type alias for boxed async port futures in `fabrica-core` (keeps the contract crate
 /// free of Tokio runtime dependencies).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -602,6 +605,8 @@ pub enum IssueEscalationFilter {
 pub struct IssuesQuery {
     #[serde(flatten)]
     pub range: TimeRangeQuery,
+    #[serde(default)]
+    pub sort: IssuesSortMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statuses: Vec<IssueLifecycleStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1638,6 +1643,9 @@ pub struct IssueLifecycleSummary {
     pub human_wait_ms: u64,
     pub unattributed_gap_ms: u64,
     pub rework_ms: u64,
+    /// Local replay could not recover a split. Keep the historical total for issue reads.
+    #[serde(skip)]
+    pub rework_unavailable: bool,
     #[serde(default)]
     pub rework_active_agent_execution_ms: u64,
     #[serde(default)]
@@ -1668,6 +1676,15 @@ pub struct IssueLifecycleSummary {
 }
 
 impl IssueLifecycleSummary {
+    #[must_use]
+    pub fn needs_rework_backfill(&self) -> bool {
+        !self.rework_unavailable
+            && self.rework_ms > 0
+            && self.rework_active_agent_execution_ms == 0
+            && self.rework_remote_ci_wait_ms == 0
+            && self.rework_peer_review_queue_wait_ms == 0
+    }
+
     /// Returns the effective recency timestamp (`merged_at`, else `closed_at`, else `updated_at`)
     /// used for `/v1/issues` time-window filtering, ordering, and keyset cursor pagination.
     #[must_use]
@@ -3404,6 +3421,8 @@ pub struct TopologyBackfillUnit {
     /// Issue trace ID for issue units, workflow run ID otherwise.
     pub unit_key: String,
     pub issue_number: Option<u64>,
+    /// Only the legacy rework split is pending. Do not replace completed topology.
+    pub rework_only: bool,
 }
 
 /// Historical writers must still own a pending unit and the lifecycle snapshot
@@ -3412,6 +3431,8 @@ pub struct TopologyBackfillUnit {
 pub enum TopologyWrite {
     Live,
     Backfill(Option<Box<IssueLifecycleSummary>>),
+    /// Update the lifecycle only if it still matches the snapshot used for replay.
+    ReworkOnly(Box<IssueLifecycleSummary>),
 }
 
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
@@ -3589,6 +3610,12 @@ pub trait TelemetryStore: Send + Sync {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<crate::escalations::FleetEscalations, TelemetryStoreError>>;
 
+    /// Page outstanding work newest first, with full-scope counts from the same snapshot.
+    fn page_fleet_escalations(
+        &self,
+        query: crate::escalations::FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<crate::escalations::FleetEscalationPage, TelemetryStoreError>>;
+
     /// Returns the highest persisted `telemetry_events.seq` across the store, or `0` when no
     /// telemetry events have been persisted yet.
     fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>>;
@@ -3684,7 +3711,7 @@ pub trait TelemetryStore: Send + Sync {
         unit_limit: usize,
     ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>>;
 
-    /// Return a deterministic batch of issue traces and workflow runs not yet projected.
+    /// Return pending projections and legacy rework repairs in a single deterministic batch.
     fn list_topology_backfill_units<'a>(
         &'a self,
         repo: Option<&'a str>,
@@ -3764,6 +3791,24 @@ pub trait TelemetryStore: Send + Sync {
         pagination: &'a PaginationQuery,
         keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
+
+    /// ADR 0032 activity-clock charges, classified by the latest known disposition.
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a crate::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<'a, Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>>;
+
+    /// ADR 0032 merge-clock costs from a single bounded lifecycle, visit and usage snapshot.
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a crate::delivery_cost::DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<crate::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>>;
+
+    /// ADR 0032 final-required-merge cohort, including pre-window family costs.
+    fn requirement_costs<'a>(
+        &'a self,
+        query: &'a crate::requirement_cost::RequirementCostQuery,
+    ) -> BoxFuture<'a, Result<crate::requirement_cost::RequirementCostSnapshot, TelemetryStoreError>>;
 
     /// Lists merged issue lifecycle records whose effective merge timestamp
     /// (`COALESCE(merged_at, closed_at, updated_at)`) falls within `[from, to]` inclusive,
@@ -4200,6 +4245,23 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded page_fleet_escalations [$($except)*] {
+            fn page_fleet_escalations(
+                &$self,
+                query: $crate::escalations::FleetEscalationQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                '_,
+                ::core::result::Result<
+                    $crate::escalations::FleetEscalationPage,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.page_fleet_escalations(query)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded latest_event_seq [$($except)*] {
             fn latest_event_seq(
                 &$self,
@@ -4548,6 +4610,48 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded activity_spend [$($except)*] {
+            fn activity_spend<'a>(
+                &'a $self,
+                query: &'a $crate::activity_spend::ActivitySpendQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::activity_spend::ActivitySpendSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.activity_spend(query)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded delivery_costs [$($except)*] {
+            fn delivery_costs<'a>(
+                &'a $self,
+                query: &'a $crate::delivery_cost::DeliveryCostQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::delivery_cost::DeliveryCostSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.delivery_costs(query)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded requirement_costs [$($except)*] {
+            fn requirement_costs<'a>(
+                &'a $self,
+                query: &'a $crate::requirement_cost::RequirementCostQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::requirement_cost::RequirementCostSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.requirement_costs(query)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_merged_issue_throughput_records [$($except)*] {
             fn list_merged_issue_throughput_records<'a>(
                 &'a $self,
@@ -4769,6 +4873,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_fleet_escalations $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except page_fleet_escalations $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except latest_event_seq $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4829,6 +4936,15 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_lifecycles_scoped $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except activity_spend $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except delivery_costs $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except requirement_costs $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_merged_issue_throughput_records $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4881,6 +4997,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_fleet_agents [list_fleet_agents $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_fleet_escalations [list_fleet_escalations $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded page_fleet_escalations [page_fleet_escalations $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded latest_event_seq [latest_event_seq $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_events_after_seq [list_events_after_seq $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_agent_events [list_agent_events $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4901,6 +5018,9 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles_scoped [list_issue_lifecycles_scoped $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded activity_spend [activity_spend $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded delivery_costs [delivery_costs $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded requirement_costs [requirement_costs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_known_repos [list_known_repos $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_issue_lifecycle [upsert_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
@@ -9426,6 +9546,16 @@ mod tests {
                 Box::pin(ready(Ok(BTreeMap::new())))
             }
 
+            fn page_fleet_escalations(
+                &self,
+                _query: crate::escalations::FleetEscalationQuery,
+            ) -> BoxFuture<'_, Result<crate::escalations::FleetEscalationPage, TelemetryStoreError>>
+            {
+                Box::pin(ready(
+                    Ok(crate::escalations::FleetEscalationPage::default()),
+                ))
+            }
+
             fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
                 self.latest_event_seq_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(ready(Ok(42)))
@@ -9529,6 +9659,36 @@ mod tests {
                     issues: Vec::new(),
                     next_cursor: None,
                 })))
+            }
+
+            fn activity_spend<'a>(
+                &'a self,
+                _query: &'a crate::activity_spend::ActivitySpendQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
+            }
+
+            fn delivery_costs<'a>(
+                &'a self,
+                _query: &'a crate::delivery_cost::DeliveryCostQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
+            }
+
+            fn requirement_costs<'a>(
+                &'a self,
+                _query: &'a crate::requirement_cost::RequirementCostQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::requirement_cost::RequirementCostSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
             }
 
             fn list_merged_issue_throughput_records<'a>(

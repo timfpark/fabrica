@@ -10,7 +10,7 @@ ms.topic: reference
 
 * [Architecture decisions](./adrs/README.md): accepted designs and governed subsystems.
 * [CLI reference](./cli.md): canonical subcommands, configuration precedence, environment overrides and exit codes. Link here instead of duplicating flag lists.
-* [Development](./development.md): contributor and dev container setup, crate map and validation workflow.
+* [Development](./development.md): contributor and dev container setup, crate map and validation workflow. See [Common change recipes](./development.md#common-change-recipes) for cross-cutting handoffs and focused checks.
 * [Operations](./operations.md): repository onboarding, pool sizing, read-only App setup, container egress and end-to-end runbook.
 * [Insights](./insights.md): historical context on Fabrica's first week of self-development, not current policy or performance targets.
 * [Previous work](./previous-work/README.md): background research and case studies, not binding rules.

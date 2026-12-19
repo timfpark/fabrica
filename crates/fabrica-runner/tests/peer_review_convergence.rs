@@ -1857,8 +1857,8 @@ fi
 
 #[tokio::test]
 async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths_webhook_parity() {
-    let polling = reserved_path_handoff(false).await;
-    let assisted = reserved_path_handoff(true).await;
+    let polling = Box::pin(reserved_path_handoff(false)).await;
+    let assisted = Box::pin(reserved_path_handoff(true)).await;
     for (assignments, actor) in polling.iter().zip(["agent-adam", "agent-betty"]) {
         assert_eq!(
             assignments.iter().filter(|login| *login == actor).count(),

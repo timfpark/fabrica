@@ -1,8 +1,9 @@
+use super::KpisQueryService;
 use super::attribution::{Merge, RunnerMerges};
 use super::phases::PhaseSamples;
-use super::{KpisQueryService, normalize_filter};
 use crate::lifecycle_queries;
 use crate::merges::{MergedPrKey, MergedPrs};
+use crate::query::{normalized_range, validate_time_range};
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{
@@ -29,22 +30,15 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         query: &TimeRangeQuery,
         now: DateTime<Utc>,
     ) -> Result<KpisSummaryResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (query.from, query.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
-
-        let repo = normalize_filter(query.repo.as_deref());
-        let agent = normalize_filter(query.agent.as_deref());
-        let effective_query = TimeRangeQuery {
-            repo: repo.map(ToString::to_string),
-            agent: agent.map(ToString::to_string),
-            from: query.from,
-            to: query.to,
-        };
+        validate_time_range(query.from, query.to)?;
+        let effective_query = normalized_range(
+            query.repo.as_deref(),
+            query.agent.as_deref(),
+            query.from,
+            query.to,
+        );
+        let repo = effective_query.repo.as_deref();
+        let agent = effective_query.agent.as_deref();
 
         let raw_events = self
             .store

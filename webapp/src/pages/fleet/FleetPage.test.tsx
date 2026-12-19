@@ -19,12 +19,14 @@ import {
 } from "../../api/stream";
 import { App } from "../../App";
 import { FleetAgentCard } from "./FleetAgentCard";
+import { FleetEscalation } from "./FleetEscalation";
 import { MAX_LIVE_TAIL_EVENTS } from "./fleetHelpers";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type FleetAgentView = components["schemas"]["FleetAgentView"];
 type Escalation = components["schemas"]["FleetEscalationSummary"];
+type HandoffPage = components["schemas"]["FleetEscalationPage"];
 
 function makeEscalation(overrides: Partial<Escalation> = {}): Escalation {
   return {
@@ -192,9 +194,13 @@ function stubFetch(
   fleetHandler: (
     url: URL,
   ) => FleetAgentsResponse | Response | Promise<Response> | Error,
-  healthPayload: HealthResponse = makeFreshHealth(),
+  handoffHandler?: (
+    url: URL,
+  ) => HandoffPage | Response | Promise<Response> | Error,
 ) {
+  const healthPayload = makeFreshHealth();
   const fleetUrls: string[] = [];
+  const handoffUrls: URL[] = [];
   const spy = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation((input: string | URL | Request) => {
@@ -215,9 +221,15 @@ function stubFetch(
         );
       }
 
-      if (parsed.pathname === "/v1/fleet/agents") {
-        fleetUrls.push(`${parsed.pathname}${parsed.search}`);
-        const outcome = fleetHandler(parsed);
+      const handoffs = parsed.pathname === "/v1/fleet/escalations";
+      if (handoffs || parsed.pathname === "/v1/fleet/agents") {
+        if (handoffs) handoffUrls.push(parsed);
+        else fleetUrls.push(`${parsed.pathname}${parsed.search}`);
+        const outcome = handoffs
+          ? handoffHandler?.(parsed)
+          : fleetHandler(parsed);
+        if (!outcome)
+          return Promise.resolve(new Response("{}", { status: 404 }));
         if (outcome instanceof Error) {
           return Promise.reject(outcome);
         }
@@ -238,7 +250,7 @@ function stubFetch(
       return Promise.resolve(new Response("{}", { status: 404 }));
     });
 
-  return { spy, fleetUrls };
+  return { spy, fleetUrls, handoffUrls };
 }
 
 function LocationProbe() {
@@ -735,10 +747,472 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     );
     expect(link("Check #9")).toHaveAttribute("href", `${github}/runs/9`);
     expect(handoff).not.toHaveTextContent("Check #10");
-    expect(link(/3 outstanding items/)).toHaveAttribute(
+    expect(
+      within(card).getByRole("button", { name: "Show 3 outstanding handoffs" }),
+    ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("loads two PR-only handoffs on demand for just the expanded card and never links to Issues", async () => {
+    const first = makeEscalation({
+      issue_number: null,
+      pr_number: 51,
+      stage: "review",
+      reason_code: "max_review_failures_exceeded",
+      diagnostic_comment: {
+        target_kind: "pr",
+        target_number: 51,
+        comment_id: 91,
+      },
+    });
+    const second = {
+      ...first,
+      event_id: "pr-52",
+      pr_number: 52,
+      diagnostic_comment: null,
+    };
+    const agent = makeAgent({
+      escalation: first,
+      outstanding_escalation_count: 2,
+    });
+    const peer = { ...agent, repo: "octo/demo" };
+    const { handoffUrls } = stubFetch(
+      () => ({ agents: [agent, peer] }),
+      () => ({ items: [first, second], total: 2, issue_count: 0 }),
+    );
+    render(
+      <MemoryRouter initialEntries={["/?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const card = await screen.findByRole("article", {
+      name: `${agent.agent} on ${agent.repo}`,
+    });
+    const toggle = within(card).getByRole("button", {
+      name: /Show 2 outstanding/,
+    });
+    expect(handoffUrls).toHaveLength(0);
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const list = await within(card).findByRole("list", {
+      name: "Outstanding handoffs",
+    });
+    expect(handoffUrls).toHaveLength(1);
+    expect(Object.fromEntries(handoffUrls[0]!.searchParams)).toEqual({
+      repo: agent.repo,
+      agent: agent.agent,
+      limit: expect.any(String),
+    });
+    expect(card).toHaveTextContent("2 total · 0 with an issue");
+    expect(
+      within(card).queryByRole("link", {
+        name: /outstanding issues|Issue timeline/i,
+      }),
+    ).not.toBeInTheDocument();
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("Investigate the review failures");
+    expect(
+      within(rows[0]!).getByRole("link", { name: "View escalation on GitHub" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/51#issuecomment-91",
+    );
+    expect(within(rows[1]!).getByRole("link")).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/52",
+    );
+    const sse = StubEventSource.instances[0];
+    act(() => {
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent: peer });
+      sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: { ...agent, agent: "other" },
+      });
+    });
+    fireEvent.click(toggle);
+    act(() => sse?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent }));
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(list).not.toBeInTheDocument();
+    expect(handoffUrls).toHaveLength(1);
+  });
+
+  it("pages mixed handoffs once per original target pair and resets to page one on resync", async () => {
+    const pr = makeEscalation({
+      event_id: "pr",
+      issue_number: null,
+      pr_number: 22,
+    });
+    const dual = makeEscalation({
+      pr_number: 32,
+      diagnostic_comment: {
+        target_kind: "issue",
+        target_number: 42,
+        comment_id: 97,
+      },
+    });
+    const issue = makeEscalation({ event_id: "issue", issue_number: 77 });
+    const agent = makeAgent({
+      escalation: pr,
+      outstanding_escalation_count: 3,
+    });
+    const cursor = "older+/=";
+    const { handoffUrls } = stubFetch(
+      () => ({ agents: [agent] }),
+      (url) => ({
+        total: 3,
+        issue_count: 2,
+        ...(url.searchParams.has("cursor")
+          ? { items: [dual, issue] }
+          : { items: [pr], next_cursor: cursor }),
+      }),
+    );
+    render(
+      <MemoryRouter initialEntries={["/?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 3 outstanding/ }),
+    );
+    expect(
+      await screen.findByText(/3 total · 2 with an issue/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", {
+        name: "View outstanding issues only (filters apply)",
+      }),
+    ).toHaveAttribute(
       "href",
       "/issues?window=7d&repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&escalation=outstanding",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Load more handoffs" }));
+    await screen.findByText("Issue #77 on GitHub");
+    const list = () =>
+      screen.getByRole("list", { name: "Outstanding handoffs" });
+    const rows = within(list()).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    const link = (name: string) => within(rows[1]!).getByRole("link", { name });
+    expect(link("Issue #42 on GitHub")).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/42",
+    );
+    expect(link("PR #32 on GitHub")).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/32",
+    );
+    expect(link("View escalation on GitHub")).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/42#issuecomment-97",
+    );
+    expect(screen.queryByText("Load more handoffs")).not.toBeInTheDocument();
+    act(() =>
+      StubEventSource.instances[0]?.emitNamedEvent(
+        SSE_EVENT_STREAM_RESYNC_REQUIRED,
+        {
+          reason: "lagged",
+          replay_window: 256,
+          last_event_id: 10,
+        },
+      ),
+    );
+    await screen.findByText("Load more handoffs");
+    expect(within(list()).getAllByRole("listitem")).toHaveLength(1);
+    expect(handoffUrls.map((url) => url.searchParams.get("cursor"))).toEqual([
+      null,
+      cursor,
+      null,
+    ]);
+  });
+
+  it("supersedes a slow next page when the displayed handoff resolves and returns focus when the last clears", async () => {
+    const first = makeEscalation();
+    const remaining = makeEscalation({
+      event_id: "other",
+      issue_number: null,
+      pr_number: 66,
+    });
+    const agent = makeAgent({
+      escalation: first,
+      outstanding_escalation_count: 2,
+    });
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    let page: HandoffPage = {
+      items: [first],
+      total: 2,
+      issue_count: 1,
+      next_cursor: "old",
+    };
+    const { handoffUrls } = stubFetch(
+      () => ({ agents: [agent] }),
+      (url) => (url.searchParams.has("cursor") ? pending : page),
+    );
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 2 outstanding/ }),
+    );
+    fireEvent.click(await screen.findByText("Load more handoffs"));
+    expect(
+      screen.getByText("Loading outstanding handoffs"),
+    ).toBeInTheDocument();
+    const update = (escalation: Escalation, count: number) => {
+      act(() =>
+        StubEventSource.instances[0]?.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+          agent: { ...agent, escalation, outstanding_escalation_count: count },
+        }),
+      );
+    };
+    page = { items: [remaining], total: 1, issue_count: 0 };
+    update(remaining, 1);
+    const list = await screen.findByRole("list", {
+      name: "Outstanding handoffs",
+    });
+    expect(list).toHaveTextContent("PR #66 on GitHub");
+    await act(async () => {
+      finish(Response.json({ items: [remaining], total: 2, issue_count: 1 }));
+    });
+    expect(screen.queryByText("Issue #42 on GitHub")).not.toBeInTheDocument();
+    expect(screen.queryByText("Load more handoffs")).not.toBeInTheDocument();
+    within(list).getByRole("link").focus();
+    update(
+      {
+        ...remaining,
+        state: "resolved",
+        resolved_at: new Date().toISOString(),
+      },
+      0,
+    );
+    expect(screen.getByRole("link", { name: agent.agent })).toHaveFocus();
+    expect(screen.getByText("Resolved")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /outstanding handoff/ }),
+    ).not.toBeInTheDocument();
+    expect(list).not.toBeInTheDocument();
+    expect(handoffUrls.map((url) => url.searchParams.get("cursor"))).toEqual([
+      null,
+      "old",
+      null,
+    ]);
+  });
+
+  it("restarts instead of appending to an outdated page when the live total changes", async () => {
+    const agent = makeAgent({
+      escalation: makeEscalation(),
+      outstanding_escalation_count: 2,
+    });
+    let page: HandoffPage = {
+      items: [makeEscalation()],
+      total: 2,
+      issue_count: 2,
+      next_cursor: "old",
+    };
+    const { handoffUrls } = stubFetch(
+      () => ({ agents: [agent] }),
+      (url) => (url.searchParams.has("cursor") ? { ...page, items: [] } : page),
+    );
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 2 outstanding/ }),
+    );
+    const more = await screen.findByText("Load more handoffs");
+    page = {
+      items: [makeEscalation({ event_id: "only", issue_number: 77 })],
+      total: 1,
+      issue_count: 1,
+    };
+    fireEvent.click(more);
+    await screen.findByText("Issue #77 on GitHub");
+    const list = screen.getByRole("list", { name: "Outstanding handoffs" });
+    expect(list).not.toHaveTextContent("Issue #42");
+    expect(handoffUrls.map((url) => url.searchParams.get("cursor"))).toEqual([
+      null,
+      "old",
+      null,
+    ]);
+  });
+
+  it("retries a failed page, clears the list and cursor on 404 and handles an empty projection", async () => {
+    const first = makeEscalation();
+    const agent = makeAgent({
+      escalation: first,
+      outstanding_escalation_count: 2,
+    });
+    let result: HandoffPage | Response | Error = {
+      items: [first],
+      total: 2,
+      issue_count: 1,
+      next_cursor: "next",
+    };
+    const { handoffUrls } = stubFetch(
+      () => ({ agents: [agent] }),
+      () => result,
+    );
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 2 outstanding/ }),
+    );
+    const more = await screen.findByText("Load more handoffs");
+    result = new Error("offline");
+    fireEvent.click(more);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Unable to reach",
+    );
+    expect(
+      screen.getByRole("list", { name: "Outstanding handoffs" }),
+    ).toBeInTheDocument();
+    result = Response.json({}, { status: 404 });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText(/HTTP 404/);
+    expect(
+      screen.queryByRole("list", { name: "Outstanding handoffs" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/View outstanding issues/),
+    ).not.toBeInTheDocument();
+    result = { items: [], total: 0, issue_count: 0 };
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("No outstanding handoffs");
+    expect(handoffUrls.map((url) => url.searchParams.get("cursor"))).toEqual([
+      null,
+      "next",
+      "next",
+      null,
+    ]);
+  });
+
+  it("drops slow handoff results and cursors across repository changes even when the new scope fails", async () => {
+    const first = makeEscalation();
+    const agent = makeAgent({
+      escalation: first,
+      outstanding_escalation_count: 2,
+    });
+    const peer = {
+      ...agent,
+      repo: "octo/demo",
+      escalation: makeEscalation({ issue_number: 77 }),
+    };
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const { handoffUrls } = stubFetch(
+      (url) => ({
+        agents: [agent, peer].filter(
+          (item) =>
+            !url.searchParams.has("repo") ||
+            item.repo === url.searchParams.get("repo"),
+        ),
+      }),
+      (url) => {
+        if (url.searchParams.get("repo") === peer.repo)
+          return Response.json({}, { status: 503 });
+        if (url.searchParams.has("cursor")) return pending;
+        return { items: [first], total: 2, issue_count: 2, next_cursor: "old" };
+      },
+    );
+    render(
+      <MemoryRouter initialEntries={["/?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 2 outstanding/ }),
+    );
+    fireEvent.click(await screen.findByText("Load more handoffs"));
+    fireEvent.change(screen.getByLabelText("Repository"), {
+      target: { value: peer.repo },
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Show 2 outstanding/ }),
+    );
+    await screen.findByText(/HTTP 503/);
+    await act(async () => {
+      finish(
+        Response.json({
+          items: [makeEscalation({ issue_number: 88 })],
+          total: 2,
+          issue_count: 2,
+        }),
+      );
+    });
+    expect(screen.getByRole("article")).toHaveTextContent(
+      "Issue #77 on GitHub",
+    );
+    expect(
+      screen.queryByRole("list", { name: "Outstanding handoffs" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Load more handoffs")).not.toBeInTheDocument();
+    expect(handoffUrls.map((url) => url.searchParams.get("cursor"))).toEqual([
+      null,
+      "old",
+      null,
+    ]);
+  });
+
+  it.each([
+    {
+      code: "feedback_blocked",
+      label: "Review feedback blocked",
+      step: /blocking reason.*PR review thread/,
+    },
+    {
+      code: "worktree_reconstruct_failed",
+      label: "Could not recreate the PR worktree",
+      step: /checkout error.*fetch the PR branch.*create a local worktree/,
+    },
+    {
+      code: "ci_failure_unknown",
+      label: "Cause of CI failure unclear",
+      step: /logs from the failing checks.*default branch.*whether the PR caused the failure/,
+    },
+    {
+      code: "git_push_failed",
+      label: "Branch push failed",
+      step: /push error.*remote branch.*write access/,
+    },
+    {
+      code: "implementation_blocked",
+      label: "Implementation blocked",
+      step: /blocking reason on the issue.*missing prerequisite/,
+    },
+    {
+      code: "future_reason",
+      label: "Escalation reason unavailable",
+      step: /Read the escalation diagnostic on GitHub/,
+    },
+    {
+      code: null,
+      label: "Escalation reason unavailable",
+      step: /Read the escalation diagnostic on GitHub/,
+    },
+  ])("shows recovery guidance for $code", ({ code, label, step }) => {
+    render(
+      <MemoryRouter>
+        <FleetEscalation
+          entry={makeAgent()}
+          summary={makeEscalation({ reason_code: code })}
+        />
+      </MemoryRouter>,
+    );
+    const note = screen.getByRole("note", { name: "Escalation" });
+    expect(note).toHaveTextContent(label);
+    expect(note).toHaveTextContent(step);
+    expect(note).not.toHaveTextContent(/needs-human|needs-clarification/);
   });
 
   it("uses only original targets for issue-only and PR-only updates, including unsafe or missing diagnostics", async () => {
@@ -1517,6 +1991,34 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
         screen.getByText("No agents reporting for this scope"),
       ).toBeInTheDocument();
     });
+  });
+
+  it("ignores fleet updates after a 404 until a successful snapshot loads, even an empty one", async () => {
+    const agent = makeAgent();
+    let missing = true;
+    stubFetch((url) => {
+      if (!url.searchParams.has("repo")) return { agents: [agent] };
+      return missing ? new Response("{}", { status: 404 }) : { agents: [] };
+    });
+    render(
+      <MemoryRouter initialEntries={["/?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const alert = await screen.findByRole("alert");
+    const sse = StubEventSource.instances[0]!;
+    act(() => sse.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent }));
+    expect(alert).toHaveTextContent("Unable to load fleet agents (HTTP 404)");
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+
+    missing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await screen.findByText("No agents reporting for this scope");
+    act(() => sse.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent }));
+    expect(screen.getByRole("article")).toHaveAccessibleName(
+      `${agent.agent} on ${agent.repo}`,
+    );
   });
 
   it("resets to loading on scope changes and applies only matching frames when the scoped snapshot resolves", async () => {

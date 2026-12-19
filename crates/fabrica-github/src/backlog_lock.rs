@@ -1,14 +1,14 @@
 use crate::gh::{CreateGitRefResult, GhClient, GhError, GhExecutor};
 use chrono::{DateTime, Utc};
 use fabrica_core::backlog_lock::{
-    BACKLOG_LOCK_REF, BACKLOG_LOCK_REF_PATH, FencingCheckResult, LockCommitMetadata, LockPurpose,
-    clamp_ttl_seconds, compute_equal_jitter_backoff_ms, compute_stale_delete_jitter_ms,
-    evaluate_lock_expiry, evaluate_pre_write_fencing,
+    BACKLOG_LOCK_REF, FencingCheckResult, LockCommitMetadata, LockPurpose, clamp_ttl_seconds,
+    compute_equal_jitter_backoff_ms, compute_stale_delete_jitter_ms, evaluate_lock_expiry,
+    evaluate_pre_write_fencing,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_LOCK_HOLD_MS, METRIC_LOCK_WAIT_MS, MetricRecord,
-    MetricsSinkPort, TelemetrySink, events,
+    MetricsSinkPort, TelemetrySink, WorkflowId, events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod manual;
+mod watermark;
+pub use watermark::GitRefWorkflowWatermarkStore;
 
 const MAX_STALE_OR_RACE_RETRIES: u32 = 3;
 
@@ -53,6 +55,9 @@ impl LockRuntime for SystemLockRuntime {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
+    #[error("invalid workflow lock name, purpose or TTL")]
+    InvalidWorkflowLock,
+
     #[error("GitHub response missing a valid Date header; cannot determine lease TTL")]
     MissingServerDate,
 
@@ -68,9 +73,7 @@ pub enum LockError {
         action: LockPurpose,
     },
 
-    #[error(
-        "lock ownership lost before write (expected {expected_sha}, observed {observed_sha:?})"
-    )]
+    #[error("lock ownership lost (expected {expected_sha}, observed {observed_sha:?})")]
     OwnershipLost {
         expected_sha: String,
         observed_sha: Option<String>,
@@ -85,7 +88,7 @@ pub enum LockError {
     },
 }
 
-/// Active lease handle for `refs/fabrica/locks/backlog`.
+/// Active lease handle for the Backlog or a named workflow.
 ///
 /// Always release via [`BacklogLockClient::release`] (or execute within
 /// [`BacklogLockClient::with_lock`] / `BacklogCoordinator`, which guarantees SHA-checked release
@@ -103,7 +106,9 @@ pub struct BacklogLockLease {
     pub ttl_seconds: u64,
     pub attempt: u32,
     pub wait_ms: u64,
+    acquired_utc: DateTime<Utc>,
     acquired_at: Instant,
+    lost: bool,
     released: bool,
 }
 
@@ -125,12 +130,14 @@ pub struct LockReleaseReport {
     pub observed_sha: Option<String>,
 }
 
-/// Client managing the ADR 0004 `refs/fabrica/locks/backlog` distributed Git-ref lease.
+/// ADR 0004 Git-ref lease client. Defaults to the Backlog unless scoped with `for_workflow`.
 pub struct BacklogLockClient<'a, E: GhExecutor, R: LockRuntime = SystemLockRuntime> {
     gh: &'a GhClient<E>,
     repo: String,
     default_branch: Option<String>,
     locks: LocksConfig,
+    lock_ref: String,
+    ttl_seconds: u64,
     holder: String,
     run_id: String,
     telemetry: &'a dyn TelemetrySink,
@@ -187,6 +194,8 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             gh,
             repo: repo.into(),
             default_branch,
+            lock_ref: BACKLOG_LOCK_REF.into(),
+            ttl_seconds: locks.backlog_ttl_seconds,
             locks,
             holder: holder.into(),
             run_id: run_id.into(),
@@ -197,6 +206,28 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             manual: false,
             cached_tree_sha: Mutex::new(None),
         }
+    }
+
+    /// Scope acquisition, contention, renewal and release to one workflow.
+    /// The runner lease namespace and the Backlog's TTL policy are reserved.
+    pub fn for_workflow(
+        mut self,
+        workflow: &WorkflowId,
+        ttl_seconds: u64,
+    ) -> Result<Self, LockError> {
+        if matches!(workflow.as_str(), "backlog" | "runner")
+            || ttl_seconds <= self.locks.min_remaining_ttl_seconds
+        {
+            return Err(LockError::InvalidWorkflowLock);
+        }
+        self.lock_ref = format!("refs/fabrica/locks/{workflow}");
+        self.ttl_seconds = clamp_ttl_seconds(None, ttl_seconds).0;
+        self.corr.workflow = Some(workflow.clone());
+        Ok(self)
+    }
+
+    fn ref_path(&self) -> &str {
+        self.lock_ref.trim_start_matches("refs/")
     }
 
     pub const fn locks_config(&self) -> &LocksConfig {
@@ -214,15 +245,17 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
     fn server_now(&self, date: Option<DateTime<Utc>>) -> Result<DateTime<Utc>, LockError> {
         match date {
             Some(now) => Ok(now),
-            None if self.manual => Err(LockError::MissingServerDate),
+            None if self.manual || self.lock_ref != BACKLOG_LOCK_REF => {
+                Err(LockError::MissingServerDate)
+            }
             None => Ok(self.runtime.now_utc()),
         }
     }
 
     async fn delete_ref(&self) -> Result<(), GhError> {
-        if self.manual {
+        if self.manual || self.lock_ref != BACKLOG_LOCK_REF {
             // A retried DELETE would no longer be fenced by the last SHA check.
-            let endpoint = format!("/repos/{}/git/refs/{BACKLOG_LOCK_REF_PATH}", self.repo);
+            let endpoint = format!("/repos/{}/git/{}", self.repo, self.lock_ref);
             match self
                 .gh
                 .write_git_ref_once("DELETE", &endpoint, None)
@@ -232,14 +265,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                 status_code => {
                     return Err(GhError::ApiStatus {
                         status_code,
-                        message: "could not delete Backlog lock".into(),
+                        message: "could not delete Git ref lock".into(),
                     });
                 }
             }
         } else {
-            self.gh
-                .delete_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-                .await?;
+            self.gh.delete_git_ref(&self.repo, self.ref_path()).await?;
         }
         Ok(())
     }
@@ -266,7 +297,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         Ok(tree_sha)
     }
 
-    /// Acquires `refs/fabrica/locks/backlog` using fresh orphan commits, atomic `POST /git/refs`,
+    /// Acquires the selected lock using fresh orphan commits, atomic `POST /git/refs`,
     /// equal-jitter exponential backoff on unexpired `422` contention, and race-mitigated
     /// server-clock stale-lock takeover per ADR 0004 Section 4.
     pub async fn acquire(
@@ -274,6 +305,9 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         purpose: LockPurpose,
         issue_number: Option<u64>,
     ) -> Result<BacklogLockLease, LockError> {
+        if !purpose.matches_ref(&self.lock_ref) {
+            return Err(LockError::InvalidWorkflowLock);
+        }
         let tree_sha = self.resolve_tree_sha().await?;
         let max_attempts = self.locks.max_acquire_attempts.max(1);
         let mut attempt: u32 = 1;
@@ -284,161 +318,219 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             // Create a fresh orphan lock commit per attempt so GitHub's server-stamped
             // committer.date reflects the moment of acquisition rather than when contention started.
             let lock_id = self.runtime.new_lock_id();
-            let metadata = LockCommitMetadata::new(
+            let mut metadata = LockCommitMetadata::new(
                 &lock_id,
                 &self.holder,
                 &self.run_id,
                 purpose,
                 issue_number,
                 self.runtime.now_utc(),
-                self.locks.backlog_ttl_seconds,
+                self.ttl_seconds,
             );
+            metadata.lock_ref.clone_from(&self.lock_ref);
             let created_commit = self
                 .gh
                 .create_orphan_commit(&self.repo, &tree_sha, &metadata.format_message())
                 .await?;
 
-            match self
-                .gh
-                .create_git_ref(&self.repo, BACKLOG_LOCK_REF, &created_commit.sha)
-                .await?
-            {
-                CreateGitRefResult::Created { .. } => {
-                    let lease = BacklogLockLease {
-                        lock_ref: BACKLOG_LOCK_REF.to_string(),
-                        lock_id: lock_id.clone(),
-                        lock_sha: created_commit.sha.clone(),
-                        holder: self.holder.clone(),
-                        run_id: self.run_id.clone(),
-                        purpose,
-                        issue_number,
-                        committer_date: created_commit.committer_date,
-                        ttl_seconds: self.locks.backlog_ttl_seconds,
-                        attempt,
-                        wait_ms: total_wait_ms,
-                        acquired_at: Instant::now(),
-                        released: false,
-                    };
-                    self.emit_lock_acquired(&lease);
-                    return Ok(lease);
-                }
-                CreateGitRefResult::AlreadyExists { .. } => {
-                    let lookup = self
-                        .gh
-                        .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-                        .await?;
-
-                    let Some(existing_sha) = lookup.sha else {
-                        // Previous holder released between POST 422 and GET; retry immediately.
-                        if bonus_retries < MAX_STALE_OR_RACE_RETRIES {
-                            bonus_retries += 1;
-                            continue;
-                        }
-                        if attempt < max_attempts {
-                            attempt += 1;
-                            continue;
-                        }
-                        self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
-                        return Err(LockError::AcquireExhausted {
-                            attempts: attempt,
-                            total_wait_ms,
-                            action: purpose,
-                        });
-                    };
-
-                    let server_now = self.server_now(lookup.server_date)?;
-                    let existing_commit = self.gh.get_git_commit(&self.repo, &existing_sha).await?;
-
-                    let parsed_meta =
-                        LockCommitMetadata::parse_message(&existing_commit.message).ok();
-                    let holder_name = parsed_meta
-                        .as_ref()
-                        .map_or_else(|| "unknown".to_string(), |m| m.holder.clone());
-                    let stale_lock_id = parsed_meta
-                        .as_ref()
-                        .map_or_else(|| "unknown".to_string(), |m| m.lock_id.clone());
-                    let (effective_ttl, _used_fallback) = clamp_ttl_seconds(
-                        parsed_meta.as_ref().map(|m| m.ttl_seconds),
-                        self.locks.backlog_ttl_seconds,
-                    );
-
-                    let expiry = evaluate_lock_expiry(
-                        server_now,
-                        existing_commit.committer_date,
-                        effective_ttl,
-                        self.locks.clock_skew_grace_seconds,
-                    );
-
-                    if expiry.expired {
-                        self.emit_lock_contention(&holder_name, attempt, 0, true, issue_number);
-
-                        // Race-mitigated stale-lock cleanup (ADR 0004 Section 4 step 4):
-                        // sleep [100, 500] ms jitter, re-verify SHA == existing_sha, then DELETE.
-                        let jitter_ms = compute_stale_delete_jitter_ms(self.runtime.next_jitter());
-                        self.runtime.sleep(Duration::from_millis(jitter_ms)).await;
-                        total_wait_ms = total_wait_ms.saturating_add(jitter_ms);
-
-                        let recheck = self
-                            .gh
-                            .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-                            .await?;
-                        if recheck.sha.as_deref() == Some(existing_sha.as_str()) {
-                            self.delete_ref().await?;
-                            self.emit_lock_stale_deleted(
-                                &stale_lock_id,
-                                &holder_name,
-                                &existing_sha,
-                                expiry.expired_by_seconds,
-                                issue_number,
-                            );
-                        }
-
-                        if bonus_retries < MAX_STALE_OR_RACE_RETRIES {
-                            bonus_retries += 1;
-                            continue;
-                        }
-                        if attempt < max_attempts {
-                            attempt += 1;
-                            continue;
-                        }
-
-                        self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
-                        return Err(LockError::AcquireExhausted {
-                            attempts: attempt,
-                            total_wait_ms,
-                            action: purpose,
-                        });
-                    }
-
-                    if attempt >= max_attempts {
-                        self.emit_lock_contention(&holder_name, attempt, 0, false, issue_number);
-                        self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
-                        return Err(LockError::AcquireExhausted {
-                            attempts: attempt,
-                            total_wait_ms,
-                            action: purpose,
-                        });
-                    }
-
-                    let backoff_ms = compute_equal_jitter_backoff_ms(
-                        attempt,
-                        self.locks.initial_backoff_ms,
-                        self.locks.max_backoff_ms,
-                        self.runtime.next_jitter(),
-                    );
-                    self.emit_lock_contention(
-                        &holder_name,
-                        attempt,
-                        backoff_ms,
-                        false,
-                        issue_number,
-                    );
-                    self.runtime.sleep(Duration::from_millis(backoff_ms)).await;
-                    total_wait_ms = total_wait_ms.saturating_add(backoff_ms);
-                    attempt += 1;
-                }
+            let created = if self.lock_ref == BACKLOG_LOCK_REF {
+                matches!(
+                    self.gh
+                        .create_git_ref(&self.repo, &self.lock_ref, &created_commit.sha)
+                        .await?,
+                    CreateGitRefResult::Created { .. }
+                )
+            } else {
+                self.gh
+                    .publish_git_ref_once(&self.repo, &self.lock_ref, &created_commit.sha, true)
+                    .await?
+            };
+            if created {
+                let lease = BacklogLockLease {
+                    lock_ref: self.lock_ref.clone(),
+                    lock_id,
+                    lock_sha: created_commit.sha,
+                    holder: self.holder.clone(),
+                    run_id: self.run_id.clone(),
+                    purpose,
+                    issue_number,
+                    committer_date: created_commit.committer_date,
+                    ttl_seconds: self.ttl_seconds,
+                    attempt,
+                    wait_ms: total_wait_ms,
+                    acquired_utc: metadata.acquired_at,
+                    acquired_at: Instant::now(),
+                    lost: false,
+                    released: false,
+                };
+                self.emit_lock_acquired(&lease);
+                return Ok(lease);
             }
+
+            let lookup = self.gh.get_git_ref(&self.repo, self.ref_path()).await?;
+
+            let Some(existing_sha) = lookup.sha else {
+                // Previous holder released between POST 422 and GET; retry immediately.
+                if bonus_retries < MAX_STALE_OR_RACE_RETRIES {
+                    bonus_retries += 1;
+                    continue;
+                }
+                if attempt < max_attempts {
+                    attempt += 1;
+                    continue;
+                }
+                self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
+                return Err(LockError::AcquireExhausted {
+                    attempts: attempt,
+                    total_wait_ms,
+                    action: purpose,
+                });
+            };
+
+            let server_now = self.server_now(lookup.server_date)?;
+            let existing_commit = self.gh.get_git_commit(&self.repo, &existing_sha).await?;
+
+            let parsed_meta =
+                LockCommitMetadata::parse_for_ref(&existing_commit.message, &self.lock_ref).ok();
+            let holder_name = parsed_meta
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |m| m.holder.clone());
+            let stale_lock_id = parsed_meta
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |m| m.lock_id.clone());
+            let (effective_ttl, _used_fallback) = clamp_ttl_seconds(
+                parsed_meta.as_ref().map(|m| m.ttl_seconds),
+                self.ttl_seconds,
+            );
+
+            let expiry = evaluate_lock_expiry(
+                server_now,
+                existing_commit.committer_date,
+                effective_ttl,
+                self.locks.clock_skew_grace_seconds,
+            );
+
+            if expiry.expired {
+                self.emit_lock_contention(&holder_name, attempt, 0, true, issue_number);
+
+                // Race-mitigated stale-lock cleanup (ADR 0004 Section 4 step 4):
+                // sleep [100, 500] ms jitter, re-verify SHA == existing_sha, then DELETE.
+                let jitter_ms = compute_stale_delete_jitter_ms(self.runtime.next_jitter());
+                self.runtime.sleep(Duration::from_millis(jitter_ms)).await;
+                total_wait_ms = total_wait_ms.saturating_add(jitter_ms);
+
+                let recheck = self.gh.get_git_ref(&self.repo, self.ref_path()).await?;
+                if recheck.sha.as_deref() == Some(existing_sha.as_str()) {
+                    self.delete_ref().await?;
+                    self.emit_lock_stale_deleted(
+                        &stale_lock_id,
+                        &holder_name,
+                        &existing_sha,
+                        expiry.expired_by_seconds,
+                        issue_number,
+                    );
+                }
+
+                if bonus_retries < MAX_STALE_OR_RACE_RETRIES {
+                    bonus_retries += 1;
+                    continue;
+                }
+                if attempt < max_attempts {
+                    attempt += 1;
+                    continue;
+                }
+
+                self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
+                return Err(LockError::AcquireExhausted {
+                    attempts: attempt,
+                    total_wait_ms,
+                    action: purpose,
+                });
+            }
+
+            if attempt >= max_attempts {
+                self.emit_lock_contention(&holder_name, attempt, 0, false, issue_number);
+                self.emit_acquire_exhausted(attempt, total_wait_ms, purpose, issue_number);
+                return Err(LockError::AcquireExhausted {
+                    attempts: attempt,
+                    total_wait_ms,
+                    action: purpose,
+                });
+            }
+
+            let backoff_ms = compute_equal_jitter_backoff_ms(
+                attempt,
+                self.locks.initial_backoff_ms,
+                self.locks.max_backoff_ms,
+                self.runtime.next_jitter(),
+            );
+            self.emit_lock_contention(&holder_name, attempt, backoff_ms, false, issue_number);
+            self.runtime.sleep(Duration::from_millis(backoff_ms)).await;
+            total_wait_ms = total_wait_ms.saturating_add(backoff_ms);
+            attempt += 1;
         }
+    }
+
+    /// Advance a workflow lease by one fast-forward. Never replay an ambiguous PATCH.
+    pub async fn renew(&self, lease: &mut BacklogLockLease) -> Result<(), LockError> {
+        if self.lock_ref == BACKLOG_LOCK_REF || lease.lock_ref != self.lock_ref {
+            return Err(LockError::InvalidWorkflowLock);
+        }
+        let outcome = match self.try_renew(lease).await {
+            Err(LockError::Gh(GhError::ApiStatus {
+                status_code: 404 | 422,
+                ..
+            })) => Err(self.ownership_lost(lease, None, "renew")),
+            Err(error @ LockError::Gh(_)) => {
+                // An ambiguous failure can consume the remaining TTL or hide a changed tip.
+                self.check_fence(lease, "renew").await.and(Err(error))
+            }
+            result => result,
+        };
+        if matches!(
+            outcome,
+            Err(LockError::OwnershipLost { .. } | LockError::InsufficientTtl { .. })
+        ) {
+            lease.lost = true;
+        }
+        outcome
+    }
+
+    async fn try_renew(&self, lease: &mut BacklogLockLease) -> Result<(), LockError> {
+        let (_, date) = self.check_fence(lease, "renew").await?;
+        let mut metadata = LockCommitMetadata::new(
+            &lease.lock_id,
+            &lease.holder,
+            &lease.run_id,
+            lease.purpose,
+            lease.issue_number,
+            lease.acquired_utc,
+            lease.ttl_seconds,
+        );
+        metadata.lock_ref.clone_from(&lease.lock_ref);
+        metadata.stamp_renewal(date.ok_or(LockError::MissingServerDate)?);
+        let tree = self.resolve_tree_sha().await?;
+        let commit = self
+            .gh
+            .create_git_commit(
+                &self.repo,
+                &tree,
+                &metadata.format_message(),
+                &[&lease.lock_sha],
+            )
+            .await?;
+        // Commit creation may have retried past the original lease's safe window.
+        self.evaluate_fence(lease, "renew", Some(&lease.lock_sha), commit.committer_date)?;
+        if !self
+            .gh
+            .publish_git_ref_once(&self.repo, &self.lock_ref, &commit.sha, false)
+            .await?
+        {
+            return Err(self.ownership_lost(lease, None, "renew"));
+        }
+        lease.lock_sha = commit.sha;
+        lease.committer_date = commit.committer_date;
+        Ok(())
     }
 
     /// Enforces ADR 0004 pre-write ownership (`object.sha == my_lock_sha`) and remaining-TTL
@@ -447,14 +539,49 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         &self,
         lease: &BacklogLockLease,
     ) -> Result<i64, LockError> {
-        let lookup = self
-            .gh
-            .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-            .await?;
-        let server_now = self.server_now(lookup.server_date)?;
+        self.verify_pre_write_fencing_with_date(lease)
+            .await
+            .map(|(ttl, _)| ttl)
+    }
 
+    /// Return the original GitHub Date alongside the TTL. A missing Date is
+    /// unknown for deferrals even if the ordinary lock permits a clock fallback.
+    pub async fn verify_pre_write_fencing_with_date(
+        &self,
+        lease: &BacklogLockLease,
+    ) -> Result<(i64, Option<DateTime<Utc>>), LockError> {
+        self.check_fence(lease, "pre_write").await
+    }
+
+    async fn check_fence(
+        &self,
+        lease: &BacklogLockLease,
+        phase: &str,
+    ) -> Result<(i64, Option<DateTime<Utc>>), LockError> {
+        if lease.lost || lease.lock_ref != self.lock_ref {
+            return Err(LockError::OwnershipLost {
+                expected_sha: lease.lock_sha.clone(),
+                observed_sha: None,
+            });
+        }
+        let lookup = self.gh.get_git_ref(&self.repo, self.ref_path()).await?;
+        if lookup.sha.is_none() {
+            return Err(self.ownership_lost(lease, None, phase));
+        }
+        let server_now = self.server_now(lookup.server_date)?;
+        let remaining = self.evaluate_fence(lease, phase, lookup.sha.as_deref(), server_now)?;
+        Ok((remaining, lookup.server_date))
+    }
+
+    fn evaluate_fence(
+        &self,
+        lease: &BacklogLockLease,
+        phase: &str,
+        observed: Option<&str>,
+        server_now: DateTime<Utc>,
+    ) -> Result<i64, LockError> {
         match evaluate_pre_write_fencing(
-            lookup.sha.as_deref(),
+            observed,
             &lease.lock_sha,
             server_now,
             lease.committer_date,
@@ -465,11 +592,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                 remaining_ttl_seconds,
             } => Ok(remaining_ttl_seconds),
             FencingCheckResult::OwnershipLost { observed_sha } => {
-                self.emit_ownership_lost(lease, observed_sha.as_deref(), "pre_write", None);
-                Err(LockError::OwnershipLost {
-                    expected_sha: lease.lock_sha.clone(),
-                    observed_sha,
-                })
+                Err(self.ownership_lost(lease, observed_sha, phase))
             }
             FencingCheckResult::InsufficientTtl {
                 remaining_ttl_seconds,
@@ -478,7 +601,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                 self.emit_ownership_lost(
                     lease,
                     Some(&lease.lock_sha),
-                    "pre_write",
+                    phase,
                     Some(remaining_ttl_seconds),
                 );
                 Err(LockError::InsufficientTtl {
@@ -490,19 +613,19 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
     }
 
     /// Performs safe SHA-checked release per ADR 0004 Section 4 step 6:
-    /// only deletes `refs/fabrica/locks/backlog` when `object.sha == lease.lock_sha`.
+    /// only deletes the selected ref when `object.sha == lease.lock_sha`.
     pub async fn release(
         &self,
         mut lease: BacklogLockLease,
     ) -> Result<LockReleaseReport, LockError> {
+        if lease.lock_ref != self.lock_ref {
+            return Err(LockError::InvalidWorkflowLock);
+        }
         lease.released = true;
         let hold_ms = lease.hold_ms();
 
-        let lookup = self
-            .gh
-            .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-            .await?;
-        let verified = if lookup.sha.as_deref() == Some(lease.lock_sha.as_str()) {
+        let lookup = self.gh.get_git_ref(&self.repo, self.ref_path()).await?;
+        let verified = if !lease.lost && lookup.sha.as_deref() == Some(lease.lock_sha.as_str()) {
             self.delete_ref().await?;
             true
         } else {
@@ -590,7 +713,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         issue_number: Option<u64>,
     ) {
         let mut fields = Map::new();
-        fields.insert("lock_ref".to_string(), json!(BACKLOG_LOCK_REF));
+        fields.insert("lock_ref".to_string(), json!(self.lock_ref));
         fields.insert("holder".to_string(), json!(holder));
         fields.insert("attempt".to_string(), json!(attempt));
         fields.insert("backoff_ms".to_string(), json!(backoff_ms));
@@ -613,7 +736,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         issue_number: Option<u64>,
     ) {
         let mut fields = Map::new();
-        fields.insert("lock_ref".to_string(), json!(BACKLOG_LOCK_REF));
+        fields.insert("lock_ref".to_string(), json!(self.lock_ref));
         fields.insert("stale_lock_id".to_string(), json!(stale_lock_id));
         fields.insert("stale_holder".to_string(), json!(stale_holder));
         fields.insert("stale_sha".to_string(), json!(stale_sha));
@@ -625,6 +748,19 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             self.runtime.now_utc(),
             fields,
         ));
+    }
+
+    fn ownership_lost(
+        &self,
+        lease: &BacklogLockLease,
+        observed_sha: Option<String>,
+        phase: &str,
+    ) -> LockError {
+        self.emit_ownership_lost(lease, observed_sha.as_deref(), phase, None);
+        LockError::OwnershipLost {
+            expected_sha: lease.lock_sha.clone(),
+            observed_sha,
+        }
     }
 
     fn emit_ownership_lost(
@@ -660,7 +796,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         issue_number: Option<u64>,
     ) {
         let mut fields = Map::new();
-        fields.insert("lock_ref".to_string(), json!(BACKLOG_LOCK_REF));
+        fields.insert("lock_ref".to_string(), json!(self.lock_ref));
         fields.insert("attempts".to_string(), json!(attempts));
         fields.insert("total_wait_ms".to_string(), json!(total_wait_ms));
         fields.insert("action".to_string(), json!(action.as_str()));
@@ -705,6 +841,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
 
 #[cfg(test)]
 mod tests {
+    mod workflow;
     use super::*;
     use crate::gh::GhCommandOutput;
     use chrono::TimeZone;
@@ -891,6 +1028,7 @@ mod tests {
                 "Thu, 10 Dec 2026 18:30:20 GMT",
                 r#"{"object":{"sha":"lock-sha-1"}}"#,
             ),
+            http_resp(200, "OK", "", r#"{"object":{"sha":"lock-sha-1"}}"#),
             // Release GET ref -> matches lock-sha-1 -> DELETE
             http_resp(
                 200,
@@ -922,8 +1060,17 @@ mod tests {
         let lease = client.acquire(LockPurpose::Claim, Some(9)).await.unwrap();
         assert_eq!(lease.lock_sha, "lock-sha-1");
 
-        let remaining = client.verify_pre_write_fencing(&lease).await.unwrap();
+        let (remaining, date) = client
+            .verify_pre_write_fencing_with_date(&lease)
+            .await
+            .unwrap();
         assert_eq!(remaining, 40);
+        assert_eq!(date, Some(now + chrono::TimeDelta::seconds(20)));
+        let (_, retry_date) = client
+            .verify_pre_write_fencing_with_date(&lease)
+            .await
+            .unwrap();
+        assert_eq!(retry_date, None, "never substitute the local lease clock");
 
         let release = client.release(lease).await.unwrap();
         assert!(release.verified);

@@ -18,6 +18,7 @@ interface AuditRouteDescriptor extends RouteDescriptor {
   readonly expectedUrlPattern?: RegExp;
   readonly isKpisView?: boolean;
   readonly isIssueDetailView?: boolean;
+  readonly prepare?: (page: Page) => Promise<void>;
 }
 
 const BACKLOG_REDIRECT_ROUTE: AuditRouteDescriptor = {
@@ -31,13 +32,82 @@ const BACKLOG_REDIRECT_ROUTE: AuditRouteDescriptor = {
 };
 
 const AUDIT_ROUTES: ReadonlyArray<AuditRouteDescriptor> = [
-  ...ALL_ACTIVE_ROUTES.map((route) => ({
-    ...route,
-    ...(route.path === "/kpis" ? { isKpisView: true } : {}),
-    ...(route.path.startsWith("/issues/") ? { isIssueDetailView: true } : {}),
-  })),
+  ...ALL_ACTIVE_ROUTES.flatMap<AuditRouteDescriptor>((route) => {
+    if (route.path === "/kpis") {
+      const metrics = { ...route, isKpisView: true };
+      return [
+        metrics,
+        {
+          ...metrics,
+          name: "Factory Metrics with pinned Rework and focused sparkline",
+          prepare: pinReworkAndFocusSparkline,
+        },
+        {
+          ...metrics,
+          name: "Factory Metrics with invalid custom time window",
+          prepare: submitInvalidTimeWindow,
+        },
+      ];
+    }
+    if (route.path.startsWith("/issues/")) {
+      const detail = { ...route, isIssueDetailView: true };
+      return [
+        detail,
+        {
+          ...detail,
+          name: "Issue Trace with pinned timeline gap",
+          prepare: pinTimelineSpan,
+        },
+      ];
+    }
+    return [route];
+  }),
   BACKLOG_REDIRECT_ROUTE,
 ];
+
+async function pinReworkAndFocusSparkline(page: Page): Promise<void> {
+  const rework = page
+    .getByRole("list", { name: "Phase-wait legend" })
+    .getByRole("button", { name: /^Rework/ });
+  await rework.click();
+  await expect(rework).toHaveAttribute("aria-pressed", "true");
+
+  const sparkline = page
+    .getByRole("button", { name: /^Inspect .* samples/ })
+    .first();
+  await sparkline.focus();
+  await expect(sparkline).toBeFocused();
+  await expect(sparkline).toHaveText(/^‹ \d+\/\d+ ›$/);
+  await expect(
+    page.getByTestId("phase-wait-rework-subattribution"),
+  ).toBeVisible();
+}
+
+async function submitInvalidTimeWindow(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Custom", exact: true }).click();
+  const form = page.getByRole("form", { name: "Custom RFC 3339 time window" });
+  await form.getByRole("textbox", { name: "From" }).fill("not-a-timestamp");
+  await form.getByRole("button", { name: "Apply" }).click();
+  const alert = form.getByRole("alert");
+  await expect(alert).toBeVisible();
+  await expect(alert).toContainText("Enter valid RFC 3339 timestamps");
+}
+
+async function pinTimelineSpan(page: Page): Promise<void> {
+  const timeline = page.getByTestId("phase-gantt-timeline");
+  const span = timeline
+    .getByRole("button", { name: /^Inspect span #\d+: Unattributed gap/ })
+    .first();
+  await span.click();
+  await expect(span).toHaveAttribute("aria-pressed", "true");
+  const inspector = timeline.getByTestId("phase-gantt-inspector");
+  await expect(
+    inspector.getByTestId("phase-gantt-gap-diagnostics"),
+  ).toBeVisible();
+  await expect(
+    inspector.getByRole("button", { name: "Clear selection" }),
+  ).toBeVisible();
+}
 
 type AxeViolation = Awaited<
   ReturnType<AxeBuilder["analyze"]>
@@ -78,6 +148,16 @@ async function waitForRouteSettled(
   ).toBeVisible();
   await expect(page.getByText(/^Loading /)).toHaveCount(0);
 
+  if (route.path === "/") {
+    await page
+      .getByRole("button", { name: /Show \d+ outstanding handoff/ })
+      .first()
+      .click();
+    await expect(
+      page.getByRole("list", { name: "Outstanding handoffs" }),
+    ).toBeVisible();
+  }
+
   if (route.isKpisView === true) {
     await expect(page.getByTestId("conwip-capacity-bar")).toBeVisible();
     await expect(page.getByTestId("throughput-bar-chart")).toBeVisible();
@@ -117,6 +197,8 @@ for (const colorScheme of COLOR_SCHEMES) {
           () => window.matchMedia("(prefers-color-scheme: dark)").matches,
         );
         expect(prefersDark).toBe(colorScheme === "dark");
+
+        await route.prepare?.(page);
 
         const results = await new AxeBuilder({ page })
           .withTags([...WCAG_21_AA_TAGS])

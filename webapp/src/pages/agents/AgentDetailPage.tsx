@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { Link, useParams } from "react-router";
 import { apiClient } from "../../api/client";
 import {
@@ -15,7 +15,6 @@ import {
   StatusPill,
 } from "../../components";
 import { cx } from "../../lib/cx";
-import type { TimeBounds } from "../../lib/filters";
 import {
   formatCompactUtc,
   formatElapsedDuration,
@@ -23,6 +22,8 @@ import {
 } from "../../lib/format";
 import { isPositiveInteger } from "../../lib/githubLinks";
 import { buildIssuePath, buildTabHref } from "../../lib/routes";
+import { usePaginatedSnapshot } from "../../lib/usePaginatedSnapshot";
+import type { PageResult } from "../../lib/usePaginatedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import {
   formatStageLabel,
@@ -42,7 +43,6 @@ import {
   rollupFleetStatus,
 } from "./agentHelpers";
 import type {
-  AgentActivityResponse,
   AgentActivityTotals,
   AgentIssueWorkItem,
   AgentParticipationRole,
@@ -55,53 +55,19 @@ import type {
 import styles from "./AgentDetailPage.module.css";
 import { AgentLiveStatusStrip } from "./AgentLiveStatusStrip";
 
-interface AgentActivityFetchResult {
-  readonly data: AgentActivityResponse | null;
-  readonly notFound: boolean;
-  readonly errorMessage: string | null;
-}
-
-interface AgentDetailState {
-  readonly key: string;
-  readonly snapshotSeq: number;
+interface AgentDetailData {
   readonly snapshotOverallStatus: FleetAgentStatus;
   readonly fleetStates: ReadonlyArray<FleetAgentView>;
-  readonly totals: AgentActivityTotals | null;
+  readonly totals: AgentActivityTotals;
   readonly repos: ReadonlyArray<AgentRepoActivitySummary>;
   readonly recentIssues: ReadonlyArray<AgentIssueWorkItem>;
   readonly events: ReadonlyArray<StoredTelemetryEvent>;
-  readonly nextCursor: string | null;
-  readonly snapshotBounds: TimeBounds | null;
-  readonly isLoadingMore: boolean;
-  readonly errorMessage: string | null;
-  readonly loadMoreError: string | null;
 }
 
 const EMPTY_FLEET_STATES: ReadonlyArray<FleetAgentView> = [];
 const EMPTY_REPOS: ReadonlyArray<AgentRepoActivitySummary> = [];
 const EMPTY_RECENT_ISSUES: ReadonlyArray<AgentIssueWorkItem> = [];
 const EMPTY_EVENTS: ReadonlyArray<StoredTelemetryEvent> = [];
-
-function activityErrorState(
-  key: string,
-  errorMessage: string | null,
-): AgentDetailState {
-  return {
-    key,
-    snapshotSeq: 0,
-    snapshotOverallStatus: "offline",
-    fleetStates: EMPTY_FLEET_STATES,
-    totals: null,
-    repos: EMPTY_REPOS,
-    recentIssues: EMPTY_RECENT_ISSUES,
-    events: EMPTY_EVENTS,
-    nextCursor: null,
-    snapshotBounds: null,
-    isLoadingMore: false,
-    errorMessage,
-    loadMoreError: null,
-  };
-}
 
 const LEVEL_CLASS_NAMES: Readonly<Record<LogLevel, string | undefined>> = {
   debug: styles["levelDebug"],
@@ -123,8 +89,8 @@ async function fetchAgentActivity(
   repo: string | null,
   from: string,
   to: string,
-  cursor: string | null = null,
-): Promise<AgentActivityFetchResult> {
+  cursor: string | null,
+): Promise<PageResult<AgentDetailData>> {
   const query: {
     repo?: string;
     from?: string;
@@ -151,16 +117,25 @@ async function fetchAgentActivity(
       },
     });
     if (result.data !== undefined) {
-      return { data: result.data, notFound: false, errorMessage: null };
+      const { data } = result;
+      return {
+        data: {
+          snapshotOverallStatus: data.overall_status,
+          fleetStates: data.fleet_states,
+          totals: data.totals,
+          repos: data.repos,
+          recentIssues: data.recent_issues,
+          events: data.recent_events,
+        },
+        nextCursor: data.next_cursor ?? null,
+      };
     }
     return {
-      data: null,
       notFound: result.response.status === 404,
       errorMessage: `Unable to load activity for ${agent} (HTTP ${result.response.status})`,
     };
   } catch {
     return {
-      data: null,
       notFound: false,
       errorMessage: `Unable to reach /v1/agents/${encodeURIComponent(agent)}/activity endpoint`,
     };
@@ -195,149 +170,52 @@ export function AgentDetailPage() {
     [agent, filters.repo, filters.window, filters.from, filters.to],
   );
 
-  const [detailState, setDetailState] = useState<AgentDetailState | null>(null);
-
-  const isCurrentLoaded =
-    currentScopeKey !== null && detailState?.key === currentScopeKey;
-  const activeSnapshotSeq = isCurrentLoaded ? detailState.snapshotSeq : 0;
-  const activeSnapshotOverallStatus: FleetAgentStatus = isCurrentLoaded
-    ? detailState.snapshotOverallStatus
-    : "offline";
-  const activeFleetStates = isCurrentLoaded
-    ? detailState.fleetStates
-    : EMPTY_FLEET_STATES;
-  const activeTotals = isCurrentLoaded ? detailState.totals : null;
-  const activeRepos = isCurrentLoaded ? detailState.repos : EMPTY_REPOS;
-  const activeRecentIssues = isCurrentLoaded
-    ? detailState.recentIssues
-    : EMPTY_RECENT_ISSUES;
-  const activeEvents = isCurrentLoaded ? detailState.events : EMPTY_EVENTS;
-  const activeNextCursor = isCurrentLoaded ? detailState.nextCursor : null;
-  const activeSnapshotBounds = isCurrentLoaded
-    ? detailState.snapshotBounds
-    : null;
-  const activeIsLoadingMore = isCurrentLoaded
-    ? detailState.isLoadingMore
-    : false;
-  const activeErrorMessage = isCurrentLoaded ? detailState.errorMessage : null;
-  const activeLoadMoreError = isCurrentLoaded
-    ? detailState.loadMoreError
-    : null;
-  const isLoading = currentScopeKey !== null && !isCurrentLoaded;
+  const {
+    data,
+    nextCursor: activeNextCursor,
+    isLoading,
+    isLoadingMore: activeIsLoadingMore,
+    errorMessage: activeErrorMessage,
+    loadMoreError: activeLoadMoreError,
+    loadMore: handleLoadMore,
+    retry,
+    updateData,
+  } = usePaginatedSnapshot({
+    scopeKey: currentScopeKey,
+    getTimeBounds,
+    subscribeToRefresh,
+    fetchPage: ({ from, to }, cursor) =>
+      fetchAgentActivity(agent, filters.repo, from, to, cursor),
+    append: (prev, page) => ({
+      ...prev,
+      events: appendPaginatedAgentEvents(prev.events, page.events),
+    }),
+  });
+  const activeSnapshotOverallStatus = data?.snapshotOverallStatus ?? "offline";
+  const activeFleetStates = data?.fleetStates ?? EMPTY_FLEET_STATES;
+  const activeTotals = data?.totals ?? null;
+  const activeRepos = data?.repos ?? EMPTY_REPOS;
+  const activeRecentIssues = data?.recentIssues ?? EMPTY_RECENT_ISSUES;
+  const activeEvents = data?.events ?? EMPTY_EVENTS;
 
   const overallStatus = useMemo(
     () => rollupFleetStatus(activeFleetStates, activeSnapshotOverallStatus),
     [activeFleetStates, activeSnapshotOverallStatus],
   );
 
-  const activeRef = useRef<boolean>(true);
-  const currentScopeKeyRef = useRef<string | null>(currentScopeKey);
-  const requestSeqRef = useRef<number>(0);
-  const appliedSnapshotSeqRef = useRef<number>(0);
-  const loadMoreSeqRef = useRef<number>(0);
-
-  const applySnapshot = useCallback(
-    (
-      requestSeq: number,
-      targetKey: string,
-      bounds: TimeBounds,
-      result: AgentActivityFetchResult,
-    ): void => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      const { data, errorMessage } = result;
-      let nextSnapshotSeq: number | null = null;
-      if (data !== null) {
-        appliedSnapshotSeqRef.current += 1;
-        nextSnapshotSeq = appliedSnapshotSeqRef.current;
-      }
-      setDetailState((prev) => {
-        if (data !== null && nextSnapshotSeq !== null) {
-          return {
-            key: targetKey,
-            snapshotSeq: nextSnapshotSeq,
-            snapshotOverallStatus: data.overall_status,
-            fleetStates: data.fleet_states,
-            totals: data.totals,
-            repos: data.repos,
-            recentIssues: data.recent_issues,
-            events: data.recent_events,
-            nextCursor: data.next_cursor ?? null,
-            snapshotBounds: bounds,
-            isLoadingMore: false,
-            errorMessage: null,
-            loadMoreError: null,
-          };
-        }
-        if (!result.notFound && prev?.key === targetKey) {
-          return { ...prev, errorMessage };
-        }
-        return activityErrorState(targetKey, errorMessage);
-      });
-    },
-    [],
-  );
-
-  const loadActivity = useCallback((): Promise<void> => {
-    if (agent.length === 0 || currentScopeKey === null) {
-      return Promise.resolve();
-    }
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentScopeKey;
-    const bounds = getTimeBounds();
-    return fetchAgentActivity(agent, filters.repo, bounds.from, bounds.to).then(
-      (result) => {
-        applySnapshot(requestSeq, targetKey, bounds, result);
-      },
-    );
-  }, [agent, currentScopeKey, filters.repo, getTimeBounds, applySnapshot]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    currentScopeKeyRef.current = currentScopeKey;
-    if (currentScopeKey !== null) {
-      void loadActivity();
-    }
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-      appliedSnapshotSeqRef.current += 1;
-    };
-  }, [currentScopeKey, loadActivity]);
-
-  useEffect(() => {
-    if (currentScopeKey === null) {
-      return undefined;
-    }
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadActivity();
-    });
-  }, [currentScopeKey, subscribeToRefresh, loadActivity]);
-
   useEffect(() => {
     if (agent.length === 0 || currentScopeKey === null) {
       return undefined;
     }
     const scope = { repo: filters.repo, agent };
-    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
         if (matchesFleetScope(updated, scope)) {
-          setDetailState((prev) => {
-            if (prev === null || prev.key !== targetKey) {
-              return prev;
-            }
-            return {
-              ...prev,
-              fleetStates: upsertFleetAgent(prev.fleetStates, updated, scope),
-            };
-          });
+          updateData((prev) => ({
+            ...prev,
+            fleetStates: upsertFleetAgent(prev.fleetStates, updated, scope),
+          }));
         }
         return;
       }
@@ -347,112 +225,19 @@ export function AgentDetailPage() {
         if (
           matchesFleetScope({ repo: record.repo, agent: record.agent }, scope)
         ) {
-          setDetailState((prev) => {
-            if (prev === null || prev.key !== targetKey) {
-              return prev;
-            }
-            return {
-              ...prev,
-              events: prependLiveAgentEvent(prev.events, frame.data),
-            };
-          });
-        }
-      }
-    });
-  }, [subscribeToStream, filters.repo, agent, currentScopeKey]);
-
-  const handleLoadMore = useCallback(() => {
-    if (
-      agent.length === 0 ||
-      currentScopeKey === null ||
-      !isCurrentLoaded ||
-      activeSnapshotSeq === 0 ||
-      activeSnapshotSeq !== appliedSnapshotSeqRef.current ||
-      activeNextCursor === null ||
-      activeNextCursor.length === 0 ||
-      activeIsLoadingMore
-    ) {
-      return;
-    }
-    const targetKey = currentScopeKey;
-    const snapshotSeq = activeSnapshotSeq;
-    const loadMoreSeq = loadMoreSeqRef.current + 1;
-    loadMoreSeqRef.current = loadMoreSeq;
-    const bounds = activeSnapshotBounds ?? getTimeBounds();
-    const cursor = activeNextCursor;
-
-    setDetailState((prev) =>
-      prev !== null &&
-      prev.key === targetKey &&
-      prev.snapshotSeq === snapshotSeq
-        ? { ...prev, isLoadingMore: true, loadMoreError: null }
-        : prev,
-    );
-
-    void fetchAgentActivity(
-      agent,
-      filters.repo,
-      bounds.from,
-      bounds.to,
-      cursor,
-    ).then((result) => {
-      if (
-        !activeRef.current ||
-        currentScopeKeyRef.current !== targetKey ||
-        appliedSnapshotSeqRef.current !== snapshotSeq
-      ) {
-        return;
-      }
-      const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
-      const { data, errorMessage } = result;
-      setDetailState((prev) => {
-        if (
-          prev === null ||
-          prev.key !== targetKey ||
-          prev.snapshotSeq !== snapshotSeq
-        ) {
-          return prev;
-        }
-        if (data !== null) {
-          return {
+          updateData((prev) => ({
             ...prev,
-            events: appendPaginatedAgentEvents(prev.events, data.recent_events),
-            nextCursor: data.next_cursor ?? null,
-            loadMoreError: null,
-            isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
-          };
+            events: prependLiveAgentEvent(prev.events, frame.data),
+          }));
         }
-        if (result.notFound) {
-          return activityErrorState(targetKey, errorMessage);
-        }
-        return {
-          ...prev,
-          loadMoreError: errorMessage ?? "Unable to load older agent events",
-          isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
-        };
-      });
+      }
     });
-  }, [
-    agent,
-    currentScopeKey,
-    isCurrentLoaded,
-    activeSnapshotSeq,
-    activeNextCursor,
-    activeIsLoadingMore,
-    activeSnapshotBounds,
-    filters.repo,
-    getTimeBounds,
-  ]);
+  }, [subscribeToStream, filters.repo, agent, currentScopeKey, updateData]);
 
-  const handleRetry = useCallback(() => {
-    setDetailState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.totals !== null
-        ? { ...prev, errorMessage: null }
-        : null,
-    );
-    void loadActivity();
+  const handleRetry = () => {
+    retry(activeTotals !== null);
     void telemetry.refresh();
-  }, [currentScopeKey, loadActivity, telemetry]);
+  };
 
   const sortedFleetStates = useMemo(
     () => sortFleetAgents(activeFleetStates),

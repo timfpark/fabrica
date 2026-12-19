@@ -333,7 +333,9 @@ impl IssueAgentRunner {
         if !expired
             && current
             && policy_matches
-            && self.pending_merge_eligible(pr, target.issue).await?
+            && self
+                .pending_merge_eligible(pr, target.issue, comments)
+                .await?
         {
             let evidence = self.read_delivery_evidence().await?;
             if let Some(previous) = &self.delivery

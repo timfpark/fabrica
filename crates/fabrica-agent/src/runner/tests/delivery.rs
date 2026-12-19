@@ -8,6 +8,8 @@ use fabrica_core::delivery::{
 use fabrica_core::marker::delivery::{DeliveryOperation, DeliveryPhase, DeliveryTarget};
 use std::fmt::Write as _;
 
+mod ejection;
+
 async fn pending(operation: DeliveryOperation) -> Arc<FakeGitHub> {
     let gh = github();
     let t = DeliveryTarget {
@@ -366,6 +368,7 @@ async fn pending_checks_current_approval_hold_head_and_original_intent_deadline(
     for case in [
         "valid",
         "hold",
+        "prior_handoff",
         "approval",
         "ci",
         "head",
@@ -405,6 +408,28 @@ async fn pending_checks_current_approval_hold_head_and_original_intent_deadline(
                     .unwrap()
                     .labels
                     .push(LABEL_NEEDS_HUMAN.into());
+            }
+            if case == "prior_handoff" {
+                let comments = state.pr_conversation_comments.get_mut(&t.pr).unwrap();
+                let mut handoff = comments[0].clone();
+                handoff.id = "910".into();
+                handoff.body = fabrica_core::completion::format_human_merge_handoff_comment(
+                    t.issue,
+                    t.pr,
+                    &"d".repeat(40),
+                    &fabrica_core::completion::evaluate_human_merge_gate(
+                        &[],
+                        &[],
+                        &[fabrica_core::agent::LABEL_REQUIRE_HUMAN_MERGE.into()],
+                        &[],
+                    ),
+                    1,
+                    1,
+                    1,
+                    None,
+                    None,
+                );
+                comments.push(handoff);
             }
             state.after_withdraw = Some(|p| remove(p, "agent-alpha"));
             state.open_prs.clone()
@@ -569,7 +594,6 @@ async fn pending_restart_does_not_reimplement_a_closed_pr_without_a_backlog_row(
         1
     );
 }
-
 fn target() -> DeliveryTarget {
     DeliveryTarget {
         repo: "example-org/example-repo".into(),

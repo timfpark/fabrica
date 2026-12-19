@@ -115,5 +115,5 @@ Fabrica is organized as a 10-crate Cargo workspace ([Cargo.toml](./Cargo.toml)).
 | [Operations and Multi-Agent Pool Runbook](./docs/operations.md) | `COPILOT_HOME` setup, pool sizing, read-only App setup, container egress, and two-agent E2E testing |
 | [Development Guide](./docs/development.md)                      | Dev Container setup, 10-crate Cargo workspace layout, and validation workflow                       |
 | [Architecture Decision Records](./docs/adrs/README.md)          | Accepted architectural decisions, trade-offs, and governed subsystems                               |
-| [Fabrica Tools](./tools/README.md)                              | Repository shell scripts (`cli`, `run-agent`, `check`, `pr`, `setup`)                               |
+| [Fabrica Tools](./tools/README.md)                              | Repository shell scripts (`cli`, `run-agent`, `check`, `pr`)                                        |
 | [AGENTS.md](./AGENTS.md)                                        | Repository map and working conventions for coding agents                                            |

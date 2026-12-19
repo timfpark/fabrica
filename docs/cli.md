@@ -2,7 +2,7 @@
 title: Fabrica CLI Reference
 description: Canonical reference for the fabrica CLI subcommands, configuration precedence, environment overrides, and exit codes
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - cli
@@ -40,6 +40,20 @@ Delivery `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBA
 The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. In `manual` or `auto`, the proposing agent creates children only after [human approval](./operations.md#approve-a-proposed-split).
+
+### Backlog conflict policy
+
+Omit `backlog.conflict_policy` or set it to `off` (the default) to keep human priority among eligible issues, with no extra scheduling reads or writes. No onboarding, permissions or labels are required.
+
+The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline and human approval](./scheduling-trial.md). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
+
+Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check.
+
+Only Stage 1 Tier 3 uses `prefer`. Among the first five live-eligible issues, it chooses the one sharing subsystems with the fewest owned backlog issues. Human priority breaks ties and applies when ownership or tag evidence is incomplete. PR-only work counts toward the repository cap, not the score. Selection never moves rows or changes prerequisites.
+
+The age check for `prefer` measures GitHub server time since the latest verified removal of `needs-triage`, not issue creation or poll count. Restarts, skips and reordering never reset age. Only issues a tentative winner would bypass need a lookup (at most four, outside the lease). If any has reached the limit or has a missing, uncertain or future timestamp, keep the first eligible issue. Incomplete history, timeout or rate pressure cancels the preference. A changed candidate window invalidates the evidence; each write, including a verification retry, requires a fresh server-time check.
+
+A preference is not a reservation. The runner rechecks the policy, eligible window, ownership, tags and both capacity limits under the backlog lease. A lost claim returns to Tier 1 without another preference that poll. Users undo only their tentative assignment on a confirmed loss. Apps never self-assign. An uncertain write requires a live readback before rollback or dispatch to Stage 2.
 
 ### Trusted agent logins
 
@@ -212,7 +226,7 @@ If installation is pending, finish the browser steps, rerun `fabrica onboard` an
 
 After selection, Fabrica rechecks merged ownership, active protections and the Backlog pin. It reads the pinned issue and checks the table with the [runner's Backlog parser](./adrs/0004-backlog-schema-parser-and-lock-protocol.md). An empty starter table or an isolated malformed row does not block launch. If the issue is unreadable or its table schema is invalid, restore access or repair the table under the [Backlog lock](#fabrica-backlog-lock). Onboarding never rewrites the issue body.
 
-Fabrica then runs online `doctor` for each selected write App with the merged config, shared read-only App and only the other selected peers. A required failure withholds **all** launch blocks. Fix the reported check and rerun with the same selection. Warnings alone do not block launch.
+Fabrica then runs online `doctor` for each selected write App with the merged config, shared read-only App and only the other selected peers. Before launch, it prints each distinct warning on stderr with the check name, redacted detail and all affected identities. Warnings alone do not block launch. A required failure withholds **all** launch blocks but still shows warnings. Fix the reported check and rerun with the same selection.
 
 **Launch ready** links the pinned Backlog and prints one POSIX shell block per agent. Each creates a new HTTPS clone under `$HOME`, enters it and runs `fabrica run --repo` with explicit App IDs and key paths. In token-only mode, supply `COPILOT_GITHUB_TOKEN` independently in each shell. Blocks contain no tokens or key material. They do not change the pool-wide trust list emitted by `fabrica pool env`.
 
@@ -260,6 +274,14 @@ Online `trusted_agent_logins` counts distinct [configured peers](#trusted-agent-
 
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
+Online `fabrica doctor` and `fabrica run` preflight check whether the runner can publish `fabrica/*` Check Runs ([ADR 0020](./adrs/0020-native-github-checks-api-and-unified-ci-gating.md)). `checks.github_check_runs.mode` controls the `checks_write` diagnostic:
+
+* `auto` (default): A writer App with `checks: write` can publish. A missing grant or a `GH_TOKEN` identity produces `WARN`. The runner continues with PR feedback but does not publish Check Runs.
+* `off`: Skip the diagnostic and publication. External CI checks still run.
+* `enforce`: Both commands exit `1` if the writer App lacks `checks: write` or the runner uses `GH_TOKEN`. Only a GitHub App can publish.
+
+Commit Status polling is independent. With `checks.include_commit_statuses: true` (default), missing `statuses: read` produces `WARN` even in `enforce` and does not by itself cause a nonzero exit. Look for `statuses_read` on the writer App and `read_only_github_credential` for the shared read-only App. With `checks.include_commit_statuses: false`, both verified Apps report `PASS` with `Commit Status polling disabled`, not proof of a grant.
+
 Online `doctor` and every `run` preflight enforce [ADR 0021](./adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md) `rulesets_audit`. Tier 1 checks active rules on GitHub's default branch, including inherited rules. Missing, contradictory, or unreadable core protections fail with exit `1`, including classic Branch Protection alone and GitHub Free private repositories. The Enterprise `commit_message_pattern` rule is optional.
 
 Tier 2 inspects individual branch and push Rulesets for hazards such as agent bypasses. Inaccessible policies (`403`/`404`) are skipped. Omitted `bypass_actors` means inspection requires ruleset write access, not that the list is empty. Both `doctor` and `pool status` warn about `administration: write` on agent App installations.
@@ -278,7 +300,7 @@ fabrica doctor --json
 
 ### `fabrica render-prompt`
 
-By default, this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and `.fabrica/prompts/` overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
+By default (`--source origin`), this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and prompt overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
 Stage 7 previews use a synthetic empty open-work list, not a live GitHub lookup.
 
 ```bash
@@ -292,12 +314,26 @@ fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fa
 | `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                                          |
 | `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                                               |
 | `--changed-file <path>`   | Repeatable path for Stage 4 scoped guides; in fixture mode, adds to `changed_files` for guide and ADR selection                                                 |
-| `--fixture <path>`        | Offline, non-production preview with a local JSON issue and worktree guides and ADRs                                                                            |
+| `--source <source>`       | `origin` (default) or `worktree` for guides, ADRs and prompt overrides. Neither value can be specified with `--fixture`.                                        |
+| `--fixture <path>`        | Offline, non-production preview with a local JSON issue, worktree guides and ADRs, and built-in templates only.                                                 |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 #### Preview an unmerged guide
 
-Save your edit to `crates/AGENTS.md` without committing it. From the repository root, run:
+Save your edit to `crates/AGENTS.md` or `.fabrica/prompts/review.append.md` without committing it. To check both with synthetic issue and PR text, run inside the Git worktree:
+
+```bash
+fabrica render-prompt --source worktree --stage review --issue 42 --pr 55 \
+  --changed-file crates/fabrica-core/src/config.rs
+```
+
+`worktree` reads local files, including untracked edits, from the repository root. It uses the same guide and ADR selection as `--fixture`. For review, this includes ancestor `AGENTS.md` files, `.github/copilot-instructions.md` and instructions whose `applyTo` globs match a changed path. Under `prompts.dir` (default `.fabrica/prompts`), `<stage>.md` replaces the built-in template if present, followed by `common.append.md` and `<stage>.append.md` in that order. Missing guides or overrides never fall back to origin.
+
+Both sources use the usual config lookup: `--config` takes precedence over `origin/<default>:.fabrica/config.yml`, then the local config and built-in defaults. Pass `--config .fabrica/config.yml` to try an uncommitted directory or budget change. Use repository-relative paths for `prompts.dir` and `--changed-file`, without `.` or `..` components. Symlinks in guide or template paths and invalid templates fail without printing a prompt.
+
+Worktree diagnostics on stderr identify `local-worktree (non-production)` and include `prompt.truncated` warnings when content is clipped. Stdout contains only the prompt, which can still mention `origin/<default>`. `fabrica run` has no source switch and never uses worktree guides or overrides in place of default-branch policy.
+
+To supply issue text and exercise ADR citations **without** repository prompt overrides, use `--fixture` instead. From the repository root, run:
 
 ```bash
 preview=$(mktemp -d)
@@ -320,7 +356,7 @@ Check `selection.matched_scoped_guides` for `crates/AGENTS.md` and `.github/inst
 
 Fixture mode reads guides and accepted ADRs from the worktree root (current directory outside Git), including untracked changes. It uses built-in templates without prompt overrides, and skips automatic config lookup; pass `--config .fabrica/config.yml` to exercise local budgets. It never runs Copilot, executes fixture content, contacts GitHub, or changes the checkout. Production Stage 4 still reads policy exclusively from `origin/<default>`.
 
-**Stdout** contains only the shared renderer's prompt, including its normal `origin/<default>` wording. **Stderr** identifies the actual `local-worktree (non-production)` source, fixture, root, branch, and config in one JSON report. It lists scoped matches before clipping, complete ADRs after packing, section byte counts, `rendered_bytes` (excluding the CLI newline), limits and `truncations`. The index and summaries share `adrs_bytes`; lower it under `prompts.budgets` to inspect omissions. Invalid input exits nonzero with an error instead of a prompt.
+In fixture mode, **stdout** contains only the shared renderer's prompt. **Stderr** identifies the `local-worktree (non-production)` source, fixture, root, branch, and config in one JSON report. It lists scoped matches before clipping, complete ADRs after packing, section byte counts, `rendered_bytes` (excluding the CLI newline), limits and `truncations`. The index and summaries share `adrs_bytes`; lower it under `prompts.budgets` to inspect omissions. Invalid input exits nonzero with an error instead of a prompt.
 
 ### `fabrica pool`
 
@@ -332,9 +368,13 @@ By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/p
 |-------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `roster`    | List Spanish A–Z agent identities and derived GitHub App names                                              | `--repo`, `--org`, `--per-repo`, `--prefix`, `--count <1-26>` (default `3`), `--name <name>`, `--json`                                                                                                                                                           |
 | `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--webhook-url`, `--webhook-secret-file`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
-| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                                                                   |
+| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--config <path>`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                                                |
 | `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                                                                       |
 | `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                                                           |
+
+**Permission policy:** `fabrica pool status --config <path>` reads the specified policy. Select the target with `--repo <owner>/<repo>` (defaults to Git `origin`). Without `--config`, the command uses the current checkout only if its `origin` matches the target case-insensitively. It looks for `.fabrica/config.yml` on the local `origin/<default>` ref first, then in the worktree. With no matching checkout or no config, it uses built-in defaults.
+
+`fabrica pool status` applies the [doctor policy](#fabrica-doctor) to each installation. Missing `checks: write` on any writer means `WARN` in `auto` or exit `1` in `enforce`. `--json` reports `checks_write` only for writers and omits it in `off`. Missing `statuses: read` only warns. With `checks.include_commit_statuses: false`, the report says `Commit Status polling disabled` and JSON omits `statuses_read` for both App roles. Warnings alone exit `0`. See [upgrading existing Apps](./operations.md#upgrade-existing-github-app-permissions).
 
 **Optional webhook:** Only when creating the shared read-only App, pair `--webhook-url <https-url>` (no credentials, query or fragment) with `--webhook-secret-file <absolute-output-path>`. The HTTPS receiver is separate from the local browser redirect. Use an existing Unix directory outside Git checkouts that is not group- or world-writable. The output must be new and distinct from pool metadata and keys. Fabrica creates it atomically with mode `0600`; never pass a secret value. `--dry-run` previews the events offline without creating files. `--skip-readonly` conflicts with these flags. Omit both on reruns and use [App settings for existing Apps or recovery](./operations.md#optional-shared-app-webhook).
 

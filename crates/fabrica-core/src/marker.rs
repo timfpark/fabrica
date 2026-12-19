@@ -343,27 +343,33 @@ pub struct PairedHold<'a> {
     pub agent: &'a str,
 }
 
-impl PairedHold<'_> {
-    fn summary(&self) -> String {
-        format!("Paired `needs-human` with issue #{}.", self.issue)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldPurpose {
+    Escalation,
+    HumanMerge,
+    ManualOnly,
+}
 
-    fn matches(&self, body: &str, marker: &ParsedMarker) -> bool {
-        let mut lines = body.lines();
-        let number = |key| marker.field(key).and_then(parse_positive_u64);
-        lines.next() == Some(self.summary().as_str())
-            && lines.next() == Some("")
-            && marker.span.line_number == 3
-            && lines.count() == 1
-            && is_valid_sha40(self.head)
-            && marker.field("head") == Some(self.head)
-            && number("pr") == Some(self.pr)
-            && number("issue") == Some(self.issue)
-            && number("pr_event") == Some(self.pr_event)
-            && number("issue_event") == Some(self.issue_event)
+impl PairedHold<'_> {
+    /// Classify only canonical comments reconstructed from the native events.
+    pub fn purpose(&self, body: &str) -> Option<HoldPurpose> {
+        [
+            HoldPurpose::Escalation,
+            HoldPurpose::HumanMerge,
+            HoldPurpose::ManualOnly,
+        ]
+        .into_iter()
+        .find(|purpose| {
+            self.comment_for(*purpose)
+                .is_ok_and(|expected| body.lines().eq(expected.lines()))
+        })
     }
 
     pub fn comment(&self) -> Result<String, MarkerFormatError> {
+        self.comment_for(HoldPurpose::Escalation)
+    }
+
+    pub fn comment_for(&self, purpose: HoldPurpose) -> Result<String, MarkerFormatError> {
         if !is_valid_sha40(self.head) {
             return Err(MarkerFormatError::InvalidValue {
                 key: "head".into(),
@@ -381,7 +387,15 @@ impl PairedHold<'_> {
                 ("issue_event", &self.issue_event.to_string()),
             ],
         )?;
-        Ok(format!("{}\n\n{marker}", self.summary()))
+        let suffix = match purpose {
+            HoldPurpose::Escalation => "",
+            HoldPurpose::HumanMerge => " Stage 6 human merge handoff.",
+            HoldPurpose::ManualOnly => " Stage 6 manual merge only; no paired release.",
+        };
+        Ok(format!(
+            "Paired `needs-human` with issue #{}.{suffix}\n\n{marker}",
+            self.issue
+        ))
     }
 }
 
@@ -1597,7 +1611,12 @@ pub fn extract_verified_markers(
                         "paired hold requires a pool runner",
                     ));
                 } else if ctx.paired_hold.is_some_and(|hold| {
-                    ctx.actor.login.eq_ignore_ascii_case(hold.agent) && hold.matches(body, &marker)
+                    ctx.actor.login.eq_ignore_ascii_case(hold.agent)
+                        && hold.pr > 0
+                        && hold.issue > 0
+                        && hold.pr_event > 0
+                        && hold.issue_event > 0
+                        && hold.purpose(body).is_some()
                 }) {
                     verified.push(marker);
                 } else {
@@ -2580,6 +2599,63 @@ fn verify_lineage_marker(
     Ok(())
 }
 
+/// Canonical ADR 0015 footer, including the companion operation key.
+pub fn format_finding_markers(
+    fp: &str,
+    category: &str,
+    severity: crate::config::SecuritySeverity,
+) -> Result<String, MarkerFormatError> {
+    for (key, value, valid) in [
+        ("fp", fp, is_valid_lower_hex(fp, 16)),
+        ("category", category, is_valid_snake_slug(category)),
+    ] {
+        if !valid {
+            return Err(MarkerFormatError::InvalidValue {
+                key: key.into(),
+                value: value.into(),
+            });
+        }
+    }
+    let finding = format_kv_marker(
+        "security-finding",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("fp", fp),
+            ("category", category),
+            ("severity", severity.as_str()),
+            ("workflow", crate::topology::SECURITY_REVIEW_WORKFLOW),
+        ],
+    )?;
+    let operation = format_kv_marker(
+        "idempotency",
+        CANONICAL_MARKER_VERSION,
+        &[("key", &format!("security-finding:{fp}"))],
+    )?;
+    Ok(format!("{finding}\n{operation}"))
+}
+
+/// Supply a runner-derived fingerprint, not a value read from `body`.
+pub fn verify_finding_markers(
+    body: &str,
+    surface: MarkerSurface,
+    ctx: MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+    expected_fp: &str,
+) -> MarkerExtractionResult {
+    let key = format!("security-finding:{expected_fp}");
+    let ctx = ctx
+        .with_expected_finding_fp(expected_fp)
+        .with_expected_idempotency_key(&key);
+    let mut result = extract_verified_markers(body, surface, &ctx, policy);
+    result.markers.retain(|marker| {
+        matches!(
+            marker.known_kind,
+            KnownMarkerKind::SecurityFinding | KnownMarkerKind::Idempotency
+        )
+    });
+    result
+}
+
 fn verify_security_finding_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
@@ -2629,6 +2705,13 @@ fn verify_security_finding_marker(
         }
     }
 
+    if marker.field("workflow") != Some(crate::topology::SECURITY_REVIEW_WORKFLOW) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:security-finding workflow does not match security_review",
+        ));
+    }
     let severity = marker.field("severity").ok_or_else(|| {
         rejection_for(
             marker,
@@ -3332,7 +3415,7 @@ fn is_valid_sha40(s: &str) -> bool {
     is_valid_lower_hex(s, 40)
 }
 
-fn is_valid_snake_slug(s: &str) -> bool {
+pub(crate) fn is_valid_snake_slug(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return false;
