@@ -14,6 +14,7 @@ import {
   EVENT_SOURCE_CONNECTING,
   EVENT_SOURCE_OPEN,
   SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
 } from "../../api/stream";
 import { App } from "../../App";
 
@@ -588,6 +589,124 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     }
   });
 
+  it.each([
+    {
+      followups: {
+        discovery_outcome: "measured",
+        proposed: 0,
+        filed: 0,
+        filing_outcome: "not_needed",
+        issue_numbers: [],
+      },
+      expected: "0 proposed · 0 filed",
+    },
+    {
+      followups: {
+        discovery_outcome: "skipped_or_failed",
+        proposed: null,
+        filed: 0,
+        filing_outcome: "not_attempted",
+      },
+      expected: "Check skipped or failed · Filing not attempted",
+    },
+    {
+      followups: {
+        discovery_outcome: "measured",
+        proposed: 1,
+        filed: 0,
+        filing_outcome: "failed",
+      },
+      expected: "1 proposed · 0 filed (filing failed)",
+    },
+    {
+      followups: {
+        discovery_outcome: "unknown",
+        filed: 2,
+        issue_numbers: [31, 32, -1, 0],
+      },
+      expected: "Proposals unavailable · 2 filed #31 #32",
+    },
+  ] satisfies {
+    followups: components["schemas"]["IssueFollowups"];
+    expected: string;
+  }[])("shows Stage 7 evidence: $expected", async ({ followups, expected }) => {
+    stubTimelineFetch(() =>
+      Response.json(
+        makeTimeline({
+          summary: makeSummary({ status: "closed" }),
+          followups,
+        }),
+      ),
+    );
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const summary = await screen.findByRole("region", {
+      name: "Issue Summary",
+    });
+    expect(summary).toHaveTextContent(expected);
+    expect(
+      within(summary).queryByRole("link", { name: /^#(-1|0)$/ }),
+    ).toBeNull();
+  });
+
+  it("loads partial filings on post-merge completion and clears child links on a repository change", async () => {
+    const timeline = makeTimeline({
+      summary: makeSummary({ status: "merged" }),
+      followups: { discovery_outcome: "unknown" },
+    });
+    stubTimelineFetch((url) =>
+      url.searchParams.get("repo") === "timfpark/fabrica"
+        ? Response.json(timeline)
+        : new Response("{}", { status: 404 }),
+    );
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText("Proposals unavailable · Filings unavailable"),
+    ).toBeInTheDocument();
+    timeline.followups = {
+      discovery_outcome: "measured",
+      proposed: 2,
+      filed: 1,
+      filing_outcome: "partial",
+      issue_numbers: [21],
+    };
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(SSE_EVENT_TELEMETRY_EVENT, {
+        seq: 1,
+        record: {
+          event: "issue.completed",
+          repo: "timfpark/fabrica",
+          issue_number: 150,
+        },
+      });
+    });
+    const child = await screen.findByRole("link", { name: "#21" });
+    expect(child).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/21",
+    );
+    expect(child).toHaveAttribute("rel", "noopener noreferrer");
+    expect(
+      screen.getByRole("region", { name: "Issue Summary" }),
+    ).toHaveTextContent("2 proposed · 1 filed (partial filing)");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Repository" }), {
+      target: { value: "timfpark/other" },
+    });
+    expect(child).not.toBeInTheDocument();
+    expect(
+      await screen.findByText("Issue trace not found"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Stage 7 follow-ups")).not.toBeInTheDocument();
+  });
+
   it("renders issue header, validated GitHub links, stage_breakdown, phase timeline slot, and unified runner + GitHub trace", async () => {
     stubTimelineFetch(
       () =>
@@ -608,6 +727,7 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     ).toBeInTheDocument();
 
     // Wait for timeline payload to render.
+    expect(await screen.findByText("Awaiting completion")).toBeInTheDocument();
     expect(
       await screen.findAllByText("trace-timfpark-fabrica-150"),
     ).not.toHaveLength(0);

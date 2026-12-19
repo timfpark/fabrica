@@ -37,6 +37,11 @@ export const SSE_EVENT_TELEMETRY_EVENT = "telemetry.event";
 export const SSE_EVENT_STREAM_HEARTBEAT = "stream.heartbeat";
 export const SSE_EVENT_STREAM_RESYNC_REQUIRED = "stream.resync_required";
 
+export const ISSUE_COMPLETION_EVENTS: ReadonlySet<string> = new Set([
+  "issue.completed",
+  "issue.completed_reconciled",
+]);
+
 export const NAMED_SSE_EVENTS = [
   SSE_EVENT_FLEET_UPDATED,
   SSE_EVENT_LIFECYCLE_UPDATED,

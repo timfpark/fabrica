@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { apiClient } from "../../api/client";
-import { SSE_EVENT_LIFECYCLE_UPDATED } from "../../api/stream";
+import {
+  ISSUE_COMPLETION_EVENTS,
+  SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
+} from "../../api/stream";
 import type {
   LoopCycle,
   PhaseGanttSelection,
@@ -110,6 +114,46 @@ async function fetchIssueTimeline(
   }
 }
 
+function IssueFollowups({
+  repo,
+  followups,
+}: {
+  repo: string;
+  followups: IssueTimelineResponse["followups"];
+}) {
+  if (!followups) {
+    return <>Unavailable</>;
+  }
+  const { discovery_outcome, proposed, filed, filing_outcome, issue_numbers } =
+    followups;
+  const discovery =
+    discovery_outcome === "skipped_or_failed"
+      ? "Check skipped or failed"
+      : discovery_outcome === "measured" && proposed != null
+        ? `${formatCount(proposed)} proposed`
+        : "Proposals unavailable";
+  const filing =
+    filing_outcome === "not_attempted" && !filed
+      ? "Filing not attempted"
+      : filed == null
+        ? "Filings unavailable"
+        : `${formatCount(filed)} filed`;
+
+  return (
+    <>
+      {`${discovery} · ${filing}`}
+      {filing_outcome === "partial" && " (partial filing)"}
+      {filing_outcome === "failed" && " (filing failed)"}
+      {issue_numbers?.filter(isPositiveInteger).map((number) => (
+        <span key={number}>
+          {" "}
+          <ExternalGitHubLink target={{ kind: "issue", repo, number }} />
+        </span>
+      ))}
+    </>
+  );
+}
+
 function StageUsageCell({
   total,
   measured,
@@ -175,11 +219,16 @@ export function IssueDetailPage() {
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
-  const summaryStatusRef = useRef<IssueLifecycleStatus | null>(null);
+  const awaitingCompletionRef = useRef(true);
 
   useEffect(() => {
-    summaryStatusRef.current = activeSummary?.status ?? null;
-  }, [activeSummary]);
+    // Stage 7 may arrive after the lifecycle already reports a merge.
+    awaitingCompletionRef.current =
+      activeSummary === null ||
+      isActiveIssueStatus(activeSummary.status) ||
+      (timeline?.followups?.discovery_outcome === "unknown" &&
+        !activeEntries.some((entry) => entry.event === "issue.completed"));
+  }, [activeSummary, timeline, activeEntries]);
 
   const applyTimelineResult = useCallback(
     (
@@ -232,8 +281,7 @@ export function IssueDetailPage() {
       if (reason === "initial" || reason === "scope_change") {
         return;
       }
-      const currentStatus = summaryStatusRef.current;
-      if (currentStatus !== null && !isActiveIssueStatus(currentStatus)) {
+      if (!awaitingCompletionRef.current) {
         return;
       }
       void loadTimeline();
@@ -245,7 +293,24 @@ export function IssueDetailPage() {
       return undefined;
     }
     let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleReload = () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        void loadTimeline();
+      }, TRACE_RELOAD_DEBOUNCE_MS);
+    };
     const unsubscribe = subscribeToStream((frame) => {
+      if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
+        const { record } = frame.data;
+        if (
+          record.repo === repo &&
+          record.issue_number === issueNumber &&
+          ISSUE_COMPLETION_EVENTS.has(record.event)
+        ) {
+          scheduleReload();
+        }
+        return;
+      }
       if (frame.type !== SSE_EVENT_LIFECYCLE_UPDATED) {
         return;
       }
@@ -253,10 +318,6 @@ export function IssueDetailPage() {
       if (updated.repo !== repo || updated.issue_number !== issueNumber) {
         return;
       }
-      const wasActive =
-        summaryStatusRef.current === null ||
-        isActiveIssueStatus(summaryStatusRef.current);
-      const isNowActive = isActiveIssueStatus(updated.status);
       setDetailState((prev) => {
         if (prev?.key === currentIssueKey && prev.data !== null) {
           return {
@@ -266,11 +327,11 @@ export function IssueDetailPage() {
         }
         return prev;
       });
-      if (wasActive || isNowActive) {
-        clearTimeout(reloadTimer);
-        reloadTimer = setTimeout(() => {
-          void loadTimeline();
-        }, TRACE_RELOAD_DEBOUNCE_MS);
+      if (
+        awaitingCompletionRef.current ||
+        isActiveIssueStatus(updated.status)
+      ) {
+        scheduleReload();
       }
     });
     return () => {
@@ -475,6 +536,15 @@ export function IssueDetailPage() {
             });
           }
 
+          items.push({
+            label: "Stage 7 follow-ups",
+            value: isActiveIssueStatus(activeSummary.status) ? (
+              "Awaiting completion"
+            ) : (
+              <IssueFollowups repo={repo} followups={timeline?.followups} />
+            ),
+            mono: true,
+          });
           return items;
         })()
       : [];

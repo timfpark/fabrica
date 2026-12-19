@@ -208,7 +208,7 @@ enum Failure {
         (status = 503, description = "Overloaded, timed out or commit not confirmed", body = ApiErrorResponse),
     )
 )]
-pub(crate) async fn github_webhook_handler(
+pub(super) async fn github_webhook_handler(
     State(state): State<ApiState>,
     Extension(receiver): Extension<Arc<GitHubWebhookReceiver>>,
     request: Request,

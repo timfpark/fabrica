@@ -1,3 +1,4 @@
+use crate::query::{normalize_filter as non_empty_opt, normalize_opt_string, validate_time_range};
 use chrono::{DateTime, Utc};
 use fabrica_core::output::ReviewVerdict;
 use fabrica_core::stage::{Stage, StageId};
@@ -30,13 +31,7 @@ impl<S: TelemetryStore + ?Sized> ReviewEffectivenessService<S> {
         &self,
         range: &TimeRangeQuery,
     ) -> Result<ReviewsEffectivenessResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (range.from, range.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
+        validate_time_range(range.from, range.to)?;
 
         let normalized_repo = normalize_opt_string(range.repo.as_deref());
         let normalized_agent = normalize_opt_string(range.agent.as_deref());
@@ -734,14 +729,6 @@ fn field_str<'a>(rec: &'a LogRecord, key: &str) -> Option<&'a str> {
 
 fn field_u64(rec: &LogRecord, key: &str) -> Option<u64> {
     rec.fields.get(key).and_then(Value::as_u64)
-}
-
-fn non_empty_opt(opt: Option<&str>) -> Option<&str> {
-    opt.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn normalize_opt_string(opt: Option<&str>) -> Option<String> {
-    non_empty_opt(opt).map(str::to_string)
 }
 
 #[cfg(test)]
