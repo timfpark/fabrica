@@ -28,6 +28,8 @@ Read the guide for each area you touch:
 
 ## Development workflow
 
+See [Common change recipes](./docs/development.md#common-change-recipes) for cross-cutting handoffs and focused checks.
+
 1. Before changing a subsystem, read the `Decision summary` of its [applicable ADRs](./docs/adrs/README.md). For consequential decisions, follow the [ADR checklist](./.github/instructions/adr-authoring.md), write a numbered ADR, index it and link amendments both ways.
 2. Add focused regression tests for behavior changes. All Markdown must follow [.markdownlint.json](./.markdownlint.json) and have YAML `title` and `description` (`description` and `applyTo` for `.github/**/*.instructions.md`).
 3. In interactive work and managed writer stages (not read-only stages), run **`./tools/check`** from the root and fix failures before committing. Use Conventional Commits. [CI](./.github/workflows/ci.yml) splits `./tools/check --skip-rust --skip-webapp` from webapp and Rust jobs, then checks embedded assets and browser E2E separately. Do not substitute the split command locally. Inspect failures with `gh run view --log-failed` when permitted.
