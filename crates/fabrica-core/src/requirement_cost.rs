@@ -523,7 +523,7 @@ impl<'a> PlanningWindow<'a> {
 #[derive(Default)]
 struct FamilyCost<'a> {
     calls: BTreeMap<InvocationKey<'a>, Invocation<'a>>,
-    members: Vec<BTreeSet<InvocationKey<'a>>>,
+    tracked_members: Vec<BTreeSet<InvocationKey<'a>>>,
     untracked: usize,
     backfilling: usize,
     missing_planning: usize,
@@ -578,26 +578,25 @@ impl<'a> FamilyCost<'a> {
         }
         if issue.required() {
             let unit = issue.delivery.as_ref().expect("completed member");
-            if !unit.lifecycle.has_runner_telemetry {
-                if unit.backfilling {
-                    self.backfilling += 1;
-                } else {
-                    self.untracked += 1;
-                }
-                delivery.clear();
+            if unit.lifecycle.has_runner_telemetry {
+                self.tracked_members.push(delivery);
+            } else if unit.backfilling {
+                self.backfilling += 1;
+            } else {
+                self.untracked += 1;
             }
-            self.members.push(delivery);
         }
     }
 
     fn add_to(self, root: &Key, totals: &mut RequirementCostTotals) {
         totals.completed += 1;
-        totals.required_members += self.members.len();
+        let without_telemetry = self.untracked + self.backfilling;
+        totals.required_members += self.tracked_members.len() + without_telemetry;
         totals.untracked += self.untracked;
         totals.backfilling += self.backfilling;
         totals.missing_planning += self.missing_planning;
-        let mut incomplete = self.missing_planning > 0;
-        for member in &self.members {
+        let mut incomplete = self.missing_planning > 0 || without_telemetry > 0;
+        for member in &self.tracked_members {
             if !member.is_empty() && member.iter().all(|k| self.calls[k].credits().is_some()) {
                 totals.measured_members += 1;
             } else {

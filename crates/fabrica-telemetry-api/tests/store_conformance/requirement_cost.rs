@@ -117,6 +117,7 @@ async fn requirement_cost_store_conformance() {
 }
 
 async fn exercise(store: &dyn TelemetryStore) {
+    requirement_cost_gaps(store).await;
     let mut query = scope();
     split(store, 1, &[2, 3, 4, 5, 6], "replace_with_children").await;
     let closed = make_lifecycle(
@@ -233,6 +234,48 @@ async fn exercise(store: &dyn TelemetryStore) {
         store.requirement_costs(&query).await,
         Err(TelemetryStoreError::Validation(_))
     ));
+}
+
+async fn requirement_cost_gaps(store: &dyn TelemetryStore) {
+    let repo = "sample/requirement-gaps";
+    let mut query = scope();
+    query.scope.repo = Some(repo.into());
+    let at = query.scope.from;
+    let untracked = make_lifecycle(repo, 1, IssueLifecycleStatus::Merged, None, at);
+    let empty = UnitTopologyProjection {
+        repo: repo.into(),
+        workflow: untracked.workflow.clone(),
+        unit_key: untracked.issue_trace_id.clone(),
+        issue_number: Some(1),
+        has_runner_telemetry: false,
+        stage_executions: Vec::new(),
+        transitions: Vec::new(),
+        loop_cycles: Vec::new(),
+    };
+    store
+        .replace_unit_topology_projection(&empty, Some(&untracked))
+        .await
+        .unwrap();
+    let backfilling = make_lifecycle(repo, 2, IssueLifecycleStatus::Merged, None, at);
+    store.upsert_issue_lifecycle(&backfilling).await.unwrap();
+    let mut tracked = make_lifecycle(repo, 3, IssueLifecycleStatus::Merged, None, at);
+    tracked.has_runner_telemetry = true;
+    store.upsert_issue_lifecycle(&tracked).await.unwrap();
+
+    query.verified_unsplit = (1..=3).map(|n| (repo.into(), n)).collect();
+    let totals = store
+        .requirement_costs(&query)
+        .await
+        .unwrap()
+        .totals
+        .unwrap();
+    assert_eq!((totals.required_members, totals.measured_members), (3, 0));
+    assert_eq!(
+        (totals.untracked, totals.backfilling, totals.no_invocations),
+        (1, 1, 1)
+    );
+    assert_eq!((totals.completed, totals.measured), (3, 0));
+    assert_eq!(totals.unpriced, query.verified_unsplit);
 }
 
 #[tokio::test]
