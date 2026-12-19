@@ -6,6 +6,7 @@ use crate::fleet::FleetLivenessService;
 use crate::ingestion::{RejectionCounts, RejectionReason, TelemetryIngestionService};
 use crate::issues::IssuesQueryService;
 use crate::kpis::KpisQueryService;
+use crate::kpis::active::{ActiveThroughputQuery, ActiveThroughputSeries};
 use crate::locks::LocksHealthQueryService;
 use crate::reconciler::GitHubTimelineReconciler;
 use crate::reviews::ReviewEffectivenessService;
@@ -637,6 +638,10 @@ fn build_router_with_warning_sink(
         )
         .route("/kpis/summary", get(get_kpis_summary_handler))
         .route("/kpis/throughput", get(get_kpis_throughput_handler))
+        .route(
+            "/kpis/active-throughput",
+            get(get_active_throughput_handler),
+        )
         .route("/locks/health", get(get_locks_health_handler))
         .route(
             "/reviews/effectiveness",
@@ -1482,6 +1487,31 @@ pub(crate) async fn get_kpis_summary_handler(
     };
     match state.kpis.get_kpis_summary(&range, Utc::now()).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Verified autonomous PRs per measured active agent-hour in [from,to).
+/// Feature delivery only. No model filter: overlapping commands have no unique model.
+#[utoipa::path(
+    get,
+    path = "/v1/kpis/active-throughput",
+    tag = "kpis",
+    security(("bearer_auth" = [])),
+    params(ActiveThroughputQuery),
+    responses(
+        (status = 200, description = "Active throughput, coverage and optional contributor page", body = ActiveThroughputSeries),
+        (status = 400, description = "Invalid scope, stale cursor, or more than 90 days / 366 buckets", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_active_throughput_handler(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<ActiveThroughputQuery>,
+) -> Response {
+    match state.kpis.active_throughput(&query, Utc::now()).await {
+        Ok(res) => Json(res).into_response(),
         Err(err) => store_error_response(&state.redactor, &err),
     }
 }

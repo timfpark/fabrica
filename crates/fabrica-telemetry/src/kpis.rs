@@ -1,3 +1,5 @@
+pub mod active;
+
 use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::diagnostics::is_bot_login;

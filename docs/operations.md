@@ -633,6 +633,20 @@ Fleet's `outstanding_escalation_count` and optional `escalation` refer to work e
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
 
+### Active throughput
+
+Use the read-authenticated `GET /v1/kpis/active-throughput?window=30d&bucket=day&rolling=7d` to compare output with measured execution. This additional [ADR 0032](./adrs/0032-delivery-efficiency-analytics.md) series does not change the dashboard or `/v1/kpis/throughput`, which counts lifecycle merges per elapsed unit with inclusive bounds and its existing fallbacks.
+
+* **Merges:** Count a feature delivery PR once per repository. Use the verified merge CI identity or GitHub PR snapshot for `merged_at`, never runner, close or update time. `unverified_merge_time` counts undated candidates across the selected repositories and author, outside the buckets. An exact runner match on PR, SHA and actor, the delivery owner's App bot or GitHub's merge queue establishes automation. A verified non-agent user counts as human. Missing or unresolved actors, including unrelated bots, remain `unknown_merger`. A handoff or escalation alone decides neither result.
+* **Activity:** Count recorded delivery execution when performed, including unsuccessful attempts, open work and peer reviews. Clip stage execution, Copilot calls and local checks to the interval and merge boundary. Exclude Stage 7, remote CI, queues, human waits, polling and idle time. Union overlapping milliseconds per agent across selected repositories, sum across agents and divide by 3,600,000. Author and reviewer hours can overlap. Two autonomous merges and one human merge over 90 and 30 active minutes yield one autonomous PR per active agent-hour.
+* **Coverage:** Use the summary or rolling point directly, never an average of bucket rates. Zero autonomous merges over measured positive hours yields zero. Zero hours, missing execution boundaries (including orphaned invocations) or GitHub-only deliveries without runner history withhold the ratio. Known hours remain visible. These are observed samples, not evidence of complete telemetry during outages.
+
+Omit `repo` for all repositories or pass one `owner/name`. `agent` is a contribution view, not a ranking: it selects authored merges and that agent's activity, including reviews. Only `feature_delivery` is supported. Model filters return `400` because overlapping work has no unique model-hour.
+
+Use `window=24h|7d|30d|90d` (default `7d`) or RFC 3339 `[from,to)` bounds, up to 90 days. UTC `bucket=hour|day|week|month` defaults to day. Weeks start Monday and months start on the first. `is_partial` marks clipped edges. `rolling=7d|30d` uses exact trailing days at each bucket end, returning null until the complete interval fits inside the read. More than 366 buckets returns `400`. If `truncated` is true, the 10,000-row budget was exceeded and totals are withheld. Narrow the scope.
+
+For drill-down, repeat the returned `from`, `to` and `revision` with the same filters and `samples=merges|activity|exclusions`. Use `sample_from` and `sample_to` for a bucket or rolling point. Activity contributors show clipped intervals before union, in Unix milliseconds. A null start denotes a missing interval. Follow `next_cursor` with `cursor` (25 rows by default, `limit` up to 100). Changed evidence or a mismatched cursor returns `400`; refresh the series.
+
 ### Verify runner revisions in Fleet
 
 Check the **Build SHA** for each repository and agent, not just its package version or heartbeat. `GET /v1/fleet/agents` and `fleet.updated` expose `revision.build_sha` from the running binary's `fabrica version --json` metadata. A short SHA matches the corresponding prefix of the full commit. Neither the working checkout nor `--update-baseline-sha` identifies the binary.

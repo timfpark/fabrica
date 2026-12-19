@@ -988,6 +988,49 @@ async fn store_error_response_redacts_database_url_credentials() {
 }
 
 #[tokio::test]
+async fn active_throughput_requires_read_auth_and_rejects_unsupported_scopes() {
+    let auth = TelemetryAuthConfig {
+        ingest_token: Some(SecretString::new("ingest-tok")),
+        read_token: Some(SecretString::new("read-tok")),
+        allow_insecure_no_auth: false,
+    }
+    .resolve(loopback_addr())
+    .unwrap();
+    let app = build_telemetry_router(
+        Arc::new(InMemoryTelemetryStore::new()),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig {
+            auth,
+            ..Default::default()
+        },
+    );
+    for (query, expected) in [
+        ("", StatusCode::UNAUTHORIZED),
+        ("?bucket=month", StatusCode::OK),
+        ("?model=unsupported", StatusCode::BAD_REQUEST),
+        ("?workflow=security_review", StatusCode::BAD_REQUEST),
+        (
+            "?from=2024-01-01T00:00:00Z&to=2024-05-01T00:00:00Z",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("?window=30d&bucket=hour", StatusCode::BAD_REQUEST),
+        ("?samples=activity&limit=101", StatusCode::BAD_REQUEST),
+    ] {
+        let mut req = Request::builder().uri(format!("/v1/kpis/active-throughput{query}"));
+        if !query.is_empty() {
+            req = req.header("authorization", "Bearer read-tok");
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn kpis_throughput_route_enforces_auth_filters_zero_fills_and_rejects_overflow_with_400() {
     use fabrica_core::telemetry_api::{IssueLifecycleStatus, IssueLifecycleSummary};
 

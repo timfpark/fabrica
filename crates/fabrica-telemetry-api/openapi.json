@@ -1136,6 +1136,194 @@
         ]
       }
     },
+    "/v1/kpis/active-throughput": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Verified autonomous PRs per measured active agent-hour in [from,to).\nFeature delivery only. No model filter: overlapping commands have no unique model.",
+        "operationId": "get_active_throughput_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "One owner/name or omit for all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Contribution view: authored merges and this agent's execution, including reviews.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "description": "Only `feature_delivery` is supported. Model filtering is not supported.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/WorkflowId"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive UTC start (use instead of window).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive UTC end; defaults to now. Pin for subsequent pages.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "window",
+            "in": "query",
+            "description": "24h, 7d (default), 30d or 90d.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "UTC calendar unit (default day).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActiveBucketUnit"
+            }
+          },
+          {
+            "name": "rolling",
+            "in": "query",
+            "description": "Trailing 7d or 30d at each bucket end, only with a full lookback.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "samples",
+            "in": "query",
+            "description": "Request a contributor page in addition to the series.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActiveSamples"
+            }
+          },
+          {
+            "name": "sample_from",
+            "in": "query",
+            "description": "Narrow contributors to a returned bucket or rolling interval.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sample_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Pin to the evidence revision from the original read.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque continuation for the same bounds, filters and sample kind.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Contributor page size (default 25, maximum 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active throughput, coverage and optional contributor page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActiveThroughputSeries"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid scope, stale cursor, or more than 90 days / 366 buckets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/kpis/summary": {
       "get": {
         "tags": [
@@ -1773,6 +1961,359 @@
   },
   "components": {
     "schemas": {
+      "ActiveBucketUnit": {
+        "type": "string",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month"
+        ]
+      },
+      "ActiveContributor": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "repo",
+              "pr_number",
+              "merger",
+              "untracked",
+              "kind"
+            ],
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "merge"
+                ]
+              },
+              "merged_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "merger": {
+                "$ref": "#/components/schemas/Merger"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              },
+              "sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "untracked": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Clipped evidence before per-agent union. A null start denotes a missing interval.",
+            "required": [
+              "repo",
+              "agent",
+              "reviewer",
+              "end_ms",
+              "kind"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "end_ms": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "issue_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "execution"
+                ]
+              },
+              "pr_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              },
+              "reviewer": {
+                "type": "boolean"
+              },
+              "start_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            }
+          }
+        ]
+      },
+      "ActiveSamples": {
+        "type": "string",
+        "enum": [
+          "merges",
+          "activity",
+          "exclusions"
+        ]
+      },
+      "ActiveThroughputBucket": {
+        "type": "object",
+        "required": [
+          "is_partial",
+          "sample"
+        ],
+        "properties": {
+          "is_partial": {
+            "type": "boolean"
+          },
+          "rolling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ActiveThroughputSample",
+                "description": "Absent when not requested or the trailing interval extends outside the read."
+              }
+            ]
+          },
+          "sample": {
+            "$ref": "#/components/schemas/ActiveThroughputSample"
+          }
+        }
+      },
+      "ActiveThroughputSample": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "autonomous_merged_prs",
+          "human_merged_prs",
+          "unknown_merger",
+          "unknown_author",
+          "untracked_merges",
+          "active_agents",
+          "active_agent_hours",
+          "author_hours",
+          "reviewer_hours",
+          "missing_intervals"
+        ],
+        "properties": {
+          "active_agent_hours": {
+            "type": "number",
+            "format": "double"
+          },
+          "active_agents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "author_hours": {
+            "type": "number",
+            "format": "double",
+            "description": "Author and reviewer hours may overlap. Do not add them."
+          },
+          "autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autonomous_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "missing_intervals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prs_per_active_agent_hour": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "reviewer_hours": {
+            "type": "number",
+            "format": "double"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "unknown_author": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unknown_merger": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "untracked_merges": {
+            "type": "integer",
+            "format": "int32",
+            "description": "GitHub-only completions without linked runner history.",
+            "minimum": 0
+          }
+        }
+      },
+      "ActiveThroughputSeries": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "observed_at",
+          "bucket",
+          "evaluated",
+          "truncated",
+          "buckets",
+          "contributors"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/ActiveBucketUnit"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveThroughputBucket"
+            }
+          },
+          "contributors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveContributor"
+            }
+          },
+          "evaluated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rolling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ActiveThroughputSample"
+              }
+            ]
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Narrow the query on overflow. No partial totals or sample pages are returned."
+          },
+          "unverified_merge_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Undated candidates across this scope, never assigned to a time window.",
+            "minimum": 0
+          }
+        }
+      },
       "ActiveWorkSummary": {
         "type": "object",
         "required": [
@@ -3736,6 +4277,14 @@
         "additionalProperties": {
           "type": "object"
         }
+      },
+      "Merger": {
+        "type": "string",
+        "enum": [
+          "autonomous",
+          "human",
+          "unknown"
+        ]
       },
       "MetricKind": {
         "type": "string",

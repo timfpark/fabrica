@@ -93,10 +93,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0016_merge_ci",
         sql: include_str!("../migrations/0016_merge_ci.sql"),
     },
+    Migration {
+        version: 17,
+        name: "0017_active_throughput",
+        sql: include_str!("../migrations/0017_active_throughput.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 16;
+pub const LATEST_SCHEMA_VERSION: u32 = 17;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.
@@ -135,6 +140,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<usize, TelemetryStoreErro
         // Applying 0008 in this run already uses the corrected replay order.
         if migration.version == 8 || (migration.version == 10 && current >= 8) {
             crate::escalations::backfill(&tx)?;
+        }
+        if migration.version == 17 {
+            crate::active::backfill(&tx)?;
         }
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",

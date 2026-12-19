@@ -652,6 +652,14 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn active_evidence<'a>(
+        &'a self,
+        scope: &'a fabrica_core::active_throughput::ActiveScope,
+    ) -> BoxFuture<'a, Result<fabrica_core::active_throughput::ActiveEvidence, TelemetryStoreError>>
+    {
+        Box::pin(crate::active::read(&self.pool, scope))
+    }
+
     fn due_merge_ci<'a>(
         &'a self,
         repos: &'a [String],
@@ -689,14 +697,15 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
             query(
-                "UPDATE merge_ci SET checked_at = $3, next_check = $4, evidence = $5
+                "UPDATE merge_ci SET checked_at = $3, next_check = $4, evidence = $5, ci_at = $6
                    WHERE repo = $1 AND pr_number = $2 AND (checked_at IS NULL OR checked_at < $3)",
             )
             .bind(update.key.repo)
             .bind(u64_to_i64(update.key.pr_number, "pr_number")?)
             .bind(update.checked_at)
             .bind(update.next_check)
-            .bind(Json(update.evidence))
+            .bind(Json(&update.evidence))
+            .bind(update.evidence.delivery.as_ref().map(|m| m.merged_at))
             .execute(&self.pool)
             .await
             .map_err(merge_ci_error)?;
@@ -821,6 +830,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 response.accepted += 1;
                 accepted_event_ids.push(record.event_id.clone());
                 accepted_event_seqs.push((record.event_id.clone(), seq));
+                crate::active::project(&mut tx, seq, record).await?;
                 if let Some(key) = MergeKey::from_record(record) {
                     enqueue_merge_ci(&mut tx, &key).await?;
                 }
@@ -1308,6 +1318,21 @@ impl TelemetryStore for PostgresTelemetryStore {
                         "failed to upsert github_timeline_events: {e}"
                     ))
                 })?;
+                if fabrica_core::active_throughput::snapshot_pr(ev).is_some() {
+                    query(
+                        "INSERT INTO delivery_snapshots (repo, pr_number, merged_at, actor, sha)
+                        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (repo, pr_number) DO UPDATE SET
+                        merged_at = excluded.merged_at, actor = excluded.actor, sha = excluded.sha",
+                    )
+                    .bind(&ev.repo)
+                    .bind(pr_number)
+                    .bind(ev.occurred_at)
+                    .bind(&ev.actor)
+                    .bind(&ev.merge_commit_sha)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(merge_ci_error)?;
+                }
                 if ev.is_provisional() {
                     query(SCHEDULE_REPAIR)
                         .bind(&ev.repo)
