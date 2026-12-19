@@ -27,6 +27,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[path = "support/exec.rs"]
+mod exec;
+#[cfg(unix)]
+use exec::write_exec_script;
+
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -104,15 +110,6 @@ fn seed_git_repo() -> (tempfile::TempDir, PathBuf, String) {
     );
     let main_sha = run_git(&clone, &["rev-parse", "refs/remotes/origin/main"]);
     (root, clone, main_sha)
-}
-
-#[cfg(unix)]
-fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 #[cfg(unix)]
