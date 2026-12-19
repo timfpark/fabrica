@@ -73,7 +73,8 @@ pub(crate) async fn replace(
     }
     if let (TopologyWrite::Backfill(previous), Some(_)) = (mode, lifecycle) {
         let row = query(&format!(
-            "{ISSUE_LIFECYCLE_SELECT} WHERE repo = $1 AND issue_number = $2"
+            "{} WHERE repo = $1 AND issue_number = $2",
+            ISSUE_LIFECYCLE_SELECT.as_str()
         ))
         .bind(&unit.repo)
         .bind(issue)
