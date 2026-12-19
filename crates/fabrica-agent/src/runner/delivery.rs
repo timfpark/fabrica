@@ -5,7 +5,9 @@ use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
 use fabrica_core::telemetry::RunnerState;
 
 mod checkpoint;
+mod ejection;
 pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
+pub use ejection::{QueueCause, QueueEjection, QueueFailure};
 
 /// Read-side metadata only; the workflow never dispatches by telemetry ID.
 pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;

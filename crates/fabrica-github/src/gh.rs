@@ -44,6 +44,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 mod delivery;
+mod ejection;
 mod observation;
 mod pending;
 
@@ -4823,6 +4824,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 mod tests {
     mod delivery;
     mod dismissal;
+    mod ejection;
     mod pending;
     mod runner_lease;
 

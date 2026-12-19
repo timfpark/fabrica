@@ -26,8 +26,8 @@ use fabrica_core::convergence::{
 };
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::delivery::{
-    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
-    NativeFields,
+    DeliveryBranch, DeliveryCheck, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr,
+    DeliveryRun, DeliveryScan, NativeFields,
 };
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
@@ -241,6 +241,47 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .delivery_branch(repo, branch, commit)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_checks<'a>(
+        &'a self,
+        repo: &'a str,
+        sha: &'a str,
+        include_statuses: bool,
+    ) -> BoxFuture<'a, Result<Vec<DeliveryCheck>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_checks(repo, sha, include_statuses)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_run<'a>(
+        &'a self,
+        repo: &'a str,
+        sha: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<DeliveryRun, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_run(repo, sha, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_job_log<'a>(
+        &'a self,
+        repo: &'a str,
+        job_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_job_log(repo, job_id)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

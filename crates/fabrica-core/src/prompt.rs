@@ -1915,7 +1915,7 @@ fn strip_binary_and_lockfile_diffs(raw_diff: &str) -> String {
 }
 
 /// Tail-preserving per failing job so final errors, assertions, and stack traces survive.
-fn format_ci_logs_with_budget(
+pub fn format_ci_logs_with_budget(
     jobs: &[FailedJobLog],
     budget_bytes: usize,
 ) -> (String, Option<TruncationRecord>) {

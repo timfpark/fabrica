@@ -6,6 +6,7 @@ use crate::config::{
     BranchUpdatePolicy, FabricaConfig, MergeMode, MergeQueueRequirements, MergeStrategy,
     MergeTargetCapabilities,
 };
+use crate::convergence::CheckRunInfo;
 use crate::governance::{QueueParameters, RepositoryRule, RequiredStatusCheck, audit_branch_rules};
 use crate::marker::MarkerActor;
 use chrono::{DateTime, Utc};
@@ -127,6 +128,35 @@ pub struct DeliveryBranch {
     pub tip: Option<String>,
     /// Ordered parents of the requested commit, even when the ref was reused or removed.
     pub parents: Vec<String>,
+}
+
+/// A check on an exact revision. A name or Actions URL alone does not identify its producer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryCheck {
+    pub check: CheckRunInfo,
+    pub app_id: Option<u64>,
+    pub suite_id: Option<u64>,
+}
+
+/// A completed workflow and the complete job list of its actual attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryRun {
+    pub workflow_id: u64,
+    pub suite_id: u64,
+    pub attempt: u32,
+    pub event: String,
+    pub branch: String,
+    pub url: String,
+    pub conclusion: String,
+    pub jobs: Vec<DeliveryJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryJob {
+    pub id: u64,
+    pub check_id: u64,
+    pub name: String,
+    pub conclusion: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
