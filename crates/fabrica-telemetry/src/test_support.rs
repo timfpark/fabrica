@@ -1,4 +1,7 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::active_throughput::{
+    ActiveEvidence, ActiveScope, Completion, Execution, snapshot_pr,
+};
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 #[cfg(test)]
 use fabrica_core::telemetry::{
@@ -114,6 +117,158 @@ struct StoreState {
 }
 
 impl StoreState {
+    fn active_evidence(&self, scope: &ActiveScope) -> ActiveEvidence {
+        use fabrica_core::telemetry::events;
+        let mut evidence = ActiveEvidence::default();
+        let mut terminals = BTreeMap::new();
+        for (key, update) in &self.merge_ci {
+            if scope.repo.as_ref().is_some_and(|r| r != &key.repo) {
+                continue;
+            }
+            let mut completion = Completion {
+                repo: key.repo.clone(),
+                pr_number: key.pr_number,
+                issue_number: None,
+                owner: None,
+                merged_at: None,
+                actor: None,
+                sha: None,
+                runner: None,
+                untracked: true,
+            };
+            if let Some(ci) = update.as_ref().and_then(|u| u.evidence.delivery.as_ref()) {
+                completion.merged_at = Some(ci.merged_at);
+                completion.actor = Some(ci.merged_by.clone());
+                completion.sha = Some(ci.sha.clone());
+            } else if let Some(snapshot) = self
+                .github_events
+                .iter()
+                .rev()
+                .find(|e| e.repo == key.repo && snapshot_pr(e) == Some(key.pr_number))
+            {
+                completion.merged_at = Some(snapshot.occurred_at);
+                completion.actor.clone_from(&snapshot.actor);
+                completion.sha.clone_from(&snapshot.merge_commit_sha);
+            }
+            if let Some(at) = completion.merged_at {
+                terminals.insert((&key.repo, key.pr_number), at);
+                if !(scope.from..scope.to).contains(&at) {
+                    continue;
+                }
+            }
+            let links: Vec<_> = self
+                .lifecycles
+                .values()
+                .filter(|l| {
+                    l.repo == key.repo
+                        && l.pr_number == Some(key.pr_number)
+                        && l.workflow.as_str() == DEFAULT_WORKFLOW
+                })
+                .collect();
+            if let [l] = links.as_slice() {
+                completion.issue_number = Some(l.issue_number);
+            }
+            let records = self.events.iter().map(|e| &e.record).filter(|e| {
+                e.repo == key.repo
+                    && e.pr_number == Some(key.pr_number)
+                    && e.workflow.as_str() == DEFAULT_WORKFLOW
+            });
+            completion.untracked = !links.iter().any(|l| l.has_runner_telemetry)
+                && !records.clone().any(|e| {
+                    matches!(
+                        e.event.as_str(),
+                        events::PR_OPENED
+                            | events::PR_MERGED
+                            | events::COPILOT_COMPLETED
+                            | events::STAGE_COMPLETED
+                            | events::COMMAND_COMPLETED
+                    )
+                });
+            let mut owners: BTreeSet<_> = links
+                .iter()
+                .filter_map(|l| l.owner_agent.as_ref().map(|s| s.to_ascii_lowercase()))
+                .collect();
+            if owners.is_empty() {
+                owners.extend(
+                    records
+                        .clone()
+                        .filter(|e| e.event == events::PR_OPENED)
+                        .map(|e| e.agent.to_ascii_lowercase()),
+                );
+            }
+            if owners.len() == 1 {
+                completion.owner = owners.into_iter().next();
+            }
+            if scope.agent.is_some() && scope.agent != completion.owner {
+                continue;
+            }
+            completion.runner = records
+                .filter(|e| {
+                    e.event == events::PR_MERGED
+                        && completion.sha.as_ref().is_some_and(|sha| !sha.is_empty())
+                        && e.merge_commit_sha == completion.sha
+                        && completion
+                            .actor
+                            .as_ref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&e.agent))
+                })
+                .map(|e| e.agent.clone())
+                .min();
+            evidence.merges.push(completion);
+        }
+        for stored in &self.events {
+            let e = &stored.record;
+            let Some(mut x) = Execution::project(e) else {
+                continue;
+            };
+            if scope.agent.as_ref().is_some_and(|a| a != &x.agent)
+                || scope.repo.as_ref().is_some_and(|r| r != &x.repo)
+                || x.end_ms < scope.from.timestamp_millis()
+                || x.start_ms.unwrap_or(x.end_ms) >= scope.to.timestamp_millis()
+            {
+                continue;
+            }
+            if e.event == events::COPILOT_INVOKED
+                && self
+                    .events
+                    .iter()
+                    .filter(|next| {
+                        let n = &next.record;
+                        n.repo == e.repo
+                            && n.agent == e.agent
+                            && n.run_id == e.run_id
+                            && n.stage == e.stage
+                            && n.issue_number == e.issue_number
+                            && n.pr_number == e.pr_number
+                            && n.workflow == e.workflow
+                            && n.copilot_session_id == e.copilot_session_id
+                            && matches!(
+                                n.event.as_str(),
+                                events::COPILOT_INVOKED | events::COPILOT_COMPLETED
+                            )
+                            && (n.ts, next.seq) > (e.ts, stored.seq)
+                    })
+                    .min_by_key(|n| (n.record.ts, n.seq))
+                    .is_some_and(|n| n.record.event == events::COPILOT_COMPLETED)
+            {
+                continue;
+            }
+            let link = e
+                .issue_number
+                .and_then(|n| self.lifecycles.get(&(e.repo.clone(), n)))
+                .filter(|l| {
+                    l.workflow == e.workflow && e.pr_number.is_none_or(|p| Some(p) == l.pr_number)
+                });
+            x.pr_number = x.pr_number.or_else(|| link.and_then(|l| l.pr_number));
+            let terminal = x
+                .pr_number
+                .and_then(|p| terminals.get(&(&x.repo, p)).copied())
+                .or_else(|| link.and_then(|l| l.merged_at));
+            evidence.activity.push(x.before_merge(terminal));
+        }
+        evidence
+    }
+
     fn index_event(&mut self, record: &LogRecord) {
         if let Some(key) = MergeKey::from_record(record) {
             self.merge_ci.entry(key).or_default();
@@ -221,6 +376,13 @@ impl InMemoryTelemetryStore {
 }
 
 impl TelemetryStore for InMemoryTelemetryStore {
+    fn active_evidence<'a>(
+        &'a self,
+        scope: &'a ActiveScope,
+    ) -> BoxFuture<'a, Result<ActiveEvidence, TelemetryStoreError>> {
+        Box::pin(async move { Ok(self.inner.lock().unwrap().active_evidence(scope)) })
+    }
+
     fn backend_name(&self) -> &'static str {
         "in-memory"
     }

@@ -206,6 +206,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/kpis/active-throughput": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Verified autonomous PRs per measured active agent-hour in [from,to).
+         *     Feature delivery only. No model filter: overlapping commands have no unique model.
+         */
+        get: operations["get_active_throughput_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/kpis/summary": {
         parameters: {
             query?: never;
@@ -338,6 +358,101 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @enum {string} */
+        ActiveBucketUnit: "hour" | "day" | "week" | "month";
+        ActiveContributor: {
+            actor?: string | null;
+            /** Format: int64 */
+            issue_number?: number | null;
+            /** @enum {string} */
+            kind: "merge";
+            /** Format: date-time */
+            merged_at?: string | null;
+            merger: components["schemas"]["Merger"];
+            owner?: string | null;
+            /** Format: int64 */
+            pr_number: number;
+            repo: string;
+            sha?: string | null;
+            untracked: boolean;
+        } | {
+            agent: string;
+            /** Format: int64 */
+            end_ms: number;
+            /** Format: int64 */
+            issue_number?: number | null;
+            /** @enum {string} */
+            kind: "execution";
+            /** Format: int64 */
+            pr_number?: number | null;
+            repo: string;
+            reviewer: boolean;
+            /** Format: int64 */
+            start_ms?: number | null;
+        };
+        /** @enum {string} */
+        ActiveSamples: "merges" | "activity" | "exclusions";
+        ActiveThroughputBucket: {
+            is_partial: boolean;
+            rolling?: null | components["schemas"]["ActiveThroughputSample"];
+            sample: components["schemas"]["ActiveThroughputSample"];
+        };
+        ActiveThroughputSample: {
+            /** Format: double */
+            active_agent_hours: number;
+            active_agents: number;
+            /**
+             * Format: double
+             * @description Author and reviewer hours may overlap. Do not add them.
+             */
+            author_hours: number;
+            /** Format: int32 */
+            autonomous_merged_prs: number;
+            /** Format: double */
+            autonomous_share?: number | null;
+            /** Format: date-time */
+            from: string;
+            /** Format: int32 */
+            human_merged_prs: number;
+            missing_intervals: number;
+            /** Format: double */
+            prs_per_active_agent_hour?: number | null;
+            /** Format: double */
+            reviewer_hours: number;
+            /** Format: date-time */
+            to: string;
+            /** Format: int32 */
+            unknown_author: number;
+            /** Format: int32 */
+            unknown_merger: number;
+            /**
+             * Format: int32
+             * @description GitHub-only completions without linked runner history.
+             */
+            untracked_merges: number;
+        };
+        ActiveThroughputSeries: {
+            agent?: string | null;
+            bucket: components["schemas"]["ActiveBucketUnit"];
+            buckets: components["schemas"]["ActiveThroughputBucket"][];
+            contributors: components["schemas"]["ActiveContributor"][];
+            evaluated: number;
+            /** Format: date-time */
+            from: string;
+            next_cursor?: string | null;
+            /** Format: date-time */
+            observed_at: string;
+            repo?: string | null;
+            revision?: string | null;
+            rolling?: string | null;
+            summary?: null | components["schemas"]["ActiveThroughputSample"];
+            /** Format: date-time */
+            to: string;
+            /** @description Narrow the query on overflow. No partial totals or sample pages are returned. */
+            truncated: boolean;
+            /** @description Undated candidates across this scope, never assigned to a time window. */
+            unverified_merge_time?: number | null;
+        };
         ActiveWorkSummary: {
             /** Format: int64 */
             awaiting_human_merge_count: number;
@@ -906,6 +1021,8 @@ export interface components {
         } & {
             [key: string]: Record<string, never>;
         };
+        /** @enum {string} */
+        Merger: "autonomous" | "human" | "unknown";
         /** @enum {string} */
         MetricKind: "counter" | "histogram";
         MetricRecord: {
@@ -2012,6 +2129,81 @@ export interface operations {
             };
             /** @description Issue not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_active_throughput_handler: {
+        parameters: {
+            query?: {
+                /** @description One owner/name or omit for all repositories. */
+                repo?: string;
+                /** @description Contribution view: authored merges and this agent's execution, including reviews. */
+                agent?: string;
+                /** @description Only `feature_delivery` is supported. Model filtering is not supported. */
+                workflow?: components["schemas"]["WorkflowId"];
+                /** @description Inclusive UTC start (use instead of window). */
+                from?: string;
+                /** @description Exclusive UTC end; defaults to now. Pin for subsequent pages. */
+                to?: string;
+                /** @description 24h, 7d (default), 30d or 90d. */
+                window?: string;
+                /** @description UTC calendar unit (default day). */
+                bucket?: components["schemas"]["ActiveBucketUnit"];
+                /** @description Trailing 7d or 30d at each bucket end, only with a full lookback. */
+                rolling?: string;
+                /** @description Request a contributor page in addition to the series. */
+                samples?: components["schemas"]["ActiveSamples"];
+                /** @description Narrow contributors to a returned bucket or rolling interval. */
+                sample_from?: string;
+                sample_to?: string;
+                /** @description Pin to the evidence revision from the original read. */
+                revision?: string;
+                /** @description Opaque continuation for the same bounds, filters and sample kind. */
+                cursor?: string;
+                /** @description Contributor page size (default 25, maximum 100). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active throughput, coverage and optional contributor page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActiveThroughputSeries"];
+                };
+            };
+            /** @description Invalid scope, stale cursor, or more than 90 days / 366 buckets */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

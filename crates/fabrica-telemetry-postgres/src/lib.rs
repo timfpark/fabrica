@@ -1,3 +1,4 @@
+mod active;
 mod escalations;
 pub mod migrations;
 pub mod projection;

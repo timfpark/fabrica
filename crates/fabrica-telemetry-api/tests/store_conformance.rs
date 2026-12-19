@@ -45,6 +45,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "store_conformance/active_throughput.rs"]
+mod active_throughput;
 #[path = "store_conformance/merge_ci.rs"]
 mod merge_ci;
 #[path = "store_conformance/webhook_api.rs"]
