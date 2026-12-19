@@ -3,10 +3,10 @@ use crate::agent::{
     LABEL_REQUIRE_HUMAN_MERGE, has_any_label_ci, normalize_issue_subsystems,
     parse_issue_subsystems,
 };
-use crate::attempt::parse_trace_anchor;
+use crate::attempt::{PrConversationComment, is_valid_sha40, parse_trace_anchor};
 use crate::convergence::{PrReview, is_decisive_review_state};
 use crate::diagnostics::is_bot_login;
-use crate::marker::{TrustedActorPolicy, VerifiedTraceAnchor};
+use crate::marker::{HoldPurpose, TrustedActorPolicy, VerifiedTraceAnchor};
 use crate::output::FollowupProposal;
 use chrono::{DateTime, Utc};
 use globset::GlobBuilder;
@@ -276,6 +276,52 @@ pub fn compute_lifecycle_durations(ts: &LifecycleTimestamps) -> LifecycleDuratio
     }
 }
 
+fn handoff_prefix(issue: u64, pr: u64) -> String {
+    format!(
+        "## Ready for Human Merge (`{LABEL_NEEDS_HUMAN}`)\n\nPR #{pr} for issue #{issue} passed all pre-merge checks on `"
+    )
+}
+
+const HANDOFF_STOP: &str =
+    "`, but stopped before automated merge at the Stage 6 human merge gate (ADR 0002).";
+
+/// This author summary is not a receipt, approval or release.
+pub fn handoff_summary(body: &str, issue: u64, pr: u64) -> Option<(&str, HoldPurpose)> {
+    let (head, text) = body
+        .strip_prefix(&handoff_prefix(issue, pr))?
+        .split_once(HANDOFF_STOP)?;
+    if !is_valid_sha40(head) {
+        return None;
+    }
+    let purpose = if text.contains("**manual merge is required**") {
+        HoldPurpose::ManualOnly
+    } else {
+        HoldPurpose::HumanMerge
+    };
+    Some((head, purpose))
+}
+
+/// Prior handoffs can only tighten the live gate.
+pub fn prior_handoff(
+    comments: &[PrConversationComment],
+    author: &str,
+    issue: u64,
+    pr: u64,
+) -> Option<HoldPurpose> {
+    let mut prior = None;
+    for comment in comments {
+        if comment.author_login.eq_ignore_ascii_case(author)
+            && let Some((_, purpose)) = handoff_summary(&comment.body, issue, pr)
+        {
+            prior = Some(purpose);
+            if purpose == HoldPurpose::ManualOnly {
+                break;
+            }
+        }
+    }
+    prior
+}
+
 /// Formats the Stage 6 human merge-readiness handoff comment posted when `merge.require_human_paths`
 /// or the `require-human-merge` label gates automated merge (ADR 0002).
 #[allow(clippy::too_many_arguments)]
@@ -290,15 +336,19 @@ pub fn format_human_merge_handoff_comment(
     assigned_to: Option<&str>,
     manual_merge_only_reason: Option<&str>,
 ) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "## Ready for Human Merge (`{LABEL_NEEDS_HUMAN}`)\n");
-    let _ = writeln!(
-        out,
-        "PR #{pr_number} for issue #{issue_number} passed all pre-merge checks on `{head_sha}`, \
-         but stopped before automated merge at the Stage 6 human merge gate (ADR 0002).\n"
-    );
+    let mut out = handoff_prefix(issue_number, pr_number);
+    let _ = writeln!(out, "{head_sha}{HANDOFF_STOP}\n");
 
     let _ = writeln!(out, "### Gate Triggers\n");
+    if decision.requires_human_merge
+        && decision.matched_paths.is_empty()
+        && !decision.has_require_human_merge_label
+    {
+        let _ = writeln!(
+            out,
+            "- A prior Stage 6 handoff requires human approval of this head."
+        );
+    }
     if !decision.matched_paths.is_empty() {
         let _ = writeln!(
             out,
@@ -363,8 +413,8 @@ pub fn format_human_merge_handoff_comment(
     }
     let _ = writeln!(
         out,
-        "\nThe local agent worktree has been cleaned up and Backlog `Outcome` was updated to \
-         `Ready for human merge: PR #{pr_number}`."
+        "\nThe agent will clean up its worktree and reconcile Backlog `Outcome` to \
+         `Ready for human merge: PR #{pr_number}` after verification."
     );
     out
 }

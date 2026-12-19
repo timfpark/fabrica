@@ -1981,6 +1981,16 @@ pub trait GitHubAgentPort: Send + Sync {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    /// Never replay an ambiguous POST. Reconcile from conversation history first.
+    fn comment_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        self.comment_issue(repo, issue_number, body)
+    }
+
     /// Post once, returning the REST comment ID when available from that write.
     /// A successful write without metadata must not be retried or looked up.
     fn comment_issue_with_id<'a>(
@@ -2257,6 +2267,11 @@ pub enum ClaimCheck<'a> {
     Guarded(&'a dyn Tier3ClaimGuard),
 }
 
+/// Live Stage 6 evidence fence for an unowned handoff row.
+pub trait HandoffGuard: Sync {
+    fn revalidate(&self) -> BoxFuture<'_, Result<bool, AgentPortError>>;
+}
+
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
     /// Open issues with this label on valid rows, regardless of claim eligibility.
@@ -2290,6 +2305,23 @@ pub trait BacklogPort: Send + Sync {
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
+
+    /// Recheck the held PR and issue under the lease before each outcome change.
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        _repo: &'a str,
+        _target: &'a BacklogTarget,
+        _config: &'a FabricaConfig,
+        _mutation: &'a BacklogMutation,
+        _guard: &'a dyn HandoffGuard,
+        _corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::Backlog(
+                "guarded handoffs unsupported".into(),
+            ))
+        })
+    }
 
     /// Applies a Stage 1 Tier 3 claim with the ordinary PR-only count or a
     /// mandatory recheck under the backlog lease (ADR 0035).

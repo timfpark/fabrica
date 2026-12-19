@@ -4,7 +4,7 @@ use crate::backlog_lock::{
 use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
 use fabrica_core::agent::{
-    AgentPortError, AgentPullRequest, BacklogOwners, Tier3ClaimGuard,
+    AgentPortError, AgentPullRequest, BacklogOwners, HandoffGuard, Tier3ClaimGuard,
     check_issue_eligible_for_in_lock_claim, extract_pr_linked_issues_without_trace, pr_links_issue,
 };
 use fabrica_core::backlog::{
@@ -42,7 +42,7 @@ enum RetryPrecheck {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BacklogCoordinatorError {
-    #[error("claim revalidation failed: {0}")]
+    #[error("backlog revalidation failed: {0}")]
     ClaimCheck(#[from] AgentPortError),
 
     #[error("GitHub API error: {0}")]
@@ -134,6 +134,7 @@ pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRunt
     corr: CorrelationContext,
     claim_conwip_limit: Option<ClaimConwipLimit>,
     claim_guard: Option<&'a dyn Tier3ClaimGuard>,
+    handoff_guard: Option<&'a dyn HandoffGuard>,
     dependency_source: DependencySource,
     trusted_actor_policy: TrustedActorPolicy,
 }
@@ -207,6 +208,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             corr,
             claim_conwip_limit: None,
             claim_guard: None,
+            handoff_guard: None,
             dependency_source: DependencySource::Table,
             trusted_actor_policy,
         }
@@ -222,6 +224,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 
     pub(crate) fn with_claim_guard(mut self, guard: &'a dyn Tier3ClaimGuard) -> Self {
         self.claim_guard = Some(guard);
+        self
+    }
+
+    pub(crate) fn with_handoff_guard(mut self, guard: &'a dyn HandoffGuard) -> Self {
+        self.handoff_guard = Some(guard);
         self
     }
 
@@ -256,6 +263,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         &self,
         mutation: &BacklogMutation,
     ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        if self.handoff_guard.is_some()
+            != matches!(mutation, BacklogMutation::ReconcileHandoff { .. })
+        {
+            return Err(BacklogCoordinatorError::HolderMismatch);
+        }
         if self.claim_guard.is_some()
             && !matches!(mutation, BacklogMutation::Claim { agent, .. } if agent.eq_ignore_ascii_case(self.lock_client.holder()))
         {
@@ -494,6 +506,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         let mut verify_attempt = 0;
 
         'write: loop {
+            if let Some(guard) = self.handoff_guard
+                && !guard.revalidate().await?
+            {
+                return Ok(stale_claim("handoff evidence changed under backlog lease"));
+            }
             let current_body = if let Some(body) = guarded_retry.take() {
                 body
             } else {
@@ -561,6 +578,9 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             let mut patched = match candidate {
                 Ok(p) => p,
                 Err(BacklogPatchError::SchemaError(err)) => return Ok(abort_schema_error(err)),
+                Err(BacklogPatchError::HandoffChanged { .. }) => {
+                    return Ok(stale_claim("handoff outcome or owner changed"));
+                }
                 Err(BacklogPatchError::MalformedTargetRow {
                     issue_number,
                     row_index,
@@ -706,7 +726,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 
             // A lost PATCH response can still mean success. Settle and read
             // back under the lease; never let transport retries reuse a fence.
-            let write_error = if self.claim_guard.is_some() {
+            let write_error = if self.claim_guard.is_some() || self.handoff_guard.is_some() {
                 self.gh
                     .update_issue_body_once(&self.repo, self.backlog_issue_number, &patched.body)
                     .await
@@ -735,6 +755,20 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     self.dependency_source,
                 );
 
+                if self.handoff_guard.is_some() && verification != VerificationOutcome::Verified {
+                    if let Some(error) = write_error {
+                        return Err(error.into());
+                    }
+                    if verify_attempt >= max_verify_retries {
+                        self.emit_verification_failed(mutation, verify_attempt);
+                        return self
+                            .handle_verification_failed_fallback(mutation, verify_attempt)
+                            .await;
+                    }
+                    verify_attempt += 1;
+                    self.emit_conflict_retrying(mutation, verify_attempt, &[]);
+                    continue 'write;
+                }
                 // A preference retry is another fenced write of the *same*
                 // decision. Rebuild the entire window, not just the target.
                 if self.claim_guard.is_some() && verification != VerificationOutcome::Verified {
@@ -1210,6 +1244,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 Ok(BacklogMutationOutcome::AcquireExhaustedClaimRolledBack)
             }
             BacklogMutation::UpdateOutcome { .. }
+            | BacklogMutation::ReconcileHandoff { .. }
             | BacklogMutation::ReconcileComplete { .. }
             | BacklogMutation::InsertRow { .. }
             | BacklogMutation::ReplaceRow { .. }
@@ -1345,6 +1380,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 Ok(BacklogMutationOutcome::VerificationFailedNotedOnIssue { retries_attempted })
             }
             BacklogMutation::ReconcileComplete { .. }
+            | BacklogMutation::ReconcileHandoff { .. }
             | BacklogMutation::InsertRow { .. }
             | BacklogMutation::ReplaceRow { .. }
             | BacklogMutation::UpdatePrerequisites { .. } => {
@@ -2863,6 +2899,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_rechecks_under_lease_and_stops_retry_after_closure() {
+        struct ClosesAfterPatch(AtomicUsize);
+        impl HandoffGuard for ClosesAfterPatch {
+            fn revalidate(
+                &self,
+            ) -> fabrica_core::copilot::BoxFuture<'_, Result<bool, AgentPortError>> {
+                Box::pin(async { Ok(self.0.fetch_add(1, Ordering::SeqCst) == 0) })
+            }
+        }
+        let body = "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 9 | #9 Second | `docs` | | Ready for human merge: PR #41 | None |\n";
+        let mut responses = acquire_sequence("lease");
+        responses.extend([
+            issue_resp(1, body),
+            http_resp(200, "OK", EDIT_DATE, r#"{"object":{"sha":"lease"}}"#),
+            http_resp(200, "OK", EDIT_DATE, "{}"),
+            issue_resp(1, body),
+        ]);
+        responses.extend(release_sequence("lease"));
+        let gh =
+            GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
+                .without_sleep();
+        let sink = RecordingSink::new();
+        let guard = ClosesAfterPatch(AtomicUsize::new(0));
+        let outcome = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".into()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &NoopMetricsSinkPort,
+            corr(),
+            TestRuntime::new(Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap()),
+        )
+        .with_handoff_guard(&guard)
+        .apply_mutation(&BacklogMutation::ReconcileHandoff {
+            issue_number: 9,
+            pr_number: 41,
+            stale: true,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedIneligible { .. }
+        ));
+        assert_eq!(guard.0.load(Ordering::SeqCst), 2);
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            patched_bodies(&calls),
+            [json!(body.replace(
+                "Ready for human merge: PR #41",
+                "Human merge blocked: PR #41 needs base sync"
+            ))]
+        );
+        assert_eq!(calls.last().unwrap().method, "DELETE");
     }
 
     struct AgeFence(DateTime<Utc>);

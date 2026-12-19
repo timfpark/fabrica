@@ -10,7 +10,7 @@ ms.topic: reference
 
 * Follow the root [execution mode](../AGENTS.md#execution-mode). Managed stages use only stage-permitted commands in the supplied worktree. Never run `./tools/pr`, push, or mutate GitHub in a managed stage.
 * Work on a dedicated feature branch. In interactive work and managed writer stages, run `./tools/check` and fix failures before committing. Do not bypass branch checks for local development.
-* **Interactive contributors only:** Use `./tools/pr` for validation, Conventional Commit, push and PR creation. Preview with `./tools/pr --dry-run`. Preview provisioning with `./tools/setup --dry-run` before applying it to a live repository.
+* **Interactive contributors only:** Use `./tools/pr` for validation, Conventional Commit, push and PR creation. Preview with `./tools/pr --dry-run`. For [repository setup and upgrades](./README.md#repository-provisioning), run `fabrica onboard` and review the plan before confirming writes. Use `fabrica init --dry-run` for a noninteractive preview or `./tools/cli init --dry-run` from source.
 * Guard every manual or scripted Backlog Issue update with [`fabrica backlog lock`](../docs/cli.md#fabrica-backlog-lock) (`./tools/cli backlog lock` from source). Use `acquire`/`verify`/`release` or `exec` and follow the [ownership and verification rules](../AGENTS.md#github-interactions-and-backlog-protocol) and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md). For interactive edits to `timfpark/fabrica` or when `GH_TOKEN` lacks `Issues: write`, use `--gh-user timfpark` or `FABRICA_BACKLOG_GH_USER=timfpark` with the authorized `gh` keyring profile.
 
 ## Maintaining scripts

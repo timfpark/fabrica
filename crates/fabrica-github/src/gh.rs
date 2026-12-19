@@ -2925,6 +2925,48 @@ impl<E: GhExecutor> GhClient<E> {
         }
     }
 
+    /// Publish an orphan (create only) or a direct child of the expected tip.
+    /// A conflicting create or rejected fast-forward returns `false`, never a force update.
+    pub(crate) async fn publish_git_ref_once(
+        &self,
+        repo: &str,
+        ref_name: &str,
+        sha: &str,
+        create_only: bool,
+    ) -> Result<bool, GhError> {
+        let (method, endpoint, body, success) = if create_only {
+            (
+                "POST",
+                format!("/repos/{repo}/git/refs"),
+                serde_json::json!({"ref": ref_name, "sha": sha}),
+                201,
+            )
+        } else {
+            (
+                "PATCH",
+                format!("/repos/{repo}/git/{ref_name}"),
+                serde_json::json!({"sha": sha, "force": false}),
+                200,
+            )
+        };
+        match self
+            .write_git_ref_once(method, &endpoint, Some(&body))
+            .await
+        {
+            Ok(status) if status == success => Ok(true),
+            Ok(422)
+            | Err(GhError::ApiStatus {
+                status_code: 409, ..
+            }) => Ok(false),
+            Ok(404) if !create_only => Ok(false),
+            Ok(status_code) => Err(GhError::ApiStatus {
+                status_code,
+                message: "unexpected Git ref response".into(),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Atomically attempts to create a Git ref via `POST /repos/{owner}/{repo}/git/refs`,
     /// distinguishing HTTP `201 Created` from HTTP `422 Unprocessable Entity` contention.
     pub async fn create_git_ref(
@@ -3203,6 +3245,25 @@ impl<E: GhExecutor> GhClient<E> {
         let body = serde_json::json!({ "body": self.redact(body_markdown) });
         self.api_request("POST", &endpoint, Some(&body), false)
             .await
+    }
+
+    pub(crate) async fn comment_issue_once(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<(), GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments");
+        let body = serde_json::json!({ "body": self.redact(body_markdown) });
+        self.request(
+            "POST",
+            &endpoint,
+            Some(&body),
+            false,
+            RequestPolicy::SingleAttempt,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional

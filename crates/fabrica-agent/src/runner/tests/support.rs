@@ -226,6 +226,7 @@ pub(super) struct FakeGitHubState {
     pub(super) comment_clock: Option<Arc<dyn AgentRuntimePort>>,
     pub(super) needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
     pub(super) hold_history: HashMap<u64, Vec<NeedsHumanEvent>>,
+    pub(super) pr_base_sha: Option<String>,
     pub(super) review_queue_since: HashMap<u64, DateTime<Utc>>,
     pub(super) requeued_during_revalidation: Option<DateTime<Utc>>,
     pub(super) issue_released_at: HashMap<u64, DateTime<Utc>>,
@@ -970,6 +971,7 @@ impl GitHubAgentPort for FakeGitHub {
                 .cloned()
                 .unwrap_or((Some(true), Some("clean".to_string()), None));
             Ok(AgentPullRequestDetail {
+                base_sha: guard.pr_base_sha.clone().unwrap_or_else(|| "a".repeat(40)),
                 pr,
                 mergeable,
                 mergeable_state,
@@ -1640,6 +1642,27 @@ impl FakeBacklog {
 }
 
 impl BacklogPort for FakeBacklog {
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        guard: &'a dyn fabrica_core::agent::HandoffGuard,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async move {
+            if !guard.revalidate().await? {
+                return Ok(BacklogMutationStatus::AbortedIneligible {
+                    reason: "changed".into(),
+                    claim_rolled_back: false,
+                });
+            }
+            self.apply_mutation(repo, target, config, mutation, corr)
+                .await
+        })
+    }
+
     fn tier1_backlog<'a>(
         &'a self,
         _: &'a str,

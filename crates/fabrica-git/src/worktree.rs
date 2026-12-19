@@ -151,7 +151,7 @@ pub(crate) fn scrubbed_git_command(repo_dir: &Path) -> Command {
     cmd
 }
 
-fn run_git_bytes(
+pub(crate) fn run_git_bytes(
     repo_dir: &Path,
     args: &[&str],
     gh_token: Option<&SecretString>,

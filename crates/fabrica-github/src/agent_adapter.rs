@@ -104,6 +104,7 @@ fn map_pr_detail(raw: GhPullRequest) -> AgentPullRequestDetail {
     let review_decision = raw.review_decision.clone();
     let created_at = raw.created_at;
     AgentPullRequestDetail {
+        base_sha: raw.base.sha.clone(),
         pr: map_pr(raw),
         mergeable,
         mergeable_state,
@@ -556,6 +557,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.comment_issue_with_id(repo, issue_number, body).await?;
             Ok(())
+        })
+    }
+
+    fn comment_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .comment_issue_once(repo, issue_number, body)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 
@@ -1113,6 +1128,30 @@ impl<E: GhExecutor> GitHubBacklogAdapter<E, SystemLockRuntime> {
 }
 
 impl<E: GhExecutor, R: LockRuntime + Clone> GitHubBacklogAdapter<E, R> {
+    fn coordinator(
+        &self,
+        repo: &str,
+        target: &BacklogTarget,
+        config: &FabricaConfig,
+        corr: &CorrelationContext,
+    ) -> Result<BacklogCoordinator<'_, E, R>, AgentPortError> {
+        Ok(BacklogCoordinator::with_runtime(
+            &self.gh,
+            repo,
+            require_issue_target(target)?,
+            self.default_branch.clone(),
+            config.locks.clone(),
+            self.holder.clone(),
+            self.run_id.clone(),
+            self.telemetry.as_ref(),
+            self.metrics.as_ref(),
+            corr.clone(),
+            self.runtime.clone(),
+        )
+        .with_dependency_source(config.backlog.dependency_source)
+        .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder)))
+    }
+
     fn report_schema_error(
         &self,
         corr: &CorrelationContext,
@@ -1337,6 +1376,25 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         )
     }
 
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        target: &'a BacklogTarget,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        guard: &'a dyn fabrica_core::agent::HandoffGuard,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async move {
+            self.coordinator(repo, target, config, corr)?
+                .with_handoff_guard(guard)
+                .apply_mutation(mutation)
+                .await
+                .map(map_mutation_outcome)
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))
+        })
+    }
+
     fn apply_claim_mutation<'a>(
         &'a self,
         repo: &'a str,
@@ -1347,22 +1405,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
         Box::pin(async move {
-            let backlog_issue_number = require_issue_target(target)?;
-            let mut coordinator = BacklogCoordinator::with_runtime(
-                &self.gh,
-                repo,
-                backlog_issue_number,
-                self.default_branch.clone(),
-                config.locks.clone(),
-                self.holder.clone(),
-                self.run_id.clone(),
-                self.telemetry.as_ref(),
-                self.metrics.as_ref(),
-                corr.clone(),
-                self.runtime.clone(),
-            )
-            .with_dependency_source(config.backlog.dependency_source)
-            .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder));
+            let mut coordinator = self.coordinator(repo, target, config, corr)?;
             if matches!(mutation, BacklogMutation::Claim { .. }) {
                 coordinator = match check {
                     ClaimCheck::Priority {

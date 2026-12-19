@@ -42,6 +42,7 @@ estimated_reading_time: 1
   * Drafts, critiques, revisions, retries and output repairs share one `decomposition.max_credits` allowance. If the remaining allowance is exhausted or unknown, the runner reports `credit_exceeded` instead of launching another call.
   * Stages 1, 4 and 5a treat `[bot]` accounts, the current agent and `agents.trusted_logins` as automated reviewers. Their active change requests keep `needs-review` available for re-review even after approval quorum. Unlisted human blockers still escalate to `needs-human` when Stage 5a makes no new commits and quorum is met.
   * `runner::paired_hold` records new PR and issue label pairs for Stages 4–6. The foreground author checks the receipt, live timelines, linkage and human authority before releasing the matching issue hold in Tier 1c. See [operator recovery](../../docs/operations.md#releasing-a-paired-hold).
+  * `runner::handoff` rotates over held author PRs in foreground discovery. It verifies Stage 6 receipts, reports lost mergeability once and fences backlog corrections without releasing a hold. [Authorized repair](../../docs/operations.md#repairing-a-stale-human-handoff) uses ordinary Stage 5c.
   * Tier 1 PR `work.claimed` events report `wait_trigger` and `queue_wait_ms` together when the runner can date a trigger on the live head. Interrupted reviews reuse review submissions. Authored PRs use completed external checks or a trusted human unblock corroborated by verified attempt comments. These diagnostics do not count toward Tier 2 peer-review queue time.
   * Tier 2 PR `work.claimed` includes the verified `head_sha` for matching peer pickup to [the author's Ready event](../../docs/operations.md#4-decide-whether-to-expand), independently of the existing CI-based queue wait.
   * [`tier3`](src/runner/tier3.rs) gathers up to five live-eligible issues only for [subsystem-aware claims](../../docs/cli.md#backlog-conflict-policy). Its lease guard reproduces the ordered window and owner inventory, refreshes policy and capacity, and discounts only the target's tentative user assignment. A loss restarts at Tier 1 without another preference that poll.
@@ -102,6 +103,8 @@ Stages 4, 6, and 7 use the same intervals for review setup and publication, merg
 
 Run `cargo test --locked -p fabrica-agent --lib -- runner::tests::feature_delivery runner::tests::observation` for [delivery transitions and restart behavior](src/runner/tests/feature_delivery.rs) and [observation reservations and drain](src/runner/tests/observation.rs).
 
+Run `cargo test --locked -p fabrica-agent stage5a_` for [Stage 5a review feedback and suggestions](src/runner/tests/stage5a_feedback.rs) or `cargo test --locked -p fabrica-agent stage5b_` for [Stage 5b CI watches, attribution and retries](src/runner/tests/stage5b_ci.rs). Both filters include related tests in sibling modules.
+
 Group new runner tests by behavior under `src/runner/tests/`, following [Stage 1 backlog reconciliation](src/runner/tests/backlog_reconciliation.rs). Declare each module inside `#[cfg(test)] mod tests` in [runner.rs](src/runner.rs) and use `use super::*;` to reuse the [shared test doubles and fixture helpers](src/runner/tests/support.rs).
 
-For future splits, search `runner.rs` for `stage5a_` (review feedback) or `stage5b_` (CI attribution and retries). Keep test function names so existing substring filters still work.
+For future splits, search `runner.rs` for `stage5c_` (branch sync) or `stage6_` (merge and human approval gates). Keep test function names so existing substring filters still work.

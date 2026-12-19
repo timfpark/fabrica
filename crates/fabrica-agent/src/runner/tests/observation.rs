@@ -269,6 +269,7 @@ impl ObservationPort for Reads {
             };
             Ok(PromotionSnapshot {
                 detail: fabrica_core::convergence::AgentPullRequestDetail {
+                    base_sha: if base_moved { "c" } else { "b" }.repeat(40),
                     pr,
                     mergeable: Some(self.scenario != Some("conflict")),
                     mergeable_state: Some(merge_state.into()),
