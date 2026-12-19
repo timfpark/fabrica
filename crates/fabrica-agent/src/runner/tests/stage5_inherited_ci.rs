@@ -140,6 +140,8 @@ async fn stage5b_watch_timeout_restarts_on_push_before_or_after_rerun() {
         let mut state = inherited_state(&[failed()]);
         // Tier 1, initial watch, attribution and pre-rerun watch; dispatch and post-rerun watch if accepted.
         let mut heads = VecDeque::from(vec![old.clone(); if dispatched { 6 } else { 4 }]);
+        // Keep the old head through both scheduled polls, then replace it at timeout.
+        heads.extend([old.clone(), old.clone()]);
         heads.push_back(new.clone());
         state.pr_head_sha_on_get.insert(91, heads);
         if dispatched {
@@ -174,7 +176,9 @@ async fn stage5b_watch_timeout_propagates_failed_head_read_without_labeling() {
         "a".repeat(40),
         vec![make_check(11, "Rust CI", "queued", None, Some(100))],
     );
-    state.get_pr_errors = VecDeque::from([None, None, None, None, Some("PR unavailable".into())]);
+    // Fail the final timeout guard, not the two scheduled refreshes during the watch.
+    state.get_pr_errors = VecDeque::from(vec![None; 6]);
+    state.get_pr_errors.push_back(Some("PR unavailable".into()));
     let github = FakeGitHub::new(state);
     let git = FakeGitWorkspace::new();
     let mut runner = recovery_runner(github.clone(), git.clone());

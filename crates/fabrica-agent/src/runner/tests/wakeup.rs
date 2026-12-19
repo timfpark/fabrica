@@ -481,6 +481,47 @@ async fn stage5b_push_during_jitter_restarts_convergence_without_reading_old_gre
 }
 
 #[tokio::test(start_paused = true)]
+async fn stage5b_early_conflict_respects_new_review_claim_and_unavailable_ci() {
+    for unavailable in [false, true] {
+        let mut watch = CiWatch::new();
+        watch.runner.config.polling.ci_timeout_seconds = 65;
+        let start = Instant::now();
+        let drive = async {
+            sleep(Duration::from_secs(1)).await;
+            let mut state = watch.state();
+            assert_eq!(state.check_runs_calls, [HEAD]);
+            state
+                .pr_mergeable
+                .insert(95, (Some(false), Some("dirty".into()), None));
+            if unavailable {
+                state.check_runs.insert(
+                    HEAD.into(),
+                    vec![make_check(1, "CI", "completed", None, None)],
+                );
+            } else {
+                state.open_prs[0].assignees.push("agent-beta".into());
+            }
+            watch.notify();
+        };
+        let (outcome, ()) = tokio::join!(watch.converge(), drive);
+        if unavailable {
+            assert_eq!(start.elapsed(), Duration::from_secs(65));
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_timeout".into(),
+                }
+            );
+        } else {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            assert_eq!(outcome, CycleOutcome::Idle);
+            assert_eq!(watch.state().posted_comments, []);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stage5b_failed_refresh_and_bursts_keep_ticks_cooldown_and_original_timeout() {
     let mut watch = CiWatch::new();
     let start = Instant::now();

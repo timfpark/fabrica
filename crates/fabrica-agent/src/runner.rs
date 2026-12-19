@@ -11726,6 +11726,9 @@ mod tests {
         gh.pr_mergeable_on_get.insert(
             90,
             VecDeque::from([
+                // Initial snapshot and both scheduled CI refreshes remain unknown.
+                (None, Some("unknown".into()), None),
+                (None, Some("unknown".into()), None),
                 (None, Some("unknown".into()), None),
                 (None, Some("unknown".into()), None),
                 (Some(true), Some("behind".into()), None),
