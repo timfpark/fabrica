@@ -100,5 +100,11 @@ export function useCoalescedRefresh<T>(options: RefreshOptions<T> | null) {
     state.maxWaitTimer ??= window.setTimeout(flush, target.maxWaitMs);
   }, [refresh, scopeKey]);
 
-  return { refresh, schedule };
+  // A separate load may publish shared data only if this refresh stayed idle.
+  const getIdleSequence = useCallback(() => {
+    const state = stateRef.current;
+    return state.inFlight ? null : state.sequence;
+  }, []);
+
+  return { refresh, schedule, getIdleSequence };
 }

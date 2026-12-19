@@ -44,8 +44,14 @@ interface KpisSummaryState {
 }
 
 interface ConwipCapacityState {
-  readonly key: string;
+  readonly repo: string | null;
   readonly capacity: ConwipCapacitySummary | null;
+  readonly error: string | null;
+}
+
+interface KpiResult<T> {
+  readonly data: T | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }
 
@@ -54,11 +60,7 @@ async function fetchKpisSummary(
   agent: string | null,
   from: string,
   to: string,
-): Promise<{
-  readonly data: KpisSummaryResponse | null;
-  readonly notFound: boolean;
-  readonly error: string | null;
-}> {
+): Promise<KpiResult<KpisSummaryResponse>> {
   const query: { repo?: string; agent?: string; from?: string; to?: string } = {
     from,
     to,
@@ -89,6 +91,44 @@ async function fetchKpisSummary(
       error: "Unable to reach /v1/kpis/summary telemetry endpoint",
     };
   }
+}
+
+async function fetchLiveConwip(
+  repo: string | null,
+): Promise<KpiResult<ConwipCapacitySummary>> {
+  try {
+    const result = await apiClient.GET("/v1/kpis/conwip", {
+      params: { query: repo === null ? {} : { repo } },
+    });
+    if (result.data !== undefined) {
+      return { data: result.data, notFound: false, error: null };
+    }
+    return {
+      data: null,
+      notFound: result.response.status === 404,
+      error: `Unable to load CONWIP capacity (HTTP ${result.response.status})`,
+    };
+  } catch {
+    return {
+      data: null,
+      notFound: false,
+      error: "Unable to reach /v1/kpis/conwip telemetry endpoint",
+    };
+  }
+}
+
+function nextConwipState(
+  prev: ConwipCapacityState | null,
+  repo: string | null,
+  result: KpiResult<ConwipCapacitySummary>,
+): ConwipCapacityState {
+  const retainPrevious =
+    result.error !== null && !result.notFound && prev?.repo === repo;
+  return {
+    repo,
+    capacity: retainPrevious ? prev.capacity : result.data,
+    error: result.error,
+  };
 }
 
 function FollowupsPanel({
@@ -176,55 +216,74 @@ export function KpisPage() {
   const summaryError = isCurrentScope ? summaryState.error : null;
   const isLoading = !isCurrentScope;
 
-  const isConwipCurrentScope = conwipState?.key === currentScopeKey;
+  const { repo } = filters;
+  const isConwipCurrentScope = conwipState?.repo === repo;
+  if (conwipState !== null && !isConwipCurrentScope) {
+    setConwipState(null);
+  }
   const conwipCapacity = isConwipCurrentScope ? conwipState.capacity : null;
   const conwipError = isConwipCurrentScope ? conwipState.error : null;
   const isConwipLoading = !isConwipCurrentScope;
 
-  const { refresh, schedule: scheduleConwipRefresh } = useCoalescedRefresh({
-    scopeKey: currentScopeKey,
+  const {
+    refresh: refreshLiveConwip,
+    schedule: scheduleConwipRefresh,
+    getIdleSequence: getConwipSequence,
+  } = useCoalescedRefresh({
+    scopeKey: JSON.stringify(repo),
     debounceMs: CONWIP_SSE_DEBOUNCE_MS,
     maxWaitMs: CONWIP_SSE_MAX_WAIT_MS,
-    load: () => {
-      const { from, to } = getTimeBounds();
-      return fetchKpisSummary(filters.repo, filters.agent, from, to);
-    },
-    onResult: (result, kind) => {
-      if (kind === "full") {
-        setSummaryState((prev) => ({
-          key: currentScopeKey,
-          summary:
-            result.data ??
-            (!result.notFound && prev?.key === currentScopeKey
-              ? prev.summary
-              : null),
-          error: result.error,
-        }));
-      }
-      setConwipState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: currentScopeKey,
-            capacity: result.data.conwip_capacity ?? null,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev?.key === currentScopeKey;
-        return {
-          key: currentScopeKey,
-          capacity: retainPrevious ? prev.capacity : null,
-          error: result.error,
-        };
-      });
+    load: () => fetchLiveConwip(repo),
+    onResult: (result) => {
+      setConwipState((prev) => nextConwipState(prev, repo, result));
     },
   });
 
-  const loadKpis = useCallback(() => refresh("full"), [refresh]);
+  const { refresh: refreshSummary } = useCoalescedRefresh({
+    scopeKey: currentScopeKey,
+    debounceMs: CONWIP_SSE_DEBOUNCE_MS,
+    maxWaitMs: CONWIP_SSE_MAX_WAIT_MS,
+    load: async () => {
+      // A live read overlapping this summary owns Band 1, regardless of finish order.
+      const conwipSeq = getConwipSequence();
+      const { from, to } = getTimeBounds();
+      const result = await fetchKpisSummary(repo, filters.agent, from, to);
+      return { result, conwipSeq };
+    },
+    onResult: ({ result, conwipSeq }, kind) => {
+      setSummaryState((prev) => ({
+        key: currentScopeKey,
+        summary:
+          result.data ??
+          (!result.notFound && prev?.key === currentScopeKey
+            ? prev.summary
+            : null),
+        error: result.error,
+      }));
+      if (conwipSeq !== null && conwipSeq === getConwipSequence()) {
+        setConwipState((prev) => {
+          if (
+            kind !== "full" &&
+            prev?.repo === repo &&
+            prev.capacity !== null
+          ) {
+            return prev;
+          }
+          return nextConwipState(prev, repo, {
+            ...result,
+            data: result.data?.conwip_capacity ?? null,
+          });
+        });
+      }
+    },
+  });
+
+  const loadKpis = useCallback(() => refreshSummary("full"), [refreshSummary]);
 
   useEffect(() => {
-    void loadKpis();
-  }, [loadKpis]);
+    // Filter changes only hydrate missing capacity; full refreshes can replace it.
+    void refreshSummary();
+  }, [refreshSummary]);
 
   useEffect(() => {
     return subscribeToRefresh((reason) => {
@@ -237,14 +296,13 @@ export function KpisPage() {
 
   useEffect(() => {
     let completionTimer: number | undefined;
-
     const unsubscribe = subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
         const { record } = frame.data;
         if (
           completionTimer === undefined &&
           ISSUE_COMPLETION_EVENTS.has(record.event) &&
-          (filters.repo === null || record.repo === filters.repo) &&
+          (repo === null || record.repo === repo) &&
           (filters.agent === null ||
             record.agent === filters.agent ||
             record.event === "issue.completed_reconciled")
@@ -256,20 +314,12 @@ export function KpisPage() {
         }
         return;
       }
-      if (frame.type === SSE_EVENT_FLEET_UPDATED) {
-        if (filters.repo !== null && frame.data.agent.repo !== filters.repo) {
-          return;
-        }
-        scheduleConwipRefresh();
-        return;
-      }
-      if (frame.type === SSE_EVENT_LIFECYCLE_UPDATED) {
-        if (
-          filters.repo !== null &&
-          frame.data.lifecycle.repo !== filters.repo
-        ) {
-          return;
-        }
+      if (
+        (frame.type === SSE_EVENT_FLEET_UPDATED &&
+          (repo === null || frame.data.agent.repo === repo)) ||
+        (frame.type === SSE_EVENT_LIFECYCLE_UPDATED &&
+          (repo === null || frame.data.lifecycle.repo === repo))
+      ) {
         scheduleConwipRefresh();
       }
     });
@@ -278,13 +328,7 @@ export function KpisPage() {
       unsubscribe();
       window.clearTimeout(completionTimer);
     };
-  }, [
-    subscribeToStream,
-    filters.repo,
-    filters.agent,
-    loadKpis,
-    scheduleConwipRefresh,
-  ]);
+  }, [subscribeToStream, repo, filters.agent, loadKpis, scheduleConwipRefresh]);
 
   const handleRetry = useCallback(() => {
     setSummaryState((prev) =>
@@ -293,22 +337,22 @@ export function KpisPage() {
         : null,
     );
     setConwipState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+      prev?.repo === repo && prev.capacity !== null
         ? { ...prev, error: null }
         : null,
     );
     void loadKpis();
     void telemetry.refresh();
-  }, [currentScopeKey, loadKpis, telemetry]);
+  }, [currentScopeKey, repo, loadKpis, telemetry]);
 
   const handleConwipRetry = useCallback(() => {
     setConwipState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+      prev?.repo === repo && prev.capacity !== null
         ? { ...prev, error: null }
         : null,
     );
-    void refresh();
-  }, [currentScopeKey, refresh]);
+    void refreshLiveConwip();
+  }, [repo, refreshLiveConwip]);
 
   const sortedEscalations = useMemo(
     () =>
@@ -376,14 +420,16 @@ export function KpisPage() {
             <StateNotice
               kind="loading"
               title="Loading live floor capacity"
-              description="Fetching repository-scoped CONWIP utilization from /v1/kpis/summary."
+              description="Fetching repository-scoped CONWIP utilization."
             />
           ) : conwipCapacity === null && conwipError !== null ? (
             <StateNotice
               kind="error"
               title="Unable to load live floor capacity"
               description={conwipError}
-              {...(summary !== null ? { onRetry: handleConwipRetry } : {})}
+              {...(isLoading || summary !== null
+                ? { onRetry: handleConwipRetry }
+                : {})}
             />
           ) : conwipCapacity !== null ? (
             <div className={styles["sectionStack"]}>
