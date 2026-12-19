@@ -18,3 +18,10 @@ pub fn target(branch: &str) -> Value {
         "autoMergeAllowed":false, "mergeQueue":null
     }}})
 }
+
+pub fn empty_pending() -> Value {
+    json!({"data":{"repository":{
+        "nameWithOwner":"example-org/example-repo",
+        "pullRequests":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null}}
+    }}})
+}

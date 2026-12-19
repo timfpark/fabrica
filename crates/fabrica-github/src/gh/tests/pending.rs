@@ -1,11 +1,46 @@
 use super::*;
 use crate::agent_adapter::GitHubAgentAdapter;
 use fabrica_core::agent::{GitHubAgentPort, LABEL_PENDING};
-use fabrica_core::delivery::{DeliveryEventKind, DeliveryScan, NativeFields, RequestState};
+use fabrica_core::delivery::{
+    DeliveryEventKind, DeliveryScan, NativeFields, RequestState, Withdrawal,
+};
 use serde_json::{Value, json};
 
 const REPO: &str = "example/demo";
 const AT: &str = "2026-12-01T12:00:00Z";
+
+#[tokio::test]
+async fn pending_withdrawal_is_single_attempt_and_requires_the_exact_node() {
+    for (action, field) in [
+        (Withdrawal::DisableAutoMerge, "disablePullRequestAutoMerge"),
+        (Withdrawal::Dequeue, "dequeuePullRequest"),
+    ] {
+        let client = Arc::new(check_client(vec![
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 503 Service Unavailable\r\n\r\n{}".into(),
+                stderr: "unavailable".into(),
+            },
+            http_200_with_headers(
+                "",
+                &json!({"data":{field:{"pullRequest":{"id":"wrong"}}}}).to_string(),
+            ),
+            http_200_with_headers(
+                "",
+                &json!({"data":{field:{"pullRequest":{"id":"PR_3"}}}}).to_string(),
+            ),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        assert!(adapter.withdraw_delivery("PR_3", action).await.is_err());
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 1);
+        assert!(adapter.withdraw_delivery("PR_3", action).await.is_err());
+        adapter.withdraw_delivery("PR_3", action).await.unwrap();
+        let calls = client.executor.calls.lock().unwrap();
+        let payload: Value = serde_json::from_str(calls[0].input_body.as_ref().unwrap()).unwrap();
+        assert!(payload["query"].as_str().unwrap().contains(field));
+        assert_eq!(payload["variables"], json!({"id":"PR_3"}));
+    }
+}
 
 fn response(fields: Value) -> GhCommandOutput {
     let mut repository = fields;
@@ -345,7 +380,7 @@ async fn partial_missing_contradictory_or_throttled_reads_never_confirm_an_outco
     missing.as_object_mut().unwrap().remove("mergeQueueEntry");
     let mut truncated = pr();
     history(&mut truncated, &event("AddedToMergeQueueEvent", "1"), true);
-    let mut responses = vec![
+    let responses = vec![
         http_200_with_headers(
             "",
             &json!({"data":{"repository":{"nameWithOwner":REPO,"pullRequest":merged()}},
@@ -357,11 +392,8 @@ async fn partial_missing_contradictory_or_throttled_reads_never_confirm_an_outco
         snapshot(&missing),
         snapshot(&truncated),
         forbidden_response("", "{}"),
+        forbidden_response("X-RateLimit-Remaining: 0\r\nRetry-After: 180\r\n", "{}"),
     ];
-    responses.extend(vec![
-        forbidden_response("X-RateLimit-Remaining: 0\r\n", "{}");
-        MAX_RATE_LIMIT_RETRIES as usize + 1
-    ]);
     let client = Arc::new(check_client(responses).with_max_pagination_pages(1));
     let adapter = GitHubAgentAdapter::new(client.clone());
     for _ in 0..5 {
@@ -379,6 +411,7 @@ async fn partial_missing_contradictory_or_throttled_reads_never_confirm_an_outco
             .unwrap_err();
         assert!(error.to_string().contains(code), "{error}");
     }
+    assert!(adapter.delivery_retry_after() > std::time::Duration::from_mins(2));
     assert!(client.executor.responses.lock().unwrap().is_empty());
 }
 

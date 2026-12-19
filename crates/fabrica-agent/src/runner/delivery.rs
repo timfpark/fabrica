@@ -5,7 +5,11 @@ use super::{AgentError, AgentRunSummary, CycleOutcome, IssueAgentRunner};
 use fabrica_core::telemetry::RunnerState;
 
 mod checkpoint;
+mod pending;
+mod recovery;
 pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
+pub(super) use pending::Pending;
+pub use recovery::Continuation;
 
 /// Read-side metadata only; the workflow never dispatches by telemetry ID.
 pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;

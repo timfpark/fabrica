@@ -314,6 +314,7 @@ pub struct IssueAgentRunner {
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     delivery: Option<DeliveryEvidence>,
+    pending: delivery::Pending,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
 
@@ -336,6 +337,7 @@ impl IssueAgentRunner {
             ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
             delivery: None,
+            pending: delivery::Pending::default(),
             emitted_unavailable_capabilities: HashSet::new(),
         }
     }
@@ -946,6 +948,8 @@ impl IssueAgentRunner {
             .into());
         }
 
+        let open_prs = discovery_read!(self.ports.github.list_open_prs(&self.ctx.repo));
+        self.reconcile_pending(&open_prs).await?;
         let is_bot = self.is_bot_actor();
 
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
@@ -976,7 +980,6 @@ impl IssueAgentRunner {
         let mut hb = self.heartbeat.snapshot();
         hb.active_issue_count = active_count;
         self.heartbeat.update(hb);
-        let open_prs = discovery_read!(self.ports.github.list_open_prs(&self.ctx.repo));
         if workers.is_some() {
             self.seed_observation(&open_prs);
         }
@@ -1114,14 +1117,17 @@ impl IssueAgentRunner {
         let backlog_issue_number_u64 = self.ctx.backlog_target.issue_number().unwrap_or(0);
         let mut resumable = None;
         for issue in &owned_issues {
-            if is_issue_eligible_for_tier1_resume(
-                issue,
-                &self.ctx.agent_login,
-                backlog_issue_number_u64,
-            ) && self
-                .find_open_linked_pr_verified(&open_prs, issue.number)
-                .await
-                .is_none()
+            if self.pending.complete()
+                && !self.pending.issues.contains(&issue.number)
+                && is_issue_eligible_for_tier1_resume(
+                    issue,
+                    &self.ctx.agent_login,
+                    backlog_issue_number_u64,
+                )
+                && self
+                    .find_open_linked_pr_verified(&open_prs, issue.number)
+                    .await
+                    .is_none()
             {
                 resumable = Some(issue);
                 break;
@@ -1172,10 +1178,16 @@ impl IssueAgentRunner {
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
         let mut queued = BTreeMap::new();
-        for pr in open_prs.iter().filter(|pr| self.can_advance_owned_pr(pr)) {
+        for pr in open_prs
+            .iter()
+            .filter(|pr| self.can_advance_owned_pr(pr) && !self.pending.frozen.contains(&pr.number))
+        {
             let Some(issue) = self.resolve_pr_issue_number(pr, None).await else {
                 continue;
             };
+            if self.pending.issues.contains(&issue) {
+                continue;
+            }
             if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
                 && discovery_read!(self.reconcile_linked_hold(pr, issue, &open_prs)).is_none()
             {
@@ -1198,9 +1210,13 @@ impl IssueAgentRunner {
                 .sort_by_key(|issue| priority.get(issue).copied().unwrap_or(usize::MAX));
         }
         for issue_number in authored_candidates {
+            if self.pending.issues.contains(&issue_number) {
+                continue;
+            }
             // A retargeted PR must not hide another PR for the same issue.
             for linked_pr in &open_prs {
-                if !self.can_advance_owned_pr(linked_pr)
+                if self.pending.frozen.contains(&linked_pr.number)
+                    || !self.can_advance_owned_pr(linked_pr)
                     || !self
                         .pr_links_issue_verified(linked_pr, issue_number, None)
                         .await
@@ -1560,6 +1576,9 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
+        if !self.pending.complete() {
+            return Ok(CycleOutcome::Idle);
+        }
         if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off {
             if let Some(outcome) = self.poll_splits().await? {
                 return Ok(outcome);
@@ -1578,7 +1597,10 @@ impl IssueAgentRunner {
                     && self.ctx.backlog_target.issue_number() != Some(issue.number)
                     && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
             })
-            .count();
+            .map(|issue| issue.number)
+            .chain(self.pending.issues.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .len();
         if owned_active_count >= self.config.limits.max_active_issues_per_agent as usize {
             return Ok(CycleOutcome::Idle);
         }
@@ -1625,13 +1647,23 @@ impl IssueAgentRunner {
         }
 
         // Enforce repo-wide CONWIP cap (`limits.max_active_backlog_items`).
-        let extra_pr_only_count = count_extra_conwip_pr_items(&scan, &open_prs);
+        let owners = scan.active_owner_count;
+        for issue in &self.pending.issues {
+            if scan.active_owner_issues.insert(*issue) {
+                scan.active_owner_count += 1;
+            }
+        }
+        let extra_pr_only_count =
+            count_extra_conwip_pr_items(&scan, &open_prs) + (scan.active_owner_count - owners);
         let active_conwip = count_conwip_active_items(&scan, &open_prs);
         if active_conwip >= self.config.limits.max_active_backlog_items as usize {
             return Ok(CycleOutcome::Idle);
         }
 
         for candidate in scan.eligible_items {
+            if self.pending.issues.contains(&candidate.issue_number) {
+                continue;
+            }
             if self.ports.runtime.is_shutdown() {
                 return Ok(CycleOutcome::Shutdown);
             }
@@ -4533,6 +4565,10 @@ mod tests {
         ReviewSubmissionOutcome, ReviewSubmissionRequest, Stage5cTarget,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals, StageOutcome};
+    use fabrica_core::delivery::{
+        DeliveryCursor, DeliveryPage, DeliveryPr, DeliveryScan, NativeFields, RequestState,
+        Withdrawal,
+    };
     use fabrica_core::output::{
         CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
         DispositionAction, ExtractionSource, FeedbackDisposition, FeedbackOutput, FeedbackStatus,
@@ -4780,6 +4816,12 @@ mod tests {
         list_pr_error: Option<String>,
         list_pr_delay: Option<Duration>,
         open_prs: Vec<AgentPullRequest>,
+        native: HashMap<u64, DeliveryPr>,
+        pending_pages: VecDeque<DeliveryPage>,
+        page_reads: Vec<Option<String>>,
+        withdrawals: Vec<Withdrawal>,
+        after_withdraw: Option<fn(&mut DeliveryPr)>,
+        delivery_backoff: Duration,
         newly_opened: Vec<AgentPullRequest>,
         pr_get_error: Option<String>,
         pr_mergeable: HashMap<u64, PrMergeableMeta>,
@@ -4893,6 +4935,111 @@ mod tests {
     }
 
     impl GitHubAgentPort for FakeGitHub {
+        fn delivery_retry_after(&self) -> Duration {
+            self.0.lock().unwrap().delivery_backoff
+        }
+
+        fn delivery_page<'a>(
+            &'a self,
+            _: &'a str,
+            author: &'a str,
+            scan: DeliveryScan,
+            cursor: Option<&'a DeliveryCursor>,
+        ) -> BoxFuture<'a, Result<DeliveryPage, AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                assert_eq!(scan, DeliveryScan::Pending);
+                state.page_reads.push(cursor.map(|c| c.after.clone()));
+                if let Some(page) = state.pending_pages.pop_front() {
+                    return Ok(page);
+                }
+                Ok(DeliveryPage {
+                    numbers: state
+                        .open_prs
+                        .iter()
+                        .filter(|pr| {
+                            pr.is_authored_by(author)
+                                && has_any_label_ci(
+                                    &pr.labels,
+                                    &[fabrica_core::agent::LABEL_PENDING],
+                                )
+                        })
+                        .map(|p| p.number)
+                        .collect(),
+                    next: None,
+                })
+            })
+        }
+
+        fn delivery_pr<'a>(
+            &'a self,
+            repo: &'a str,
+            number: u64,
+            fields: NativeFields,
+        ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
+            Box::pin(async move {
+                assert_eq!(fields, NativeFields::All);
+                let state = self.0.lock().unwrap();
+                let pr = state
+                    .open_prs
+                    .iter()
+                    .find(|pr| pr.number == number)
+                    .unwrap()
+                    .clone();
+                let mut live = state
+                    .native
+                    .get(&number)
+                    .cloned()
+                    .unwrap_or_else(|| DeliveryPr {
+                        repo: repo.into(),
+                        head_repo: Some(repo.into()),
+                        pr: pr.clone(),
+                        base_sha: "b".repeat(40),
+                        merged: None,
+                        auto_merge: RequestState::Absent,
+                        queue: RequestState::Absent,
+                        events: vec![],
+                    });
+                live.pr = pr;
+                Ok(live)
+            })
+        }
+
+        fn delivery_is_ancestor<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn withdraw_delivery<'a>(
+            &'a self,
+            node: &'a str,
+            action: Withdrawal,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                state.withdrawals.push(action);
+                if let Some(change) = state.after_withdraw {
+                    let live = state
+                        .native
+                        .values_mut()
+                        .find(|p| p.pr.node_id.as_deref() == Some(node))
+                        .unwrap();
+                    change(live);
+                    let pr = live.pr.clone();
+                    *state
+                        .open_prs
+                        .iter_mut()
+                        .find(|p| p.number == pr.number)
+                        .unwrap() = pr.clone();
+                }
+                Err(AgentPortError::GitHub("response lost".into()))
+            })
+        }
+
         fn delivery_evidence<'a>(
             &'a self,
             _: &'a str,
@@ -4979,7 +5126,12 @@ mod tests {
                 if let Some(error) = state.list_pr_error.take() {
                     return Err(AgentPortError::GitHub(error));
                 }
-                Ok(state.open_prs.clone())
+                Ok(state
+                    .open_prs
+                    .iter()
+                    .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+                    .cloned()
+                    .collect())
             })
         }
 
@@ -8155,6 +8307,16 @@ mod tests {
     }
 
     impl GitHubAgentPort for RacingGitHub {
+        fn delivery_page<'a>(
+            &'a self,
+            repo: &'a str,
+            author: &'a str,
+            scan: DeliveryScan,
+            cursor: Option<&'a DeliveryCursor>,
+        ) -> BoxFuture<'a, Result<DeliveryPage, AgentPortError>> {
+            self.inner.delivery_page(repo, author, scan, cursor)
+        }
+
         fn delivery_evidence<'a>(
             &'a self,
             repo: &'a str,

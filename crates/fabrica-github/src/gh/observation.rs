@@ -51,6 +51,16 @@ impl Quota {
 }
 
 impl<E: GhExecutor> GhClient<E> {
+    pub(crate) fn delivery_retry_after(&self) -> Duration {
+        self.observation_quota
+            .lock()
+            .expect("quota lock")
+            .resume
+            .map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now())
+            })
+    }
+
     pub(super) async fn run_observation(
         &self,
         args: &[String],

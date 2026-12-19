@@ -93,6 +93,9 @@ impl IssueAgentRunner {
         self.observed_split_approvals
             .retain(|number, _| items.iter().any(|item| item.row.issue_number == *number));
         for item in items {
+            if self.pending.issues.contains(&item.row.issue_number) {
+                continue;
+            }
             if self.ports.runtime.is_shutdown() {
                 return Ok(Some(CycleOutcome::Shutdown));
             }

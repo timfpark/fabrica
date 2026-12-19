@@ -28,6 +28,8 @@ pub struct InstanceLockMetadata {
     pub agent: String,
     pub repo_root: PathBuf,
     pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_poll_after: Option<DateTime<Utc>>,
 }
 
 /// Errors returned while acquiring the same-host `(repo, agent)` instance lock.
@@ -98,6 +100,12 @@ impl Drop for InstanceLockGuard {
 }
 
 impl InstanceLockGuard {
+    pub fn save_delivery_poll(&self, until: DateTime<Utc>) -> std::io::Result<()> {
+        let mut metadata = self.metadata.clone();
+        metadata.delivery_poll_after = Some(until);
+        write_metadata(&mut self.file.try_clone()?, &metadata)
+    }
+
     #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
@@ -210,7 +218,7 @@ pub fn acquire(metadata: InstanceLockMetadata) -> Result<InstanceLockGuard, Inst
 /// Acquires the same-host `(repo, agent)` advisory file lock in `lock_dir`.
 pub fn acquire_in_dir(
     lock_dir: &Path,
-    metadata: InstanceLockMetadata,
+    mut metadata: InstanceLockMetadata,
 ) -> Result<InstanceLockGuard, InstanceLockError> {
     fs::create_dir_all(lock_dir).map_err(|source| InstanceLockError::Io {
         lock_path: lock_dir.to_path_buf(),
@@ -234,7 +242,12 @@ pub fn acquire_in_dir(
 
     match file.try_lock() {
         Ok(()) => {
-            let previous = serde_json::from_reader((&mut file).take(64 * 1024)).ok();
+            let previous: Option<InstanceLockMetadata> =
+                serde_json::from_reader((&mut file).take(64 * 1024)).ok();
+            metadata.delivery_poll_after = previous
+                .as_ref()
+                .and_then(|old| old.delivery_poll_after)
+                .filter(|deadline| *deadline > metadata.started_at);
             write_metadata(&mut file, &metadata).map_err(|source| InstanceLockError::Io {
                 lock_path: lock_path.clone(),
                 source,
@@ -309,6 +322,7 @@ mod tests {
             agent: agent.to_string(),
             repo_root: PathBuf::from(repo_root),
             started_at: Utc::now(),
+            delivery_poll_after: None,
         }
     }
 
@@ -366,6 +380,23 @@ mod tests {
             lock_file_name("a-b/c", "agent-one[bot]"),
             lock_file_name("a/b-c", "agent-one[bot]")
         );
+    }
+
+    #[test]
+    fn delivery_cooldown_survives_successive_restarts_on_the_same_lock() {
+        let dir = tempdir().unwrap();
+        let metadata = sample_metadata("acme/demo", "agent", "first", "/clone");
+        let deadline = metadata.started_at + chrono::Duration::minutes(5);
+        let guard = acquire_in_dir(dir.path(), metadata.clone()).unwrap();
+        guard.save_delivery_poll(deadline).unwrap();
+        drop(guard);
+        for _ in 0..2 {
+            let resumed = acquire_in_dir(dir.path(), metadata.clone()).unwrap();
+            assert_eq!(
+                resumed.previous.as_ref().unwrap().delivery_poll_after,
+                Some(deadline)
+            );
+        }
     }
 
     #[test]

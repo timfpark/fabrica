@@ -454,6 +454,13 @@ impl GhExecutor for MockGitHubApiExecutor {
                     .as_ref()
                     .and_then(|p| p["query"].as_str())
                     .unwrap_or("");
+                if query.contains("DeliveryPage") {
+                    return std::future::ready(Ok(Self::http(
+                        200,
+                        "OK",
+                        &delivery::empty_pending().to_string(),
+                    )));
+                }
                 if query.contains("DeliveryCapabilities") {
                     return std::future::ready(Ok(Self::http(
                         200,

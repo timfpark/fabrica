@@ -209,7 +209,7 @@ impl IssueAgentRunner {
         let id = self
             .ports
             .github
-            .comment_issue_with_id(&self.ctx.repo, target.pr, &body)
+            .record_delivery_comment(&self.ctx.repo, target.pr, &body)
             .await?
             .ok_or_else(|| stopped("unconfirmed comment ID; observe before proceeding"))?;
         let (pr, after) = self.delivery_snapshot(target, purpose).await?;

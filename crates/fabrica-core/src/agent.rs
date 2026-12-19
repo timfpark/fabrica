@@ -1606,6 +1606,29 @@ pub trait GitHubAgentPort: Send + Sync {
         Box::pin(async { Err(AgentPortError::GitHub("delivery PR unavailable".into())) })
     }
 
+    /// One attempt only. The caller must re-read the request even after an error.
+    fn withdraw_delivery<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _action: crate::delivery::Withdrawal,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("withdrawal unavailable".into())) })
+    }
+
+    fn delivery_retry_after(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Never retry an ambiguous append; the next poll reads the entire conversation.
+    fn record_delivery_comment<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Option<NonZeroU64>, AgentPortError>> {
+        self.comment_issue_with_id(repo, number, body)
+    }
+
     fn delivery_branch<'a>(
         &'a self,
         _repo: &'a str,

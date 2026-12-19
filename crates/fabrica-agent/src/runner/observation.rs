@@ -221,7 +221,8 @@ impl IssueAgentRunner {
     ) -> Worker {
         let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
         let backlog = self.ctx.backlog_target.issue_number();
-        let mut busy_issues = BTreeSet::from_iter(issue);
+        let mut busy_issues = self.pending.issues.clone();
+        busy_issues.extend(issue);
         if let Some(pr) = pr {
             busy_issues.extend(extract_pr_linked_issues(
                 pr,
@@ -231,6 +232,7 @@ impl IssueAgentRunner {
             ));
         }
         Worker {
+            frozen: self.pending.frozen.clone(),
             github: supervisor.github.clone(),
             clock: self.ports.runtime.clone(),
             telemetry: self.ports.telemetry.clone(),
@@ -299,6 +301,7 @@ impl IssueAgentRunner {
 }
 
 struct Worker {
+    frozen: BTreeSet<u64>,
     github: Arc<dyn ObservationPort>,
     clock: Arc<dyn AgentRuntimePort>,
     telemetry: Arc<dyn TelemetrySink>,
@@ -494,7 +497,9 @@ impl Sweep<'_> {
     ) -> Outcome<(&'static str, &'static str)> {
         let w = self.worker;
         let number = key.number;
-        if Some(number) == w.schedule.lock().expect("observation schedule").busy_pr {
+        if w.frozen.contains(&number)
+            || Some(number) == w.schedule.lock().expect("observation schedule").busy_pr
+        {
             return Ok(("skip", "foreground_pr"));
         }
         let repo = &w.base.repo;

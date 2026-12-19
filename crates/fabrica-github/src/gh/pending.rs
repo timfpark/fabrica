@@ -1,8 +1,8 @@
-//! Uncached ADR 0023 recovery reads. Neither discovery nor native request state proves delivery.
+//! Uncached ADR 0023 recovery. Neither discovery nor native request state proves delivery.
 
 use super::{
     CLOSING_ISSUES_FIELD, GhClient, GhError, GhExecutor, GraphqlActor, GraphqlPageInfo,
-    GraphqlResponse, parse_closing_issues,
+    GraphqlResponse, RequestPolicy, parse_closing_issues,
 };
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{AgentPullRequest, LABEL_PENDING};
@@ -12,7 +12,7 @@ use fabrica_core::config::MergeStrategy;
 use fabrica_core::delivery::{
     AutoMergeRequest, DeliveryBranch, DeliveryCursor, DeliveryEvent, DeliveryEventKind,
     DeliveryIssue, DeliveryMerge, DeliveryPage, DeliveryPr, DeliveryScan, IssueReopen,
-    NativeFields, QueueEntry, RequestState,
+    NativeFields, QueueEntry, RequestState, Withdrawal,
 };
 use fabrica_core::marker::{ActorUserType, MarkerActor};
 use serde_json::{Value, json};
@@ -162,6 +162,62 @@ fn nodes<'a>(connection: &'a Value, count: &str) -> Result<&'a [Value], GhError>
 }
 
 impl<E: GhExecutor> GhClient<E> {
+    pub(crate) async fn record_delivery_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<Option<std::num::NonZeroU64>, GhError> {
+        let path = format!("/repos/{repo}/issues/{number}/comments");
+        let response = self
+            .request(
+                "POST",
+                &path,
+                Some(&json!({"body":body})),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
+            .await?;
+        let value: Value = serde_json::from_str(&response.body).map_err(|_| incomplete())?;
+        Ok(value["id"].as_u64().and_then(std::num::NonZeroU64::new))
+    }
+
+    pub(crate) async fn withdraw_delivery(
+        &self,
+        node_id: &str,
+        action: Withdrawal,
+    ) -> Result<(), GhError> {
+        if node_id.trim().is_empty() {
+            return Err(incomplete());
+        }
+        let field = match action {
+            Withdrawal::DisableAutoMerge => "disablePullRequestAutoMerge",
+            Withdrawal::Dequeue => "dequeuePullRequest",
+        };
+        let query = format!(
+            "mutation($id: ID!) {{ {field}(input: {{ pullRequestId: $id }}) {{ pullRequest {{ id }} }} }}"
+        );
+        let payload = json!({"query":query,"variables":{"id":node_id}});
+        let response = self
+            .request(
+                "POST",
+                "/graphql",
+                Some(&payload),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
+            .await?;
+        let result: GraphqlResponse =
+            serde_json::from_str(&response.body).map_err(|_| incomplete())?;
+        if !result.errors.is_empty() {
+            return Err(self.graphql_error(&result.errors, field));
+        }
+        if result.data[field]["pullRequest"]["id"] != node_id {
+            return Err(incomplete());
+        }
+        Ok(())
+    }
+
     async fn pending_query(
         &self,
         repo: &str,
@@ -171,11 +227,18 @@ impl<E: GhExecutor> GhClient<E> {
         let (owner, name) = repo.split_once('/').ok_or_else(incomplete)?;
         variables["owner"] = json!(owner);
         variables["name"] = json!(name);
-        let mut response: GraphqlResponse = self
-            .query_graphql(&json!({
-                "query":query, "variables":variables
-            }))
+        let payload = json!({"query":query, "variables":variables});
+        let raw = self
+            .request(
+                "POST",
+                "/graphql",
+                Some(&payload),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
             .await?;
+        let mut response: GraphqlResponse =
+            serde_json::from_str(&raw.body).map_err(|_| incomplete())?;
         if response.is_rate_limited() {
             return Err(GhError::ApiStatus {
                 status_code: 429,

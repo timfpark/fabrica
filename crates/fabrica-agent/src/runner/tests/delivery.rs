@@ -1,8 +1,434 @@
 use super::*;
-use crate::runner::delivery::DeliveryWrite;
+use crate::runner::delivery::{Continuation, DeliveryWrite};
 use fabrica_core::agent::LABEL_PENDING;
+use fabrica_core::config::MergeMode;
+use fabrica_core::delivery::{
+    AutoMergeRequest, DeliveryEvent, DeliveryEventKind, DeliveryMerge, QueueEntry,
+};
 use fabrica_core::marker::delivery::{DeliveryOperation, DeliveryPhase, DeliveryTarget};
 use std::fmt::Write as _;
+
+async fn pending(operation: DeliveryOperation) -> Arc<FakeGitHub> {
+    let gh = github();
+    let t = DeliveryTarget {
+        operation,
+        ..target()
+    };
+    record(
+        &mut runner(&gh, RecordingTelemetry::new()),
+        &t,
+        DeliveryPhase::Intent,
+    )
+    .await;
+    let mut live = gh
+        .delivery_pr(&t.repo, t.pr, NativeFields::All)
+        .await
+        .unwrap();
+    let at = Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap();
+    let actor = Some(MarkerActor::new("agent-alpha"));
+    if operation == DeliveryOperation::AutoMerge {
+        live.auto_merge = RequestState::Active(AutoMergeRequest {
+            enabled_by: actor.clone(),
+            enabled_at: Some(at),
+            method: MergeStrategy::Squash,
+        });
+        live.events.push(DeliveryEvent {
+            id: "enabled".into(),
+            at,
+            actor,
+            kind: DeliveryEventKind::Enabled(MergeStrategy::Squash),
+        });
+    } else if operation == DeliveryOperation::MergeQueue {
+        live.queue = RequestState::Active(QueueEntry {
+            id: "entry".into(),
+            queue_id: Some("queue".into()),
+            enqueuer: actor.clone(),
+            enqueued_at: at,
+            state: "QUEUED".into(),
+            base_sha: Some(t.target_sha),
+            head_sha: None,
+        });
+        live.events.push(DeliveryEvent {
+            id: "added".into(),
+            at,
+            actor,
+            kind: DeliveryEventKind::Added {
+                queue_id: Some("queue".into()),
+            },
+        });
+    }
+    gh.0.lock().unwrap().native.insert(t.pr, live);
+    gh
+}
+
+fn merge(live: &mut DeliveryPr) {
+    live.queue = RequestState::Absent;
+    live.auto_merge = RequestState::Absent;
+    live.pr.state = "MERGED".into();
+    live.merged = Some(DeliveryMerge {
+        at: live.events[0].at,
+        sha: "c".repeat(40),
+    });
+}
+
+fn remove(live: &mut DeliveryPr, actor: &str) {
+    live.auto_merge = RequestState::Absent;
+    live.queue = RequestState::Absent;
+    live.events.push(DeliveryEvent {
+        id: "removed".into(),
+        at: live.events[0].at,
+        actor: Some(MarkerActor::new(actor)),
+        kind: match live.events[0].kind {
+            DeliveryEventKind::Enabled(_) => DeliveryEventKind::Disabled {
+                reason: None,
+                reason_code: None,
+            },
+            _ => DeliveryEventKind::Removed {
+                queue_id: Some("queue".into()),
+                before_sha: None,
+                reason: Some("failed".into()),
+            },
+        },
+    });
+}
+
+#[tokio::test]
+async fn pending_lost_response_repairs_only_the_index_and_keeps_unrelated_owned_work_actionable() {
+    let gh = pending(DeliveryOperation::AutoMerge).await;
+    {
+        let mut state = gh.0.lock().unwrap();
+        let live = state.native.get_mut(&23).unwrap();
+        live.auto_merge = RequestState::Absent;
+        live.events.clear();
+        state.open_prs[0].labels.clear();
+        state
+            .open_prs
+            .push(make_pr(24, 18, "agent-alpha", &"d".repeat(40), &[], &[]));
+        state
+            .issues
+            .insert(18, base_issue(18, &["agent-alpha"], &[]));
+        state
+            .issues
+            .insert(17, base_issue(17, &["agent-alpha"], &[]));
+        state.check_runs.insert("d".repeat(40), green_ci());
+    }
+    let mut first = runner(&gh, RecordingTelemetry::new());
+    assert!(matches!(
+        first.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview { pr_number: 24, .. }
+    ));
+    assert_eq!(first.pending_continuation(23), Some(&Continuation::Waiting));
+    let mut resumed = runner(&gh, RecordingTelemetry::new());
+    let clock = FakeRuntime::new();
+    *clock.now.lock().unwrap() += chrono::Duration::minutes(31);
+    resumed.ports.runtime = clock;
+    resumed.run_once().await.unwrap();
+    assert_eq!(
+        resumed.pending_continuation(23),
+        Some(&Continuation::Human("dispatch_timeout"))
+    );
+    let state = gh.0.lock().unwrap();
+    assert_eq!(
+        state
+            .posted_comments
+            .iter()
+            .filter(|(n, _)| *n == 23)
+            .count(),
+        1
+    );
+    assert_eq!(
+        state.added_labels.iter().filter(|(n, _)| *n == 23).count(),
+        2
+    );
+    assert_eq!(state.withdrawals, []);
+    assert_eq!(state.merge_pr_attempts, 0);
+}
+
+#[tokio::test]
+async fn pending_disabled_policy_records_once_and_observes_cancellation_races_across_restart() {
+    for (op, action) in [
+        (DeliveryOperation::AutoMerge, Withdrawal::DisableAutoMerge),
+        (DeliveryOperation::MergeQueue, Withdrawal::Dequeue),
+    ] {
+        for case in ["merge", "removed", "still_active", "failed_record"] {
+            let gh = pending(op).await;
+            {
+                let mut state = gh.0.lock().unwrap();
+                state.open_prs[0].labels.clear();
+                match case {
+                    "merge" => state.after_withdraw = Some(merge),
+                    "removed" => state.after_withdraw = Some(|p| remove(p, "agent-alpha")),
+                    "failed_record" => {
+                        state.missing_comment_ids.insert(23);
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..2 {
+                let mut resumed = runner(&gh, RecordingTelemetry::new());
+                assert_eq!(resumed.run_once().await.unwrap(), CycleOutcome::Idle);
+                let outcome = resumed.pending_continuation(23).unwrap();
+                match case {
+                    "merge" => assert!(
+                        matches!(outcome, Continuation::Completion(m) if m.sha == "c".repeat(40))
+                    ),
+                    "removed" => assert_eq!(*outcome, Continuation::Withdrawn),
+                    _ => assert!(matches!(outcome, Continuation::Human(_))),
+                }
+            }
+            let state = gh.0.lock().unwrap();
+            assert_eq!(
+                state.withdrawals,
+                if case == "failed_record" {
+                    vec![]
+                } else {
+                    vec![action]
+                }
+            );
+            assert_eq!(state.added_labels.len(), 2);
+            assert_eq!(state.posted_comments.len(), 2);
+            assert!(state.removed_labels.is_empty() && state.closed_issues.is_empty());
+            assert_eq!(state.merge_pr_attempts, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_foreign_request_human_removal_and_proven_queue_ejection_never_dispatch() {
+    for case in [
+        "foreign", "human", "ejected", "unknown", "trace", "mismatch",
+    ] {
+        let gh = pending(DeliveryOperation::MergeQueue).await;
+        {
+            let mut state = gh.0.lock().unwrap();
+            let live = state.native.get_mut(&23).unwrap();
+            match case {
+                "foreign" => live.events[0].actor = Some(MarkerActor::new("someone")),
+                "trace" => state.open_prs[0].body = "Closes #17".into(),
+                "mismatch" => {
+                    merge(live);
+                    state.open_prs[0].state = "MERGED".into();
+                    state.open_prs[0].head_sha = "d".repeat(40);
+                }
+                "ejected" => remove(live, "github[bot]"),
+                "human" => remove(live, "operator"),
+                _ => {
+                    remove(live, "github[bot]");
+                    live.events[1].actor = None;
+                }
+            }
+        }
+        let mut resumed = runner(&gh, RecordingTelemetry::new());
+        assert_eq!(resumed.run_once().await.unwrap(), CycleOutcome::Idle);
+        let next = resumed.pending_continuation(23).unwrap();
+        if case == "ejected" {
+            assert!(matches!(next, Continuation::Ejected(event) if event.id == "removed"));
+        } else {
+            assert!(matches!(next, Continuation::Human(_)));
+        }
+        let state = gh.0.lock().unwrap();
+        assert!(state.withdrawals.is_empty() && state.removed_labels.is_empty());
+        assert_eq!(state.posted_comments.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pending_checks_current_approval_hold_head_and_original_intent_deadline() {
+    for case in ["valid", "hold", "approval", "ci", "head", "expired"] {
+        let gh = pending(DeliveryOperation::AutoMerge).await;
+        let t = target();
+        let open = {
+            let mut state = gh.0.lock().unwrap();
+            state.delivery_change = Some(|e| e.auto_merge_enabled = true);
+            state
+                .issues
+                .insert(17, base_issue(17, &["agent-alpha"], &[]));
+            if case != "approval" {
+                state.pr_reviews.insert(
+                    23,
+                    stage6_check_runs::approved_pr(&t.head_sha)
+                        .pr_reviews
+                        .remove(&110)
+                        .unwrap(),
+                );
+            }
+            if case != "ci" {
+                state.check_runs.insert(t.head_sha, green_ci());
+            }
+            if case == "head" {
+                state.open_prs[0].head_sha = "d".repeat(40);
+            }
+            if case == "hold" {
+                state
+                    .issues
+                    .get_mut(&17)
+                    .unwrap()
+                    .labels
+                    .push(LABEL_NEEDS_HUMAN.into());
+            }
+            state.after_withdraw = Some(|p| remove(p, "agent-alpha"));
+            state.open_prs.clone()
+        };
+        let mut resumed = runner(&gh, RecordingTelemetry::new());
+        // Exercise recovery in isolation; startup still rejects unwired submission modes.
+        resumed.config.merge.mode = MergeMode::AutoMerge;
+        resumed.delivery = Some(resumed.read_delivery_evidence().await.unwrap());
+        let clock = FakeRuntime::new();
+        *clock.now.lock().unwrap() +=
+            chrono::Duration::minutes(if case == "expired" { 31 } else { 30 });
+        resumed.ports.runtime = clock;
+        resumed.reconcile_pending(&open).await.unwrap();
+        let outcome = resumed.pending_continuation(23).unwrap();
+        match case {
+            "valid" => assert_eq!(*outcome, Continuation::Waiting),
+            "expired" => assert_eq!(*outcome, Continuation::Human("withdrawn_after_timeout")),
+            _ => assert_eq!(*outcome, Continuation::Withdrawn),
+        }
+        let state = gh.0.lock().unwrap();
+        assert_eq!(state.withdrawals.len(), usize::from(case != "valid"));
+        if case == "expired" {
+            assert!(state.issues[&17].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        } else {
+            assert_eq!(state.added_labels.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_wait_rotates_pages_and_counts_unindexed_work_once_against_both_caps() {
+    for (agent_cap, repo_cap, allowed) in [(1, 2, false), (2, 1, false), (2, 2, true)] {
+        let gh = pending(DeliveryOperation::Update).await;
+        {
+            let mut state = gh.0.lock().unwrap();
+            state.issues.insert(11, base_issue(11, &[], &[]));
+            state.open_prs[0].labels.clear();
+            state.open_prs[0].head_ref = "feature".into();
+            state.pending_pages.push_back(DeliveryPage {
+                numbers: vec![],
+                next: Some(DeliveryCursor {
+                    repo: target().repo,
+                    author: "agent-alpha".into(),
+                    scan: DeliveryScan::Pending,
+                    after: "cursor".into(),
+                    scanned: 100,
+                    total: 101,
+                }),
+            });
+        }
+        let clock = FakeRuntime::new();
+        let mut config = FabricaConfig::default();
+        config.checks.local_command = None;
+        config.limits.max_active_issues_per_agent = agent_cap;
+        config.limits.max_active_backlog_items = repo_cap;
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 11,
+                    subsystems: vec![],
+                }],
+                ..Default::default()
+            },
+            vec![],
+        );
+        let mut resumed = make_runner(
+            config,
+            gh.clone(),
+            backlog,
+            FakeGitWorkspace::new(),
+            ready_and_impl_stage_runner(),
+            FakeLocalChecks::new(vec![]),
+            clock.clone(),
+            RecordingTelemetry::new(),
+        );
+        for _ in 0..2 {
+            assert_eq!(resumed.run_once().await.unwrap(), CycleOutcome::Idle);
+            assert_eq!(
+                resumed.pending_continuation(23),
+                Some(&Continuation::Update)
+            );
+        }
+        assert_eq!(gh.0.lock().unwrap().page_reads.len(), 1);
+        *clock.now.lock().unwrap() += chrono::Duration::seconds(60);
+        let outcome = resumed.run_once().await.unwrap();
+        assert_eq!(
+            matches!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 11,
+                    ..
+                }
+            ),
+            allowed,
+            "{outcome:?}"
+        );
+        let state = gh.0.lock().unwrap();
+        assert_eq!(state.page_reads, [None, Some("cursor".into())]);
+        assert_eq!(state.withdrawals, []);
+    }
+}
+
+#[tokio::test]
+async fn pending_backoff_survives_restart_without_extending_the_intent_deadline() {
+    let gh = pending(DeliveryOperation::Update).await;
+    let resume = Arc::new(Mutex::new(None));
+    let saved = resume.clone();
+    let mut first =
+        runner(&gh, RecordingTelemetry::new()).with_delivery_cooldown(None, move |until| {
+            *saved.lock().unwrap() = Some(until);
+            Ok(())
+        });
+    gh.0.lock().unwrap().delivery_backoff = Duration::from_mins(35);
+    assert_eq!(first.run_once().await.unwrap(), CycleOutcome::Idle);
+    gh.0.lock().unwrap().delivery_backoff = Duration::ZERO;
+    let mut restarted = runner(&gh, RecordingTelemetry::new())
+        .with_delivery_cooldown(*resume.lock().unwrap(), |_| Ok(()));
+    let clock = FakeRuntime::new();
+    restarted.ports.runtime = clock.clone();
+    *clock.now.lock().unwrap() += chrono::Duration::seconds(2099);
+    assert_eq!(restarted.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(gh.0.lock().unwrap().page_reads.len(), 0);
+    *clock.now.lock().unwrap() += chrono::Duration::seconds(1);
+    restarted.run_once().await.unwrap();
+    assert_eq!(
+        restarted.pending_continuation(23),
+        Some(&Continuation::Human("update_unresolved"))
+    );
+    assert_eq!(gh.0.lock().unwrap().page_reads.len(), 1);
+}
+
+#[tokio::test]
+async fn pending_restart_does_not_reimplement_a_closed_pr_without_a_backlog_row() {
+    let gh = github();
+    let t = target();
+    let telemetry = RecordingTelemetry::new();
+    record(
+        &mut runner(&gh, telemetry.clone()),
+        &t,
+        DeliveryPhase::Intent,
+    )
+    .await;
+    {
+        let mut state = gh.0.lock().unwrap();
+        state.open_prs[0].state = "CLOSED".into();
+        state
+            .issues
+            .insert(t.issue, base_issue(t.issue, &["agent-alpha"], &[]));
+    }
+    for _ in 0..2 {
+        runner(&gh, telemetry.clone()).run_once().await.unwrap();
+    }
+    let state = gh.0.lock().unwrap();
+    assert!(state.created_prs.is_empty() && state.merged_prs.is_empty());
+    assert!(state.issues[&t.issue].has_any_label(&[LABEL_NEEDS_HUMAN]));
+    assert_eq!(
+        state
+            .posted_comments
+            .iter()
+            .filter(|(_, body)| body.contains(":retired"))
+            .count(),
+        1
+    );
+}
 
 fn target() -> DeliveryTarget {
     DeliveryTarget {

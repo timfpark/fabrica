@@ -365,6 +365,27 @@ impl GhExecutor for MultiAgentMockGh {
         if method == "POST" && endpoint == "/graphql" {
             let payload = input.clone().unwrap_or_default();
             let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("DeliveryPage") {
+                return Ok(http_ok(delivery::empty_pending()));
+            }
+            if query.contains("DeliveryPr") {
+                let n = payload["variables"]["number"].as_u64().unwrap();
+                let pr = st.prs.iter().find(|p| p.number == n).unwrap();
+                let repo = "example-org/example-repo";
+                return Ok(http_ok(
+                    json!({"data":{"repository":{"nameWithOwner":repo,"pullRequest":{
+                        "id":format!("PR_{n}"),"number":n,"state":"OPEN","title":pr.title,"body":pr.body,"isDraft":false,
+                        "author":{"__typename":"User","login":pr.author},"headRepository":{"nameWithOwner":repo},
+                        "headRefName":pr.head_ref,"headRefOid":st.resolve_branch_sha(&pr.head_ref),
+                        "baseRefName":pr.base_ref,"baseRefOid":st.resolve_branch_sha(&pr.base_ref),
+                        "closingIssuesReferences":pr.closing_issues(),
+                        "labels":{"totalCount":pr.labels.len(),"nodes":pr.labels.iter().map(|l|json!({"name":l})).collect::<Vec<_>>()},
+                        "assignees":{"totalCount":pr.assignees.len(),"nodes":pr.assignees.iter().map(|l|json!({"login":l})).collect::<Vec<_>>()},
+                        "merged":false,"mergedAt":null,"mergeCommit":null,"autoMergeRequest":null,"mergeQueueEntry":null,
+                        "timelineItems":{"updatedAt":"2026-12-10T15:00:00Z","pageCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}
+                    }}}}),
+                ));
+            }
             if query.contains("DeliveryCapabilities") {
                 return Ok(http_ok(delivery::target(&self.default_branch)));
             }

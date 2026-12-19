@@ -76,7 +76,7 @@ struct MergeEvidence {
 
 enum Stage6a {
     Stop(CycleOutcome),
-    Checked(MergeEvidence),
+    Checked(MergeEvidence, Box<(AgentIssue, AgentPullRequestDetail)>),
 }
 
 struct FollowupReport {
@@ -289,13 +289,13 @@ impl IssueAgentRunner {
     /// Reuse only the pinned Git paths; every mutable input comes from GitHub again.
     async fn read_stage6a(
         &self,
-        s6: &mut Stage6Context,
+        expected: &AgentPullRequest,
+        issue_number: u64,
         paths: &[String],
         previous: Option<&MergeEvidence>,
+        queue_missing_reviews: bool,
     ) -> Result<Stage6a, AgentError> {
-        let expected = &s6.merge_detail.pr;
         let pr_number = expected.number;
-        let issue_number = s6.issue.number;
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
         let detail = github.get_pr_uncached(repo, pr_number).await?;
@@ -341,9 +341,11 @@ impl IssueAgentRunner {
             if has_active_changes_requested(author, &reviews) {
                 return Ok(Stage6a::Stop(CycleOutcome::Idle));
             }
-            github
-                .add_issue_labels(repo, pr_number, &[LABEL_NEEDS_REVIEW.into()])
-                .await?;
+            if queue_missing_reviews {
+                github
+                    .add_issue_labels(repo, pr_number, &[LABEL_NEEDS_REVIEW.into()])
+                    .await?;
+            }
             return Ok(awaiting_review());
         }
         let runs = self
@@ -378,14 +380,55 @@ impl IssueAgentRunner {
         } else {
             None
         };
-        s6.issue = issue;
-        s6.merge_detail = detail;
-        Ok(Stage6a::Checked(MergeEvidence {
-            reviews,
-            checks,
-            gate,
-            approver,
-        }))
+        Ok(Stage6a::Checked(
+            MergeEvidence {
+                reviews,
+                checks,
+                gate,
+                approver,
+            },
+            Box::new((issue, detail)),
+        ))
+    }
+
+    /// Recheck the same merge gates without publishing labels or changing Draft state.
+    pub(crate) async fn pending_merge_eligible(
+        &self,
+        pr: &AgentPullRequest,
+        issue: u64,
+    ) -> Result<bool, AgentError> {
+        if pr.is_draft || !self.can_advance_owned_pr(pr) {
+            return Ok(false);
+        }
+        let tree = self.ports.git.create_detached_review_worktree(
+            pr.number,
+            &pr.head_sha,
+            &pr.head_ref,
+        )?;
+        let diff =
+            self.ports
+                .git
+                .compute_pr_diff(tree.path(), &self.ctx.default_branch, &pr.head_sha)?;
+        tree.cleanup()?;
+        let paths = &diff.changed_files;
+        if paths.is_empty()
+            || paths.iter().any(|path| path.trim().is_empty())
+            || touches_github_workflows(paths)
+        {
+            return Ok(false);
+        }
+        let Stage6a::Checked(evidence, live) =
+            self.read_stage6a(pr, issue, paths, None, false).await?
+        else {
+            return Ok(false);
+        };
+        Ok(
+            (!evidence.gate.requires_human_merge || evidence.approver.is_some())
+                && self
+                    .verify_pr_trace_anchor(&live.1.pr, None)
+                    .await
+                    .is_some_and(|trace| trace.issue == issue),
+        )
     }
 
     /// Executes Stage 6 and, after a confirmed merge, Stage 7.
@@ -413,12 +456,18 @@ impl IssueAgentRunner {
             return Err(AgentPortError::Git("Missing PR changed-path evidence".into()).into());
         }
         let workflows = touches_github_workflows(paths);
-        let mut evidence = match self.read_stage6a(&mut s6, paths, None).await? {
+        let mut evidence = match self
+            .read_stage6a(&s6.merge_detail.pr, s6.issue.number, paths, None, true)
+            .await?
+        {
             Stage6a::Stop(outcome) => {
                 let _ = s6.feature_worktree.cleanup();
                 return Ok(Stage6Outcome::Completed(outcome));
             }
-            Stage6a::Checked(evidence) => evidence,
+            Stage6a::Checked(evidence, live) => {
+                (s6.issue, s6.merge_detail) = *live;
+                evidence
+            }
         };
         let issue_timeline = self
             .ports
@@ -514,12 +563,24 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
-            let refreshed = match self.read_stage6a(&mut s6, paths, Some(&evidence)).await? {
+            let refreshed = match self
+                .read_stage6a(
+                    &s6.merge_detail.pr,
+                    s6.issue.number,
+                    paths,
+                    Some(&evidence),
+                    true,
+                )
+                .await?
+            {
                 Stage6a::Stop(outcome) => {
                     let _ = s6.feature_worktree.cleanup();
                     return Ok(Stage6Outcome::Completed(outcome));
                 }
-                Stage6a::Checked(snapshot) => snapshot,
+                Stage6a::Checked(snapshot, live) => {
+                    (s6.issue, s6.merge_detail) = *live;
+                    snapshot
+                }
             };
             let unchanged =
                 refreshed.gate == evidence.gate && refreshed.approver == evidence.approver;

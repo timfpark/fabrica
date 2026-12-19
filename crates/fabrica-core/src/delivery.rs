@@ -41,6 +41,12 @@ pub enum NativeFields {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawal {
+    DisableAutoMerge,
+    Dequeue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestState<T> {
     NotQueried,
