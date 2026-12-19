@@ -176,6 +176,10 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 * **Recommended starter pool:** **3–5** distinct agent identities provisioned via `fabrica pool provision --count 3` (for example `alejandro`, `beatriz`, `carlos`, `daniela`, `eduardo` per [ADR 0006](./adrs/0006-github-app-agent-identities.md)) paired with `limits.max_active_backlog_items: 3` in `.fabrica/config.yml`.
 * **Why CONWIP matters:** Capping active backlog items at `3` keeps agents waiting on CI or peer reviews free to service Stage 1 Tier 2 peer reviews without causing merge-conflict storms, CI queue congestion, or GitHub API rate-limit pressure.
 
+To compare human priority with subsystem preference, follow the
+[controlled scheduling trial](./scheduling-trial.md). Upgrade the whole pool with
+`backlog.conflict_policy: off` before measuring. Do not tune CONWIP during the comparison.
+
 ### Observe authored PRs during foreground work
 
 Roll out [background reconciliation](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)

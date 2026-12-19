@@ -20,7 +20,8 @@ use fabrica_core::attempt::{
 };
 use fabrica_core::backlog::{BacklogMutation, DependencySource, WorkGraphCapabilities};
 use fabrica_core::config::{
-    CiContext, CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
+    CiContext, CliOverrides, EffectiveConflictPolicy, EnvOverrides, FabricaConfig,
+    GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
     ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiChecksSummary, CiReadMode,
@@ -1143,14 +1144,7 @@ impl IssueAgentRunner {
             }
             let claimed_at = self.ports.runtime.now_utc();
             let corr = self.issue_corr(live_issue.number, None);
-            self.emit_work_claimed(
-                &corr,
-                1,
-                live_issue.number,
-                live_issue.created_at,
-                None,
-                None,
-            );
+            self.emit_work_claimed(&corr, &live_issue, claimed_at, None, None);
 
             let subsystems = extract_subsystems_from_issue_body(&live_issue.body);
             self.start_observation(workers, Some(live_issue.number), None);
@@ -1790,17 +1784,12 @@ impl IssueAgentRunner {
                 .await
                 .ok()
                 .flatten();
-            let queue_wait_ms = triaged_at.or(verified_issue.created_at).and_then(|start| {
-                let ms = claimed_at.signed_duration_since(start).num_milliseconds();
-                u64::try_from(ms).ok()
-            });
             self.emit_work_claimed(
                 &claim_corr,
-                3,
-                candidate.issue_number,
-                verified_issue.created_at,
+                &verified_issue,
+                claimed_at,
+                Some(&selection),
                 triaged_at,
-                queue_wait_ms,
             );
             self.start_observation(workers, Some(verified_issue.number), None);
             return Ok(Box::pin(self.execute_claimed_issue(
@@ -4203,30 +4192,44 @@ impl IssueAgentRunner {
     fn emit_work_claimed(
         &self,
         corr: &CorrelationContext,
-        tier: u8,
-        target_number: u64,
-        issue_created_at: Option<DateTime<Utc>>,
+        issue: &AgentIssue,
+        claimed_at: DateTime<Utc>,
+        selection: Option<&tier3::Selection<'_>>,
         triaged_at: Option<DateTime<Utc>>,
-        queue_wait_ms: Option<u64>,
     ) {
         let mut fields = Map::new();
-        fields.insert("tier".to_string(), json!(tier));
         fields.insert("target_type".to_string(), json!("issue"));
-        fields.insert("target_number".to_string(), json!(target_number));
-        if let Some(created) = issue_created_at {
+        fields.insert("target_number".to_string(), json!(issue.number));
+        if let Some(created) = issue.created_at {
             fields.insert("issue_created_at".to_string(), json!(created));
         }
-        if let Some(triaged) = triaged_at {
-            fields.insert("triaged_at".to_string(), json!(triaged));
-        }
-        if let Some(wait_ms) = queue_wait_ms {
-            fields.insert("queue_wait_ms".to_string(), json!(wait_ms));
+        if let Some(selection) = selection {
+            let policy = match selection.policy {
+                EffectiveConflictPolicy::Off => "off",
+                EffectiveConflictPolicy::Prefer { .. } => "prefer",
+            };
+            fields.insert("tier".into(), json!(3));
+            fields.insert("conflict_policy".into(), json!(policy));
+            fields.insert(
+                "reordered".into(),
+                json!(selection.target.issue_number != selection.first),
+            );
+            if let Some(triaged) = triaged_at {
+                fields.insert("triaged_at".into(), json!(triaged));
+            }
+            if let Some(start) = triaged_at.or(issue.created_at)
+                && let Ok(wait_ms) = u64::try_from((claimed_at - start).num_milliseconds())
+            {
+                fields.insert("queue_wait_ms".into(), json!(wait_ms));
+            }
+        } else {
+            fields.insert("tier".into(), json!(1));
         }
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::WORK_CLAIMED,
             corr,
-            self.ports.runtime.now_utc(),
+            claimed_at,
             fields,
         ));
     }

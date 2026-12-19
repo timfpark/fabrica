@@ -45,7 +45,7 @@ The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decom
 
 Omit `backlog.conflict_policy` or set it to `off` (the default) to keep human priority among eligible issues, with no extra scheduling reads or writes. No onboarding, permissions or labels are required.
 
-The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline](./adrs/0035-subsystem-aware-backlog-selection.md#production-experiment). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
+The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline and human approval](./scheduling-trial.md). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
 
 Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check.
 
