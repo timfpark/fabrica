@@ -480,6 +480,191 @@ fn repository_review_detects_clipping_even_when_rendered_bytes_fit() {
     }
 }
 
+fn review_preview(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fabrica"));
+    cmd.current_dir(root).args([
+        "render-prompt",
+        "--stage",
+        "review",
+        "--issue",
+        "10",
+        "--pr",
+        "42",
+        "--log-format",
+        "json",
+    ]);
+    cmd
+}
+
+#[test]
+fn cli_render_prompt_worktree_selects_local_guides_and_appends_only() {
+    let (_tmp, repo, _) = seed_git_repo();
+    let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+    write("AGENTS.md", "Edited root");
+    write("src/AGENTS.md", "Edited source guide");
+    write(".github/copilot-instructions.md", "Edited global rules");
+    write(
+        ".github/instructions/rust.instructions.md",
+        "---\napplyTo: \"**/*.rs\"\n---\nEdited Rust rules",
+    );
+    std::fs::create_dir_all(repo.join("docs/adrs")).unwrap();
+    write("docs/adrs/README.md", "Edited ADR index");
+    write(".fabrica/prompts/review.append.md", "Edited stage appendix");
+    let preview = |args: &[&str]| {
+        let output = review_preview(&repo.join("src"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        (String::from_utf8(output.stdout).unwrap(), stderr)
+    };
+    let (default, _) = preview(&["--changed-file", "src/lib.rs"]);
+    let (origin, _) = preview(&["--source", "origin", "--changed-file", "src/lib.rs"]);
+    assert_eq!(origin, default);
+    assert!(origin.contains("Root agent conventions from main."));
+    assert!(origin.contains("Forbid unsafe."));
+    assert!(origin.contains("Check error paths carefully."));
+    assert!(!origin.contains("Edited"));
+
+    let (local, diagnostics) = preview(&["--source", "worktree", "--changed-file", "src/lib.rs"]);
+    assert!(diagnostics.contains("non-production"));
+    assert!(!local.contains("non-production"));
+    for expected in [
+        "Dry-run issue #10",
+        "Edited root",
+        "Edited source guide",
+        "Edited global rules",
+        "Edited Rust rules",
+        "Edited ADR index",
+        "Edited stage appendix",
+    ] {
+        assert!(local.contains(expected), "missing {expected}");
+    }
+    assert!(!local.contains("Check error paths carefully."));
+    std::fs::remove_file(repo.join(".fabrica/prompts/review.append.md")).unwrap();
+    let (other, _) = preview(&["--source", "worktree", "--changed-file", "docs/file.md"]);
+    assert!(other.contains("Edited global rules"));
+    assert!(!other.contains("Edited source guide"));
+    assert!(!other.contains("Edited Rust rules"));
+    assert!(!other.contains("Check error paths carefully."));
+}
+
+#[test]
+fn cli_render_prompt_worktree_uses_configured_templates_and_warns_on_clipping() {
+    let (_tmp, repo, _) = seed_git_repo();
+    let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+    write(
+        ".fabrica/config.yml",
+        "version: 1\nprompts:\n  dir: other\n",
+    );
+    write(
+        "preview.yml",
+        "version: 1\nprompts:\n  dir: custom/\n  budgets:\n    scoped_guides_bytes: 32\n",
+    );
+    std::fs::create_dir(repo.join("custom")).unwrap();
+    write(
+        "custom/review.md",
+        "Replacement {{issue_number}}\n{{scoped_guides}}",
+    );
+    write("custom/common.append.md", "Common {{stage}}");
+    write(
+        "custom/review.append.md",
+        "Stage {{pr_number}} synthetic_value",
+    );
+    let output = review_preview(&repo)
+        .env("GH_TOKEN", "synthetic_value")
+        .args([
+            "--source",
+            "worktree",
+            "--config",
+            "preview.yml",
+            "--changed-file",
+            "src/lib.rs",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let prompt = String::from_utf8(output.stdout).unwrap();
+    assert!(prompt.contains("Replacement 10"));
+    assert!(prompt.contains("Common review\n\nStage 42 [REDACTED]"));
+    assert!(prompt.contains("Output Contract (Immutable)"));
+    assert!(!prompt.contains("Forbid unsafe."));
+    assert!(!prompt.contains("prompt.truncated"));
+    let warning = stderr
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["event"] == "prompt.truncated")
+        .expect("structured truncation warning");
+    assert_eq!(warning["category"], "scoped_guides");
+    assert_eq!(warning["budget_bytes"], 32);
+    assert_eq!(warning["source"], "local-worktree (non-production)");
+}
+
+#[test]
+fn cli_render_prompt_worktree_rejects_unsafe_inputs_and_redacts_errors() {
+    let (tmp, repo, _) = seed_git_repo();
+    let reject = |root: &Path, args: &[&str], reason: &str| {
+        let output = review_preview(root)
+            .env("GH_TOKEN", "synthetic_placeholder")
+            .args(["--source", "worktree"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!error.contains("synthetic_placeholder"));
+        assert!(error.contains(reason), "{error}");
+    };
+    reject(tmp.path(), &[], "repository");
+    reject(&repo, &["--changed-file", "../src/lib.rs"], "changed_files");
+    for dir in ["../outside", "/absolute", ".git/prompts", "C:\\outside"] {
+        std::fs::write(
+            repo.join("bad.yml"),
+            format!("version: 1\nprompts:\n  dir: '{dir}'\n"),
+        )
+        .unwrap();
+        reject(&repo, &["--config", "bad.yml"], "prompts.dir");
+    }
+    let template = repo.join(".fabrica/prompts/review.md");
+    std::fs::write(&template, "{{synthetic_placeholder}}").unwrap();
+    reject(&repo, &[], "[REDACTED]");
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&template).unwrap();
+        std::os::unix::fs::symlink(repo.join("AGENTS.md"), &template).unwrap();
+        reject(&repo, &[], "symlink");
+        std::os::unix::fs::symlink(tmp.path(), repo.join("linked")).unwrap();
+        std::fs::write(
+            repo.join("linked.yml"),
+            "version: 1\nprompts:\n  dir: linked/custom\n",
+        )
+        .unwrap();
+        reject(&repo, &["--config", "linked.yml"], "symlink");
+    }
+}
+
+#[test]
+fn cli_render_prompt_source_is_exclusive_to_synthetic_previews() {
+    let tmp = tempdir().unwrap();
+    for source in ["origin", "worktree"] {
+        let output = review_preview(tmp.path())
+            .args(["--fixture", "issue.json", "--source", source])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_fabrica"))
+        .args(["run", "--source", "worktree", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--source"));
+}
+
 #[test]
 fn cli_render_prompt_fixture_is_local_and_matches_budgeted_review_renderer() {
     let (tmp, repo, sha) = seed_git_repo();

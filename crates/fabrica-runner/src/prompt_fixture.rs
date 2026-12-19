@@ -48,10 +48,7 @@ pub fn render(
     let guides = load_preview_guides(root, stage, &ctx.issue_body, &ctx.changed_files)?;
     let root_guide = guides.agents_guide.as_ref().map(|_| "AGENTS.md");
     let index = guides.adr_index.as_ref().map(|_| "docs/adrs/README.md");
-    ctx.agents_guide = guides.agents_guide.unwrap_or_default();
-    ctx.adr_index = guides.adr_index.unwrap_or_default();
-    ctx.relevant_adrs = guides.relevant_adrs;
-    ctx.scoped_guide_sources = guides.scoped;
+    guides.apply_to(&mut ctx);
 
     let budgets = &loaded.config.prompts.budgets;
     let rendered = render_stage_prompt(stage, &ctx, &PromptOverrides::default(), budgets)
