@@ -4,16 +4,16 @@ use crate::projection::{
     runner_state_as_str,
 };
 use crate::query::{
-    EventsCursor, ISSUE_LIFECYCLE_SELECT, build_get_issue_lifecycles_batch_query,
-    build_list_agent_events_query, build_list_events_after_seq_query,
-    build_list_events_by_names_query, build_list_events_for_work_items_query,
-    build_list_fleet_agents_query, build_list_issue_lifecycles_query,
-    build_list_issue_participants_query, build_list_merged_issue_throughput_records_query,
-    build_query_execution_baselines_query, decode_events_cursor, issue_role_as_str,
-    issue_status_as_str, log_level_as_str, metric_kind_as_str, normalize_page_limit,
-    row_to_execution_baseline, row_to_fleet_state, row_to_github_timeline_event,
-    row_to_issue_lifecycle, row_to_issue_participant, row_to_merged_issue_throughput_record,
-    row_to_stored_event, u32_to_i32, u64_to_i64,
+    AGENT_FLEET_STATE_SELECT, EventsCursor, ISSUE_LIFECYCLE_SELECT,
+    build_get_issue_lifecycles_batch_query, build_list_agent_events_query,
+    build_list_events_after_seq_query, build_list_events_by_names_query,
+    build_list_events_for_work_items_query, build_list_fleet_agents_query,
+    build_list_issue_lifecycles_query, build_list_issue_participants_query,
+    build_list_merged_issue_throughput_records_query, build_query_execution_baselines_query,
+    decode_events_cursor, issue_role_as_str, issue_status_as_str, log_level_as_str,
+    metric_kind_as_str, normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
+    row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
+    row_to_merged_issue_throughput_record, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
 use crate::topology;
 use crate::watermark::acquire_ingest_seq_lock;
@@ -51,12 +51,6 @@ const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
 const SCHEDULE_REPAIR: &str =
     "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
-
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
-    host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
-    issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
-    heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
-    FROM agent_fleet_state";
 
 /// Configuration for [`PostgresTelemetryStore`].
 #[derive(Clone)]
@@ -1945,7 +1939,10 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         Box::pin(async move {
             let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
-            let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = $1 AND issue_number = $2");
+            let sql = format!(
+                "{} WHERE repo = $1 AND issue_number = $2",
+                ISSUE_LIFECYCLE_SELECT.as_str()
+            );
             let row = sqlx_core::query::query(&sql)
                 .bind(repo)
                 .bind(issue_num_i64)

@@ -1993,6 +1993,34 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     });
   });
 
+  it("ignores fleet updates after a 404 until a successful snapshot loads, even an empty one", async () => {
+    const agent = makeAgent();
+    let missing = true;
+    stubFetch((url) => {
+      if (!url.searchParams.has("repo")) return { agents: [agent] };
+      return missing ? new Response("{}", { status: 404 }) : { agents: [] };
+    });
+    render(
+      <MemoryRouter initialEntries={["/?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const alert = await screen.findByRole("alert");
+    const sse = StubEventSource.instances[0]!;
+    act(() => sse.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent }));
+    expect(alert).toHaveTextContent("Unable to load fleet agents (HTTP 404)");
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+
+    missing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await screen.findByText("No agents reporting for this scope");
+    act(() => sse.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, { agent }));
+    expect(screen.getByRole("article")).toHaveAccessibleName(
+      `${agent.agent} on ${agent.repo}`,
+    );
+  });
+
   it("resets to loading on scope changes and applies only matching frames when the scoped snapshot resolves", async () => {
     const alejandro = makeAgent({
       repo: "timfpark/fabrica",
