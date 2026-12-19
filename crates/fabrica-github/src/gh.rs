@@ -3209,6 +3209,25 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
+    pub(crate) async fn comment_issue_once(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<(), GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments");
+        let body = serde_json::json!({ "body": self.redact(body_markdown) });
+        self.request(
+            "POST",
+            &endpoint,
+            Some(&body),
+            false,
+            RequestPolicy::SingleAttempt,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional
     /// `ETag` polling on single-page responses and following all `Link` `rel="next"` pages.
     pub async fn list_assigned_open_issues(

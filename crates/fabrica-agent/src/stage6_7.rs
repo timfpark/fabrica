@@ -17,16 +17,19 @@ use fabrica_core::completion::{
     format_followup_issue_body, format_human_merge_handoff_comment,
     format_stage6_backlog_fallback_note, format_stage7_validation_failure_note,
     human_merge_approval_candidates, is_missing_workflows_permission_error,
-    non_negative_duration_ms, resolve_first_claimed_at_with_trace, touches_github_workflows,
+    non_negative_duration_ms, prior_handoff, resolve_first_claimed_at_with_trace,
+    touches_github_workflows,
 };
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrReview, PrReviewThread,
     are_required_approvals_met, build_stage7_followup_review_entries,
     count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
-    is_check_passing_conclusion, latest_check_runs_by_name, needs_pre_review_sync,
+    is_check_passing_conclusion, is_pr_mergeability_unknown, latest_check_runs_by_name,
+    needs_pre_review_sync,
 };
 use fabrica_core::copilot::IssueCreditBudget;
+use fabrica_core::marker::HoldPurpose;
 use fabrica_core::output::{OpenWorkCheck, OutputValidationContext, StageOutput};
 use fabrica_core::prompt::{CommentEntry, PromptContext, PromptError};
 use fabrica_core::stage::{Stage, StageId};
@@ -202,7 +205,7 @@ impl IssueAgentRunner {
         let kind = if manual_merge_only_reason.is_some() {
             HoldKind::ManualMerge
         } else {
-            HoldKind::Author
+            HoldKind::HumanMerge
         };
         self.apply_pr_hold(pr, &handoff_corr, kind).await?;
 
@@ -322,7 +325,15 @@ impl IssueAgentRunner {
         if !Self::can_advance_linked_issue(&issue, issue_number) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
-        if needs_pre_review_sync(&detail, self.config.merge.mode) {
+        let prior = prior_handoff(
+            &s6.pr_comments,
+            &self.ctx.agent_login,
+            issue_number,
+            pr_number,
+        );
+        if needs_pre_review_sync(&detail, self.config.merge.mode)
+            || (prior.is_some() && is_pr_mergeability_unknown(&detail))
+        {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
         if has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) {
@@ -346,32 +357,18 @@ impl IssueAgentRunner {
                 .await?;
             return Ok(awaiting_review());
         }
-        let runs = self
-            .read_ci_checks(&pr.head_sha, CiReadMode::Uncached)
-            .await?;
-        if self.head_ci(&pr.head_sha, &runs).status != CiCheckStatus::Passed {
-            return Ok(Stage6a::Stop(CycleOutcome::Idle));
-        }
-        let mut checks = BTreeSet::new();
-        for check in latest_check_runs_by_name(&runs) {
-            if check.name.trim().is_empty()
-                || !is_check_completed(check)
-                || !is_check_passing_conclusion(check.conclusion.as_deref())
-            {
-                return Ok(Stage6a::Stop(CycleOutcome::Idle));
-            }
-            checks.insert((check.kind, check.name.trim().to_ascii_lowercase()));
-        }
+        let checks = self.passing_merge_checks(&pr.head_sha).await?;
         // Without a review label Tier 1c resumes the CI watch on the next cycle.
         if checks.is_empty() || previous.is_some_and(|prior| !prior.checks.is_subset(&checks)) {
             return Ok(Stage6a::Stop(CycleOutcome::Idle));
         }
-        let gate = evaluate_human_merge_gate(
+        let mut gate = evaluate_human_merge_gate(
             paths,
             &self.config.merge.require_human_paths,
             &pr.labels,
             &issue.labels,
         );
+        gate.requires_human_merge |= prior.is_some();
         let approver = if gate.requires_human_merge {
             self.resolve_authorized_human_merge_approver(author, &pr.head_sha, &reviews)
                 .await?
@@ -386,6 +383,27 @@ impl IssueAgentRunner {
             gate,
             approver,
         }))
+    }
+
+    pub(crate) async fn passing_merge_checks(
+        &self,
+        head: &str,
+    ) -> Result<BTreeSet<(CiCheckKind, String)>, AgentPortError> {
+        let runs = self.read_ci_checks(head, CiReadMode::Uncached).await?;
+        let mut checks = BTreeSet::new();
+        if self.head_ci(head, &runs).status != CiCheckStatus::Passed {
+            return Ok(checks);
+        }
+        for check in latest_check_runs_by_name(&runs) {
+            if check.name.trim().is_empty()
+                || !is_check_completed(check)
+                || !is_check_passing_conclusion(check.conclusion.as_deref())
+            {
+                return Ok(BTreeSet::new());
+            }
+            checks.insert((check.kind, check.name.trim().to_ascii_lowercase()));
+        }
+        Ok(checks)
     }
 
     /// Executes Stage 6 and, after a confirmed merge, Stage 7.
@@ -412,7 +430,13 @@ impl IssueAgentRunner {
             let _ = s6.feature_worktree.cleanup();
             return Err(AgentPortError::Git("Missing PR changed-path evidence".into()).into());
         }
-        let workflows = touches_github_workflows(paths);
+        let workflows = touches_github_workflows(paths)
+            || prior_handoff(
+                &s6.pr_comments,
+                &self.ctx.agent_login,
+                s6.issue.number,
+                pr_number,
+            ) == Some(HoldPurpose::ManualOnly);
         let mut evidence = match self.read_stage6a(&mut s6, paths, None).await? {
             Stage6a::Stop(outcome) => {
                 let _ = s6.feature_worktree.cleanup();

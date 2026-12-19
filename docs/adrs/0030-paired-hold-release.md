@@ -9,7 +9,7 @@ subsystems:
 
 ## Decision summary
 
-* Status: Accepted (2026-12-18); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (paired escalation and Tier 1c discovery), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (human reset and recovery telemetry) and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (Tier 1 paired hold receipt).
+* Status: Accepted (2026-12-18); amends [ADR 0002](./0002-issue-agent-lifecycle.md) (paired escalation and Tier 1c discovery), amends [ADR 0003](./0003-stage-prompts-contracts-observability.md) (human reset and recovery telemetry) and amends [ADR 0016](./0016-github-marker-protocol-and-trust-boundary-security-model.md) (Tier 1 paired hold receipt); amended 2026-12-19 by [ADR 0038](./0038-stale-human-handoffs.md).
 * Subsystems: `agent`
 * Only the foreground PR author may remove the matching issue `needs-human` after an authorized PR release. The removal is neither approval nor permission to merge.
 * Require native label event IDs and one matching trusted PR receipt. Missing or ambiguous evidence requires [operator recovery](../operations.md#releasing-a-paired-hold).
@@ -24,7 +24,7 @@ For a Stage 4 or 5 escalation or an automation-eligible Stage 6 handoff, compare
 <!-- fabrica:paired-hold v=1 pr=95 issue=12 head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa pr_event=9500 issue_event=1200 -->
 ```
 
-Use the shared ADR 0016 formatter and Markdown parser, including the 1,024-byte line limit and exclusion of fenced or indented code, quotations and multiline comments. Require the canonical comment from the authoring runner or an explicitly trusted peer who applied both labels. Reconstruct its fields from the live PR, issue and event IDs. Reject malformed, untrusted and out-of-scope markers with `marker.rejected`. A failed receipt must not prevent escalation. Manual-only merges get no receipt.
+Use the shared ADR 0016 formatter and Markdown parser, including the 1,024-byte line limit and exclusion of fenced or indented code, quotations and multiline comments. Require the canonical comment from the authoring runner or an explicitly trusted peer who applied both labels. Reconstruct its fields from the live PR, issue and event IDs. Reject malformed, untrusted and out-of-scope markers with `marker.rejected`. A failed receipt must not prevent escalation. Manual-only merges get no release receipt; [ADR 0038](./0038-stale-human-handoffs.md) permits observation only.
 
 Before queue handling or convergence, require an open authored non-fork PR targeting the default branch, one unambiguous local closing link and an open held issue other than the backlog. Use native closing references when available, otherwise local closing keywords. Branch alone is insufficient. Another open PR linked to the issue blocks release.
 

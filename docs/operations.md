@@ -935,6 +935,14 @@ be filed. A skipped discovery emits `issue.completed` with
 
 [Paired release](./adrs/0030-paired-hold-release.md) is automatic for new eligible escalations. It needs no new scopes, labels, settings or onboarding. Upgrade the pool together; the author must trust the escalating peer via `agents.trusted_logins`.
 
+### Repairing a stale human handoff
+
+With direct merges and the Issue backlog, the foreground author checks one held PR per minute at most, rotating across PRs. No new permissions, labels or provisioning are needed. Verify `pr.handoff_check` in the runner log. A confirmed conflict or required update changes the unowned row to `Human merge blocked: PR #N needs base sync` and posts **Human merge blocked** on the PR once for that head and hold. An unknown result, a clean base advance or an unverifiable pair is not a conflict.
+
+1. Check both timelines, the closing issue, the reported head and the current base. **Do not approve a conflicting head.** Leave independent pauses and `needs-clarification` intact. For a manual-only workflow handoff, coordinate repair and manual merge with the owner; there is no paired release.
+2. To authorize normal convergence including Stage 5c, a non-author human outside the pool with current write, maintain or admin access removes only `needs-human` on the PR. Follow [paired release](#releasing-a-paired-hold) if the issue stays held. Never dismiss reviews or remove `require-human-merge`.
+3. Check the sync result and local checks, then wait for fresh CI and peer review. The author restores readiness only after verifying recovery. Review and approve the **new SHA** before releasing a new handoff for merge. CODEOWNERS and manual gates still apply. See [ADR 0038](./adrs/0038-stale-human-handoffs.md).
+
 ## 9. Two-agent bootstrap verification
 
 ### Automated full Stages 1–7 verification suite
