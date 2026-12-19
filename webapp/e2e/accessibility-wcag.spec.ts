@@ -81,6 +81,7 @@ async function waitForRouteSettled(
   if (route.isKpisView === true) {
     await expect(page.getByTestId("conwip-capacity-bar")).toBeVisible();
     await expect(page.getByTestId("throughput-bar-chart")).toBeVisible();
+    await expect(page.getByTestId("productivity-inspector")).toBeVisible();
     await expect(page.getByTestId("phase-wait-inspector")).toBeVisible();
     await expect(
       page

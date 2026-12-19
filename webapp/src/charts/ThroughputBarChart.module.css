@@ -140,6 +140,17 @@
   fill: var(--color-throughput-autonomous);
 }
 
+.trendLine,
+.isolatedPoint {
+  stroke: var(--color-accent);
+  stroke-width: 2;
+  fill: var(--color-surface);
+}
+
+.trendPoint {
+  fill: var(--color-accent);
+}
+
 .barHuman {
   fill: var(--color-throughput-human);
 }

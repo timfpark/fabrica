@@ -1,277 +1,289 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { apiClient } from "../../api/client";
+import type { components } from "../../api/client";
 import { ThroughputBarChart } from "../../charts/ThroughputBarChart";
 import {
   DAY_BUCKET_DISABLED_TOOLTIP,
   HOUR_BUCKET_DISABLED_TOOLTIP,
+  isThroughputBucketAllowed,
+  MAX_THROUGHPUT_BUCKETS,
   resolveThroughputBucketState,
   THROUGHPUT_BUCKET_OPTIONS,
 } from "../../charts/throughputGeometry";
-import type {
-  ThroughputBucketUnit,
-  ThroughputSeriesResponse,
-} from "../../charts/throughputGeometry";
+import type { ThroughputBucketUnit } from "../../charts/throughputGeometry";
 import { Panel, StateNotice } from "../../components";
 import { cx } from "../../lib/cx";
+import type { FilterState, TimeBounds } from "../../lib/filters";
 import { useShell } from "../../shell/ShellContext";
-import { buildThroughputScopeKey } from "./kpiHelpers";
+import { buildKpisScopeKey } from "./kpiHelpers";
+import { ProductivityPanel } from "./ProductivityPanel";
+import { useTrendRead } from "./useTrendRead";
 import styles from "./KpisPage.module.css";
 
-interface ThroughputPanelState {
-  readonly key: string;
-  readonly series: ThroughputSeriesResponse | null;
-  readonly error: string | null;
-}
+const DAY = 86_400_000;
+const units = [
+  ...THROUGHPUT_BUCKET_OPTIONS,
+  { value: "month", label: "Calendar month" },
+] as const;
+const views = [
+  { value: null, label: "Unsmoothed", days: 0 },
+  { value: "7d", label: "Trailing 7 days", days: 7 },
+  { value: "30d", label: "Trailing 30 days", days: 30 },
+] as const;
 
-async function fetchThroughputSeries(
-  repo: string | null,
-  agent: string | null,
-  from: string,
-  to: string,
-  bucket: ThroughputBucketUnit,
-): Promise<{
-  readonly data: ThroughputSeriesResponse | null;
-  readonly notFound: boolean;
-  readonly error: string | null;
-}> {
-  const query: {
-    repo?: string;
-    agent?: string;
-    from?: string;
-    to?: string;
-    bucket?: ThroughputBucketUnit;
-  } = {
-    from,
-    to,
+function trendSettings(
+  filters: FilterState,
+  params: URLSearchParams,
+  { from, to }: TimeBounds,
+) {
+  const duration = Date.parse(to) - Date.parse(from);
+  const available = duration > 0 && duration <= 90 * DAY;
+  const requested = params.get("bucket");
+  const raw = resolveThroughputBucketState(filters, requested);
+  // Raw throughput includes the end instant; productivity excludes it.
+  const activeHour =
+    available &&
+    Math.ceil(Date.parse(to) / 3_600_000) -
+      Math.floor(Date.parse(from) / 3_600_000) <=
+      MAX_THROUGHPUT_BUCKETS;
+  const bucket: TrendBucket =
+    requested === "month" && available
+      ? "month"
+      : requested === "hour" && activeHour
+        ? "hour"
+        : raw.effectiveBucket;
+  const rawBucket = bucket === "month" ? "week" : raw.effectiveBucket;
+  const rolling =
+    views.find(
+      (view) =>
+        view.value === params.get("rolling") &&
+        available &&
+        duration >= view.days * DAY,
+    )?.value ?? null;
+  return {
     bucket,
+    rawBucket,
+    rolling,
+    duration,
+    available,
+    defaultBucket: raw.defaultBucket,
+    disabled: {
+      hour:
+        raw.hourDisabled && !activeHour ? HOUR_BUCKET_DISABLED_TOOLTIP : null,
+      day: raw.dayDisabled ? DAY_BUCKET_DISABLED_TOOLTIP : null,
+      week: isThroughputBucketAllowed(filters, "week")
+        ? null
+        : "Week view supports up to 366 buckets",
+      month: available
+        ? null
+        : "Calendar months require a nonempty window of at most 90 days",
+    },
   };
-  if (repo !== null) {
-    query.repo = repo;
-  }
-  if (agent !== null) {
-    query.agent = agent;
-  }
-
-  try {
-    const result = await apiClient.GET("/v1/kpis/throughput", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return { data: result.data, notFound: false, error: null };
-    }
-    return {
-      data: null,
-      notFound: result.response.status === 404,
-      error: `Unable to load delivery throughput (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      data: null,
-      notFound: false,
-      error: "Unable to reach /v1/kpis/throughput telemetry endpoint",
-    };
-  }
 }
 
 export function ThroughputPanel() {
-  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
-  const [searchParams, setSearchParams] = useSearchParams();
-
-  const rawBucketParam = searchParams.get("bucket");
-  const bucketState = useMemo(
-    () => resolveThroughputBucketState(filters, rawBucketParam),
-    [filters, rawBucketParam],
-  );
-
-  // Clean up redundant (equals default) or invalid/disallowed `?bucket=` params.
-  useEffect(() => {
-    if (!bucketState.needsUrlClear) {
-      return;
-    }
-    setSearchParams(
-      (prev) => {
-        if (!prev.has("bucket")) {
-          return prev;
-        }
-        const next = new URLSearchParams(prev);
-        next.delete("bucket");
-        return next;
-      },
-      { replace: true },
-    );
-  }, [bucketState.needsUrlClear, setSearchParams]);
-
-  const currentScopeKey = useMemo(
-    () => buildThroughputScopeKey(filters, bucketState.effectiveBucket),
-    [filters, bucketState.effectiveBucket],
-  );
-
-  const [panelState, setPanelState] = useState<ThroughputPanelState | null>(
-    null,
-  );
-
-  const isCurrentScope = panelState?.key === currentScopeKey;
-  const activeSeries = isCurrentScope ? panelState.series : null;
-  const activeError = isCurrentScope ? panelState.error : null;
-  const isLoading = !isCurrentScope;
-
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-
-  const loadThroughput = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentScopeKey;
-    const { from, to } = getTimeBounds();
-
-    return fetchThroughputSeries(
-      filters.repo,
-      filters.agent,
-      from,
-      to,
-      bucketState.effectiveBucket,
-    ).then((result) => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      setPanelState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            series: result.data,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          series: retainPrevious ? prev.series : null,
-          error: result.error,
-        };
-      });
-    });
-  }, [
-    currentScopeKey,
-    filters.repo,
-    filters.agent,
-    getTimeBounds,
-    bucketState.effectiveBucket,
-  ]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadThroughput();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-    };
-  }, [loadThroughput]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadThroughput();
-    });
-  }, [subscribeToRefresh, loadThroughput]);
-
-  const handleSelectBucket = useCallback(
-    (nextUnit: ThroughputBucketUnit) => {
+  const { filters, searchParams, getTimeBounds } = useShell();
+  const [, setSearchParams] = useSearchParams();
+  const scopeKey = buildKpisScopeKey(filters);
+  const bounds = getTimeBounds();
+  const settings = trendSettings(filters, searchParams, bounds);
+  const { bucket, defaultBucket, rolling, disabled, available, duration } =
+    settings;
+  const urlBucket = bucket === defaultBucket ? null : bucket;
+  const update = useCallback(
+    (unit: string | null, view: string | null, replace = false) => {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          if (nextUnit === bucketState.defaultBucket) {
-            next.delete("bucket");
-          } else {
-            next.set("bucket", nextUnit);
-          }
+          if (unit) next.set("bucket", unit);
+          else next.delete("bucket");
+          if (view) next.set("rolling", view);
+          else next.delete("rolling");
           return next;
         },
-        { replace: false },
+        { replace },
       );
     },
-    [bucketState.defaultBucket, setSearchParams],
+    [setSearchParams],
   );
-
-  const handleRetry = useCallback(() => {
-    setPanelState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.series !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    void loadThroughput();
-  }, [currentScopeKey, loadThroughput]);
+  useEffect(() => {
+    if (
+      urlBucket !== searchParams.get("bucket") ||
+      rolling !== searchParams.get("rolling")
+    ) {
+      update(urlBucket, rolling, true);
+    }
+  }, [searchParams, urlBucket, rolling, update]);
 
   return (
-    <Panel
-      title="Delivery Throughput"
-      subtitle="UTC time-bucketed merged pull requests split into autonomous and human-merged deliveries"
-      actions={
+    <>
+      <div className={styles["bandHeader"]}>
+        <span>UTC buckets</span>
         <fieldset
           className={styles["unitSelector"]}
           aria-label="Throughput time unit"
         >
-          {THROUGHPUT_BUCKET_OPTIONS.map((option) => {
-            const isSelected = bucketState.effectiveBucket === option.value;
-            const isDisabled =
-              (option.value === "hour" && bucketState.hourDisabled) ||
-              (option.value === "day" && bucketState.dayDisabled);
-            const disabledTooltip =
-              option.value === "hour" && bucketState.hourDisabled
-                ? HOUR_BUCKET_DISABLED_TOOLTIP
-                : option.value === "day" && bucketState.dayDisabled
-                  ? DAY_BUCKET_DISABLED_TOOLTIP
-                  : undefined;
-
-            return (
-              <button
-                key={option.value}
-                type="button"
-                className={cx(
-                  styles["unitButton"],
-                  isSelected && styles["unitButtonActive"],
-                )}
-                aria-pressed={isSelected}
-                disabled={isDisabled}
-                title={disabledTooltip}
-                onClick={() => handleSelectBucket(option.value)}
-              >
-                {option.label}
-              </button>
-            );
-          })}
+          {units.map(({ value, label }) => (
+            <button
+              type="button"
+              key={value}
+              className={cx(
+                styles["unitButton"],
+                bucket === value && styles["unitButtonActive"],
+              )}
+              aria-pressed={bucket === value && !disabled[value]}
+              disabled={!!disabled[value]}
+              title={disabled[value] ?? undefined}
+              onClick={() =>
+                update(value === defaultBucket ? null : value, rolling)
+              }
+            >
+              {label}
+            </button>
+          ))}
         </fieldset>
-      }
+        <fieldset
+          className={styles["unitSelector"]}
+          aria-label="Scorecard trend"
+        >
+          {views.map(({ value, label, days }) => (
+            <button
+              type="button"
+              key={label}
+              className={cx(
+                styles["unitButton"],
+                rolling === value && styles["unitButtonActive"],
+              )}
+              aria-pressed={rolling === value}
+              disabled={!available || duration < days * DAY}
+              onClick={() => update(urlBucket, value)}
+            >
+              {label}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+      <p className={styles["scopeNote"]}>
+        Up to 366 UTC buckets. Weeks start Monday. Trailing views need a full
+        lookback inside the window and apply only to scorecard trends. Raw
+        delivery stays unsmoothed.
+        {bucket === "month" &&
+          " Raw delivery uses weeks because it does not support calendar months."}
+        {bucket === "hour" &&
+          settings.rawBucket === "day" &&
+          " Raw delivery uses days because counting the end instant would exceed 366 hours."}
+        {searchParams.has("model") &&
+          " Model filter not applied: both throughput measures cover all models. Mixed execution has no unique model-hour."}
+      </p>
+      <TrendPanels key={scopeKey} initialBounds={bounds} {...settings} />
+    </>
+  );
+}
+
+export type TrendScope = TimeBounds & { repo?: string; agent?: string };
+export type TrendBucket = components["schemas"]["ActiveBucketUnit"];
+
+function TrendPanels({
+  initialBounds,
+  bucket,
+  rawBucket,
+  rolling,
+  available,
+  disabled,
+}: ReturnType<typeof trendSettings> & { initialBounds: TimeBounds }) {
+  const {
+    filters: { repo, agent },
+    getTimeBounds,
+    subscribeToRefresh,
+  } = useShell();
+  const [bounds, setBounds] = useState(initialBounds);
+  useEffect(
+    () =>
+      subscribeToRefresh((reason) => {
+        if (reason !== "initial" && reason !== "scope_change")
+          setBounds(getTimeBounds());
+      }),
+    [getTimeBounds, subscribeToRefresh],
+  );
+  const scope = useMemo(
+    () => ({
+      ...bounds,
+      ...(repo && { repo }),
+      ...(agent && { agent }),
+    }),
+    [bounds, repo, agent],
+  );
+  return (
+    <>
+      {available ? (
+        <ProductivityPanel
+          key={`${bucket}:${rolling}`}
+          scope={scope}
+          bucket={bucket}
+          rolling={rolling}
+        />
+      ) : (
+        <StateNotice
+          kind="empty"
+          title="Productivity unavailable"
+          description="Choose a nonempty window of at most 90 days for productivity and calendar months."
+        />
+      )}
+      {disabled[rawBucket] ? (
+        <StateNotice
+          kind="empty"
+          title="Delivery throughput unavailable"
+          description="Narrow the range to at most 366 UTC weeks."
+        />
+      ) : (
+        <RawThroughput key={rawBucket} scope={scope} bucket={rawBucket} />
+      )}
+    </>
+  );
+}
+
+function RawThroughput({
+  scope,
+  bucket,
+}: {
+  scope: TrendScope;
+  bucket: ThroughputBucketUnit;
+}) {
+  const read = useCallback(
+    () =>
+      apiClient.GET("/v1/kpis/throughput", {
+        params: { query: { ...scope, bucket } },
+      }),
+    [scope, bucket],
+  );
+  const { data, error, retry } = useTrendRead(read);
+  return (
+    <Panel
+      title="Delivery Throughput"
+      subtitle={`Merged pull requests per elapsed ${bucket}, split into autonomous and human-merged deliveries`}
     >
-      {isLoading ? (
-        <StateNotice
-          kind="loading"
-          title="Loading delivery throughput"
-          description="Fetching UTC bucketed merge throughput from /v1/kpis/throughput."
-        />
-      ) : activeSeries === null && activeError !== null ? (
-        <StateNotice
-          kind="error"
-          title="Unable to load delivery throughput"
-          description={activeError}
-          onRetry={handleRetry}
-        />
-      ) : activeSeries !== null ? (
-        <div className={styles["sectionStack"]}>
-          {activeError !== null ? (
-            <StateNotice
-              kind="error"
-              title="Delivery throughput refresh failed"
-              description={activeError}
-              onRetry={handleRetry}
-            />
-          ) : null}
-          <ThroughputBarChart series={activeSeries} />
-        </div>
-      ) : null}
+      <div className={styles["sectionStack"]}>
+        {error && (
+          <StateNotice
+            kind="error"
+            title={
+              data
+                ? "Delivery throughput refresh failed"
+                : "Unable to load delivery throughput"
+            }
+            description={error}
+            onRetry={retry}
+          />
+        )}
+        {data ? (
+          <ThroughputBarChart series={data} />
+        ) : (
+          !error && (
+            <StateNotice kind="loading" title="Loading delivery throughput" />
+          )
+        )}
+      </div>
     </Panel>
   );
 }

@@ -15,6 +15,7 @@ import {
   EVENT_SOURCE_OPEN,
   SSE_EVENT_FLEET_UPDATED,
   SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_STREAM_RESYNC_REQUIRED,
   SSE_EVENT_TELEMETRY_EVENT,
 } from "../../api/stream";
 import { App } from "../../App";
@@ -397,7 +398,46 @@ function makeThroughputSeries(
   };
 }
 
+type ActiveSeries = components["schemas"]["ActiveThroughputSeries"];
+type ActiveSample = components["schemas"]["ActiveThroughputSample"];
+const activePath = "/v1/kpis/active-throughput";
+function sample(overrides: Partial<ActiveSample> = {}): ActiveSample {
+  return {
+    from: "2026-12-01T00:00:00Z",
+    to: "2026-12-08T00:00:00Z",
+    active_agents: 1,
+    active_agent_hours: 4,
+    author_hours: 4,
+    reviewer_hours: 0,
+    autonomous_merged_prs: 2,
+    human_merged_prs: 0,
+    autonomous_share: 1,
+    unknown_merger: 0,
+    unknown_author: 0,
+    untracked_merges: 0,
+    missing_intervals: 0,
+    prs_per_active_agent_hour: 0.5,
+    ...overrides,
+  };
+}
+
+function activeSeries(overrides: Partial<ActiveSeries> = {}): ActiveSeries {
+  return {
+    bucket: "day",
+    from: "2026-12-01T00:00:00Z",
+    to: "2026-12-08T00:00:00Z",
+    observed_at: "2026-12-08T00:00:00Z",
+    evaluated: 0,
+    truncated: false,
+    revision: "snapshot",
+    buckets: [],
+    contributors: [],
+    ...overrides,
+  };
+}
+
 interface FetchStubOptions {
+  readonly active?: (url: URL) => Response | Promise<Response>;
   readonly kpis?: KpisSummaryResponse | number | Error;
   readonly throughput?: ThroughputSeriesResponse | number | Error;
   readonly reviews?: ReviewsEffectivenessResponse | number | Error;
@@ -437,6 +477,12 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
+        );
+      }
+
+      if (url.includes(activePath)) {
+        return Promise.resolve(
+          options.active?.(new URL(url)) ?? Response.json(activeSeries()),
         );
       }
 
@@ -550,6 +596,8 @@ function stubDynamicKpisFetch(
         );
       }
 
+      if (parsed.pathname === activePath)
+        return Promise.resolve(Response.json(activeSeries()));
       return Promise.resolve(handler(parsed));
     });
 
@@ -709,6 +757,409 @@ describe("KpisPage (/kpis)", () => {
     await waitFor(() => {
       expect(spy.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
     });
+  });
+
+  it("shows the same productivity when fleet size, merges and hours double", async () => {
+    stubKpisFetch({
+      active: ({ searchParams }) => {
+        const agents = searchParams.has("agent") ? 1 : 2;
+        const summary = sample({
+          active_agents: agents,
+          autonomous_merged_prs: agents * 2,
+          author_hours: agents * 4,
+          active_agent_hours: agents * 4,
+        });
+        return Response.json(activeSeries({ evaluated: agents * 3, summary }));
+      },
+    });
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    const all = await screen.findByTestId("productivity-summary");
+    expect(all).toHaveTextContent("0.50 autonomous PRs / active agent-hour");
+    expect(all).toHaveTextContent("4 autonomous merges / 8.00 measured hours");
+    expect(all).toHaveTextContent("2 active agents");
+    fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), {
+      target: { value: "octo-agent-alejandro[bot]" },
+    });
+    const single = await screen.findByTestId("productivity-summary");
+    expect(single).toHaveTextContent("0.50 autonomous PRs / active agent-hour");
+    expect(single).toHaveTextContent(
+      "2 autonomous merges / 4.00 measured hours",
+    );
+  });
+
+  it("separates measured zero from missing and zero exposure without fetching on inspection", async () => {
+    const { recordedUrls } = stubKpisFetch({
+      active: () =>
+        Response.json(
+          activeSeries({
+            evaluated: 12,
+            summary: sample({
+              missing_intervals: 1,
+              active_agent_hours: 12,
+              autonomous_merged_prs: 6,
+              prs_per_active_agent_hour: null,
+            }),
+            buckets: [
+              {
+                is_partial: true,
+                sample: sample({ to: "2026-12-02T00:00:00Z" }),
+              },
+              {
+                is_partial: false,
+                sample: sample({
+                  from: "2026-12-02T00:00:00Z",
+                  to: "2026-12-03T00:00:00Z",
+                  active_agent_hours: 0,
+                  prs_per_active_agent_hour: null,
+                }),
+              },
+              {
+                is_partial: false,
+                sample: sample({
+                  from: "2026-12-03T00:00:00Z",
+                  to: "2026-12-04T00:00:00Z",
+                  missing_intervals: 1,
+                  prs_per_active_agent_hour: null,
+                }),
+              },
+              {
+                is_partial: false,
+                sample: sample({
+                  from: "2026-12-04T00:00:00Z",
+                  autonomous_merged_prs: 0,
+                  prs_per_active_agent_hour: 0,
+                }),
+              },
+            ],
+          }),
+        ),
+    });
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    const summary = await screen.findByTestId("productivity-summary");
+    expect(summary).toHaveTextContent("Unavailable");
+    expect(summary).toHaveTextContent("1 missing interval");
+    const inspector = screen.getByTestId("productivity-inspector");
+    expect(inspector).toHaveTextContent("0.00 PRs / active agent-hour");
+    const chart = screen.getByRole("img", {
+      name: /autonomous PRs per active agent-hour/,
+    });
+    expect(chart.querySelectorAll("circle")).toHaveLength(2);
+    fireEvent.pointerOver(
+      within(chart).getByText(/Partial bucket/).parentElement!,
+    );
+    expect(inspector).toHaveTextContent("0.50 PRs / active agent-hour");
+    expect(inspector).toHaveTextContent("Sparse");
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "2" } });
+    expect(inspector).toHaveTextContent("Unavailable");
+    expect(inspector).toHaveTextContent("No measured hours");
+    fireEvent.click(screen.getByText("Productivity data table"));
+    expect(
+      screen.getByRole("table", { name: "Autonomous delivery by period" }),
+    ).toHaveTextContent("1 missing interval");
+    expect(recordedUrls.filter((url) => url.includes(activePath))).toHaveLength(
+      1,
+    );
+  });
+
+  it("uses the weighted rolling sample and pins paged contributors to its exact scope and revision", async () => {
+    const end = "2026-12-31T00:00:00Z";
+    const start = "2026-12-24T00:00:00Z";
+    const rolling = sample({
+      from: start,
+      to: end,
+      autonomous_merged_prs: 2,
+      active_agent_hours: 10,
+      prs_per_active_agent_hour: 0.2,
+    });
+    const calls: URLSearchParams[] = [];
+    stubKpisFetch({
+      active: ({ searchParams }) => {
+        calls.push(searchParams);
+        const details = searchParams.has("samples");
+        return Response.json(
+          activeSeries({
+            from: "2026-12-01T00:00:00Z",
+            to: end,
+            repo: "octo/demo",
+            agent: "peer[bot]",
+            evaluated: 5,
+            rolling: "7d",
+            summary: {
+              ...rolling,
+              from: "2026-12-01T00:00:00Z",
+              active_agent_hours: 14,
+              autonomous_merged_prs: 4,
+              prs_per_active_agent_hour: 4 / 14,
+            },
+            buckets: [
+              {
+                is_partial: true,
+                sample: sample({ to: "2026-12-03T00:00:00Z" }),
+              },
+              {
+                is_partial: false,
+                sample: sample({
+                  from: start,
+                  to: "2026-12-30T00:00:00Z",
+                  autonomous_merged_prs: 1,
+                  active_agent_hours: 1,
+                  prs_per_active_agent_hour: 1,
+                }),
+              },
+              {
+                is_partial: false,
+                sample: sample({
+                  from: "2026-12-30T00:00:00Z",
+                  to: end,
+                  autonomous_merged_prs: 1,
+                  active_agent_hours: 9,
+                  prs_per_active_agent_hour: 1 / 9,
+                }),
+                rolling,
+              },
+            ],
+            contributors: details
+              ? [
+                  {
+                    kind: "merge",
+                    repo: "octo/demo",
+                    pr_number: 73,
+                    issue_number: 12,
+                    merger: "autonomous",
+                    untracked: false,
+                  },
+                ]
+              : [],
+            next_cursor:
+              details && !searchParams.has("cursor") ? "next:25" : null,
+          }),
+        );
+      },
+    });
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?repo=octo/demo&agent=peer%5Bbot%5D&window=30d&rolling=7d&model=m",
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByTestId("productivity-inspector"),
+    ).toHaveTextContent("0.20 PRs / active agent-hour");
+    expect(screen.getByTestId("productivity-summary")).toHaveTextContent(
+      "0.29 autonomous PRs / active agent-hour",
+    );
+    expect(screen.getByText(/Model filter not applied/)).toBeVisible();
+    expect(calls[0]?.has("model")).toBe(false);
+    expect(calls[0]?.get("rolling")).toBe("7d");
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "1" } });
+    expect(screen.getByTestId("productivity-inspector")).toHaveTextContent(
+      "Insufficient lookback",
+    );
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "3" } });
+    expect(calls).toHaveLength(1);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Period contributors" }),
+    );
+    expect(
+      await screen.findByRole("link", { name: "Issue #12" }),
+    ).toHaveAttribute(
+      "href",
+      "/issues/12?repo=octo%2Fdemo&agent=peer%5Bbot%5D&window=30d&rolling=7d&model=m",
+    );
+    expect(screen.getByRole("link", { name: "PR #73" })).toHaveAttribute(
+      "href",
+      "https://github.com/octo/demo/pull/73",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next contributors" }));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(Object.fromEntries(calls[2]!)).toMatchObject({
+      revision: "snapshot",
+      sample_from: start,
+      sample_to: end,
+      cursor: "next:25",
+      from: "2026-12-01T00:00:00Z",
+      to: end,
+      rolling: "7d",
+      bucket: "day",
+      repo: "octo/demo",
+      agent: "peer[bot]",
+      samples: "merges",
+    });
+  });
+
+  it("keeps 90d calendar months and trailing selection across tabs without sending month to legacy throughput", async () => {
+    const { recordedUrls } = stubKpisFetch();
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByRole("button", { name: "Trailing 7 days" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "90d" }));
+    expect(screen.getByRole("button", { name: "Hour" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Calendar month" }));
+    fireEvent.click(screen.getByRole("button", { name: "Trailing 30 days" }));
+    await screen.findByText("No productivity evidence");
+    const params = new URL(
+      recordedUrls.filter((url) => url.includes(activePath)).at(-1)!,
+    ).searchParams;
+    expect(params.get("bucket")).toBe("month");
+    expect(params.get("rolling")).toBe("30d");
+    expect(
+      Date.parse(params.get("to")!) - Date.parse(params.get("from")!),
+    ).toBe(90 * 86_400_000);
+    expect(
+      recordedUrls.filter((url) => url.includes("/v1/kpis/throughput")).at(-1),
+    ).toContain("bucket=week");
+    fireEvent.click(screen.getByRole("link", { name: "Fleet" }));
+    expect(
+      screen.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("href", "/kpis?window=90d&bucket=month&rolling=30d");
+  });
+
+  it("preserves trend controls through SSE resync and clears stale evidence on same-scope 404", async () => {
+    vi.stubGlobal("EventSource", StubEventSource);
+    const calls: URLSearchParams[] = [];
+    stubKpisFetch({
+      active: ({ searchParams }) => {
+        calls.push(searchParams);
+        return calls.length === 1
+          ? Response.json(activeSeries({ evaluated: 4, summary: sample() }))
+          : new Response("{}", { status: calls.length === 2 ? 503 : 404 });
+      },
+    });
+    render(
+      <MemoryRouter
+        initialEntries={["/kpis?window=90d&bucket=month&rolling=7d"]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+    await screen.findByTestId("productivity-summary");
+    const resync = () =>
+      act(() =>
+        StubEventSource.instances
+          .at(-1)!
+          .emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+            reason: "replay_window_exceeded",
+            replay_window: 1000,
+          }),
+      );
+    resync();
+    expect(
+      await screen.findByText("Productivity refresh failed"),
+    ).toBeVisible();
+    expect(screen.getByTestId("productivity-summary")).toBeVisible();
+    resync();
+    expect(
+      await screen.findByText("Unable to load productivity"),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("productivity-summary"),
+    ).not.toBeInTheDocument();
+    expect(calls).toHaveLength(3);
+    for (const query of calls) {
+      expect(query.get("bucket")).toBe("month");
+      expect(query.get("rolling")).toBe("7d");
+    }
+  });
+
+  it("respects different API limits for custom ranges", async () => {
+    const { recordedUrls } = stubKpisFetch();
+    const view = render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-01-01T00:00:00Z&to=2026-01-16T06:00:00Z&bucket=hour",
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    await screen.findByText("No productivity evidence");
+    expect(recordedUrls.find((url) => url.includes(activePath))).toContain(
+      "bucket=hour",
+    );
+    expect(
+      recordedUrls.find((url) => url.includes("/v1/kpis/throughput")),
+    ).toContain("bucket=day");
+    view.unmount();
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-01-01T00:00:00Z&to=2026-06-01T00:00:00Z",
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Productivity unavailable")).toBeVisible();
+    expect(await screen.findByTestId("throughput-headline-rate")).toBeVisible();
+    expect(recordedUrls.filter((url) => url.includes(activePath))).toHaveLength(
+      1,
+    );
+  });
+
+  it("clears productivity on scope changes and ignores late results after failed and truncated reads", async () => {
+    let finish!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const loaded = () =>
+      Response.json(activeSeries({ evaluated: 4, summary: sample() }));
+    stubKpisFetch({
+      active: ({ searchParams }) => {
+        if (searchParams.has("agent"))
+          return Response.json(
+            activeSeries({ truncated: true, evaluated: 10000 }),
+          );
+        if (searchParams.get("repo") === "octo/demo") return delayed;
+        if (searchParams.has("repo"))
+          return new Response("{}", { status: 404 });
+        return loaded();
+      },
+    });
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("productivity-summary")).toBeVisible();
+    const repo = screen.getByRole("combobox", { name: "Repository" });
+    fireEvent.change(repo, { target: { value: "octo/demo" } });
+    expect(
+      screen.queryByTestId("productivity-summary"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(repo, { target: { value: "timfpark/fabrica" } });
+    expect(
+      await screen.findByText("Unable to load productivity"),
+    ).toBeVisible();
+    await act(async () => {
+      finish(loaded());
+      await delayed;
+    });
+    expect(
+      screen.queryByTestId("productivity-summary"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), {
+      target: { value: "octo-agent-alejandro[bot]" },
+    });
+    expect(await screen.findByText("Productivity truncated")).toBeVisible();
+    expect(
+      screen.queryByTestId("productivity-summary"),
+    ).not.toBeInTheDocument();
   });
 
   it("manages ?bucket= URL persistence, omits defaults, disables Hour over 366 buckets with tooltip, and falls back automatically", async () => {
@@ -1753,6 +2204,7 @@ describe("KpisPage (/kpis)", () => {
     });
 
     const endpoints = [
+      activePath,
       "/v1/kpis/summary",
       "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",
@@ -1813,6 +2265,7 @@ describe("KpisPage (/kpis)", () => {
     });
 
     const endpoints = [
+      activePath,
       "/v1/kpis/summary",
       "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",

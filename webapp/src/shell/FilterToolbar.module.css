@@ -74,6 +74,7 @@
 
 .windowButtons {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   padding: 0.125rem;
   gap: 0.125rem;
