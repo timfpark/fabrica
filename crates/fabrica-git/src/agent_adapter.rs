@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod security_review;
+
 const CONFIG_REL_PATH: &str = ".fabrica/config.yml";
 
 /// RAII [`WorktreeLease`] wrapping [`WorktreeGuard`].
@@ -382,6 +384,8 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
 
 #[cfg(test)]
 mod tests {
+    mod security_review;
+
     use super::*;
     use std::process::Command;
     use std::sync::Arc;
