@@ -1,12 +1,12 @@
+use crate::lifecycle_queries;
 use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
-    AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary, AgentsSummaryResponse,
-    FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, PaginationQuery,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status,
-    compute_fleet_liveness,
+    AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
+    IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -87,20 +87,6 @@ pub struct AgentAnalyticsService<S: TelemetryStore + ?Sized> {
 impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
     pub fn new(store: Arc<S>) -> Self {
         Self { store }
-    }
-
-    // A human merge can occur long after the author's last event. Bound merges by
-    // lifecycle recency, independently of the participation window used for work history.
-    async fn merged_issues(
-        &self,
-        range: TimeRangeQuery,
-    ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
-        let query = IssuesQuery {
-            role: range.agent.as_ref().map(|_| AgentRoleFilter::Author),
-            range,
-            statuses: vec![IssueLifecycleStatus::Merged],
-        };
-        crate::kpis::collect_all_issue_lifecycles(&*self.store, &query).await
     }
 
     /// Returns the cross-repo (when `query.repo` is `None`) or single-repo agent roster
@@ -192,7 +178,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
-        let merged = self.merged_issues(effective_query).await?;
+        let merged = lifecycle_queries::merged(&*self.store, effective_query).await?;
         let keys = merged
             .iter()
             .map(|lc| (lc.repo.clone(), lc.issue_number))
@@ -410,7 +396,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
-        for lc in self.merged_issues(effective_query).await? {
+        for lc in lifecycle_queries::merged(&*self.store, effective_query).await? {
             repo_map
                 .entry(lc.repo.clone())
                 .or_default()

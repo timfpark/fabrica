@@ -10,7 +10,7 @@ use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, RunnerState, compute_issue_trace_id};
 use fabrica_core::telemetry_api::{
     BoxFuture, IngestEventsRequest, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery,
 };
 use serde_json::{Map, json};
 use std::sync::Mutex;

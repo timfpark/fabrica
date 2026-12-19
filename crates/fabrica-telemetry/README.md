@@ -134,4 +134,12 @@ Services own event selection and presentation. KPI spend falls back to merged li
 
 Analytical query services in `fabrica-telemetry` compute aggregations in memory over time-bounded, event-name-filtered, and work-item-scoped reads (`TelemetryStore::list_events_by_names`, `TelemetryStore::list_events_for_work_items`, `TelemetryStore::get_issue_lifecycle`, `TelemetryStore::get_issue_lifecycles_batch`, `TelemetryStore::list_known_repos`, and related primitives) rather than pushing dialect-specific aggregation SQL down into both `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`. This keeps `TelemetryStore` compact, avoids duplicating aggregation SQL across SQLite and PostgreSQL, and keeps domain math directly testable against in-memory contract doubles.
 
+Agent analytics and KPI summaries use [shared lifecycle queries](./src/lifecycle_queries.rs).
+The store selects merged rows by repository, optional author and inclusive effective recency (`merged_at`, then `closed_at`, then `updated_at`).
+Selected traces retain their full history for merge attribution and phase reconstruction. Reconciled follow-ups use the completion window, with a batched ownership lookup for missing parents on agent slices.
+
+Live work selects only `in_progress`, `awaiting_review`, `awaiting_human_merge` and `escalated`, without a time cutoff.
+`active_work` and `active_conwip` respect the author filter. Repository capacity ignores it and reuses the same live rows when no author is selected.
+Analytics and reconciliation follow bounded pages to exhaustion. A store error or an empty or repeated continuation cursor fails the query instead of returning partial totals.
+
 **Performance revisit trigger:** Migrate hot analytical aggregations from in-memory filtered reads to SQL pushdown if p95 analytical query latency becomes a bottleneck on large PostgreSQL deployments.

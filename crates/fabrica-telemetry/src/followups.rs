@@ -99,7 +99,7 @@ pub(crate) async fn summary<S: TelemetryStore + ?Sized>(
     store: &S,
     query: &TimeRangeQuery,
     raw_events: &[StoredTelemetryEvent],
-    lifecycles: &[IssueLifecycleSummary],
+    merged: &[IssueLifecycleSummary],
 ) -> Result<FollowupSummary, TelemetryStoreError> {
     // Reconciled completions are emitted by the reconciler, not the delivery author.
     let reconciled = store
@@ -111,19 +111,41 @@ pub(crate) async fn summary<S: TelemetryStore + ?Sized>(
             },
         )
         .await?;
-    let owned = query.agent.as_deref().map(|author| {
-        lifecycles
+    let extra;
+    let mut owned = BTreeSet::new();
+    if let Some(author) = query.agent.as_deref()
+        && !reconciled.is_empty()
+    {
+        // A reconciled completion can land in the window long after its merge.
+        let mut missing: BTreeSet<_> = reconciled
             .iter()
-            .filter(|lc| lc.owner_agent.as_deref() == Some(author))
-            .map(|lc| (lc.repo.as_str(), lc.issue_number))
-            .collect::<BTreeSet<_>>()
-    });
+            .filter_map(|e| Some((e.record.repo.as_str(), e.record.issue_number?)))
+            .collect();
+        for lc in merged {
+            let key = (lc.repo.as_str(), lc.issue_number);
+            if missing.remove(&key) && lc.owner_agent.as_deref() == Some(author) {
+                owned.insert(key);
+            }
+        }
+        let keys: Vec<_> = missing
+            .into_iter()
+            .map(|(repo, n)| (repo.to_owned(), n))
+            .collect();
+        if !keys.is_empty() {
+            extra = store.get_issue_lifecycles_batch(&keys).await?;
+            for lc in extra.values() {
+                if lc.owner_agent.as_deref() == Some(author) {
+                    owned.insert((lc.repo.as_str(), lc.issue_number));
+                }
+            }
+        }
+    }
     let synthetic = reconciled.iter().filter(|event| {
         let rec = &event.record;
-        owned.as_ref().is_none_or(|keys| {
-            rec.issue_number
-                .is_some_and(|n| keys.contains(&(rec.repo.as_str(), n)))
-        })
+        query.agent.is_none()
+            || rec
+                .issue_number
+                .is_some_and(|n| owned.contains(&(rec.repo.as_str(), n)))
     });
     let mut summary = FollowupSummary::default();
     for parent in by_parent(raw_events.iter().chain(synthetic)) {

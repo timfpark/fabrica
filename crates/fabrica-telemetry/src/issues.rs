@@ -10,7 +10,7 @@ use fabrica_core::telemetry_api::{
     TimelinePhaseBreakdown, decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) fn stored_issue_breakdown(
@@ -38,34 +38,6 @@ pub(crate) fn stored_issue_breakdown(
         runner_events,
         github_events,
     })
-}
-
-pub(crate) async fn for_each_issue_lifecycle<S: TelemetryStore + ?Sized>(
-    store: &S,
-    query: &IssuesQuery,
-    page_size: usize,
-    mut visit: impl FnMut(IssueLifecycleSummary),
-) -> Result<(), TelemetryStoreError> {
-    let mut pagination = PaginationQuery {
-        limit: Some(page_size),
-        cursor: None,
-    };
-    let mut seen = HashSet::new();
-    loop {
-        let page = store.list_issue_lifecycles(query, &pagination).await?;
-        for lifecycle in page.issues {
-            visit(lifecycle);
-        }
-        let Some(next) = page.next_cursor else {
-            return Ok(());
-        };
-        if next.trim().is_empty() || !seen.insert(next.clone()) {
-            return Err(TelemetryStoreError::Query(
-                "issue lifecycle pagination returned an empty or repeated cursor".into(),
-            ));
-        }
-        pagination.cursor = Some(next);
-    }
 }
 
 /// Read-only query service for `GET /v1/issues` and `GET /v1/issues/{issue_number}/timeline`
