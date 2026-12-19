@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
-use fabrica_core::escalations::{EscalationSnapshot, EscalationStatus};
+use fabrica_core::escalations::{EscalationSnapshot, EscalationStatus, FleetEscalationPage};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, DiagnosticTarget, HostProfile, LogRecord, MAX_HEARTBEAT_ERROR_BYTES,
@@ -5452,6 +5452,148 @@ async fn fleet_ingest_commit_failure_rolls_back_without_notifying() {
             .is_empty()
     );
     assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn fleet_escalation_pages() {
+    async fn check(store: Arc<dyn TelemetryStore>) {
+        let now = dt("2026-12-14T12:00:00Z");
+        let repo = "test/pages";
+        for (r, agent) in [(repo, "a"), (repo, "b"), ("test/other", "a")] {
+            let state = make_fleet_state(r, agent, "run", RunnerState::Idle, None, now);
+            store.upsert_fleet_state(&state).await.unwrap();
+        }
+        let mut triggers = Vec::new();
+        let mut labels = Vec::new();
+        for (id, r, agent, issue, pr, minutes) in [
+            ("z-old", repo, "a", None, Some(11), 4),
+            ("c", repo, "a", Some(2), Some(12), 2),
+            ("a", repo, "a", None, Some(13), 2),
+            ("b", repo, "a", None, Some(14), 2),
+            ("new", repo, "a", Some(5), None, 1),
+            ("owner", repo, "b", None, Some(16), 1),
+            ("previous", repo, "a", None, Some(16), 3),
+            ("other", "test/other", "a", None, Some(11), 1),
+            ("unknown", repo, "a", Some(7), None, 1),
+            ("resolved", repo, "a", Some(8), None, 1),
+        ] {
+            let mut trigger = make_event(
+                id,
+                events::ESCALATION_TRIGGERED,
+                r,
+                agent,
+                now - Duration::minutes(minutes),
+                issue,
+                None,
+            );
+            trigger.pr_number = pr;
+            trigger.fields.insert("label".into(), json!("needs-human"));
+            triggers.push(trigger);
+            if !matches!(id, "unknown" | "previous") {
+                labels.push(StoredGitHubTimelineEvent {
+                    repo: r.into(),
+                    entity_type: if issue.is_some() { "issue" } else { "pr" }.into(),
+                    entity_number: issue.or(pr).unwrap(),
+                    github_event_id: format!("label-{id}"),
+                    event_type: "labeled".into(),
+                    label_name: Some("needs-human".into()),
+                    actor: None,
+                    pr_number: None,
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: now - Duration::minutes(5),
+                });
+            }
+        }
+        store.ingest_events(&triggers).await.unwrap();
+        store.upsert_github_timeline_events(&labels).await.unwrap();
+        store
+            .ingest_events(&[make_event(
+                "closed",
+                events::ISSUE_COMPLETED,
+                repo,
+                "b",
+                now,
+                Some(8),
+                None,
+            )])
+            .await
+            .unwrap();
+
+        let fleet = FleetLivenessService::new(store.clone());
+        let mut pagination = PaginationQuery {
+            limit: Some(2),
+            cursor: None,
+        };
+        let mut items = Vec::new();
+        for expected in [2, 2, 1] {
+            let page = fleet
+                .page_fleet_escalations(repo, "a", &pagination)
+                .await
+                .unwrap();
+            assert_eq!((page.total, page.issue_count), (5, 2));
+            assert_eq!(page.items.len(), expected);
+            items.extend(page.items);
+            pagination.cursor = page.next_cursor;
+            assert_eq!(pagination.cursor.is_some(), expected == 2);
+        }
+        let view = fleet
+            .list_fleet_agents(Some(repo), Some("a"), now)
+            .await
+            .unwrap();
+        assert_eq!(view.agents[0].outstanding_escalation_count, 5);
+        assert_eq!(view.agents[0].escalation.as_ref(), items.first());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "c", "b", "a", "z-old"]
+        );
+        assert_eq!(
+            (items[1].issue_number, items[1].pr_number),
+            (Some(2), Some(12))
+        );
+        assert!(items[2..].iter().all(|item| item.issue_number.is_none()));
+        for (r, agent, id) in [(repo, "b", "owner"), ("test/other", "a", "other")] {
+            let page = fleet
+                .page_fleet_escalations(r, agent, &pagination)
+                .await
+                .unwrap();
+            assert_eq!((page.total, page.issue_count), (1, 0));
+            assert_eq!(page.items[0].event_id, id);
+            assert!(page.next_cursor.is_none());
+        }
+
+        // A resolution between requests can empty the suffix, not the entire scope.
+        pagination.limit = Some(4);
+        pagination.cursor = fleet
+            .page_fleet_escalations(repo, "a", &pagination)
+            .await
+            .unwrap()
+            .next_cursor;
+        let mut merged = make_event("merge", events::PR_MERGED, repo, "b", now, None, None);
+        merged.pr_number = Some(11);
+        store.ingest_events(&[merged]).await.unwrap();
+        let tail = fleet
+            .page_fleet_escalations(repo, "a", &pagination)
+            .await
+            .unwrap();
+        assert_eq!(
+            tail,
+            FleetEscalationPage {
+                total: 4,
+                issue_count: 2,
+                ..Default::default()
+            }
+        );
+    }
+    check(Arc::new(InMemoryTelemetryStore::default())).await;
+    check(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
 }
 
 #[tokio::test]

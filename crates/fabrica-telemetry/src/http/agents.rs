@@ -3,8 +3,9 @@ use super::{ApiErrorResponse, ApiState};
 use crate::query::{normalize_filter, pagination};
 use axum::extract::State;
 use chrono::{DateTime, Utc};
+use fabrica_core::escalations::FleetEscalationPage;
 use fabrica_core::telemetry_api::{
-    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse,
+    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse, PaginationQuery,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -42,6 +43,51 @@ pub(super) async fn list_fleet_agents_handler(
     let repo = normalize_filter(query.repo.as_deref());
     let agent = normalize_filter(query.agent.as_deref());
     state.json(state.fleet.list_fleet_agents(repo, agent, Utc::now()).await)
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct FleetEscalationsQuery {
+    /// Exact nonblank `owner/name` repository.
+    pub repo: String,
+    /// Exact nonblank login of the triggering agent.
+    pub agent: String,
+    /// Positive page size (default 50, capped at 500).
+    #[param(nullable = false, minimum = 1, default = 50)]
+    pub limit: Option<usize>,
+    /// Opaque `next_cursor` from the same repository and agent.
+    #[param(nullable = false)]
+    pub cursor: Option<String>,
+}
+
+/// Lists current outstanding handoffs, newest trigger first, without a time window.
+#[utoipa::path(
+    get,
+    path = "/v1/fleet/escalations",
+    tag = "fleet",
+    security(("bearer_auth" = [])),
+    params(FleetEscalationsQuery),
+    responses(
+        (status = 200, description = "Outstanding work and full-scope counts", body = FleetEscalationPage),
+        (status = 400, description = "Invalid query or cursor", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(super) async fn list_fleet_escalations_handler(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<FleetEscalationsQuery>,
+) -> ApiResult<FleetEscalationPage> {
+    let pagination = PaginationQuery {
+        limit: query.limit,
+        cursor: query.cursor,
+    };
+    state.json(
+        state
+            .fleet
+            .page_fleet_escalations(&query.repo, &query.agent, &pagination)
+            .await,
+    )
 }
 
 /// Query parameters for `GET /v1/agents`.

@@ -5,6 +5,10 @@ use fabrica_core::active_throughput::{
 use fabrica_core::delivery_cost::{
     CostVisit, DeliveryCostQuery, DeliveryCostSnapshot, DeliveryEvidence, MAX_COST_ROWS,
 };
+use fabrica_core::escalations::{
+    Escalation, EscalationStatus, FleetEscalationPage, FleetEscalationQuery, FleetEscalations,
+    affects_escalations, derive_escalations,
+};
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 #[cfg(test)]
 use fabrica_core::telemetry::{
@@ -107,6 +111,7 @@ struct StoreState {
     metric_ids: HashSet<String>,
     metrics: Vec<MetricRecord>,
     fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
+    escalations: BTreeMap<String, Vec<Escalation>>,
     baseline_event_ids: HashSet<String>,
     baselines: Vec<ExecutionBaselineRecord>,
     github_events: Vec<StoredGitHubTimelineEvent>,
@@ -120,6 +125,33 @@ struct StoreState {
 }
 
 impl StoreState {
+    fn refresh_escalations(&mut self, repo: &str) {
+        let Some(latest) = self.escalations.get_mut(repo) else {
+            return;
+        };
+        let snapshot = derive_escalations(
+            repo,
+            &self.events,
+            &self.events,
+            &self.github_events,
+            &self.lifecycles,
+        );
+        *latest = snapshot
+            .items
+            .into_values()
+            .map(|item| item.latest)
+            .collect();
+        latest.sort_by(|a, b| (b.occurred_at, &b.event_id).cmp(&(a.occurred_at, &a.event_id)));
+    }
+
+    fn agent_escalations(&self, repo: &str, agent: &str) -> impl Iterator<Item = &Escalation> {
+        self.escalations
+            .get(repo)
+            .into_iter()
+            .flatten()
+            .filter(move |e| e.agent == agent)
+    }
+
     fn active_evidence(&self, scope: &ActiveScope) -> ActiveEvidence {
         use fabrica_core::telemetry::events;
         let mut evidence = ActiveEvidence::default();
@@ -324,6 +356,7 @@ impl StoreState {
             (summary.repo.clone(), summary.issue_number),
             summary.clone(),
         );
+        self.refresh_escalations(&summary.repo);
         Ok(())
     }
 }
@@ -461,6 +494,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut duplicates = 0usize;
             let mut accepted_event_ids = Vec::new();
             let mut accepted_event_seqs = Vec::new();
+            let mut refresh = BTreeSet::new();
 
             for record in events {
                 if !state.event_ids.insert(record.event_id.clone()) {
@@ -470,6 +504,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 state.next_seq += 1;
                 let seq = state.next_seq;
                 state.index_event(record);
+                if affects_escalations(&record.event) {
+                    if record.event == fabrica_core::telemetry::events::ESCALATION_TRIGGERED {
+                        state.escalations.entry(record.repo.clone()).or_default();
+                    }
+                    refresh.insert(&record.repo);
+                }
                 state.events.push(StoredTelemetryEvent {
                     seq,
                     record: record.clone(),
@@ -479,6 +519,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 accepted += 1;
             }
 
+            for repo in refresh {
+                state.refresh_escalations(repo);
+            }
             Ok(IngestEventsOutcome {
                 response: IngestResponse {
                     accepted,
@@ -714,7 +757,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
             }
+            let mut refresh = BTreeSet::new();
             if let Some(coverage) = batch.replacement_coverage()? {
+                refresh.insert(coverage.repo.clone());
                 state.github_events.retain(|row| {
                     !(row.repo == coverage.repo
                         && row.entity_type == coverage.target.entity_type()
@@ -725,6 +770,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             }
             let mut inserted = 0usize;
             for ev in batch.events {
+                refresh.insert(ev.repo.clone());
                 if ev.is_provisional() {
                     state.repairs.insert((
                         ev.repo.clone(),
@@ -751,6 +797,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     state.github_events.push(ev);
                     inserted += 1;
                 }
+            }
+            for repo in refresh {
+                state.refresh_escalations(&repo);
             }
             Ok(inserted)
         })
@@ -793,7 +842,6 @@ impl TelemetryStore for InMemoryTelemetryStore {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<fabrica_core::escalations::FleetEscalations, TelemetryStoreError>>
     {
-        use fabrica_core::escalations::{EscalationStatus, FleetEscalations, derive_escalations};
         Box::pin(async move {
             let state = self.inner.lock().unwrap();
             let mut result = FleetEscalations::new();
@@ -801,31 +849,46 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 if repo.is_some_and(|v| v != r) || agent.is_some_and(|v| v != a) {
                     continue;
                 }
-                let mut snapshot = derive_escalations(
-                    r,
-                    &state.events,
-                    &state.events,
-                    &state.github_events,
-                    &state.lifecycles,
-                );
-                snapshot.items.retain(|_, item| item.latest.agent == *a);
-                let count = snapshot.outstanding_count() as u64;
-                let selected = snapshot
-                    .items
-                    .into_values()
-                    .map(|h| h.latest)
-                    .max_by_key(|e| {
-                        (
-                            e.status == EscalationStatus::Outstanding,
-                            e.occurred_at,
-                            e.event_id.clone(),
-                        )
-                    });
-                if let Some(e) = selected {
-                    result.insert((r.clone(), a.clone()), (e.into(), count));
+                let mut outstanding = state
+                    .agent_escalations(r, a)
+                    .filter(|e| e.status == EscalationStatus::Outstanding);
+                if let Some(first) = outstanding.next() {
+                    result.insert(
+                        (r.clone(), a.clone()),
+                        (first.clone().into(), 1 + outstanding.count() as u64),
+                    );
+                } else if let Some(first) = state.agent_escalations(r, a).next() {
+                    result.insert((r.clone(), a.clone()), (first.clone().into(), 0));
                 }
             }
             Ok(result)
+        })
+    }
+
+    fn page_fleet_escalations(
+        &self,
+        query: FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<FleetEscalationPage, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut items = Vec::new();
+            let (mut total, mut issue_count) = (0, 0);
+            for e in state
+                .agent_escalations(&query.repo, &query.agent)
+                .filter(|e| e.status == EscalationStatus::Outstanding)
+            {
+                total += 1;
+                issue_count += u64::from(e.issue_number.is_some());
+                if items.len() < query.fetch_limit()
+                    && query
+                        .before
+                        .as_ref()
+                        .is_none_or(|(at, id)| (e.occurred_at, &e.event_id) < (*at, id))
+                {
+                    items.push(e.clone().into());
+                }
+            }
+            query.finish(items, total, issue_count)
         })
     }
 
@@ -1537,6 +1600,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .lifecycles
                 .remove(&(repo.to_string(), issue_number))
                 .is_some();
+            if removed_lifecycle {
+                state.refresh_escalations(repo);
+            }
             state
                 .topology
                 .retain(|(_, r, _), unit| !(r == repo && unit.issue_number == Some(issue_number)));

@@ -11,7 +11,9 @@ mod prompt_fixture;
 
 use chrono::Utc;
 use clap::Parser;
-use cli::{Cli, Command, DoctorArgs, InitArgs, RenderPromptArgs, RunArgs, VersionArgs};
+use cli::{
+    Cli, Command, DoctorArgs, InitArgs, PromptSource, RenderPromptArgs, RunArgs, VersionArgs,
+};
 use config_loader::load_config;
 use doctor::{
     AgentAppEnvConfig, DoctorOptions, effective_log_format, resolve_agent_app_env, run_doctor,
@@ -26,19 +28,23 @@ use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
 use fabrica_copilot::settings::resolve_copilot_home;
 use fabrica_core::agent::BacklogTarget;
-use fabrica_core::config::{BacklogBackend, DependencySource, EnvOverrides, LogFormat, LogLevel};
+use fabrica_core::config::{
+    BacklogBackend, DependencySource, EnvOverrides, LogFormat, LogLevel, PromptsConfig,
+};
 use fabrica_core::copilot::OriginMainReader;
-use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
+use fabrica_core::prompt::{PromptContext, PromptOverrides, RenderedPrompt, render_stage_prompt};
 use fabrica_core::runner_lease::{RunnerLeaseError, RunnerLeaseIdentity, runner_lease_ref};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
     MetricsSinkPort, RunnerRevision, RunnerStopReason, TelemetrySink, UpdateMode, events,
+    fields_from_serialize,
 };
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
+use fabrica_git::preview::{load_preview_guides, load_preview_overrides};
 use fabrica_git::worktree::{self, read_file_from_origin_branch};
 use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
 use fabrica_github::app::{AgentAppTokenProvider, GitHubReadOnlyCredentialProvider};
@@ -179,6 +185,12 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
 }
 
 fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
+    let worktree = args.source == PromptSource::Worktree;
+    let diagnostic_prefix = if worktree {
+        "local-worktree (non-production): "
+    } else {
+        ""
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let repo_root = worktree::resolve_repo_root(&cwd).ok();
     let default_branch = repo_root.as_deref().map_or_else(
@@ -200,7 +212,10 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     ) {
         Ok(loaded) => loaded,
         Err(e) => {
-            eprintln!("{}", redactor.redact(&format!("fatal_config_error: {e}")));
+            eprintln!(
+                "{}",
+                redactor.redact(&format!("{diagnostic_prefix}fatal_config_error: {e}"))
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -213,7 +228,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         .repo
         .clone()
         .unwrap_or_else(|| "owner/repo".to_string());
-    let mut ctx = PromptContext {
+    let ctx = PromptContext {
         repo: repo_name.clone(),
         issue_number: args.issue,
         decomposition: loaded.config.decomposition.clone(),
@@ -250,101 +265,130 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         };
     }
 
-    let shared_redactor = Arc::new(RwLock::new(redactor));
+    let rendered = match render_preview(
+        args,
+        repo_root.as_deref(),
+        &default_branch,
+        &loaded.config.prompts,
+        ctx,
+    ) {
+        Ok(rendered) => rendered,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                redactor.redact(&format!("{diagnostic_prefix}prompt validation failed: {e}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let content = if worktree {
+        redactor.redact(&rendered.content)
+    } else {
+        rendered.content
+    };
     let log_format = args
         .overrides
         .log_format
         .unwrap_or(loaded.config.observability.log_format);
     let logger = StructuredLogger::stderr(
         log_format,
-        loaded.config.observability.log_level,
-        shared_redactor,
+        if worktree {
+            LogLevel::Info
+        } else {
+            loaded.config.observability.log_level
+        },
+        Arc::new(RwLock::new(redactor)),
     );
-
-    let (overrides, scoped_guides, agents_guide, adr_index) = match &repo_root {
-        Some(root) => {
-            let origin_reader =
-                OriginMainPromptLoader::new(root).with_default_branch(&default_branch);
-            let ov = origin_reader
-                .load_prompt_overrides(&loaded.config.prompts.dir, args.stage)
-                .unwrap_or_default();
-            let guides = if args.stage == Stage::Review {
-                origin_reader.load_scoped_guides(&args.changed_files).ok()
-            } else {
-                None
-            };
-            let agents = read_file_from_origin_branch(root, &default_branch, "AGENTS.md")
-                .unwrap_or_else(|_| format!("(no AGENTS.md on origin/{default_branch})"));
-            let adrs = read_file_from_origin_branch(root, &default_branch, "docs/adrs/README.md")
-                .unwrap_or_else(|_| format!("(no docs/adrs/README.md on origin/{default_branch})"));
-            (ov, guides, agents, adrs)
-        }
-        None => (
-            PromptOverrides::default(),
-            None,
-            "(no local git repository)".to_string(),
-            "(no local git repository)".to_string(),
-        ),
+    let corr = CorrelationContext {
+        agent: "render-prompt".to_string(),
+        repo: repo_name,
+        run_id: Uuid::new_v4().to_string(),
+        stage: Some(args.stage.into()),
+        issue_number: Some(args.issue),
+        pr_number: args.pr,
+        ..Default::default()
     };
-
-    ctx.adr_index = adr_index;
-    ctx.agents_guide = agents_guide;
-    ctx.scoped_guide_sources = scoped_guides;
-
-    match render_stage_prompt(args.stage, &ctx, &overrides, &loaded.config.prompts.budgets) {
-        Ok(rendered) => {
-            let corr = CorrelationContext {
-                agent: "render-prompt".to_string(),
-                repo: repo_name,
-                run_id: Uuid::new_v4().to_string(),
-                stage: Some(args.stage.into()),
-                issue_number: Some(args.issue),
-                pr_number: args.pr,
-                ..Default::default()
-            };
-
-            for trunc in &rendered.truncations {
-                let mut fields = Map::new();
-                fields.insert("category".to_string(), json!(trunc.category));
-                fields.insert("original_bytes".to_string(), json!(trunc.original_bytes));
-                fields.insert("budget_bytes".to_string(), json!(trunc.budget_bytes));
-                fields.insert("omitted_bytes".to_string(), json!(trunc.omitted_bytes));
-                logger.emit(LogRecord::new(
-                    LogLevel::Warn,
-                    events::PROMPT_TRUNCATED,
-                    &corr,
-                    Utc::now(),
-                    fields,
-                ));
-            }
-
-            let mut fields = Map::new();
-            fields.insert(
-                "template_source".to_string(),
-                json!(rendered.template_source),
-            );
-            fields.insert("append_files".to_string(), json!(rendered.append_files));
-            fields.insert("rendered_bytes".to_string(), json!(rendered.rendered_bytes));
-            fields.insert(
-                "truncated".to_string(),
-                json!(!rendered.truncations.is_empty()),
-            );
-            logger.emit(LogRecord::new(
-                LogLevel::Debug,
-                events::PROMPT_RENDERED,
-                &corr,
-                Utc::now(),
-                fields,
-            ));
-
-            println!("{}", rendered.content);
-            ExitCode::SUCCESS
+    let emit = |level, event: &str, mut fields: Map<String, serde_json::Value>| {
+        if worktree {
+            fields.insert("source".into(), json!("local-worktree (non-production)"));
         }
-        Err(e) => {
-            eprintln!("prompt validation failed: {e}");
-            ExitCode::FAILURE
-        }
+        logger.emit(LogRecord::new(level, event, &corr, Utc::now(), fields));
+    };
+    for trunc in &rendered.truncations {
+        emit(
+            LogLevel::Warn,
+            events::PROMPT_TRUNCATED,
+            fields_from_serialize(trunc),
+        );
     }
+    let mut fields = Map::new();
+    fields.insert("template_source".into(), json!(rendered.template_source));
+    fields.insert("append_files".into(), json!(rendered.append_files));
+    fields.insert("rendered_bytes".into(), json!(rendered.rendered_bytes));
+    fields.insert("truncated".into(), json!(!rendered.truncations.is_empty()));
+    emit(
+        if worktree {
+            LogLevel::Info
+        } else {
+            LogLevel::Debug
+        },
+        events::PROMPT_RENDERED,
+        fields,
+    );
+    println!("{content}");
+    ExitCode::SUCCESS
+}
+
+fn render_preview(
+    args: &RenderPromptArgs,
+    repo_root: Option<&std::path::Path>,
+    default_branch: &str,
+    prompts: &PromptsConfig,
+    mut ctx: PromptContext,
+) -> Result<RenderedPrompt, String> {
+    let overrides = match (args.source, repo_root) {
+        (PromptSource::Worktree, None) => {
+            return Err("--source worktree requires a local Git repository".into());
+        }
+        (PromptSource::Worktree, Some(root)) => {
+            load_preview_guides(root, args.stage, &ctx.issue_body, &ctx.changed_files)?
+                .apply_to(&mut ctx);
+            load_preview_overrides(root, &prompts.dir, args.stage)?
+        }
+        (PromptSource::Origin, Some(root)) => {
+            let origin_reader =
+                OriginMainPromptLoader::new(root).with_default_branch(default_branch);
+            if args.stage == Stage::Review {
+                ctx.scoped_guide_sources =
+                    origin_reader.load_scoped_guides(&args.changed_files).ok();
+            }
+            ctx.agents_guide = read_file_from_origin_branch(root, default_branch, "AGENTS.md")
+                .unwrap_or_else(|_| format!("(no AGENTS.md on origin/{default_branch})"));
+            ctx.adr_index =
+                read_file_from_origin_branch(root, default_branch, "docs/adrs/README.md")
+                    .unwrap_or_else(|_| {
+                        format!("(no docs/adrs/README.md on origin/{default_branch})")
+                    });
+            origin_reader
+                .load_prompt_overrides(&prompts.dir, args.stage)
+                .unwrap_or_default()
+        }
+        (PromptSource::Origin, None) => {
+            ctx.agents_guide = "(no local git repository)".into();
+            ctx.adr_index = "(no local git repository)".into();
+            PromptOverrides::default()
+        }
+    };
+    render_stage_prompt(args.stage, &ctx, &overrides, &prompts.budgets).map_err(|e| {
+        match args.source {
+            PromptSource::Worktree => format!(
+                "{} (prompts.dir: {}): {e}",
+                args.stage.as_str(),
+                prompts.dir
+            ),
+            PromptSource::Origin => e.to_string(),
+        }
+    })
 }
 
 async fn handle_run(args: RunArgs) -> ExitCode {

@@ -2,8 +2,8 @@ use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::backlog::WorkGraphCapabilities;
 use fabrica_core::config::{
-    BacklogBackend, CliOverrides, DependencySource, FabricaConfig, GitHubCheckRunsMode, LogFormat,
-    ModelDiversityWarning,
+    BacklogBackend, BacklogConflictPolicy, CliOverrides, DependencySource, EffectiveConflictPolicy,
+    FabricaConfig, GitHubCheckRunsMode, LogFormat, ModelDiversityWarning,
 };
 use fabrica_core::diagnostics::{
     CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_bot_login,
@@ -553,6 +553,7 @@ where
                 c.name.as_str(),
                 "config"
                     | "merge_policy"
+                    | "backlog_conflict_policy"
                     | "runner_min_version"
                     | "model_diversity"
                     | "decomposition_model_diversity"
@@ -1005,7 +1006,7 @@ fn draft_sensitive_workflow(root: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     out.push(CheckResult {
         name: "config".to_string(),
         status: CheckStatus::Pass,
@@ -1036,6 +1037,35 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
     };
     out.push(CheckResult {
         name: "merge_policy".into(),
+        status,
+        detail,
+    });
+
+    let backlog = &loaded.config.backlog;
+    let (status, detail) = match backlog.effective_conflict_policy() {
+        Ok(EffectiveConflictPolicy::Off)
+            if backlog.conflict_policy == BacklogConflictPolicy::Prefer =>
+        {
+            (
+                CheckStatus::Warn,
+                format!(
+                    "backlog.conflict_policy 'prefer' is unsupported on '{}'; using off (human priority)",
+                    backlog.backend
+                ),
+            )
+        }
+        Ok(EffectiveConflictPolicy::Off) => (CheckStatus::Pass, "off (human priority)".into()),
+        Ok(EffectiveConflictPolicy::Prefer { max_deferral_age }) => (
+            CheckStatus::Pass,
+            format!(
+                "prefer (max_deferral_age_seconds: {}); live claims still use human priority",
+                max_deferral_age.num_seconds()
+            ),
+        ),
+        Err(error) => (CheckStatus::Fail, error.to_string()),
+    };
+    out.push(CheckResult {
+        name: "backlog_conflict_policy".into(),
         status,
         detail,
     });
@@ -1916,7 +1946,7 @@ mod tests {
         std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
         std::fs::write(
             seed.join(".fabrica/config.yml"),
-            "version: 1\nrepo: acme/demo\nmerge: {mode: merge_queue}\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
+            "version: 1\nrepo: acme/demo\nmerge: {mode: merge_queue}\nbacklog: {conflict_policy: prefer, max_deferral_age_seconds: 37}\nobservability:\n  extra_secret_env_vars:\n    - FABRICA_RELOADED_SECRET\n",
         )
         .unwrap();
         run_git(&seed, &["add", ".fabrica/config.yml"]);
@@ -1964,6 +1994,15 @@ mod tests {
         assert_eq!(policy.len(), 1);
         assert_eq!(policy[0].status, CheckStatus::Fail);
         assert!(policy[0].detail.contains("merge_queue"));
+        let backlog: Vec<_> = outcome
+            .report
+            .checks
+            .iter()
+            .filter(|c| c.name == "backlog_conflict_policy")
+            .collect();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].status, CheckStatus::Pass);
+        assert!(backlog[0].detail.contains("prefer") && backlog[0].detail.contains("37"));
         assert!(
             outcome
                 .report
@@ -2350,6 +2389,31 @@ mod tests {
         assert!(check.detail.contains("statuses: read missing"));
         assert!(check.detail.contains("GET /app unavailable"));
         assert!(!check.detail.contains("https://"));
+    }
+
+    #[test]
+    fn backlog_preflight_reports_default_and_unsupported_preference_fallback() {
+        let check = |yaml| {
+            let loaded = crate::config_loader::load_yaml(
+                Some(yaml),
+                crate::config_loader::ConfigSource::OriginBranch("main".into()),
+                &fabrica_core::config::EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap();
+            build_config_checks(&loaded, &Version::new(1, 0, 0))
+                .into_iter()
+                .find(|c| c.name == "backlog_conflict_policy")
+                .unwrap()
+        };
+        let default = check("version: 1");
+        assert_eq!(default.status, CheckStatus::Pass);
+        assert!(default.detail.contains("off"));
+        let fallback = check(
+            "version: 1\nbacklog:\n  backend: project_v2\n  project_v2: {number: 7}\n  conflict_policy: prefer\n  max_deferral_age_seconds: 1",
+        );
+        assert_eq!(fallback.status, CheckStatus::Warn);
+        assert!(fallback.detail.contains("project_v2") && fallback.detail.contains("off"));
     }
 
     #[test]
