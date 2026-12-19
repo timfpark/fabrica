@@ -1,4 +1,4 @@
-use crate::issues::for_each_issue_lifecycle;
+use crate::lifecycle_queries::for_each_issue_lifecycle;
 use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;

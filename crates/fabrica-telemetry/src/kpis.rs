@@ -1,14 +1,15 @@
 pub mod active;
 
+use crate::lifecycle_queries;
 use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{
-    ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
+    ActiveWorkSummary, AgentFleetStateRecord, ConwipCapacitySummary,
     DEFAULT_THROUGHPUT_WINDOW_DAYS, DurationDistribution, EventWorkItemFilter,
     ExecutionDiagnostics, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, KpisSummaryResponse, PhaseBreakdownSummary, RepoConwipCapacity, TelemetryStore,
+    KpisSummaryResponse, PhaseBreakdownSummary, RepoConwipCapacity, TelemetryStore,
     TelemetryStoreError, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
     TimelineDecompositionInput, build_throughput_series, compute_duration_distribution,
     compute_fleet_liveness, decompose_issue_timeline, default_throughput_bucket,
@@ -17,8 +18,6 @@ use fabrica_core::telemetry_api::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-const LIFECYCLE_PAGE_SIZE: usize = 500;
 
 const KPI_EVENT_NAMES: &[&str] = &[
     events::ISSUE_COMPLETED,
@@ -71,21 +70,9 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             .list_events_by_names(KPI_EVENT_NAMES, &effective_query)
             .await?;
 
-        let lifecycle_query = IssuesQuery {
-            range: TimeRangeQuery {
-                repo: repo.map(ToString::to_string),
-                agent: agent.map(ToString::to_string),
-                from: None,
-                to: None,
-            },
-            statuses: Vec::new(),
-            role: agent.map(|_| AgentRoleFilter::Author),
-        };
-        let lifecycles = collect_all_issue_lifecycles(&*self.store, &lifecycle_query).await?;
-
+        let merged = lifecycle_queries::merged(&*self.store, effective_query.clone()).await?;
         let followups =
-            crate::followups::summary(&*self.store, &effective_query, &raw_events, &lifecycles)
-                .await?;
+            crate::followups::summary(&*self.store, &effective_query, &raw_events, &merged).await?;
 
         let mut merged_keys = MergedPrs::default();
         let mut runner_merges = RunnerMergeIndex::default();
@@ -138,8 +125,6 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             }
         }
 
-        let mut active_conwip: u64 = 0;
-        let mut active_work = ActiveWorkSummary::default();
         let mut lead_times: Vec<u64> = Vec::new();
         let mut cycle_times: Vec<u64> = Vec::new();
         let mut triage_waits: Vec<u64> = Vec::new();
@@ -161,50 +146,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         let mut lifecycle_credits_fallback: f64 = 0.0;
         let mut lifecycle_tokens_fallback: u64 = 0;
 
-        for lc in &lifecycles {
-            if matches!(
-                lc.status,
-                IssueLifecycleStatus::InProgress
-                    | IssueLifecycleStatus::AwaitingReview
-                    | IssueLifecycleStatus::AwaitingHumanMerge
-                    | IssueLifecycleStatus::Escalated
-            ) {
-                active_work.issue_count = active_work.issue_count.saturating_add(1);
-                match lc.status {
-                    IssueLifecycleStatus::InProgress | IssueLifecycleStatus::AwaitingReview => {
-                        active_conwip = active_conwip.saturating_add(1);
-                        active_work.in_progress_count =
-                            active_work.in_progress_count.saturating_add(1);
-                    }
-                    IssueLifecycleStatus::AwaitingHumanMerge => {
-                        active_conwip = active_conwip.saturating_add(1);
-                        active_work.awaiting_human_merge_count =
-                            active_work.awaiting_human_merge_count.saturating_add(1);
-                    }
-                    IssueLifecycleStatus::Escalated => {
-                        active_work.escalated_count = active_work.escalated_count.saturating_add(1);
-                    }
-                    _ => {}
-                }
-
-                let phases = self.resolve_lifecycle_phases(lc, now).await?;
-                active_work.total_active_agent_execution_ms = active_work
-                    .total_active_agent_execution_ms
-                    .saturating_add(phases.active_agent_execution_ms);
-                active_work.total_human_wait_ms = active_work
-                    .total_human_wait_ms
-                    .saturating_add(phases.human_wait_ms);
-                continue;
-            }
-
-            if lc.status != IssueLifecycleStatus::Merged {
-                continue;
-            }
-
-            if !timestamp_in_range(Some(lc.effective_recency_at()), query.from, query.to) {
-                continue;
-            }
-
+        for lc in &merged {
             let key = MergedPrKey::Issue(lc.repo.clone(), lc.issue_number);
             merged_keys.record(key.clone(), lc.pr_number);
             if lc.handoff_at.is_some() {
@@ -279,29 +221,41 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             .await?;
         }
 
-        // Fetch repository-scoped fleet states once; conwip_capacity is always repository-scoped
-        // (respecting ?repo= and ignoring ?agent= per ADR 0018 §3.1).
-        let repo_fleet_states = self.store.list_fleet_agents(repo, None).await?;
-        let repo_lifecycles = if agent.is_some() {
-            let repo_lifecycle_query = IssuesQuery {
-                range: TimeRangeQuery {
-                    repo: repo.map(ToString::to_string),
-                    agent: None,
-                    from: None,
-                    to: None,
-                },
-                statuses: Vec::new(),
-                role: None,
+        let live = lifecycle_queries::live(&*self.store, repo, agent).await?;
+        let mut active_work = ActiveWorkSummary::default();
+        for lc in &live {
+            let count = match lc.status {
+                IssueLifecycleStatus::InProgress | IssueLifecycleStatus::AwaitingReview => {
+                    &mut active_work.in_progress_count
+                }
+                IssueLifecycleStatus::AwaitingHumanMerge => {
+                    &mut active_work.awaiting_human_merge_count
+                }
+                IssueLifecycleStatus::Escalated => &mut active_work.escalated_count,
+                _ => continue,
             };
-            Some(collect_all_issue_lifecycles(&*self.store, &repo_lifecycle_query).await?)
+            *count = count.saturating_add(1);
+            active_work.issue_count = active_work.issue_count.saturating_add(1);
+            let phases = self.resolve_lifecycle_phases(lc, now).await?;
+            active_work.total_active_agent_execution_ms = active_work
+                .total_active_agent_execution_ms
+                .saturating_add(phases.active_agent_execution_ms);
+            active_work.total_human_wait_ms = active_work
+                .total_human_wait_ms
+                .saturating_add(phases.human_wait_ms);
+        }
+        let mut active_conwip = active_work
+            .in_progress_count
+            .saturating_add(active_work.awaiting_human_merge_count);
+
+        // Capacity is repository-wide even when active work is sliced by author (ADR 0018).
+        let repo_live = if agent.is_some() {
+            lifecycle_queries::live(&*self.store, repo, None).await?
         } else {
-            None
+            live
         };
-        let conwip_capacity = compute_conwip_capacity(
-            repo_lifecycles.as_deref().unwrap_or(&lifecycles),
-            &repo_fleet_states,
-            now,
-        );
+        let repo_fleet_states = self.store.list_fleet_agents(repo, None).await?;
+        let conwip_capacity = compute_conwip_capacity(&repo_live, &repo_fleet_states, now);
 
         // Fall back to live fleet snapshot active_issue_count when no active issue_lifecycles
         // have been reconciled yet.
@@ -782,16 +736,6 @@ struct ResolvedPhases {
     rework_active_agent_execution_ms: u64,
     rework_remote_ci_wait_ms: u64,
     rework_peer_review_queue_wait_ms: u64,
-}
-
-pub(crate) async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
-    store: &S,
-    query: &IssuesQuery,
-) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
-    let mut all = Vec::new();
-    crate::issues::for_each_issue_lifecycle(store, query, LIFECYCLE_PAGE_SIZE, |lc| all.push(lc))
-        .await?;
-    Ok(all)
 }
 
 /// Returns `true` when a merged issue carries post-claim runner telemetry.

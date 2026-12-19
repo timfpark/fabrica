@@ -8,6 +8,7 @@ pub mod http;
 pub mod ingestion;
 pub mod issues;
 pub mod kpis;
+mod lifecycle_queries;
 pub mod locks;
 mod merges;
 pub mod openapi;
