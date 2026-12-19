@@ -101,7 +101,7 @@ fn outcome(status: &str, conclusion: Option<&str>) -> CiOutcome {
     }
 }
 
-struct Read<'a> {
+pub(super) struct Read<'a> {
     client: &'a HttpGitHubTimelineClient,
     repo: &'a str,
     base: String,
@@ -109,7 +109,10 @@ struct Read<'a> {
 }
 
 impl<'a> Read<'a> {
-    fn new(client: &'a HttpGitHubTimelineClient, key: &'a MergeKey) -> Result<Self, Error> {
+    pub(super) fn new(
+        client: &'a HttpGitHubTimelineClient,
+        key: &'a MergeKey,
+    ) -> Result<Self, Error> {
         let (owner, name) = validate_repo_slug(&key.repo)?;
         Ok(Self {
             client,
@@ -123,21 +126,25 @@ impl<'a> Read<'a> {
     }
 
     // Never infer a complete check set from a truncated page or a missing attempt.
-    async fn get<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Error> {
+    pub(super) async fn get<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Error> {
         let url = format!("{}/{path}", self.base);
         let RawConditionalPage::Modified { page, .. } = self
             .client
             .get_conditional_raw(self.repo, &url, None)
             .await?
         else {
-            return Err(Error::Request("unexpected 304 on merge CI read".into()));
+            return Err(Error::Request(
+                "unexpected 304 on merge evidence read".into(),
+            ));
         };
         if page.link.is_some() {
-            return Err(Error::Request("merge CI exceeds single-page limit".into()));
+            return Err(Error::Request(
+                "merge evidence exceeds single-page limit".into(),
+            ));
         }
         self.through = self.through.zip(page.server_date).map(|(a, b)| a.min(b));
         serde_json::from_str(&page.body)
-            .map_err(|e| Error::Request(format!("invalid merge CI response: {e}")))
+            .map_err(|e| Error::Request(format!("invalid merge evidence response: {e}")))
     }
 
     async fn verify(&mut self, key: &MergeKey) -> Result<Option<VerifiedMerge>, Error> {

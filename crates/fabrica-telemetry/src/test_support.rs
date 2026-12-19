@@ -15,6 +15,7 @@ use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionU
 use fabrica_core::requirement_cost::{
     RequirementCostQuery, RequirementCostSnapshot, RequirementRead,
 };
+use fabrica_core::reversal::{REVERSAL_BATCH, ReversalEvidence, ReversalUpdate};
 #[cfg(test)]
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, MetricKind, RunnerHeartbeatFields, RunnerState,
@@ -107,6 +108,7 @@ impl IndexedUnit {
 struct StoreState {
     merge_ci: BTreeMap<MergeKey, Option<MergeCiUpdate>>,
     regressions: BTreeMap<MergeKey, RegressionUpdate>,
+    reversals: BTreeMap<MergeKey, ReversalUpdate>,
     sweeps: BTreeMap<String, GitHubSweepCheckpoint>,
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
     repairs: BTreeSet<TimelineRepairKey>,
@@ -475,6 +477,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     && previous.evidence.delivery != row.as_ref().unwrap().evidence.delivery
                 {
                     state.regressions.remove(&previous.key);
+                    state.reversals.remove(&previous.key);
                 }
             }
             Ok(())
@@ -560,6 +563,74 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .lock()
                 .unwrap()
                 .regressions
+                .get(key)
+                .map(|r| r.evidence.clone()))
+        })
+    }
+
+    fn due_reversals<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedMerge>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut due = Vec::new();
+            for (key, update) in &state.merge_ci {
+                let at = state
+                    .reversals
+                    .get(key)
+                    .map_or(DateTime::UNIX_EPOCH, |r| r.next_check);
+                if at <= now
+                    && (repos.is_empty() || repos.contains(&key.repo))
+                    && let Some(merge) = update.as_ref().and_then(|u| u.evidence.delivery.as_ref())
+                {
+                    due.push((at, Reverse(key.pr_number), key, merge));
+                }
+            }
+            due.sort_by_key(|&(at, number, key, _)| (at, number, key));
+            Ok(due
+                .into_iter()
+                .take(REVERSAL_BATCH as usize)
+                .map(|(_, _, _, m)| m.clone())
+                .collect())
+        })
+    }
+
+    fn record_reversals(
+        &self,
+        update: ReversalUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let key = &update.evidence.delivery.key;
+            if state
+                .merge_ci
+                .get(key)
+                .and_then(Option::as_ref)
+                .and_then(|u| u.evidence.delivery.as_ref())
+                == Some(&update.evidence.delivery)
+                && state
+                    .reversals
+                    .get(key)
+                    .is_none_or(|r| r.checked_at < update.checked_at)
+            {
+                state.reversals.insert(key.clone(), update);
+            }
+            Ok(())
+        })
+    }
+
+    fn reversals<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<ReversalEvidence>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .reversals
                 .get(key)
                 .map(|r| r.evidence.clone()))
         })

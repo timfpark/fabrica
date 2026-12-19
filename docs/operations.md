@@ -522,6 +522,23 @@ FROM merge_ci WHERE repo = 'sample/widget' AND pr_number = 7;
 
 Compare `delivery.sha` and `delivery.merged_at` with GitHub and `reports` with the PR's `#issuecomment-<comment_id>` links, actors, UTC times, incident IDs and decisions. Reports are source records, not a count. A null `regression_checked_at` means not yet read. Before the deadline, evidence is immature even if a positive is already visible. Afterward, missing or early `source_through` means missing coverage. The watermark uses the earlier of read start and GitHub's first-page clock. Incomplete pagination, ambiguous commands, edited attestations or unavailable corroboration cannot establish a negative. Failed reads retain prior observations without coverage; check `regressions` reconciliation warnings. Only complete coverage through the deadline with no standing in-window confirmation means **no recorded confirmation**, not proof of no defect.
 
+### Seven-day default-branch reversals
+
+Migration `0021` queues every [verified delivery](#default-branch-ci-evidence), including retired CI rows. The existing telemetry reconciler uses its repository allowlist and read-only App or fine-grained token (Metadata, Contents and Pull requests). No `fabrica onboard` change, webhook, write permission or runner action is required. Without read credentials the queue waits. Dashboard requests do not contact GitHub for this evidence.
+
+The worker pins the repository's actual default-branch tip and walks first parents back to the original merge. It verifies the original SHA and parent. Opposite line counts or a `This reverts commit` reference can prompt inspection but prove nothing. The before and after Git trees must swap, or their complete changes to paths, modes and object IDs must match in reverse, allowing unrelated intervening commits. A partial inverse is not a hit. A title, mention, open PR, side branch or backport cannot establish a landing.
+
+The reversal needs a unique closed PR with that exact merge commit on the same repository and default branch. Its GitHub `merged_at`, not the author, committer or discovery time, must fall in `[original merge, original merge + 168 hours)` UTC. Direct pushes without a verified landing time remain unresolved. Count `history.first` once for the **original** delivery even after another reversal or reapplication. `history.later` is diagnostic only. Neither confirms a regression.
+
+At startup and every five minutes, the worker takes up to four due deliveries. Each pass reads one GraphQL history page of at most 100 commits per delivery and inspects at most four candidates (up to ten recursive tree reads and four PR association reads before authentication retries). It checkpoints the next first parent and tentative evidence together. A restart resumes the pinned scan. Completed reads repeat hourly through the deadline and weekly afterward to pick up late or corrected evidence. Read failures retry hourly; throttling or authentication failures stop the batch. Check `reversals` warnings and inspect the database read-only:
+
+```sql
+SELECT repo, pr_number, reversal_checked_at, reversal_next_check, reversal_evidence
+FROM merge_ci WHERE repo = 'sample/widget' AND pr_number = 7;
+```
+
+Compare `delivery`, `history.head` and `history.first` with the default branch, original and reversal PRs, commit parents and UTC landing times. A null check time means queued. `history.source_through` uses the earlier of read start and GitHub's clock when the tip was pinned. A young merge is immature even with a hit. After seven days, a pending walk, `read_failed`, truncated trees, broken ancestry or a missing or early watermark means unknown. A negative requires complete coverage through the deadline, no hit and no `history.unresolved` witness. Tentative `pending` observations are not results. A new complete scan replaces the prior snapshot; a corrected delivery identity resets the scan.
+
 ### Optional shared App webhook
 
 Polling remains the default. **Behind NAT**, run `fabrica run` without `--wakeup-url` and leave App hooks inactive. Allow outbound GitHub access; open no inbound ports. The runner discovers work and checks external CI on its own timers. Optional telemetry can still reconcile by outbound REST.

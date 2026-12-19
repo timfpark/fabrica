@@ -7,6 +7,7 @@ use fabrica_core::merge_ci::{
     CI_WINDOW, CiOutcome, CiReadFailure, MergeCi, MergeCiUpdate, MergeKey,
 };
 use fabrica_core::regression::{REGRESSION_WINDOW, RegressionEvidence, RegressionUpdate};
+use fabrica_core::reversal::{History, REVERSAL_WINDOW, ReversalEvidence, ReversalUpdate};
 use fabrica_core::telemetry_api::{
     GitHubTimelineClient, GitHubTimelineClientError, IssuesQuery, RepoSyncStatus, TelemetryStore,
     TelemetryStoreError, TimeRangeQuery,
@@ -124,7 +125,79 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if let Err(err) = self.reconcile_regressions(Utc::now()).await {
                 self.log_reconcile_error("regressions", "*", None, &err);
             }
+            if let Err(err) = self.reconcile_reversals(Utc::now()).await {
+                self.log_reconcile_error("reversals", "*", None, &err);
+            }
         }
+    }
+
+    /// Advance one bounded, restartable first-parent walk per due delivery.
+    pub async fn reconcile_reversals(&self, now: DateTime<Utc>) -> Result<(), ReconcilerError> {
+        let repos = self.config.allowlist();
+        for merge in self.store.due_reversals(&repos, now).await? {
+            let deadline = merge.merged_at + REVERSAL_WINDOW;
+            let mut prior = self
+                .store
+                .reversals(&merge.key)
+                .await?
+                .filter(|prior| prior.delivery == merge)
+                .unwrap_or(ReversalEvidence {
+                    delivery: merge,
+                    history: History::default(),
+                    pending: None,
+                    read_failed: false,
+                });
+            let mut stop = false;
+            let evidence = match self.client.fetch_reversals(&prior).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    stop = matches!(
+                        err,
+                        GitHubTimelineClientError::RateLimited(_)
+                            | GitHubTimelineClientError::Auth(_)
+                    );
+                    let key = &prior.delivery.key;
+                    self.log_reconcile_error(
+                        "reversals",
+                        &key.repo,
+                        Some(key.pr_number),
+                        &err.into(),
+                    );
+                    prior.read_failed = true;
+                    if !stop {
+                        // A rewritten branch can leave a saved cursor permanently unreachable.
+                        prior.pending = None;
+                    }
+                    prior
+                }
+            };
+            let next_check = if evidence.read_failed {
+                now + ChronoDuration::hours(1)
+            } else if evidence.pending.is_some() {
+                now + ChronoDuration::minutes(5)
+            } else if now < deadline {
+                (now + ChronoDuration::hours(1)).min(deadline)
+            } else if evidence
+                .history
+                .source_through
+                .is_none_or(|through| through < deadline)
+            {
+                now + ChronoDuration::hours(1)
+            } else {
+                now + ChronoDuration::weeks(1)
+            };
+            self.store
+                .record_reversals(ReversalUpdate {
+                    checked_at: now,
+                    next_check,
+                    evidence,
+                })
+                .await?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// A closed PR can receive a correction long after CI polling has stopped.

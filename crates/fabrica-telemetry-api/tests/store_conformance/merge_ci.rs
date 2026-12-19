@@ -14,6 +14,8 @@ const PARENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[path = "regressions.rs"]
 mod regressions;
+#[path = "reversals.rs"]
+mod reversals;
 
 #[tokio::test]
 async fn merge_ci_queues_human_merges_without_handoff() {

@@ -3485,6 +3485,22 @@ pub trait TelemetryStore: Send + Sync {
         key: &'a crate::merge_ci::MergeKey,
     ) -> BoxFuture<'a, Result<Option<crate::regression::RegressionEvidence>, TelemetryStoreError>>;
 
+    fn due_reversals<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::VerifiedMerge>, TelemetryStoreError>>;
+
+    fn record_reversals(
+        &self,
+        update: crate::reversal::ReversalUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    fn reversals<'a>(
+        &'a self,
+        key: &'a crate::merge_ci::MergeKey,
+    ) -> BoxFuture<'a, Result<Option<crate::reversal::ReversalEvidence>, TelemetryStoreError>>;
+
     /// Persists validated [`LogRecord`] events idempotently by `event_id`
     /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
     ///
@@ -4036,6 +4052,24 @@ macro_rules! delegate_telemetry_store {
             fn regressions<'a>(&'a $self, key: &'a $crate::merge_ci::MergeKey)
                 -> $crate::telemetry_api::BoxFuture<'a, Result<Option<$crate::regression::RegressionEvidence>, $crate::telemetry_api::TelemetryStoreError>> {
                 $inner.regressions(key)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded due_reversals [$($except)*] {
+            fn due_reversals<'a>(&'a $self, repos: &'a [String], now: $crate::telemetry_api::__DelegateUtcDateTime)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Vec<$crate::merge_ci::VerifiedMerge>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.due_reversals(repos, now)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded record_reversals [$($except)*] {
+            fn record_reversals(&$self, update: $crate::reversal::ReversalUpdate)
+                -> $crate::telemetry_api::BoxFuture<'_, Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.record_reversals(update)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded reversals [$($except)*] {
+            fn reversals<'a>(&'a $self, key: &'a $crate::merge_ci::MergeKey)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Option<$crate::reversal::ReversalEvidence>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.reversals(key)
             }
         });
         $crate::delegate_telemetry_store!(@if_not_excluded ingest_events [$($except)*] {
@@ -4869,6 +4903,15 @@ macro_rules! delegate_telemetry_store {
     (@validate_except regressions $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except due_reversals $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except record_reversals $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except reversals $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except checkpoint_github_sweep $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -5030,6 +5073,9 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded due_regressions [due_regressions $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded record_regressions [record_regressions $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded regressions [regressions $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded due_reversals [due_reversals $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded record_reversals [record_reversals $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded reversals [reversals $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded record_webhook_attempt [record_webhook_attempt $($rest:ident)*] { $($item:tt)* }) => {};
@@ -5138,6 +5184,17 @@ pub struct GitHubPrSnapshot {
 /// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
 /// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
 pub trait GitHubTimelineClient: Send + Sync {
+    fn fetch_reversals<'a>(
+        &'a self,
+        _prior: &'a crate::reversal::ReversalEvidence,
+    ) -> BoxFuture<'a, Result<crate::reversal::ReversalEvidence, GitHubTimelineClientError>> {
+        Box::pin(async {
+            Err(GitHubTimelineClientError::Request(
+                "reversal reconciliation not supported".into(),
+            ))
+        })
+    }
+
     fn fetch_regressions<'a>(
         &'a self,
         _merge: &'a crate::merge_ci::VerifiedMerge,
@@ -9441,6 +9498,28 @@ mod tests {
                 'a,
                 Result<Option<crate::regression::RegressionEvidence>, TelemetryStoreError>,
             > {
+                Box::pin(ready(Ok(None)))
+            }
+
+            fn due_reversals<'a>(
+                &'a self,
+                _: &'a [String],
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::VerifiedMerge>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+            fn record_reversals(
+                &self,
+                _: crate::reversal::ReversalUpdate,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+            fn reversals<'a>(
+                &'a self,
+                _: &'a crate::merge_ci::MergeKey,
+            ) -> BoxFuture<'a, Result<Option<crate::reversal::ReversalEvidence>, TelemetryStoreError>>
+            {
                 Box::pin(ready(Ok(None)))
             }
 

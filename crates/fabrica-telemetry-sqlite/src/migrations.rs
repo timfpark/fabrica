@@ -113,10 +113,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0020_regressions",
         sql: include_str!("../migrations/0020_regressions.sql"),
     },
+    Migration {
+        version: 21,
+        name: "0021_reversals",
+        sql: include_str!("../migrations/0021_reversals.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 20;
+pub const LATEST_SCHEMA_VERSION: u32 = 21;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.
