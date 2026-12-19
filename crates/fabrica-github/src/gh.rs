@@ -9217,30 +9217,34 @@ X-RateLimit-Remaining: 4990\r\n\
 
     #[tokio::test]
     async fn sub_issue_attachment_uses_database_id_and_only_accepts_same_parent_duplicates() {
-        let client = check_client(vec![
-            http_200_with_headers("", "{}"),
-            pr_rejected(422, "Issue is already a sub-issue of this parent"),
-            pr_rejected(422, "Issue is already a sub-issue of another parent"),
-            pr_rejected(422, "Invalid sub_issue_id"),
-            pr_rejected(403, "Forbidden"),
-        ]);
+        let client = check_client(vec![http_200_with_headers("", "{}")]);
         assert!(
             client
                 .add_sub_issue("example/demo", 42, 9001)
                 .await
                 .unwrap()
         );
-        assert!(
-            !client
-                .add_sub_issue("example/demo", 42, 9001)
-                .await
-                .unwrap()
-        );
-        for expected in [422, 422, 403] {
-            assert!(matches!(
-                client.add_sub_issue("example/demo", 42, 9002).await,
-                Err(GhError::ApiStatus { status_code, .. }) if status_code == expected
-            ));
+        for message in [
+            "Issue is already a sub-issue of this parent",
+            "Issue may not contain duplicate sub-issues",
+            "Issue may not contain duplicate sub-issues and Sub issue may only have one parent",
+        ] {
+            let client = check_client(vec![pr_rejected(422, message)]);
+            let result = client.add_sub_issue("example/demo", 42, 9001).await;
+            assert!(matches!(result, Ok(false)), "{message}: {result:?}");
+        }
+        for (expected, message) in [
+            (422, "Issue is already a sub-issue of another parent"),
+            (422, "Sub issue may only have one parent"),
+            (422, "Invalid sub_issue_id"),
+            (403, "Forbidden"),
+        ] {
+            let client = check_client(vec![pr_rejected(expected, message)]);
+            let result = client.add_sub_issue("example/demo", 42, 9002).await;
+            assert!(
+                matches!(result, Err(GhError::ApiStatus { status_code, .. }) if status_code == expected),
+                "{message}: {result:?}"
+            );
         }
         let calls = client.executor.calls.lock().unwrap();
         assert_eq!(calls[0].args[3], "POST");
