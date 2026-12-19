@@ -19,6 +19,7 @@ import {
 } from "../../api/stream";
 import { App } from "../../App";
 import { FleetAgentCard } from "./FleetAgentCard";
+import { FleetEscalation } from "./FleetEscalation";
 import { MAX_LIVE_TAIL_EVENTS } from "./fleetHelpers";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
@@ -1161,6 +1162,57 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       "old",
       null,
     ]);
+  });
+
+  it.each([
+    {
+      code: "feedback_blocked",
+      label: "Review feedback blocked",
+      step: /blocking reason.*PR review thread/,
+    },
+    {
+      code: "worktree_reconstruct_failed",
+      label: "Could not recreate the PR worktree",
+      step: /checkout error.*fetch the PR branch.*create a local worktree/,
+    },
+    {
+      code: "ci_failure_unknown",
+      label: "Cause of CI failure unclear",
+      step: /logs from the failing checks.*default branch.*whether the PR caused the failure/,
+    },
+    {
+      code: "git_push_failed",
+      label: "Branch push failed",
+      step: /push error.*remote branch.*write access/,
+    },
+    {
+      code: "implementation_blocked",
+      label: "Implementation blocked",
+      step: /blocking reason on the issue.*missing prerequisite/,
+    },
+    {
+      code: "future_reason",
+      label: "Escalation reason unavailable",
+      step: /Read the escalation diagnostic on GitHub/,
+    },
+    {
+      code: null,
+      label: "Escalation reason unavailable",
+      step: /Read the escalation diagnostic on GitHub/,
+    },
+  ])("shows recovery guidance for $code", ({ code, label, step }) => {
+    render(
+      <MemoryRouter>
+        <FleetEscalation
+          entry={makeAgent()}
+          summary={makeEscalation({ reason_code: code })}
+        />
+      </MemoryRouter>,
+    );
+    const note = screen.getByRole("note", { name: "Escalation" });
+    expect(note).toHaveTextContent(label);
+    expect(note).toHaveTextContent(step);
+    expect(note).not.toHaveTextContent(/needs-human|needs-clarification/);
   });
 
   it("uses only original targets for issue-only and PR-only updates, including unsafe or missing diagnostics", async () => {

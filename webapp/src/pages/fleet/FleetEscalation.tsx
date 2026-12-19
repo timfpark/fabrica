@@ -44,6 +44,31 @@ function useHandoffTime(
 
 function guidance(reason: Summary["reason_code"]): [string, string] {
   switch (reason) {
+    case "implementation_blocked":
+      return [
+        "Implementation blocked",
+        "Read the blocking reason on the issue. Supply the missing prerequisite or clarify conflicting requirements.",
+      ];
+    case "feedback_blocked":
+      return [
+        "Review feedback blocked",
+        "Read the blocking reason and clarify the requested change in the PR review thread.",
+      ];
+    case "worktree_reconstruct_failed":
+      return [
+        "Could not recreate the PR worktree",
+        "Inspect the checkout error. Restore the runner's ability to fetch the PR branch and create a local worktree.",
+      ];
+    case "git_push_failed":
+      return [
+        "Branch push failed",
+        "Inspect the push error. Check the remote branch for changes and verify the runner's write access.",
+      ];
+    case "ci_failure_unknown":
+      return [
+        "Cause of CI failure unclear",
+        "Compare logs from the failing checks with results on the default branch to determine whether the PR caused the failure.",
+      ];
     case "max_ci_fix_attempts_exceeded":
       return [
         "CI repair attempts exhausted",
