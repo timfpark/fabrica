@@ -6940,6 +6940,12 @@ async fn init_postgres_schema(pool: &PgPool, version: u32) {
 #[tokio::test]
 async fn fleet_escalation_upgrade() {
     const LEGACY: &str = "
+        INSERT INTO issue_lifecycles (repo, issue_number, issue_trace_id, status, updated_at,
+            pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, remote_ci_wait_ms,
+            peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, rework_ms, rework_rounds,
+            review_rounds, escalation_count, total_ai_credits, total_input_tokens, total_output_tokens)
+        VALUES ('test/legacy', 1, 'trace-1', 'escalated', '2026-12-14T12:01:00.000000000Z',
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
         INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent,
             repo, run_id, workflow, issue_number, pr_number, fields_json)
         VALUES ('older', 1, '2026-12-14T12:00:00.000000000Z', 'info', 'escalation.triggered',

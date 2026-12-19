@@ -65,6 +65,7 @@ pub(crate) async fn backfill(
             tx,
             row.try_get("repo").map_err(error)?,
             row.try_get("work_key").map_err(error)?,
+            true,
         )
         .await?;
     }
@@ -84,7 +85,7 @@ pub(crate) async fn refresh(
                 WHERE repo = $1 AND entity_type = 'issue' AND event_type = 'merged' AND pr_number = $2)"
     ).bind(repo).bind(number).bind(pr).fetch_all(&mut **tx).await.map_err(error)?;
     for row in rows {
-        project(tx, repo, row.try_get("work_key").map_err(error)?).await?;
+        project(tx, repo, row.try_get("work_key").map_err(error)?, false).await?;
     }
     Ok(())
 }
@@ -93,6 +94,7 @@ async fn project(
     tx: &mut Transaction<'_, Postgres>,
     repo: &str,
     key: i64,
+    legacy_lifecycle: bool,
 ) -> Result<(), TelemetryStoreError> {
     let row = query(
         "SELECT * FROM telemetry_events WHERE event_id =
@@ -132,14 +134,19 @@ async fn project(
     ).bind(repo).bind(issue).bind(pr).fetch_all(&mut **tx).await.map_err(error)?
         .iter().map(row_to_github_timeline_event).collect::<Result<Vec<_>, _>>()?;
     let mut lifecycles = IssueLifecycleMap::new();
+    // Migrations 0008 and 0010 replay escalations before 0019 adds the marker.
+    let lifecycle_sql = if legacy_lifecycle {
+        "SELECT *, FALSE AS rework_unavailable FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2"
+    } else {
+        "SELECT * FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2"
+    };
     if let Some(n) = issue
-        && let Some(row) =
-            query("SELECT * FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2")
-                .bind(repo)
-                .bind(n)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(error)?
+        && let Some(row) = query(lifecycle_sql)
+            .bind(repo)
+            .bind(n)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(error)?
     {
         let lc = row_to_issue_lifecycle(&row)?;
         lifecycles.insert((lc.repo.clone(), lc.issue_number), lc);

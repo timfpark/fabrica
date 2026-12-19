@@ -47,6 +47,7 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<(), TelemetryStoreError> 
             tx,
             row.get_ref(0).map_err(error)?.as_str().map_err(error)?,
             row.get(1).map_err(error)?,
+            true,
         )?;
     }
     Ok(())
@@ -69,12 +70,17 @@ pub(crate) fn refresh(
         .map_err(error)?;
     let mut rows = stmt.query(params![repo, number, pr]).map_err(error)?;
     while let Some(row) = rows.next().map_err(error)? {
-        project(tx, repo, row.get(0).map_err(error)?)?;
+        project(tx, repo, row.get(0).map_err(error)?, false)?;
     }
     Ok(())
 }
 
-fn project(tx: &Transaction<'_>, repo: &str, key: i64) -> Result<(), TelemetryStoreError> {
+fn project(
+    tx: &Transaction<'_>,
+    repo: &str,
+    key: i64,
+    legacy_lifecycle: bool,
+) -> Result<(), TelemetryStoreError> {
     let mut stmt = tx
         .prepare_cached(
             "SELECT * FROM telemetry_events WHERE event_id =
@@ -117,9 +123,13 @@ fn project(tx: &Transaction<'_>, repo: &str, key: i64) -> Result<(), TelemetrySt
     }
     let mut lifecycles = IssueLifecycleMap::new();
     if let Some(n) = issue {
-        let mut stmt = tx
-            .prepare_cached("SELECT * FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2")
-            .map_err(error)?;
+        // Migrations 0008 and 0010 replay escalations before 0019 adds the marker.
+        let lifecycle_sql = if legacy_lifecycle {
+            "SELECT *, FALSE AS rework_unavailable FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2"
+        } else {
+            "SELECT * FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2"
+        };
+        let mut stmt = tx.prepare_cached(lifecycle_sql).map_err(error)?;
         let mut rows = stmt.query(params![repo, n]).map_err(error)?;
         if let Some(row) = rows.next().map_err(error)? {
             let lc = decode_issue_lifecycle_row(row)?;
