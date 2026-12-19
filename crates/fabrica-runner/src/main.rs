@@ -241,6 +241,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         base_branch: Some(default_branch.clone()),
         head_branch: Some(format!("issue/{}-dry-run", args.issue)),
         head_sha: Some("0000000000000000000000000000000000000000".to_string()),
+        sync_target_sha: Some("b".repeat(40)),
         merge_commit_sha: Some("0000000000000000000000000000000000000000".to_string()),
         open_work: Some(Vec::new()),
         ..Default::default()

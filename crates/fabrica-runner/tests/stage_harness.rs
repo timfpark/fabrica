@@ -305,6 +305,37 @@ fn cli_render_prompt_renders_stage_prompt_cleanly() {
     assert!(!stdout.contains("{{"));
 }
 
+#[test]
+fn cli_render_prompt_conflict_resolution_includes_pinned_target() {
+    let (_tmp, repo, _) = seed_git_repo();
+    std::fs::write(
+        repo.join("issue.json"),
+        r#"{"issue_title":"Resolve conflicts","issue_body":"Merge the pinned target."}"#,
+    )
+    .unwrap();
+    let ancestry_check = format!("git merge-base --is-ancestor {} HEAD", "b".repeat(40));
+    for args in [
+        &[][..],
+        &["--source", "worktree"],
+        &["--fixture", "issue.json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fabrica"))
+            .current_dir(&repo)
+            .args(["render-prompt", "--stage", "conflict_resolution"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let prompt = String::from_utf8(output.stdout).unwrap();
+        assert!(prompt.contains(&ancestry_check), "{args:?}");
+        assert!(!prompt.contains("{{"));
+    }
+}
+
 fn repository_budgets() -> PromptBudgetsConfig {
     FabricaConfig::load_from_yaml_str(
         Some(include_str!("../../../.fabrica/config.yml")),
