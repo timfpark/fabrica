@@ -832,6 +832,17 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 
 ### Inspecting Stage 7 follow-ups
 
+In **Factory Metrics > Quality, Cost & CI Health > Stage 7 follow-ups**, select the same repository and agent scope for both windows.
+After all runners in scope have picked up the discovery policy and open-work deduplication changes, use **Custom**.
+Set **From** to an RFC 3339 timestamp after rollout and any in-flight checks under the old policy.
+Set **To** after about 49 subsequent ordinary Backlog deliveries, then select **Apply**. Save the URL to keep those bounds fixed.
+
+Compare with December 17 at 18:00 through December 18 at 06:44 Pacific, 2026: 49 completions, 66 filings (1.35 per completion) and 9 measured zero-proposal results (18.4% of completions).
+Record proposal and filing totals, both measured sample sizes, rates, zero count and share, skipped or failed checks and unknowns.
+If coverage differs, report it alongside the comparison: the dashboard rates use measured samples, not all completions. The baseline is not a target.
+Open several completed parents in **Issues > Issue Summary** and follow their Stage 7 links. Check whether each filing describes a consequential, distinct problem rather than a duplicate or minor cleanup.
+Use normal deliveries only. Do not replay earlier merges or automatically triage the filings.
+
 With telemetry enabled, read `followups` on `GET /v1/issues/13/timeline?repo=example-org/example-repo`.
 `discovery_outcome` is `measured`, `skipped_or_failed` or `unknown`. Check `proposed` against `filed`, `filing_outcome` and `issue_numbers`.
 For example, two proposals and one successful create give `proposed: 2`, `filed: 1` and `filing_outcome: partial`. A `null` count means missing evidence, not zero.

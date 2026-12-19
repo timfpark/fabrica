@@ -1,3 +1,4 @@
+use crate::query::validate_time_range;
 use fabrica_core::telemetry_api::{
     BaselineSourceFilter, CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord,
     TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
@@ -48,13 +49,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         filter: &CommandBaselineFilter,
         max_recent_samples: usize,
     ) -> Result<CommandBaselinesResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (range.from, range.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
+        validate_time_range(range.from, range.to)?;
 
         let raw = self
             .store
@@ -109,13 +104,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         filter: &CiBaselineFilter,
         max_recent_samples: usize,
     ) -> Result<CiBaselinesResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (range.from, range.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
+        validate_time_range(range.from, range.to)?;
 
         let source = filter.source.as_deref().unwrap_or("ci_check");
         let raw = self

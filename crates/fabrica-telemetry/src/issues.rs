@@ -1,4 +1,5 @@
 use crate::escalations::query_escalations;
+use crate::query::{self, normalize_opt_string, normalized_range, validate_time_range};
 use chrono::{DateTime, Utc};
 use fabrica_core::escalations::EscalationStatus;
 use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
@@ -6,8 +7,8 @@ use fabrica_core::telemetry_api::{
     IssueEscalationFilter, IssueLifecycleKey, IssueLifecycleSummary, IssueTimelineResponse,
     IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
-    TimelinePhaseBreakdown, decompose_issue_timeline, normalize_issue_lifecycle_statuses,
+    TimelineDecompositionInput, TimelineEntry, TimelineEntrySource, TimelinePhaseBreakdown,
+    decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,28 +70,20 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
         pagination: &PaginationQuery,
         escalation: Option<IssueEscalationFilter>,
     ) -> Result<IssuesListResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (query.range.from, query.range.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
+        validate_time_range(query.range.from, query.range.to)?;
 
         let normalized_query = IssuesQuery {
-            range: TimeRangeQuery {
-                repo: normalize_opt_string(query.range.repo.as_deref()),
-                agent: normalize_opt_string(query.range.agent.as_deref()),
-                from: query.range.from,
-                to: query.range.to,
-            },
+            range: normalized_range(
+                query.range.repo.as_deref(),
+                query.range.agent.as_deref(),
+                query.range.from,
+                query.range.to,
+            ),
             statuses: normalize_issue_lifecycle_statuses(&query.statuses),
             role: query.role,
         };
-        let normalized_pagination = PaginationQuery {
-            limit: pagination.limit,
-            cursor: normalize_opt_string(pagination.cursor.as_deref()),
-        };
+        let normalized_pagination =
+            query::pagination(pagination.limit, pagination.cursor.as_deref());
 
         match escalation {
             None => {
@@ -198,12 +191,6 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             loop_cycles: breakdown.loop_cycles,
         }))
     }
-}
-
-fn normalize_opt_string(opt: Option<&str>) -> Option<String> {
-    opt.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 /// Joins stored runner events and GitHub timeline milestones into deterministic chronological
@@ -349,7 +336,7 @@ mod tests {
     use fabrica_core::telemetry::CorrelationContext;
     use fabrica_core::telemetry_api::{
         AgentIssueRole, AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary,
-        IssueParticipantRecord, PhaseBucket,
+        IssueParticipantRecord, PhaseBucket, TimeRangeQuery,
     };
     use serde_json::json;
 
