@@ -1394,6 +1394,14 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(crate::escalations::list(&self.pool, repo, agent))
     }
 
+    fn page_fleet_escalations(
+        &self,
+        query: fabrica_core::escalations::FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<fabrica_core::escalations::FleetEscalationPage, TelemetryStoreError>>
+    {
+        Box::pin(crate::escalations::page(&self.pool, query))
+    }
+
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,

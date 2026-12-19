@@ -225,6 +225,10 @@ fn build_router_with_warning_sink(
 
     let read_routes = Router::new()
         .route("/fleet/agents", get(agents::list_fleet_agents_handler))
+        .route(
+            "/fleet/escalations",
+            get(agents::list_fleet_escalations_handler),
+        )
         .route("/agents", get(agents::list_agents_handler))
         .route(
             "/agents/{agent}/activity",
