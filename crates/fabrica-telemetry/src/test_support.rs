@@ -1904,7 +1904,7 @@ pub(crate) fn sample_ci_run_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconciler::materialize_issue_projection;
+    use crate::reconciler::{IssueEvidence, materialize_issue_projection};
     use fabrica_core::telemetry::WorkflowId;
     use fabrica_core::telemetry_api::{
         IssueLifecycleStatus, SpanPassKind, TopologyEdgeKind, TopologyLoopKind,
@@ -1975,11 +1975,7 @@ mod tests {
             &original.repo,
             1,
             &original.unit_key,
-            &[],
-            &[],
-            None,
-            None,
-            None,
+            IssueEvidence::default(),
             now,
         );
         store.upsert_issue_lifecycle(&summary).await.unwrap();
@@ -2197,17 +2193,8 @@ mod tests {
     async fn untracked_lifecycle_is_excluded_without_consuming_the_unit_cap() {
         let store = InMemoryTelemetryStore::new();
         let now = dt("2026-12-10T09:00:00Z");
-        let (summary, untracked) = materialize_issue_projection(
-            "octo/demo",
-            1,
-            "trace-1",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            now,
-        );
+        let (summary, untracked) =
+            materialize_issue_projection("octo/demo", 1, "trace-1", IssueEvidence::default(), now);
         store
             .replace_unit_topology_projection(&untracked, Some(&summary))
             .await

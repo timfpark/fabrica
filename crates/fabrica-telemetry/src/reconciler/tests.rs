@@ -1,11 +1,19 @@
 use super::*;
 use crate::test_support::InMemoryTelemetryStore;
-use fabrica_core::telemetry::{WorkflowId, event_fields};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use fabrica_core::config::LogLevel;
+use fabrica_core::stage::{Stage, StageId};
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, WorkflowId, compute_issue_trace_id, event_fields, events,
+};
 use fabrica_core::telemetry_api::{
-    BoxFuture, IssueLifecycleKey, IssueLifecycleMap, IssuesListResponse, PaginationQuery,
+    BoxFuture, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus, IssuesListResponse,
+    IssuesQuery, PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, TimeRangeQuery,
     TopologyQuery,
 };
+use serde_json::Map;
 use std::sync::Mutex;
+use tokio::sync::watch;
 
 mod projection;
 
@@ -482,11 +490,10 @@ async fn copilot_usage_matches_across_services_and_falls_back_only_without_compl
         "octo/demo",
         45,
         &compute_issue_trace_id("octo/demo", 45),
-        &records,
-        &[],
-        None,
-        None,
-        None,
+        IssueEvidence {
+            runner_events: &records,
+            ..Default::default()
+        },
         merged,
     );
     assert!((lifecycle.total_ai_credits - 1.75).abs() < f64::EPSILON);
@@ -987,11 +994,11 @@ async fn empty_issue_replaces_stale_topology_and_reuses_the_stored_trace() {
         repo,
         52,
         "stored-trace",
-        std::slice::from_ref(&transition),
-        &[],
-        Some(&open_snapshot(52)),
-        None,
-        None,
+        IssueEvidence {
+            runner_events: std::slice::from_ref(&transition),
+            issue_snapshot: Some(&open_snapshot(52)),
+            ..Default::default()
+        },
         end,
     );
     assert!(stale.has_rows());
@@ -2331,6 +2338,137 @@ async fn reconcile_issue_publishes_lifecycle_and_reconciled_events_to_event_hub(
 }
 
 #[tokio::test]
+async fn human_merge_publishes_committed_progress_in_order_even_if_projection_fails() {
+    use crate::stream::StreamNotification;
+    use crate::test_support::sample_heartbeat_event;
+    use fabrica_core::telemetry::RunnerState;
+    use fabrica_core::telemetry_api::IngestEventsRequest;
+
+    let repo = "octo/demo";
+    let pr = merged_pr_snapshot();
+    let now = pr.merged_at.unwrap();
+    let agent = "agent-a";
+    for fail_projection in [false, true] {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+        let hub = TelemetryEventHub::new();
+        let mut rx = hub.subscribe();
+        let reconciler = GitHubTimelineReconciler::new(
+            store.clone(),
+            client.clone(),
+            ReconcilerConfig::default(),
+        )
+        .with_event_hub(hub);
+        let handoff = now - ChronoDuration::minutes(10);
+        crate::TelemetryIngestionService::new(store.clone())
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    sample_heartbeat_event(
+                        "heartbeat",
+                        repo,
+                        agent,
+                        "run-1",
+                        RunnerState::Idle,
+                        None,
+                        None,
+                        60,
+                        handoff,
+                    ),
+                    make_runner_event(
+                        events::ESCALATION_TRIGGERED,
+                        agent,
+                        None,
+                        45,
+                        None,
+                        handoff - ChronoDuration::minutes(1),
+                        Map::from_iter([("label".into(), json!("needs-human"))]),
+                    ),
+                    make_runner_event(
+                        events::PR_HANDOFF_HUMAN_MERGE,
+                        agent,
+                        None,
+                        45,
+                        Some(pr.number),
+                        handoff,
+                        Map::new(),
+                    ),
+                ],
+            })
+            .await
+            .unwrap();
+        client.set_issue_snapshot(
+            repo,
+            GitHubIssueSnapshot {
+                state: "closed".into(),
+                closed_at: Some(now),
+                updated_at: now,
+                ..open_snapshot(45)
+            },
+            "issue",
+        );
+        client.set_timeline(repo, 45, vec![], "timeline");
+        client.set_pr_snapshot(repo, pr.clone(), "pr");
+        if fail_projection {
+            store.fail_next_lifecycle_upsert("projection interrupted");
+        }
+        let seeded = store.stored_events().len();
+        let poll = || reconciler.reconcile_issue(repo, 45, None, now);
+        let result = poll().await;
+        let committed = store.stored_events();
+        let milestones = &committed[seeded..];
+        assert_eq!(milestones.len(), 2);
+        assert_eq!(
+            milestones[0].record.event_id,
+            "reconciled:octo/demo:issue:45:pr:223:merged"
+        );
+        assert_eq!(
+            milestones[1].record.event_id,
+            "reconciled:octo/demo:issue:45:completed"
+        );
+        for stored in milestones {
+            assert!(
+                matches!(rx.try_recv().unwrap(), StreamNotification::TelemetryEvent(event) if event == *stored)
+            );
+        }
+        let last_seq = Some(milestones[1].seq);
+        let persisted = store.get_issue_lifecycle(repo, 45).await.unwrap();
+        if fail_projection {
+            assert!(matches!(result, Err(ReconcilerError::Store(_))));
+            assert!(persisted.is_none());
+        } else {
+            let outcome = result.unwrap().unwrap();
+            assert_eq!(persisted.as_ref(), Some(&outcome.lifecycle));
+            assert!(
+                matches!(rx.try_recv().unwrap(), StreamNotification::LifecycleUpdated { seq, lifecycle } if seq == last_seq && lifecycle == outcome.lifecycle)
+            );
+        }
+        assert!(
+            matches!(rx.try_recv().unwrap(), StreamNotification::FleetUpdated { seq, view }
+            if seq == last_seq && view.agent == agent && view.outstanding_escalation_count == 0)
+        );
+        assert!(rx.is_empty());
+
+        // A failed projection needs a fresh read; the next successful pass permits a 304.
+        let repeat_count = if fail_projection { 2 } else { 1 };
+        for _ in 0..repeat_count {
+            let repeat = poll().await.unwrap().unwrap();
+            assert_eq!(repeat.emitted_reconciled_events, Vec::<String>::new());
+            assert_merged_pr(&repeat.lifecycle);
+            assert_eq!(
+                store.get_issue_lifecycle(repo, 45).await.unwrap().as_ref(),
+                Some(&repeat.lifecycle)
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), StreamNotification::LifecycleUpdated { seq: None, lifecycle } if lifecycle == repeat.lifecycle)
+            );
+            assert!(rx.is_empty());
+        }
+        assert_eq!(client.state.lock().unwrap().pr_not_modified, 1);
+        assert_eq!(store.stored_events(), committed);
+    }
+}
+
+#[tokio::test]
 async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge() {
     let store = Arc::new(InMemoryTelemetryStore::new());
     let client = Arc::new(MockGitHubTimelineClient::default());
@@ -3546,6 +3684,73 @@ async fn purges_pre_existing_row_on_direct_reconcile_when_issue_later_labeled_ba
 }
 
 #[test]
+fn human_merge_completion_requires_matching_github_closure_on_replay() {
+    use super::milestones::{build_human_merge_reconciled_events, issue_snapshot_events};
+
+    let mut lifecycle = pre_seeded_backlog_lifecycle("octo/demo", 45);
+    let merged_at = lifecycle.merged_at.unwrap();
+    lifecycle.handoff_at = Some(merged_at - ChronoDuration::minutes(10));
+    lifecycle.closed_at = Some(merged_at + ChronoDuration::minutes(1));
+    let build = |runner: &[LogRecord], closed_at| {
+        let snapshot = GitHubIssueSnapshot {
+            state: "closed".into(),
+            closed_at: Some(closed_at),
+            state_reason: Some("completed".into()),
+            ..open_snapshot(45)
+        };
+        build_human_merge_reconciled_events(
+            DEFAULT_RECONCILER_AGENT,
+            &lifecycle,
+            runner,
+            &issue_snapshot_events(&lifecycle.repo, 45, &snapshot),
+        )
+    };
+    let mut records = build(&[], merged_at);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event, events::PR_MERGED_RECONCILED);
+    let closed_at = lifecycle.closed_at.unwrap();
+    let completion = build(&records, closed_at);
+    assert_eq!(completion.len(), 1);
+    assert_eq!(completion[0].event, events::ISSUE_COMPLETED_RECONCILED);
+    assert_eq!(completion[0].fields["state_reason"], "completed");
+    records.extend(completion);
+    assert_eq!(build(&records, closed_at), Vec::<LogRecord>::new());
+}
+
+#[test]
+fn repaired_history_only_invalidates_cached_milestones_before_coverage_boundary() {
+    let repo = "octo/demo";
+    let before = dt("2026-12-11T10:00:00Z");
+    let mut previous = pre_seeded_backlog_lifecycle(repo, 45);
+    previous.triage_completed_at = Some(before - ChronoDuration::minutes(1));
+    previous.closed_at = Some(before);
+    let replay = |coverage_before| {
+        materialize_issue_projection(
+            repo,
+            45,
+            &previous.issue_trace_id,
+            IssueEvidence {
+                existing: Some(&previous),
+                coverage_before,
+                ..Default::default()
+            },
+            before + ChronoDuration::hours(1),
+        )
+        .0
+    };
+    let unchanged = replay(None);
+    assert_eq!(unchanged.triage_completed_at, previous.triage_completed_at);
+    let repaired = replay(Some(before));
+    assert_eq!(repaired.triage_completed_at, None);
+    assert_eq!(repaired.closed_at, Some(before));
+    assert_eq!(repaired.status, IssueLifecycleStatus::Closed);
+    assert_eq!(
+        replay(Some(before + ChronoDuration::seconds(1))).closed_at,
+        None
+    );
+}
+
+#[test]
 fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_reconciliation_now() {
     let created = dt("2026-12-10T08:00:00Z");
     let claimed = dt("2026-12-10T09:00:00Z");
@@ -3589,17 +3794,14 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         updated_at: merged,
     };
 
-    let (first, _) = materialize_issue_projection(
-        "octo/demo",
-        318,
-        "trace-octo-demo-318",
-        &runner_events,
-        &[],
-        Some(&issue_snap),
-        Some(&pr_snap),
-        None,
-        later_now,
-    );
+    let evidence = IssueEvidence {
+        runner_events: &runner_events,
+        issue_snapshot: Some(&issue_snap),
+        pr_snapshot: Some(&pr_snap),
+        ..Default::default()
+    };
+    let (first, _) =
+        materialize_issue_projection("octo/demo", 318, "trace-octo-demo-318", evidence, later_now);
     assert_eq!(first.updated_at, merged);
     assert!(first.has_runner_telemetry);
     assert_eq!(first.first_pass_ms, 90 * 60 * 1000);
@@ -3609,11 +3811,10 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         "octo/demo",
         318,
         "trace-octo-demo-318",
-        &runner_events,
-        &[],
-        Some(&issue_snap),
-        Some(&pr_snap),
-        Some(&first),
+        IssueEvidence {
+            existing: Some(&first),
+            ..evidence
+        },
         much_later_now,
     );
     assert_eq!(second.updated_at, merged);
@@ -3637,11 +3838,11 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         "octo/demo",
         318,
         "trace-octo-demo-318",
-        &runner_events,
-        &gh_events,
-        Some(&issue_snap),
-        Some(&pr_snap),
-        Some(&second),
+        IssueEvidence {
+            github_events: &gh_events,
+            existing: Some(&second),
+            ..evidence
+        },
         much_later_now,
     );
     assert_eq!(third.updated_at, gh_follow);
@@ -3651,11 +3852,7 @@ fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_recon
         "octo/demo",
         999,
         "trace-octo-demo-999",
-        &[],
-        &[],
-        None,
-        None,
-        None,
+        IssueEvidence::default(),
         later_now,
     );
     assert_eq!(fallback.updated_at, later_now);
