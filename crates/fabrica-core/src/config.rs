@@ -410,12 +410,31 @@ impl Default for IssueTypesConfig {
     }
 }
 
+/// Requested Tier 3 priority policy (ADR 0035).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogConflictPolicy {
+    #[default]
+    Off,
+    Prefer,
+}
+
+/// Backend-aware policy shared by selection and the in-lock recheck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveConflictPolicy {
+    Off,
+    Prefer { max_deferral_age: chrono::TimeDelta },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogConfig {
     #[serde(default)]
     pub backend: BacklogBackend,
     #[serde(default)]
     pub dependency_source: DependencySource,
+    #[serde(default)]
+    pub conflict_policy: BacklogConflictPolicy,
+    pub max_deferral_age_seconds: Option<u64>,
     pub label: String,
     pub issue: Option<u64>,
     #[serde(default)]
@@ -429,11 +448,38 @@ impl Default for BacklogConfig {
         Self {
             backend: BacklogBackend::Issue,
             dependency_source: DependencySource::Merged,
+            conflict_policy: BacklogConflictPolicy::Off,
+            max_deferral_age_seconds: None,
             label: "fabrica:backlog".to_string(),
             issue: None,
             project_v2: ProjectV2BacklogConfig::default(),
             issue_types: IssueTypesConfig::default(),
         }
+    }
+}
+
+impl BacklogConfig {
+    pub fn effective_conflict_policy(&self) -> Result<EffectiveConflictPolicy, ConfigError> {
+        if self.conflict_policy == BacklogConflictPolicy::Off {
+            return Ok(EffectiveConflictPolicy::Off);
+        }
+        // Validate the opt-in even if this backend cannot honor it.
+        let max_deferral_age = self
+            .max_deferral_age_seconds
+            .filter(|&seconds| seconds > 0)
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .and_then(chrono::TimeDelta::try_seconds)
+            .ok_or_else(|| ConfigError::InvalidValue {
+                field: "backlog.max_deferral_age_seconds".into(),
+                message: format!(
+                    "backlog.conflict_policy 'prefer' requires whole seconds between 1 and {}",
+                    chrono::TimeDelta::MAX.num_seconds()
+                ),
+            })?;
+        Ok(match self.backend {
+            BacklogBackend::Issue => EffectiveConflictPolicy::Prefer { max_deferral_age },
+            BacklogBackend::ProjectV2 => EffectiveConflictPolicy::Off,
+        })
     }
 }
 
@@ -1361,6 +1407,9 @@ struct RawAgentsConfig {
 struct RawBacklogConfig {
     backend: Option<BacklogBackend>,
     dependency_source: Option<DependencySource>,
+    #[serde(default)]
+    conflict_policy: BacklogConflictPolicy,
+    max_deferral_age_seconds: Option<u64>,
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     issue: Nullable<u64>,
@@ -1784,7 +1833,7 @@ pub enum ConfigError {
     RunnerVersionTooOld { current: Version, required: Version },
 }
 
-/// Controls whether YAML-level `agents.trusted_logins` may contribute trusted peers (ADR 0016).
+/// Controls whether YAML may supply trusted peers, reconciliation and backlog preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfigTrustSource {
     /// YAML originates from a trusted source (`origin/<default>` or an explicit operator `--config` file).
@@ -1808,8 +1857,8 @@ impl FabricaConfig {
         Self::load_from_yaml_str_with_trust_source(yaml, ConfigTrustSource::TrustedYaml, env, cli)
     }
 
-    /// Parses `.fabrica/config.yml` YAML with explicit ADR 0016 trust-source isolation for
-    /// `agents.trusted_logins`, then applies `env` and `cli` overrides in strict precedence order.
+    /// Parses `.fabrica/config.yml` with explicit trust-source isolation, then applies
+    /// `env` and `cli` overrides in strict precedence order.
     pub fn load_from_yaml_str_with_trust_source(
         yaml: Option<&str>,
         trust_source: ConfigTrustSource,
@@ -1902,6 +1951,10 @@ impl FabricaConfig {
         }
 
         if let Some(backlog) = raw.backlog {
+            if trust_source == ConfigTrustSource::TrustedYaml {
+                self.backlog.conflict_policy = backlog.conflict_policy;
+                self.backlog.max_deferral_age_seconds = backlog.max_deferral_age_seconds;
+            }
             if let Some(backend) = backlog.backend {
                 self.backlog.backend = backend;
             }
@@ -2390,6 +2443,7 @@ impl FabricaConfig {
             normalize_trusted_login("agents.trusted_logins", login)?;
         }
 
+        self.backlog.effective_conflict_policy()?;
         if self.backlog.label.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 field: "backlog.label".to_string(),
@@ -3996,6 +4050,11 @@ backlog:
         .unwrap();
         assert_eq!(cfg.backlog.backend, BacklogBackend::Issue);
         assert_eq!(cfg.backlog.dependency_source, DependencySource::Merged);
+        assert_eq!(
+            cfg.backlog.effective_conflict_policy().unwrap(),
+            EffectiveConflictPolicy::Off
+        );
+        assert_eq!(cfg.backlog.max_deferral_age_seconds, None);
         assert_eq!(cfg.backlog.label, "custom:backlog");
         assert_eq!(cfg.backlog.issue, Some(42));
         assert_eq!(cfg.backlog.project_v2.number, None);
@@ -4022,7 +4081,95 @@ backlog:
         let decoded: BacklogConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.backend, BacklogBackend::Issue);
         assert_eq!(decoded.dependency_source, DependencySource::Merged);
+        assert_eq!(decoded.conflict_policy, BacklogConflictPolicy::Off);
         assert_eq!(decoded.issue, Some(1));
+    }
+
+    #[test]
+    fn backlog_config_preference_requires_trusted_opt_in_and_issue_backend() {
+        let load = |settings: &str, source| {
+            FabricaConfig::load_from_yaml_str_with_trust_source(
+                Some(&format!(
+                    "version: 1\nbacklog:\n  {settings}\n  max_deferral_age_seconds: 37\n"
+                )),
+                source,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap()
+            .backlog
+        };
+        let trusted = ConfigTrustSource::TrustedYaml;
+        let prefer = load("conflict_policy: prefer", trusted);
+        assert_eq!(
+            prefer.effective_conflict_policy().unwrap(),
+            EffectiveConflictPolicy::Prefer {
+                max_deferral_age: chrono::TimeDelta::seconds(37)
+            }
+        );
+        let project = load(
+            "conflict_policy: prefer\n  backend: project_v2\n  project_v2: {number: 7}",
+            trusted,
+        );
+        assert_eq!(project.conflict_policy, BacklogConflictPolicy::Prefer);
+        assert_eq!(project.dependency_source, DependencySource::Native);
+        for backlog in [
+            project,
+            load("conflict_policy: off", trusted),
+            load("label: custom:backlog", trusted),
+            load(
+                "conflict_policy: prefer",
+                ConfigTrustSource::UntrustedLocalFallback,
+            ),
+        ] {
+            assert_eq!(
+                backlog.effective_conflict_policy().unwrap(),
+                EffectiveConflictPolicy::Off
+            );
+        }
+    }
+
+    #[test]
+    fn backlog_config_rejects_unknown_policy_and_invalid_preference_limits() {
+        let error = |settings: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(&format!("version: 1\nbacklog:\n  {settings}\n")),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        for policy in ["strict", "null", "true"] {
+            let message = error(&format!("conflict_policy: {policy}"));
+            assert!(message.contains("backlog.conflict_policy"), "{message}");
+        }
+        for age in [
+            "null",
+            "0",
+            "-1",
+            "1.5",
+            "9223372036854775807",
+            "18446744073709551616",
+        ] {
+            let message = error(&format!(
+                "conflict_policy: prefer\n  max_deferral_age_seconds: {age}"
+            ));
+            assert!(
+                message.contains("backlog.max_deferral_age_seconds"),
+                "{message}"
+            );
+        }
+        for settings in [
+            "conflict_policy: prefer",
+            "conflict_policy: prefer\n  backend: project_v2\n  project_v2: {number: 7}",
+        ] {
+            let message = error(settings);
+            assert!(
+                message.contains("backlog.max_deferral_age_seconds") && message.contains("prefer"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
