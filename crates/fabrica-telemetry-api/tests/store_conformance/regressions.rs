@@ -28,42 +28,97 @@ async fn regressions_require_human_scope_and_corroboration() {
     let phase = Arc::new(AtomicUsize::new(0));
     let reads = phase.clone();
     let app = Router::new()
-        .route("/repos/sample/widget/issues/7/comments", get(move |headers: HeaderMap| {
-            let step = reads.load(Ordering::SeqCst);
-            async move {
-                let issue = format!("http://{}/repos/sample/widget/issues/7", headers["host"].to_str().unwrap());
-                let mut report = json!({"id":1,"user":{"type":"User","login":"maintainer"},
-                    "issue_url":issue,"created_at":start,"updated_at":start,
-                    "body":format!("/fabrica-regression confirm {REPO}#7 {SHA} INC-1 verified-fix={PROOF}")});
-                match step {
-                    0 => report["user"]["login"] = json!("pool-user"),
-                    1 => report["user"]["type"] = json!("Bot"),
-                    2 => report["updated_at"] = json!(start + Duration::days(8)),
-                    3 => report["issue_url"] = json!(issue.replace("widget", "other")),
-                    _ => {}
+        .route(
+            "/repos/sample/widget/issues/7/comments",
+            get(move |headers: HeaderMap| {
+                let step = reads.load(Ordering::SeqCst);
+                async move {
+                    let issue = format!(
+                        "http://{}/repos/sample/widget/issues/7",
+                        headers["host"].to_str().unwrap()
+                    );
+                    let confirm = format!(
+                        "/fabrica-regression confirm {REPO}#7 {SHA} INC-1 verified-fix={PROOF}"
+                    );
+                    let mut report = json!({"id":1,"user":{"type":"User","login":"maintainer"},
+                    "issue_url":issue,"created_at":start,"updated_at":start,"body":confirm});
+                    match step {
+                        0 => report["user"]["login"] = json!("pool-user"),
+                        1 => report["user"]["type"] = json!("Bot"),
+                        2 => report["updated_at"] = json!(start + Duration::days(8)),
+                        3 => report["body"] = json!(format!("Confirmed locally:\n{confirm}")),
+                        4 => report["issue_url"] = json!(issue.replace("widget", "other")),
+                        _ => {}
+                    }
+                    Json(vec![report])
                 }
-                Json(vec![report])
-            }
-        }))
-        .route("/repos/sample/widget/collaborators/{login}/permission",
-            get(|| async { Json(json!({"permission":"write"})) }))
-        .route("/repos/sample/widget/git/commits/{sha}",
-            get(|| async { Json(json!({"sha":PARENT})) }));
+            }),
+        )
+        .route(
+            "/repos/sample/widget/collaborators/{login}/permission",
+            get(|| async { Json(json!({"permission":"write"})) }),
+        )
+        .route(
+            "/repos/sample/widget/git/commits/{sha}",
+            get(|| async { Json(json!({"sha":PARENT})) }),
+        );
     let (client, server) = serve_timeline(app).await;
     let client = Arc::try_unwrap(client)
         .unwrap()
         .with_trusted_actor_policy(TrustedActorPolicy::new("", ["pool-user"]));
-    for step in 0..=4 {
+    for step in 0..=5 {
         phase.store(step, Ordering::SeqCst);
         let result = client.fetch_regressions(&merge).await;
-        if step >= 3 {
+        if step >= 4 {
             assert!(result.is_err());
         } else {
             let evidence = result.unwrap();
             assert_eq!(evidence.confirmed().count(), 0);
-            assert_eq!(evidence.source_through.is_none(), step == 2);
+            assert_eq!(evidence.source_through.is_none(), matches!(step, 2 | 3));
+            assert_eq!(
+                evidence.covered_negative_at(start + Duration::days(7)),
+                step < 2
+            );
         }
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn regressions_missing_proof_does_not_block_appended_confirmation() {
+    const MISSING: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    let start = dt("2025-01-01T10:00:00Z");
+    let missing_reads = Arc::new(AtomicUsize::new(0));
+    let reads = missing_reads.clone();
+    let app = Router::new()
+        .route("/repos/sample/widget/issues/7/comments", get(move |headers: HeaderMap| async move {
+            let issue = format!("http://{}/repos/sample/widget/issues/7", headers["host"].to_str().unwrap());
+            let confirm = |id, proof: &str| json!({
+                "id":id, "user":{"type":"User","login":"maintainer"},
+                "issue_url":issue, "created_at":start, "updated_at":start,
+                "body":format!("/fabrica-regression confirm {REPO}#7 {SHA} INC-1 reproducer={proof}")
+            });
+            Json(vec![confirm(1, MISSING), confirm(2, MISSING), confirm(3, PROOF)])
+        }))
+        .route("/repos/sample/widget/collaborators/{login}/permission",
+            get(|| async { Json(json!({"permission":"write"})) }))
+        .route("/repos/sample/widget/git/commits/{sha}",
+            get(move |Path(sha): Path<String>| {
+                let reads = reads.clone();
+                async move {
+                    if sha == MISSING {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                    Ok(Json(json!({"sha":PROOF})))
+                }
+            }));
+    let (client, server) = serve_timeline(app).await;
+    let evidence = client.fetch_regressions(&delivery(start)).await.unwrap();
+    assert_eq!(missing_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.source_through, None);
+    assert_eq!(evidence.reports.len(), 1);
+    assert_eq!(evidence.confirmed().next().unwrap().comment_id, 3);
     server.abort();
 }
 

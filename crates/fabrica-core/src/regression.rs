@@ -1,6 +1,6 @@
 //! Maintainer attestations on the original delivery's PR conversation (ADR 0032).
 use crate::attempt::is_valid_sha40;
-use crate::marker::strip_non_executable_markdown;
+use crate::marker::{strip_non_executable_markdown, strip_up_to_three_spaces};
 use crate::merge_ci::VerifiedMerge;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,12 +40,15 @@ pub enum Command {
 pub fn parse_command(body: &str, merge: &VerifiedMerge) -> Command {
     const PREFIX: &str = "/fabrica-regression";
     let body = body.trim_end_matches(['\r', '\n']);
-    if !body.starts_with(PREFIX)
-        || strip_non_executable_markdown(body)
-            .first()
-            .is_none_or(|line| line.text != body)
-    {
+    let invokes_command = strip_non_executable_markdown(body)
+        .into_iter()
+        .filter_map(|line| strip_up_to_three_spaces(line.text))
+        .any(|text| text.split(|c: char| c.is_ascii_whitespace()).next() == Some(PREFIX));
+    if !invokes_command {
         return Command::Discussion;
+    }
+    if body.contains(['\r', '\n']) {
+        return Command::Unresolved;
     }
     let fields: Vec<_> = body.split_ascii_whitespace().collect();
     let [PREFIX, action, target, sha, incident, rest @ ..] = fields.as_slice() else {
@@ -180,10 +183,13 @@ mod tests {
         for example in [
             format!("> {command}"),
             format!("    {command}"),
+            format!("Example:\n\t{command}"),
+            format!("Example:\n    {command}"),
+            format!("Example:\n> {command}"),
             format!("```\n{command}\n```"),
             format!("<!--\n{command}\n-->"),
             format!("Example: {command}"),
-            format!("{command}\n{command}"),
+            command.replace("/fabrica-regression", "/fabrica-regressions"),
             "Regression fixed in #8".into(),
         ] {
             assert!(matches!(
@@ -192,6 +198,12 @@ mod tests {
             ));
         }
         for invalid in [
+            format!("{command}\n{command}"),
+            format!("Confirmed locally:\n{command}"),
+            format!("{command}\r\nMore details"),
+            format!("Note:\n   {command}"),
+            command.replace(" verified-fix=", "\nverified-fix="),
+            "/fabrica-regression".into(),
             command.replace("sample/", "another/"),
             command.replace("#7", "#8"),
             command.replace(&merge.sha, &merge.first_parent),

@@ -1,6 +1,7 @@
 use super::{
     ApiPrProvenanceUser, ConditionalResponse, GitHubTimelineClientError as Error,
-    HttpGitHubTimelineClient, RawConditionalPage, parse_actor_user_type, validate_repo_slug,
+    HttpGitHubTimelineClient, RawConditionalFetch, TimelineRequest, parse_actor_user_type,
+    validate_repo_slug,
 };
 use chrono::{DateTime, Utc};
 use fabrica_core::marker::MarkerActor;
@@ -28,6 +29,32 @@ struct Proof {
 }
 
 impl HttpGitHubTimelineClient {
+    async fn verify_regression_proof(
+        &self,
+        repo: &str,
+        base: &str,
+        sha: &str,
+    ) -> Result<bool, Error> {
+        let url = format!("{base}/git/commits/{sha}");
+        match self
+            .send_request(repo, &url, TimelineRequest::Get(None))
+            .await?
+        {
+            RawConditionalFetch::NotFound { .. } => Ok(false),
+            RawConditionalFetch::NotModified { .. } => {
+                Err(Error::Request("unexpected 304 on evidence read".into()))
+            }
+            RawConditionalFetch::Modified { page, .. } => {
+                if !serde_json::from_str::<Proof>(&page.body).is_ok_and(|proof| proof.sha == sha) {
+                    return Err(Error::Request(
+                        "unverified regression evidence commit".into(),
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+
     pub(super) async fn read_regressions(
         &self,
         merge: &VerifiedMerge,
@@ -49,7 +76,7 @@ impl HttpGitHubTimelineClient {
         };
         let mut ids = HashSet::new();
         let mut permissions = HashMap::new();
-        let mut proofs = HashSet::new();
+        let mut proofs = HashMap::new();
         for comment in value.items {
             if comment.id == 0
                 || !ids.insert(comment.id)
@@ -102,22 +129,17 @@ impl HttpGitHubTimelineClient {
                 evidence.source_through = None;
                 continue;
             };
-            if let Decision::Reproducer(sha) | Decision::VerifiedFix(sha) = &decision
-                && proofs.insert(sha.clone())
-            {
-                if proofs.len() > MAX_PROOFS {
-                    return Err(Error::Request("regression evidence budget exceeded".into()));
+            if let Decision::Reproducer(sha) | Decision::VerifiedFix(sha) = &decision {
+                if !proofs.contains_key(sha) {
+                    if proofs.len() >= MAX_PROOFS {
+                        return Err(Error::Request("regression evidence budget exceeded".into()));
+                    }
+                    let verified = self.verify_regression_proof(repo, &base, sha).await?;
+                    proofs.insert(sha.clone(), verified);
                 }
-                let url = format!("{base}/git/commits/{sha}");
-                let RawConditionalPage::Modified { page, .. } =
-                    self.get_conditional_raw(repo, &url, None).await?
-                else {
-                    return Err(Error::Request("unexpected 304 on evidence read".into()));
-                };
-                if !serde_json::from_str::<Proof>(&page.body).is_ok_and(|proof| proof.sha == *sha) {
-                    return Err(Error::Request(
-                        "unverified regression evidence commit".into(),
-                    ));
+                if !proofs[sha] {
+                    evidence.source_through = None;
+                    continue;
                 }
             }
             evidence.reports.push(Report {
