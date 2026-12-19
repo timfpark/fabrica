@@ -5,13 +5,13 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogTarget, ClaimCheck, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
     LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, Tier1Backlog, extract_decision_summary,
-    extract_pr_linked_issues_with_verified_trace, extract_pr_linked_issues_without_trace,
-    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
-    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
-    verify_sole_ownership,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, Tier1Backlog, WorkflowPushCapability,
+    extract_decision_summary, extract_pr_linked_issues_with_verified_trace,
+    extract_pr_linked_issues_without_trace, extract_subsystems_from_issue_body,
+    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
+    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
+    is_issue_eligible_for_tier1_resume, is_transient_local_gate_crash, refresh_pr_validation,
+    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -2649,6 +2649,7 @@ impl IssueAgentRunner {
         if yaml_opt.is_none() {
             // A deleted origin config must not leave an earlier opt-in active.
             self.config.backlog.conflict_policy = fabrica_core::config::BacklogConflictPolicy::Off;
+            self.config.agents.workflow_edit_issues.clear();
         }
         if let Some(yaml) = yaml_opt {
             let mut refreshed = FabricaConfig::load_from_yaml_str(
@@ -2693,6 +2694,55 @@ impl IssueAgentRunner {
             }
         }
         Ok(())
+    }
+
+    async fn workflow_push_blocker(
+        &self,
+        corr: &CorrelationContext,
+    ) -> Option<(&'static str, &'static str)> {
+        let capability = if self.ports.git.uses_push_token_for(&self.ctx.repo) {
+            self.ports
+                .github
+                .workflow_push_capability(&self.ctx.repo)
+                .await
+        } else {
+            WorkflowPushCapability::Unknown
+        };
+        let (status, blocker) = match capability {
+            WorkflowPushCapability::Verified => ("verified", None),
+            WorkflowPushCapability::Missing => (
+                "missing",
+                Some((
+                    "workflow_push_missing",
+                    "The publishing identity lacks workflow write access.",
+                )),
+            ),
+            WorkflowPushCapability::Unknown => (
+                "unknown",
+                Some((
+                    "workflow_push_unknown",
+                    "Could not verify workflow write access. Check the HTTPS origin push URL, publishing App installation and token grants.",
+                )),
+            ),
+        };
+        self.ports.telemetry.emit(LogRecord::new(
+            if blocker.is_some() {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            },
+            events::WORKFLOW_PUSH_CHECKED,
+            corr,
+            self.ports.runtime.now_utc(),
+            Map::from_iter([
+                ("capability".into(), json!(status)),
+                (
+                    "prevented_stage3_launches".into(),
+                    json!(u8::from(blocker.is_some())),
+                ),
+            ]),
+        ));
+        blocker
     }
 
     async fn execute_claimed_issue(
@@ -2919,12 +2969,38 @@ impl IssueAgentRunner {
             }
         }
 
+        if !self.ports.runtime.is_shutdown()
+            && self
+                .config
+                .agents
+                .workflow_edit_issues
+                .contains(&issue.number)
+            && let Some((reason, detail)) = self.workflow_push_blocker(&stage2_corr).await
+        {
+            return self
+                .escalate_to_human(
+                    issue.number,
+                    Stage::Readiness,
+                    reason,
+                    &format!(
+                        "`agents.workflow_edit_issues` requires a `.github/workflows/` edit. {detail} \
+                         Stage 3 did not start. Keep this issue on hold for a human to open a PR \
+                         or route it to a writer with `contents: write` and `workflows: write` before release. \
+                         Merge approval cannot authorize a push."
+                    ),
+                    0,
+                    &issue_budget,
+                    Some(post_run),
+                    None,
+                )
+                .await;
+        }
         drop(post_run);
+
         // ---------- Stage 3: Implement, Locally Verify, and Open PR ----------
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
-
         let stage3_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
         let setup = self.stage_phase(&stage3_corr, "setup");
         self.emit_stage_transition(&stage3_corr, Some(Stage::Readiness), Stage::Implementation);

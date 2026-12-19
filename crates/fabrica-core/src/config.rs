@@ -232,13 +232,16 @@ pub struct RunnerConfig {
     pub min_version: Option<Version>,
 }
 
-/// Agent pool trust-boundary settings (ADR 0016).
+/// Trusted agent policy (ADRs 0016 and 0039).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsConfig {
     /// Automated pool logins for cross-agent markers, review routing and exclusion from
     /// human-only actions. Normalized to lowercase ASCII without leading `@` and deduplicated.
     #[serde(default)]
     pub trusted_logins: Vec<String>,
+    /// Repository issues that require publishing an Actions workflow edit.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub workflow_edit_issues: BTreeSet<u64>,
 }
 
 pub const DEFAULT_PROJECT_V2_MAX_ITEMS: u32 = 250;
@@ -1445,6 +1448,7 @@ struct RawRunnerConfig {
 #[derive(Debug, Default, Deserialize)]
 struct RawAgentsConfig {
     trusted_logins: Option<Vec<String>>,
+    workflow_edit_issues: Option<BTreeSet<u64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1884,7 +1888,7 @@ pub enum ConfigError {
     RunnerVersionTooOld { current: Version, required: Version },
 }
 
-/// Controls whether YAML may supply trusted peers, security review, reconciliation and backlog preferences.
+/// Controls whether YAML may supply agent policy, security review, reconciliation and backlog preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfigTrustSource {
     /// YAML originates from a trusted source (`origin/<default>` or an explicit operator `--config` file).
@@ -1996,10 +2000,12 @@ impl FabricaConfig {
 
         if trust_source == ConfigTrustSource::TrustedYaml
             && let Some(agents) = raw.agents
-            && let Some(trusted_logins) = agents.trusted_logins
         {
-            self.agents.trusted_logins =
-                normalize_trusted_logins("agents.trusted_logins", &trusted_logins)?;
+            if let Some(trusted_logins) = agents.trusted_logins {
+                self.agents.trusted_logins =
+                    normalize_trusted_logins("agents.trusted_logins", &trusted_logins)?;
+            }
+            self.agents.workflow_edit_issues = agents.workflow_edit_issues.unwrap_or_default();
         }
 
         if let Some(backlog) = raw.backlog {
@@ -2500,6 +2506,12 @@ impl FabricaConfig {
 
         for login in &self.agents.trusted_logins {
             normalize_trusted_login("agents.trusted_logins", login)?;
+        }
+        if self.agents.workflow_edit_issues.contains(&0) {
+            return Err(ConfigError::InvalidValue {
+                field: "agents.workflow_edit_issues".into(),
+                message: "issue numbers must be >= 1".into(),
+            });
         }
 
         self.backlog.effective_conflict_policy()?;
@@ -4465,6 +4477,40 @@ backlog:
         let legacy_json = r#"{"max_active_issues_per_agent":1,"max_active_backlog_items":3,"max_local_fix_attempts":2,"max_review_rounds":3,"max_ci_fix_attempts":2,"max_ci_infra_reruns":2,"max_sync_attempts":3,"max_review_failures":3,"max_credits_per_issue":null}"#;
         let decoded: LimitsConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.max_local_flake_retries, 1);
+    }
+
+    #[test]
+    fn workflow_edit_issues_require_trusted_yaml_and_positive_numbers() {
+        let load = |yaml, source| {
+            FabricaConfig::load_from_yaml_str_with_trust_source(
+                Some(yaml),
+                source,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+        };
+        let yaml = "version: 1\nagents:\n  workflow_edit_issues: [217, 250]\n";
+        assert_eq!(
+            load(yaml, ConfigTrustSource::TrustedYaml)
+                .unwrap()
+                .agents
+                .workflow_edit_issues,
+            BTreeSet::from([217, 250])
+        );
+        assert!(
+            load(yaml, ConfigTrustSource::UntrustedLocalFallback)
+                .unwrap()
+                .agents
+                .workflow_edit_issues
+                .is_empty()
+        );
+        assert!(
+            load(
+                "version: 1\nagents:\n  workflow_edit_issues: [0]\n",
+                ConfigTrustSource::TrustedYaml
+            )
+            .is_err()
+        );
     }
 
     #[test]

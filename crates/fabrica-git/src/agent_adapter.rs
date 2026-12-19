@@ -257,6 +257,30 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
+    fn uses_push_token_for(&self, repo: &str) -> bool {
+        let Ok(url) = crate::worktree::run_git(
+            &self.repo_root,
+            &["remote", "get-url", "--push", "--all", "origin"],
+        ) else {
+            return false;
+        };
+        if !url.starts_with("https://github.com/")
+            || url.lines().count() != 1
+            || !fabrica_core::pool::parse_owner_repo_from_git_url(&url)
+                .is_some_and(|target| target.eq_ignore_ascii_case(repo))
+        {
+            return false;
+        }
+        // A configured HTTP header can supply a different identity ahead of GIT_ASKPASS.
+        // Only exit 1 proves absence. Never capture the header or report the remote URL.
+        crate::worktree::scrubbed_git_command(&self.repo_root)
+            .args(["config", "--get-urlmatch", "http.extraheader", &url])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.code() == Some(1))
+    }
+
     fn create_feature_worktree(
         &self,
         issue_number: u64,
@@ -443,6 +467,44 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn workflow_push_requires_one_matching_https_destination_without_auth_overrides() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager);
+        let target = "octo/demo";
+        let url = "https://github.com/Octo/demo.git";
+        assert!(!adapter.uses_push_token_for(target));
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "git@github.com:octo/demo.git",
+            ],
+        );
+        assert!(!adapter.uses_push_token_for(target));
+        git(&repo, &["config", "remote.origin.pushurl", url]);
+        assert!(adapter.uses_push_token_for(target));
+        assert!(!adapter.uses_push_token_for("octo/other"));
+        git(
+            &repo,
+            &[
+                "config",
+                "http.https://github.com/.extraheader",
+                "Authorization: synthetic",
+            ],
+        );
+        assert!(!adapter.uses_push_token_for(target));
+        git(
+            &repo,
+            &["config", "--unset", "http.https://github.com/.extraheader"],
+        );
+        git(&repo, &["config", "--add", "remote.origin.pushurl", url]);
+        assert!(!adapter.uses_push_token_for(target));
     }
 
     #[test]

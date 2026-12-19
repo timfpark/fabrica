@@ -414,6 +414,27 @@ The [ADR 0015](./adrs/0015-periodic-security-review-workflow-topology.md) adapte
   To reuse the same centralized pool on another repository later (adding the new repository to each existing App's installation), run `fabrica pool provision --repo <owner>/<other-repo> --count 4`. Use `--per-repo` for strict per-repository key and App isolation (`~/.config/fabrica/pools/<owner>-<repo>/`), `--name <name>` to add a single agent, or see [`fabrica pool` in the CLI Reference](./cli.md#fabrica-pool) for all flags.
 * **Manual machine-user PAT alternative:** Supply a dedicated per-agent fine-grained `GH_TOKEN` (never exposed to `copilot` subprocesses) with repository write permissions for `Contents`, `Issues`, `Pull requests`, and `Actions`. Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
 
+### Publishing workflow edits
+
+Before making an issue eligible, a maintainer can declare that the solution **must** edit `.github/workflows/`. Add the issue number to the existing `agents` section of `.fabrica/config.yml` on the default branch, or to the trusted `--config` used by each runner for this repository:
+
+```yaml
+agents:
+  workflow_edit_issues: [217, 250]
+```
+
+Upgrade all runners together. The [list](./cli.md#required-workflow-edits) defaults to empty on new and existing installations. No GitHub provisioning, new labels, App grant changes or `onboard` rerun are needed. An issue mentioning a workflow, a `require-human-merge` label or a reserved path alone does not trigger the check. Remove completed or incorrectly scoped entries from the trusted list.
+
+After a `ready` verdict, check the runner's `workflow_push.checked` event for the issue and agent:
+
+* `verified`: The single HTTPS origin push URL targets this GitHub.com repository without an HTTP extra header. Both the publishing App's current repository token and its live installation have `contents: write` and `workflows: write`. Stage 3 can proceed. `actions: write` alone is not enough.
+* `missing`: The installation or token lacks the workflow grant. Look for `workflow_push_missing` on the issue.
+* `unknown`: Look for `workflow_push_unknown`. Check the push destination, installation and API availability. SSH, alternate credentials and static `GH_TOKEN` do not prove the grant, even if ordinary pushes succeed. The read-only stage App is not the publisher.
+
+For either stop, verify **no Stage 3 launch**, one `needs-human` handoff and a released backlog owner. Keep the hold while a human with workflow access opens a linked PR, or arrange for only an already authorized writer to claim the issue before unassigning the human and removing `needs-human`. Other work can continue. Do not broaden pool grants. A later push rejection still follows `git_push_failed`; [review and manual workflow merge](#8-stage-6-human-merge-gate-and-human-recovery) still apply.
+
+Sum `prevented_stage3_launches` on `workflow_push.checked` events (one per stop, zero for verified). This counts launches, **not credits saved**. Readiness already ran. Replay the two blocked fixtures and the verified path with `cargo test --locked -p fabrica-agent stage3_remote_branch`.
+
 ### Configure a machine-user pool
 
 Give each agent its own `GH_TOKEN`. For two machine users, put the same complete roster in `.fabrica/config.yml` on `origin/<default>`:
