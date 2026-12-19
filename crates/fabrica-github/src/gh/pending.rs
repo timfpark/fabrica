@@ -57,6 +57,14 @@ const QUEUE: &str = "mergeQueueEntry {
   baseCommit { oid } headCommit { oid }
 }";
 
+pub(super) const PR_FIELDS: &str = "
+    id number state title body isDraft author { __typename login }
+    headRepository { nameWithOwner } headRefName headRefOid baseRefName baseRefOid
+    labels(first: 100) { totalCount nodes { name } }
+    assignees(first: 100) { totalCount nodes { login } }
+    merged mergedAt mergeCommit { oid }
+";
+
 fn pr_query(fields: NativeFields) -> String {
     let mut query = String::from("query DeliveryPr($owner: String!, $name: String!, $number: Int!");
     if fields != NativeFields::None {
@@ -67,13 +75,9 @@ fn pr_query(fields: NativeFields) -> String {
       repository(owner: $owner, name: $name) {
         nameWithOwner
         pullRequest(number: $number) {
-          id number state title body isDraft author { __typename login }
-          headRepository { nameWithOwner } headRefName headRefOid baseRefName baseRefOid
-          labels(first: 100) { totalCount nodes { name } }
-          assignees(first: 100) { totalCount nodes { login } }
-          merged mergedAt mergeCommit { oid }
     ",
     );
+    query.push_str(PR_FIELDS);
     query.push_str(CLOSING_ISSUES_FIELD);
     if fields != NativeFields::None {
         query.push_str(AUTO);
@@ -112,7 +116,7 @@ fn incomplete() -> GhError {
     GhError::Json("incomplete or contradictory delivery evidence".into())
 }
 
-fn text(value: &Value) -> Result<String, GhError> {
+pub(super) fn text(value: &Value) -> Result<String, GhError> {
     value
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -153,7 +157,7 @@ fn actor(value: &Value) -> Result<MarkerActor, GhError> {
     Ok(MarkerActor::new(actor.into_login()).with_user_type(kind))
 }
 
-fn nodes<'a>(connection: &'a Value, count: &str) -> Result<&'a [Value], GhError> {
+pub(super) fn nodes<'a>(connection: &'a Value, count: &str) -> Result<&'a [Value], GhError> {
     let items = connection["nodes"].as_array().ok_or_else(incomplete)?;
     if items.len() > 100 || connection[count] != items.len() {
         return Err(GhError::Pagination("incomplete delivery connection".into()));
@@ -218,7 +222,7 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(())
     }
 
-    async fn pending_query(
+    pub(super) async fn repository_query(
         &self,
         repo: &str,
         query: &str,
@@ -278,7 +282,7 @@ impl<E: GhExecutor> GhClient<E> {
             DeliveryScan::Open => (json!(["OPEN"]), Value::Null),
         };
         let data = self
-            .pending_query(
+            .repository_query(
                 repo,
                 DISCOVERY,
                 json!({
@@ -363,7 +367,9 @@ impl<E: GhExecutor> GhClient<E> {
         let mut events: Vec<DeliveryEvent> = Vec::new();
         let mut snapshot: Option<(DeliveryPr, DateTime<Utc>)> = None;
         loop {
-            let data = self.pending_query(repo, &query, variables.clone()).await?;
+            let data = self
+                .repository_query(repo, &query, variables.clone())
+                .await?;
             let pr = &data["pullRequest"];
             let mut current = parse_pr(pr, repo, number, fields)?;
             if fields == NativeFields::None {
@@ -415,7 +421,7 @@ impl<E: GhExecutor> GhClient<E> {
             return Err(incomplete());
         }
         let data = self
-            .pending_query(
+            .repository_query(
                 repo,
                 BRANCH,
                 json!({
@@ -446,25 +452,16 @@ impl<E: GhExecutor> GhClient<E> {
         number: u64,
     ) -> Result<DeliveryIssue, GhError> {
         let data = self
-            .pending_query(repo, ISSUE, json!({"number":number}))
+            .repository_query(repo, ISSUE, json!({"number":number}))
             .await?;
         let issue = &data["issue"];
         let history = &issue["timelineItems"];
         if number == 0 || issue["number"] != number || history["pageInfo"]["hasNextPage"] != false {
             return Err(incomplete());
         }
-        let reason = nullable(issue, "stateReason", text)?;
-        let state = match issue["state"].as_str() {
-            Some("OPEN") if matches!(reason.as_deref(), None | Some("REOPENED")) => {
-                LiveIssueState::Open
-            }
-            Some("CLOSED") if reason.as_deref() != Some("REOPENED") => LiveIssueState::Closed {
-                state_reason: IssueStateReason::from_github_str(reason.as_deref()),
-            },
-            _ => return Err(incomplete()),
-        };
+        let state = issue_state(issue)?;
         let last_reopen = match nodes(history, "pageCount")? {
-            [] if reason.as_deref() != Some("REOPENED") => None,
+            [] if issue["stateReason"] != "REOPENED" => None,
             [event] => Some(IssueReopen {
                 id: text(&event["id"])?,
                 at: time(&event["createdAt"])?,
@@ -475,7 +472,20 @@ impl<E: GhExecutor> GhClient<E> {
     }
 }
 
-fn parse_pr(
+pub(super) fn issue_state(issue: &Value) -> Result<LiveIssueState, GhError> {
+    let reason = nullable(issue, "stateReason", text)?;
+    match issue["state"].as_str() {
+        Some("OPEN") if matches!(reason.as_deref(), None | Some("REOPENED")) => {
+            Ok(LiveIssueState::Open)
+        }
+        Some("CLOSED") if reason.as_deref() != Some("REOPENED") => Ok(LiveIssueState::Closed {
+            state_reason: IssueStateReason::from_github_str(reason.as_deref()),
+        }),
+        _ => Err(incomplete()),
+    }
+}
+
+pub(super) fn parse_pr(
     pr: &Value,
     repo: &str,
     number: u64,

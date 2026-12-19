@@ -1,10 +1,8 @@
-use crate::cli::{
-    BacklogArgs, BacklogCommand, BacklogLockArgs, BacklogSyncDependenciesArgs, LockAction,
-};
+use crate::cli::{BacklogArgs, BacklogCommand, BacklogLockArgs, BacklogTargetArgs, LockAction};
 use crate::config_loader::{load_config, resolve_matching_repo_root};
 use crate::doctor::{AgentAppEnvConfig, parse_origin_remote_repo, resolve_agent_app_env};
 use fabrica_core::backlog::{SyncDependenciesReport, SyncDependenciesSummary};
-use fabrica_core::config::{CliOverrides, LocksConfig};
+use fabrica_core::config::{BacklogBackend, CliOverrides, FabricaConfig, LocksConfig};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree::resolve_repo_root;
 use fabrica_github::app::AgentAppTokenProvider;
@@ -16,9 +14,82 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 pub async fn handle_backlog(args: &BacklogArgs) -> ExitCode {
+    let target = match &args.command {
+        BacklogCommand::Lock(lock) => return handle_lock(lock).await,
+        BacklogCommand::Capacity { target, .. }
+        | BacklogCommand::SyncDependencies { target, .. } => target,
+    };
+    let mut redactor = SecretRedactor::new();
+    redactor.register_from_env(&[], |key| std::env::var(key).ok());
+    let mut repo = target.repo.clone().unwrap_or_default();
+    let capacity = matches!(args.command, BacklogCommand::Capacity { .. });
+    let context = resolve_target(target, capacity, &mut repo, &mut redactor).await;
     match &args.command {
-        BacklogCommand::Lock(lock) => handle_lock(lock).await,
-        BacklogCommand::SyncDependencies(sync_args) => handle_sync_dependencies(sync_args).await,
+        BacklogCommand::Lock(_) => unreachable!(),
+        BacklogCommand::Capacity { window, .. } => {
+            let result = match context {
+                Ok(ctx) => {
+                    let result = ctx
+                        .gh
+                        .backlog_capacity(&repo, ctx.issue, &ctx.config, *window)
+                        .await;
+                    redactor = ctx.final_redactor();
+                    result.map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(report) => {
+                    let output = if target.json {
+                        serde_json::to_string(&report).expect("serializable capacity report")
+                    } else {
+                        report.render_pretty()
+                    };
+                    println!("{}", redactor.redact(&output));
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let error = redactor.redact(&error);
+                    if target.json {
+                        println!("{}", serde_json::json!({"error":error}));
+                    } else {
+                        eprintln!("fabrica backlog capacity: {error}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BacklogCommand::SyncDependencies { apply, .. } => {
+            let report = match context {
+                Ok(ctx) => {
+                    let outcome =
+                        sync_backlog_dependencies(&ctx.gh, &repo, ctx.issue, *apply).await;
+                    redactor = ctx.final_redactor();
+                    outcome.report
+                }
+                Err(error) => SyncDependenciesReport {
+                    ok: false,
+                    dry_run: !apply,
+                    repo,
+                    backlog_issue: target.backlog_issue,
+                    malformed_rows_skipped: 0,
+                    edges: Vec::new(),
+                    summary: SyncDependenciesSummary::default(),
+                    error: Some(error),
+                },
+            };
+            let output = if target.json {
+                report.render_json(&redactor)
+            } else {
+                report.render_pretty(&redactor)
+            };
+            println!("{output}");
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }
 
@@ -76,10 +147,28 @@ async fn handle_lock(args: &BacklogLockArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
-async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCode {
-    let mut redactor = SecretRedactor::new();
-    redactor.register_from_env(&[], |key| std::env::var(key).ok());
+struct Target {
+    gh: GhClient,
+    issue: u64,
+    config: FabricaConfig,
+    redactor: Arc<RwLock<SecretRedactor>>,
+}
 
+impl Target {
+    fn final_redactor(&self) -> SecretRedactor {
+        self.redactor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+async fn resolve_target(
+    args: &BacklogTargetArgs,
+    capacity: bool,
+    repo: &mut String,
+    redactor: &mut SecretRedactor,
+) -> Result<Target, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env_repo = std::env::var("FABRICA_REPO").ok();
     let explicit_repo = args
@@ -96,7 +185,7 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
         ..Default::default()
     };
 
-    let loaded_config = match load_config(
+    let config = load_config(
         repo_root.as_deref(),
         args.config.as_deref(),
         None,
@@ -104,23 +193,15 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
         false,
         &cli_overrides,
         None,
-    ) {
-        Ok(loaded) => {
-            redactor.register_from_env(&loaded.config.observability.extra_secret_env_vars, |key| {
-                std::env::var(key).ok()
-            });
-            Some(loaded.config)
-        }
-        Err(err) => {
-            return emit_error_report(
-                args,
-                &redactor,
-                args.repo.clone().unwrap_or_default(),
-                args.backlog_issue,
-                format!("failed to load configuration: {err}"),
-            );
-        }
-    };
+    )
+    .map_err(|e| format!("failed to load configuration: {e}"))?
+    .config;
+    redactor.register_from_env(&config.observability.extra_secret_env_vars, |key| {
+        std::env::var(key).ok()
+    });
+    if capacity && config.backlog.backend != BacklogBackend::Issue {
+        return Err("capacity requires backlog.backend: issue".into());
+    }
 
     let gh_token = std::env::var("GH_TOKEN")
         .ok()
@@ -130,30 +211,21 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
         redactor.register(tok);
     }
 
-    let bootstrap_gh = GhClient::new(gh_token.clone(), redactor.clone());
-    let target_repo = if let Some(repo) = loaded_config.as_ref().and_then(|c| c.repo.clone()) {
+    let bootstrap_gh = GhClient::new(gh_token, redactor.clone());
+    *repo = if let Some(repo) = config.repo.clone() {
         repo
     } else if let Some(repo) = parse_origin_remote_repo(repo_root.as_deref().unwrap_or(&cwd)).await
     {
         repo
     } else {
-        match bootstrap_gh
+        bootstrap_gh
             .resolve_repo_from_cwd(repo_root.as_deref().unwrap_or(&cwd))
             .await
-        {
-            Ok(repo) => repo,
-            Err(err) => {
-                return emit_error_report(
-                    args,
-                    &redactor,
-                    String::new(),
-                    args.backlog_issue,
-                    format!(
-                        "could not resolve target GitHub repository (pass --repo <owner>/<name>): {err}"
-                    ),
-                );
-            }
-        }
+            .map_err(|e| {
+                format!(
+                    "could not resolve target GitHub repository (pass --repo <owner>/<name>): {e}"
+                )
+            })?
     };
 
     let shared_redactor = Arc::new(RwLock::new(redactor.clone()));
@@ -162,83 +234,32 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
             let provider = Arc::new(AgentAppTokenProvider::new(
                 app_id,
                 key_file,
-                target_repo.clone(),
+                repo.clone(),
                 shared_redactor.clone(),
             ));
             GhClient::with_agent_app(provider, redactor.clone())
         }
-        AgentAppEnvConfig::Partial(msg) => {
-            return emit_error_report(args, &redactor, target_repo, args.backlog_issue, msg);
-        }
+        AgentAppEnvConfig::Partial(msg) => return Err(msg),
         AgentAppEnvConfig::Unset => bootstrap_gh,
     };
 
-    let backlog_issue_number = if let Some(num) = args.backlog_issue {
+    let gh_client = if capacity {
+        gh_client.with_max_pagination_pages(1)
+    } else {
+        gh_client
+    };
+    let issue = if let Some(num) = args.backlog_issue {
         num
     } else {
-        let configured_issue = loaded_config.as_ref().and_then(|c| c.backlog.issue);
-        let label = loaded_config
-            .as_ref()
-            .map_or("fabrica:backlog", |c| c.backlog.label.as_str());
-        match gh_client
-            .discover_backlog_issue(&target_repo, configured_issue, label)
+        gh_client
+            .discover_backlog_issue(repo, config.backlog.issue, &config.backlog.label)
             .await
-        {
-            Ok(num) => num,
-            Err(err) => {
-                return emit_error_report(
-                    args,
-                    &redactor,
-                    target_repo,
-                    None,
-                    format!("failed to discover central Backlog Issue: {err}"),
-                );
-            }
-        }
+            .map_err(|e| format!("failed to discover central Backlog Issue: {e}"))?
     };
-
-    let outcome =
-        sync_backlog_dependencies(&gh_client, &target_repo, backlog_issue_number, args.apply).await;
-
-    let final_redactor = shared_redactor
-        .read()
-        .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
-    let rendered = if args.json {
-        outcome.report.render_json(&final_redactor)
-    } else {
-        outcome.report.render_pretty(&final_redactor)
-    };
-    println!("{rendered}");
-
-    if outcome.report.ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn emit_error_report(
-    args: &BacklogSyncDependenciesArgs,
-    redactor: &SecretRedactor,
-    repo: String,
-    backlog_issue: Option<u64>,
-    error: String,
-) -> ExitCode {
-    let report = SyncDependenciesReport {
-        ok: false,
-        dry_run: !args.apply,
-        repo,
-        backlog_issue,
-        malformed_rows_skipped: 0,
-        edges: Vec::new(),
-        summary: SyncDependenciesSummary::default(),
-        error: Some(error),
-    };
-    let rendered = if args.json {
-        report.render_json(redactor)
-    } else {
-        report.render_pretty(redactor)
-    };
-    println!("{rendered}");
-    ExitCode::FAILURE
+    Ok(Target {
+        gh: gh_client,
+        issue,
+        config,
+        redactor: shared_redactor,
+    })
 }

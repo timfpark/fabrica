@@ -164,7 +164,7 @@ async fn discovery_rejects_an_incomplete_final_page_and_stalled_cursor() {
     }
 }
 
-fn pr() -> Value {
+pub(super) fn pr() -> Value {
     json!({
         "id":"PR_3","number":3,"state":"OPEN","author":bot(),"isDraft":false,
         "title":"Change","body":"Closes #22","headRepository":{"nameWithOwner":REPO},

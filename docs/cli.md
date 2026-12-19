@@ -410,7 +410,28 @@ FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080 \
 
 ### `fabrica backlog`
 
-Manual Backlog Issue leases and [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) native GitHub work-graph migration helpers.
+Inspect claimable work, manage manual Backlog Issue leases and migrate [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) dependencies.
+
+#### `fabrica backlog capacity`
+
+Run this read-only report in a checkout with current default-branch configuration. It needs GitHub read access to issues and PRs, not telemetry, grooming, a model or new provisioning. It never claims, reorders, labels or edits work.
+
+```bash
+fabrica backlog capacity
+fabrica backlog capacity --window 60 --json
+fabrica backlog capacity --repo example/demo --config policy.yml --backlog-issue 1
+```
+
+`--window N` selects the first 1–100 Markdown data rows (default 50), counting malformed rows in the rank. Projects v2 is not supported. `--repo`, `--config` and `--backlog-issue` resolve as for `sync-dependencies`. Without a matching checkout or explicit config, built-in defaults and environment overrides apply. The command does not fetch Git refs.
+
+* **Supply:** `eligible` lists issue numbers in human order, before any capacity cap or subsystem preference. Verify `first_eligible_rank` against the live open issue, empty Owner and assignees, blocking labels, open PR links and `backlog.dependency_source`. Only completed or legacy unspecified closures satisfy dependencies. Outcome text cannot grant eligibility. If the first 50 have no supply, try a larger window before concluding the queue is empty.
+* **Slots:** Compare `limits.max_active_backlog_items` with all parseable owners across the table plus distinct open `issue/<n>-…` PR issues not already owned. These are repository slots, not idle agents or an individual runner's pending reservations. `low_inventory` means fewer eligible rows than available slots. A full repository can still have eligible work.
+* **Human scenarios:** Sorted by immediate releases, then reachable dependents and backlog order. Each scenario changes only the stated condition. Clearing a label does not unassign or close the issue. A conditional human merge assumes the linked issue closes as completed, not just that somebody approves. Only otherwise eligible direct dependents then become available. Check `shared_blockers` and each row's remaining conditions; a diamond counts each reachable open row once. Do not add scenarios together.
+* **Handoffs:** Compare the reported head SHA and GitHub merge state before acting. A conflict or required base update means [repair the stale handoff](./operations.md#repairing-a-stale-human-handoff), not approve that head. Scenarios do not verify review quorum, CI or paired release authority. Missing or ambiguous links and unknown mergeability do not establish a merge action.
+
+One open PR snapshot covers up to 100 PRs. Up to 12 batches of 50 distinct local issues follow dependencies, including rows outside the window; only window rows count toward supply and impact. Connections are limited to 100 entries. Discovery uses at most one label page, with a capability probe for native dependencies and at most one permission lookup per fork PR for trace verification. Reads are not an atomic snapshot. Inspect `warnings`, `rows` and `prerequisite_rows`: incomplete evidence can leave counts, the first rank or slots unknown (`null`), not zero. A fatal configuration, backlog or capability error exits `1`.
+
+Verify offline with `cargo test -p fabrica-github gh::tests::capacity`. The fixtures compare Tier 3 selection, check read-only requests and exercise truncated reads, shared blockers and changing mergeability.
 
 #### `fabrica backlog lock`
 

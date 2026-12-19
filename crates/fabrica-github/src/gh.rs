@@ -43,6 +43,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
+pub mod capacity;
 mod delivery;
 mod ejection;
 mod observation;
@@ -4987,6 +4988,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod capacity;
     mod delivery;
     mod dismissal;
     mod ejection;
