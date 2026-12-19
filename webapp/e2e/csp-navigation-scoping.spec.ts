@@ -43,6 +43,20 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await expect(card).toContainText("transient git fetch timeout");
     await expect(handoff).toContainText("CI repair attempts exhausted");
     await expect(handoff).toContainText("Assigned to @octo-maintainer");
+    const toggle = card.getByRole("button", { name: /outstanding handoff/ });
+    await toggle.focus();
+    await page.keyboard.press("Enter");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const list = card.getByRole("list", { name: "Outstanding handoffs" });
+    await expect(list.getByRole("listitem")).toHaveCount(1);
+    await page.keyboard.press("Tab");
+    await expect(
+      card.getByRole("link", { name: /View outstanding issues only/ }),
+    ).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Space");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(list).toHaveCount(0);
     expect(
       await handoff.evaluate(
         (el) =>
