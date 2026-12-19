@@ -528,6 +528,16 @@ pub struct CopilotUsage {
 }
 
 impl CopilotUsage {
+    /// Decode credits from stored event fields, not the broader CLI usage-file format.
+    #[must_use]
+    pub fn event_credits(fields: &Map<String, Value>) -> Option<f64> {
+        fields
+            .get("ai_credits")
+            .or_else(|| fields.get("credits"))
+            .and_then(Value::as_f64)
+            .filter(|credits| credits.is_finite() && *credits >= 0.0)
+    }
+
     /// Returns `true` when no usage metric fields were extracted.
     pub const fn is_empty(&self) -> bool {
         self.input_tokens.is_none()

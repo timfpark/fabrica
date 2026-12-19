@@ -1394,6 +1394,14 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(crate::escalations::list(&self.pool, repo, agent))
     }
 
+    fn page_fleet_escalations(
+        &self,
+        query: fabrica_core::escalations::FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<fabrica_core::escalations::FleetEscalationPage, TelemetryStoreError>>
+    {
+        Box::pin(crate::escalations::page(&self.pool, query))
+    }
+
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,
@@ -1703,6 +1711,14 @@ impl TelemetryStore for PostgresTelemetryStore {
                 next_cursor,
             })
         })
+    }
+
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a fabrica_core::delivery_cost::DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>>
+    {
+        Box::pin(crate::delivery_cost::read(&self.pool, query))
     }
 
     fn list_merged_issue_throughput_records<'a>(

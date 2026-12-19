@@ -1,9 +1,11 @@
 use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Utc};
-use fabrica_core::escalations::{FleetEscalationSummary, FleetEscalations};
+use fabrica_core::escalations::{
+    FleetEscalationPage, FleetEscalationQuery, FleetEscalationSummary, FleetEscalations,
+};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, TelemetryStore,
-    TelemetryStoreError, compute_fleet_liveness,
+    AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, PaginationQuery,
+    TelemetryStore, TelemetryStoreError, compute_fleet_liveness,
 };
 pub use fabrica_core::telemetry_api::{
     RUN_TAKEOVER_GRACE_SECONDS, UNKNOWN_RUNNER_VERSION, project_fleet_event, project_fleet_events,
@@ -256,6 +258,16 @@ pub struct FleetLivenessService<S: TelemetryStore + ?Sized> {
 impl<S: TelemetryStore + ?Sized> FleetLivenessService<S> {
     pub fn new(store: Arc<S>) -> Self {
         Self { store }
+    }
+
+    pub async fn page_fleet_escalations(
+        &self,
+        repo: &str,
+        agent: &str,
+        pagination: &PaginationQuery,
+    ) -> Result<FleetEscalationPage, TelemetryStoreError> {
+        let query = FleetEscalationQuery::new(repo, agent, pagination)?;
+        self.store.page_fleet_escalations(query).await
     }
 
     /// Reads persisted `agent_fleet_state` rows filtered by optional `repo` and `agent` and

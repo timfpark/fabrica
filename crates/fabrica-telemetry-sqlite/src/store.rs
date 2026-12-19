@@ -1890,6 +1890,14 @@ impl TelemetryStore for SqliteTelemetryStore {
         }))
     }
 
+    fn page_fleet_escalations(
+        &self,
+        query: fabrica_core::escalations::FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<fabrica_core::escalations::FleetEscalationPage, TelemetryStoreError>>
+    {
+        Box::pin(self.with_conn(move |conn| crate::escalations::page(conn, query)))
+    }
+
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,
@@ -2376,6 +2384,15 @@ impl TelemetryStore for SqliteTelemetryStore {
             })
             .await
         })
+    }
+
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a fabrica_core::delivery_cost::DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>>
+    {
+        let query = query.clone();
+        Box::pin(self.with_conn(move |conn| crate::delivery_cost::read(conn, query)))
     }
 
     fn list_merged_issue_throughput_records<'a>(

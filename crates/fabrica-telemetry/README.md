@@ -1,8 +1,8 @@
 ---
 title: fabrica-telemetry
-description: Implementation crate providing idempotent telemetry ingestion, live fleet liveness projection, and rolling execution baseline projection
+description: Where to change and test telemetry ingestion, reconciliation, analytics, HTTP and live updates
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - rust
@@ -11,72 +11,74 @@ keywords:
   - ingestion
   - fleet
   - baselines
-estimated_reading_time: 1
+estimated_reading_time: 12
 ---
 
 ## Overview
 
-* **Crate kind:** Implementation (library only)
-* **Workspace dependencies:** `fabrica-core`
+Runner batches and GitHub evidence enter through ingestion and reconciliation.
+Both persist events and projections through `TelemetryStore`. HTTP queries read the store;
+the shared `TelemetryEventHub` publishes committed changes to Server-Sent Events (SSE) subscribers.
 
-`fabrica-telemetry` owns Fabrica's storage-agnostic telemetry ingestion and projection services per [ADR 0007](../../docs/adrs/0007-telemetry-database-state-ledger-and-outbox.md), programmed strictly against `fabrica-core::TelemetryStore` with zero database driver dependencies:
+| Task                                       | Change here                                                                                                                 | Verify here                                                                                                          |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Batch validation, rejection warnings       | [Ingestion](./src/ingestion.rs), [HTTP counts](./src/http/ingest.rs)                                                        | [Ingestion](./src/ingestion/tests.rs), [HTTP](./src/http/tests.rs)                                                   |
+| Merge identity across agents and KPIs      | [MergedPrKey and MergedPrs](./src/merges.rs)                                                                                | [Agents](./src/agents/tests.rs), [KPIs](./src/kpis/tests.rs)                                                         |
+| Copilot usage aliases and measurement gaps | [Decoder](./src/copilot_usage.rs)                                                                                           | [Inline cases](./src/copilot_usage.rs), [cross-service agreement](./src/reconciler/tests.rs)                         |
+| KPI cohorts                                | [Lifecycle selection](./src/lifecycle_queries.rs), [summary](./src/kpis/summary.rs), [throughput](./src/kpis/throughput.rs) | [KPIs](./src/kpis/tests.rs)                                                                                          |
+| Live work and repository capacity          | [Capacity](./src/kpis/capacity.rs), [Fleet](./src/fleet.rs)                                                                 | [KPIs](./src/kpis/tests.rs), [inline Fleet tests](./src/fleet.rs)                                                    |
+| Human merges and phase samples             | [Attribution](./src/kpis/attribution.rs), [phases](./src/kpis/phases.rs)                                                    | [KPIs](./src/kpis/tests.rs)                                                                                          |
+| Active throughput                          | [Activity and merge window](./src/kpis/active.rs)                                                                           | [HTTP](./src/http/tests.rs), [store parity](../fabrica-telemetry-api/tests/store_conformance/active_throughput.rs)   |
+| Sweep retry checkpoints                    | [Scheduling](./src/reconciler/polling.rs), [sweep](./src/reconciler/sweep.rs)                                               | [Partial sweeps](./src/reconciler/tests.rs), [restart](../fabrica-telemetry-api/tests/store_conformance/webhooks.rs) |
+| Issue evidence and lifecycle writes        | [Reconciliation](./src/reconciler/issue.rs), [derivation](./src/reconciler/lifecycle.rs)                                    | [Reconciler](./src/reconciler/tests.rs)                                                                              |
+| Webhook authentication and normalization   | [Receiver](./src/http/github_webhook.rs), [decoder](./src/webhook.rs)                                                       | [Receiver](./src/http/github_webhook/tests.rs), [payloads](./src/webhook/tests.rs)                                   |
+| Escalation history and Fleet updates       | [Work query](./src/escalations.rs), [Fleet](./src/fleet.rs), [publication](./src/stream.rs)                                 | [Store conformance](../fabrica-telemetry-api/tests/store_conformance.rs), [SSE](./src/stream/tests.rs)               |
+| Review wait pairing                        | [compute_reviews_effectiveness](./src/reviews.rs)                                                                           | [Claims and submissions](./src/reviews/tests.rs)                                                                     |
+| HTTP routes and API schema                 | [Router](./src/http.rs), [adapters](#http-endpoints), [OpenAPI](./src/openapi.rs)                                           | [HTTP](./src/http/tests.rs), [API and schema freshness](../fabrica-telemetry-api/tests/api_integration.rs)           |
+| SSE replay and resync                      | [Stream engine](./src/stream.rs), [request filters](./src/http/stream.rs)                                                   | [Replay](./src/stream/tests.rs), [end-to-end](../fabrica-telemetry-api/tests/api_integration.rs)                     |
+| UI fallback, caching and headers           | [Asset handler](./src/ui.rs)                                                                                                | [Embedded UI](../fabrica-telemetry-api/tests/embedded_ui.rs)                                                         |
 
-* `ingestion`: Idempotent event batch (`LogRecord`), metric batch (`MetricRecord`), and raw NDJSON line ingestion enforcing 64 KiB payload bounds, `telemetry_schema_version == 1`, defensive pattern-based secret scrubbing, and `issue_participants` (`author`/`reviewer`) projection.
-  * For workflow runs, ingestion rebuilds topology once per `(repo, workflow, workflow_run_id)` from the complete indexed history, ordered by timestamp and stored sequence. It serializes updates per run within the service and atomically replaces visits, transitions and loop cycles without writing an issue lifecycle. Read or replacement errors surface to the caller. Retrying the same batch repairs the projection even after a restart, while already stored events still count as duplicates.
-* `webhook`: [ADR 0024](../../docs/adrs/0024-github-app-webhooks.md) `normalize_webhook` decodes an already authenticated GitHub App delivery. It rejects malformed or mismatched event shapes without echoing input. Pings, unrelated actions and `fabrica/*` Check Runs return no work.
-  * Issue, comment, PR and review changes hint at discovery. Completed Check Runs, Check Suites and workflow runs hint at CI. An ambiguous PR list leaves the PR unset. Only GitHub timestamps and explicit identifiers supply timeline evidence.
-  * The [HTTP receiver](./src/http/github_webhook.rs) is separate from normalization. Set `TelemetryServerConfig.github_webhook` to a shared `GitHubWebhookReceiver` to mount `POST /v1/webhooks/github`. It requires a nonzero App ID, a webhook `SecretString`, a nonempty map from `(installation ID, repository ID)` to exact `owner/name`, and the drainer's `Arc<Notify>`. The default is no route (`404`).
-  * The receiver admits up to 32 concurrent requests with a nine-second budget including body collection and commit. It verifies HMAC-SHA256 over at most 1 MiB of unencoded JSON before decoding. Only a new `TelemetryStore::insert_webhook` commit triggers `notify_one` and a live hint, without waiting for either consumer. The drainer must scan pending receipts because notifications coalesce.
-  * `GitHubTimelineReconciler::with_webhook_receiver` includes configured repositories in dynamic REST discovery (never the reverse) and reports `outcome_counts()` as private `telemetry.webhook_outcomes` totals on active ticks. Overload, timeout and commit failures return `503` and emit `telemetry.webhook_failed` with a fixed reason, not request or storage details.
-* `fleet`: Deterministic `agent_fleet_state` snapshot projection from `runner.heartbeat` and `runner.stopped` events plus query-time liveness classification (`active`, `idle`, `stale`, `offline`, `unmonitored`) with optional `repo` and `agent` filtering.
-  * Snapshot and stream views expose [runner revision evidence](../../docs/operations.md#verify-runner-revisions-in-fleet) separately from liveness. Both use the same query-time freshness rules.
-* `escalations`: Shared [work-level escalation query](#work-level-escalations) for Fleet and Issues, independent of liveness and windowed KPI counts.
-* `agents`: Cross-repo and single-repo agent analytical query service (`GET /v1/agents` roster and `GET /v1/agents/{agent}/activity` drill-down with rolled-up liveness, per-repo and aggregate metrics, participated issues joined with `issue_lifecycles`, and cursor-paginated event feeds).
-* `baselines`: Deterministic `execution_baselines` projection from `command.completed`, `ci.check.completed`, and `ci.run.completed` events plus rolling command and CI baseline queries.
-* `reconciler`: `GitHubTimelineReconciler` reads GitHub through `GitHubTimelineClient` (default 60s active/handoff poll, 300s sweep) and deduplicates milestones in `github_timeline_events` through `TelemetryStore`.
-  * The [facade](./src/reconciler.rs) owns configuration, shared state and conditional timeline reads. [Polling](./src/reconciler/polling.rs) discovers repositories and schedules [active work and linked PR refreshes](./src/reconciler/active.rs) and [checkpointed sweeps](./src/reconciler/sweep.rs).
-  * [Single-issue reconciliation](./src/reconciler/issue.rs) reads and persists evidence, publishes accepted milestones, then commits the lifecycle and topology. Fleet publication runs last, including when a later step failed after an earlier write committed.
-  * [Lifecycle derivation](./src/reconciler/lifecycle.rs) takes `IssueEvidence` and an explicit time, using the core timeline calculator and shared usage decoder. [Milestone construction](./src/reconciler/milestones.rs) builds snapshot events and human-merge records. Neither module reads the store, GitHub or the clock.
-  * A separate [merge CI pass](../../docs/operations.md#default-branch-ci-evidence) revisits closed deliveries from the persisted queue. `TelemetryStore::merge_ci` reads one normalized snapshot by repo and PR without contacting GitHub.
-  * Live reconciliation uses one [ADR 0017](../../docs/adrs/0017-workflow-topology-observability-and-longitudinal-progression.md) timeline breakdown for the lifecycle, stage visits, transitions and loop cycles. `replace_unit_topology_projection` commits them together for `(repo, workflow, issue_trace_id)`, replacing stale rows even when the new projection is empty. GitHub-only issues retain pre-claim waits but have `has_runner_telemetry = false` and do not enter topology distributions.
-  * First-pass, backward-loop and intra-phase retry durations partition post-claim time without adding to the seven lead-time buckets. Only a committed replacement publishes `lifecycle.updated` and advances the issue's snapshot and timeline ETags. A failed write leaves the previous lifecycle and topology intact for retry.
-  * Each active tick processes up to `ReconcilerConfig.topology_backfill_limit` historical units (default 100, zero disables) across the repository allowlist, or all repositories when unset. The worker replays stored issue traces and timelines or indexed workflow runs without GitHub requests or a startup scan. It preserves existing lifecycle fields outside topology, including rework. Empty projections count as processed. Failed units remain pending while a cursor advances past them and wraps for retry. Restart resumes from the first pending key.
-  * Without an allowlist, discovery combines fleet, lifecycle, participant and original PR escalation evidence. `list_known_repos` covers different sources. Discovery and active polling follow bounded lifecycle pages until the cursor is exhausted. A store error or an empty or repeated cursor aborts the pass before polling GitHub.
-  * Active polling includes participant-only work and merged issues awaiting closure. It skips GitHub reads for closed issues and completed merges unless a timeline read reported incomplete PR linkage. Direct reconciliation reads one `(repo, issue_number)` key. Sweeps batch only the returned non-backlog keys. Both reuse stored evidence on `304 Not Modified`.
-  * `run_until_shutdown` drains committed deliveries on startup, on coalesced signals from `webhook_notify()` (pass this handle to the receiver), and at the active interval. It reads 32 eligible receipts at a time, records each attempt before `project_webhook`, and completes only after persisting effects and repair targets. A failed receipt waits for the next active tick even during a burst. The retry cutoff advances past prior attempts even if the wall clock moves backward. Replay never sends a wakeup or advances REST cursors. `webhook_status(repo)` exposes the latest observed receipt time and keeps each failed delivery unhealthy until it succeeds.
-  * Use one reconciler per store. Its repository lock serializes projection with REST passes, including batched lifecycle reads and PRs linked to multiple issues. Each active tick also visits up to 32 durable repair targets across repositories, respecting the REST allowlist even for closed PRs and terminal issues. The scan resumes after the last key so failures cannot monopolize it.
-  * Targeted repairs bypass cached validators. A `304`, incomplete history or failed lifecycle write leaves the repair discoverable. Complete REST coverage replaces earlier provisional facts atomically, preserving simultaneous and later evidence. Only after rebuilding affected lifecycles and checking for remaining provisional facts does the worker retire the target.
-  * Both paths replay stored events by occurrence time and stable identity. A PR can affect multiple issues, but only through runner evidence or verified connections. Conflicting simultaneous links defer projection to a complete REST repair, which uses the same tie-break as polling. The central Backlog has no lifecycle, but complete timeline reads still retire provisional transitions recorded before exclusion. A PR merge snapshot survives delayed linkage and appears once per linked issue. Reviews use GitHub review IDs, not runner approvals.
-  * After a human handoff, a confirmed merge emits `pr.merged_reconciled`; only an actual issue closure permits `issue.completed_reconciled`. These events commit independently and the hub publishes each newly accepted record with its persisted sequence. The issue timeline displays corrected durations from the current lifecycle without rewriting earlier stream records.
-  * When an escalation PR gains or corrects blocker or merge evidence, the poll rebuilds linked terminal issues from stored timelines without waiting for an issue update. It publishes changed lifecycles only after persistence. Failed refreshes remain pending in memory across polls, including `304` responses and recorded PR merges.
-  * The reconciler tracks incomplete linkage in memory independently of REST ETags and sweep checkpoints. Each active pass retries up to 10 terminal issues per repository, at most 10 times per issue. Persisting an authoritative result or excluding a backlog issue clears the retry. Exhaustion logs a warning; a later sweep can still reconcile an updated issue.
-  * PR snapshot ETags are scoped to each repository, issue and PR. New or restored links fetch the full snapshot. Unchanged links use conditional requests once the lifecycle records the matching PR and its opening time.
-  * [REST recovery](../../docs/operations.md#optional-shared-app-webhook) coalesces active and sweep deadlines. After startup, healthy recent receipts defer only that repository's active/handoff pass to its sweep. Silence for a sweep interval or failure restores ordinary polling. Receipt and repair retries retain the active interval.
-  * Each repository pins its first 3,600-second lookback in the store. Only a complete sweep (including a conditional `304` and any due active pass) advances the boundary to the sweep start minus 30 seconds. List ETags stay in memory. Failed sweeps retry the same window, even across restarts. Private diagnostics report queue age, projection lag, failures and the last complete REST sync.
-* `issues`: Read-only query service for `GET /v1/issues` (single-repo, all-repo, single or comma-separated multi-status filtering, agent/role slicing, time-range, and cursor pagination) and `GET /v1/issues/{issue_number}/timeline` (joining runner events, GitHub milestones, `decompose_issue_timeline` phase spans, transitions, loop cycles, and per-`(stage, model, reasoning_effort, context_tier)` breakdowns). Missing and null settings group together, separately from explicit values such as `default` and `none`.
-  * Each group reports how many invocations contributed to the credits, input tokens and output tokens totals independently. Explicit zeros count as measured; missing, null and invalid values do not. Older responses without measurement counts have unknown coverage.
-  * The timeline reports `post_escalation_requeue_ms` as a subset of `summary.unattributed_gap_ms`. It defaults to zero without evidence and is not persisted on issue lifecycles.
-* `followups`: Projects [Stage 7 outcomes and rates](../../docs/operations.md#inspecting-stage-7-follow-ups) for the issue timeline and KPI summary. Both prefer measured runner completions over weaker evidence, breaking ties by timestamp and event ID. The timeline reuses its trace; the summary uses scoped event reads and existing lifecycle ownership, without fetching individual traces for follow-ups.
-* `test_support`: Test-only `InMemoryTelemetryStore` reference implementation of ADR 0017 atomic unit replacement, indexed workflow-run events, bounded backfill discovery, and scoped projection queries. The `test-support` feature exports the store for binary-hosted conformance tests.
-  * ADR 0024 receipt operations use separate pending deliveries and completed keys to model duplicate suppression, attempt tracking, payload purge and retention without a database.
-* `kpis`: `KpisQueryService` exposes read-only Factory Metrics queries. Its private modules separate the reporting window from live state (ADR 0018).
-  * `summary` coordinates `GET /v1/kpis/summary`. It combines scoped events and author-selected merged lifecycles using `merges` identity rules, retaining unmatched PR-only merges. It reports follow-ups, escalations, backlog anomalies and spend per merge, using lifecycle usage only when no Copilot completions were selected.
-  * `throughput` builds `GET /v1/kpis/throughput` from merged lifecycle projections only, optionally filtered by workflow. The core calculator clips and zero-fills UTC hour, day or week buckets (366 maximum), marks partial boundaries and computes elapsed-window rates.
-  * `attribution` classifies both lifecycle projections. Handoffs take precedence. Otherwise a non-bot merger distinct from the owner counts as human unless a runner emitted `pr.merged` for the issue, PR or trace, even outside the author or time slice. Reconciled events provide separate human evidence for the summary.
-  * `capacity` computes live active work and CONWIP without time bounds. Repository capacity ignores the agent filter and uses liveness-aware fleet caps.
-  * `phases` samples lead and cycle times independently, restricting the seven wall-clock distributions to merges with post-claim telemetry. It splits first-pass and rework time per merge. When legacy rework lacks subtotals, it recomputes from the timeline or preserves the raw phases and zeros unattributable rework to avoid double-counting.
-  * `phase_breakdown.copilot_llm_ms` and `local_checks_ms` are non-additive diagnostics. Each sums measured completions across all passes (including rework) per tracked merge, even when execution predates the reporting window. Missing measurements are omitted independently, not counted as zero.
-  * `kpis::active` serves [GET /v1/kpis/active-throughput](../../docs/operations.md#active-throughput) independently of the legacy lifecycle clock. It computes clipped UTC buckets, trailing ratios and revision-bound contributor pages from one bounded read.
-* `locks`: Read-only analytical query service for `GET /v1/locks/health` (acquisitions, contention events/rate, stale lock deletions, acquire exhaustion counts, conflict retries, and `lock_wait_ms`/`lock_hold_ms` distributions) across single-repo and all-repo scopes.
-* `reviews`: Read-only analytical query service for `GET /v1/reviews/effectiveness` aggregating peer review findings, dispositions (`fixed`, `disputed`, `deferred`), first-pass approval rate, mean rework rounds, and `review_queue_wait_ms` distributions grouped by `(author_model, reviewer_model)`.
-* `http`: [Router, shared state and public imports](./src/http.rs), [bearer-token policy](./src/http/auth.rs) and [typed extractors and JSON errors](./src/http/extract.rs). See [HTTP endpoints](#http-endpoints).
-* `ui`: Embedded web UI static asset and SPA fallback handler (`UiAssetSource`) enforcing immutable `/assets/*` caching, `no-cache` SPA fallback preserving percent-encoded `[bot]` and dotted routes, missing-asset / static-extension 404s, `/v1/*` JSON 404 isolation, and ADR 0008 security headers.
-* `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay, [snapshot recovery](#sse-reconnect-and-resync-semantics), and periodic `stream.heartbeat` keep-alives.
-* `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and SSE component schemas per ADR 0009.
+Before changing behavior, check the rules for [ingest warnings](#ingest-rejection-diagnostics),
+[reconciliation](#reconciliation-and-retries), [escalation history](#work-level-escalations),
+[SSE replay](#sse-reconnect-and-resync-semantics), [analytics](#analytical-query-strategy-and-performance-revisit-trigger) and [KPI cohorts](#kpi-cohorts).
+
+## Public imports and composition
+
+This Implementation library depends only on `fabrica-core` in the workspace.
+Import `TelemetryStore`, `GitHubTimelineClient` and shared query DTOs from
+[`fabrica_core::telemetry_api`](../fabrica-core/src/telemetry_api.rs).
+The [binary composition root](../fabrica-telemetry-api/src/main.rs) selects SQLite or PostgreSQL,
+injects the optional GitHub client and embedded `UiAssetSource`, and shares the hub.
+Do not depend on sibling implementations, even in tests ([ADR 0012](../../docs/adrs/0012-rust-workspace-crate-architecture-and-testing.md)).
+
+Prefer `fabrica_telemetry::<name>` for the [explicit root exports](./src/lib.rs).
+Existing public module paths still work. Use these paths relative to `fabrica_telemetry`:
+
+* **Server:** `build_telemetry_router`, `TelemetryServerConfig`, `TelemetryAuthConfig`, `RepoSyncStatusProvider`, `UiAssetSource` and `openapi_json`.
+* **Writes and streaming:** `TelemetryIngestionService`, `GitHubTimelineReconciler`, `ReconcilerConfig` and `TelemetryEventHub`.
+* **Snapshots and history:** `FleetLivenessService`, `query_escalations`, `AgentAnalyticsService` and `IssuesQueryService`.
+* **Analytics:** `KpisQueryService`, `ReviewEffectivenessService`, `LocksHealthQueryService` and `BaselineProjectorService`.
+* **Query types:** use root exports such as `KpisSummaryQuery`, but import `http::KpisThroughputQuery` and `kpis::active::ActiveThroughputQuery` from their modules. Active throughput result and bucket types also live in `kpis::active`.
+* **GitHub deliveries:** `GitHubWebhookReceiver` handles HTTP. Use `http::WebhookOutcomeCounts` for its counters and `webhook::normalize_webhook` and `webhook::MalformedWebhook` for authenticated payloads.
+
+## Private unit tests
+
+Run `cargo test --locked -p fabrica-telemetry` from the workspace root. Append a module filter such as `reviews::tests` for one row above.
+Tests use the private [in-memory store](./src/test_support.rs) and local fixtures. Only the `test-support` feature exports `fabrica_telemetry::InMemoryTelemetryStore` to consumers; the module stays private.
+
+## Binary-hosted conformance and integration tests
+
+The [API binary's dev-dependency](../fabrica-telemetry-api/Cargo.toml) enables that feature.
+Run `cargo test --locked -p fabrica-telemetry-api --no-default-features --test store_conformance --test api_integration` for headless checks.
+[Store conformance](../fabrica-telemetry-api/tests/store_conformance.rs) compares the reference store, SQLite and optionally PostgreSQL; [API integration](../fabrica-telemetry-api/tests/api_integration.rs) exercises the wired services.
+See [storage setup](../../docs/development.md#change-telemetry-storage) for PostgreSQL.
+The separate [embedded UI tests](../fabrica-telemetry-api/tests/embedded_ui.rs) need the default `embed-ui` feature and built assets to exercise UI serving.
 
 ## HTTP endpoints
 
-Start at the route in [http.rs](./src/http.rs). The same handler name appears in [OpenAPI registration](./src/openapi.rs).
+Start at the route in [http.rs](./src/http.rs). Check [bearer-token policy](./src/http/auth.rs) and [typed extraction and JSON errors](./src/http/extract.rs).
+Register the same handler and its schemas in [OpenAPI](./src/openapi.rs).
+Follow the [API contract recipe](../../docs/development.md#change-a-telemetry-api-contract) to regenerate `openapi.json` before `schema.d.ts` and verify both.
 Each adapter below groups its HTTP request types, `utoipa` declarations and calls to the service.
 
 | Route under `/v1`                                              | Adapter                                                      | Service                                                                                    |
@@ -85,6 +87,7 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 | `/ingest/events`, `/ingest/metrics`, `/ingest/ndjson`          | [Batch decoding and rejection windows](./src/http/ingest.rs) | [Ingestion](./src/ingestion.rs)                                                            |
 | `/webhooks/github` (optional)                                  | [Signed raw body](./src/http/github_webhook.rs)              | [Webhook normalization](./src/webhook.rs)                                                  |
 | `/fleet/agents`, `/agents`, `/agents/{agent}/activity`         | [Agents](./src/http/agents.rs)                               | [Fleet](./src/fleet.rs), [agent analytics](./src/agents.rs)                                |
+| `/fleet/escalations`                                           | [Agents](./src/http/agents.rs)                               | [Outstanding Fleet handoffs](#work-level-escalations)                                      |
 | `/issues`, `/issues/{issue_number}/timeline`                   | [Issues](./src/http/issues.rs)                               | [Issue queries](./src/issues.rs)                                                           |
 | `/kpis/summary`, `/kpis/throughput`, `/kpis/active-throughput` | [KPIs](./src/http/kpis.rs)                                   | [KPI queries](./src/kpis.rs), [active throughput and its query type](./src/kpis/active.rs) |
 | `/reviews/effectiveness`                                       | [Reviews](./src/http/reviews.rs)                             | [Review effectiveness](./src/reviews.rs)                                                   |
@@ -95,11 +98,12 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 Services retain their own scope and validation rules. For example, inverted issue recency bounds produce `validation_error`, while the roster rejects them as `invalid_query`.
 Active throughput uses a half-open interval and rejects blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
 
-## Private unit tests
-
-The [HTTP](./src/http/tests.rs), [KPI](./src/kpis/tests.rs), [agent](./src/agents/tests.rs), [review](./src/reviews/tests.rs), [ingestion](./src/ingestion/tests.rs), [reconciliation](./src/reconciler/tests.rs) and [SSE](./src/stream/tests.rs) tests are private child modules of their respective services. They share the [in-memory telemetry store](./src/test_support.rs) and keep service-specific fixtures local.
-
 ## Ingest rejection diagnostics
+
+Ingestion accepts schema version 1 events, metrics and NDJSON. It scrubs secrets, limits event payloads to 64 KiB and projects issue participants.
+For each `(repo, workflow, workflow_run_id)` in a batch, it serializes updates within the service and replays the full indexed history in timestamp and sequence order.
+It atomically replaces visits, transitions and loop cycles without creating an issue lifecycle.
+Read or replacement failures propagate. Retrying the batch repairs the projection even after restart; stored events still count as duplicates.
 
 `POST /v1/ingest/{events,metrics,ndjson}` returns `200 OK` with `accepted`, `duplicates` and `rejected` for processed batches, including partially rejected ones.
 Each server instance writes a `telemetry.ingest_rejected` JSON warning to stderr on the first rejection per endpoint, then at most once every 60 seconds.
@@ -107,11 +111,76 @@ If the stderr write fails, the server still returns the original ingest response
 The next eligible rejection includes suppressed counts; idle endpoints do not flush. NDJSON lines count only under `ndjson`.
 The `reasons` object contains only nonzero counts for `deserialization`, `unsupported_schema_version`, `empty_required_field`, `non_finite_value`, `payload_too_large` or `store_rejected` (unattributed storage rejections). Warnings never include record contents or parser errors.
 
+## Reconciliation and retries
+
+Use one [reconciler](./src/reconciler.rs) per store. Its repository lock serializes REST passes and webhook projection, including PRs linked to multiple issues.
+[Polling](./src/reconciler/polling.rs) schedules active work every 60 seconds and sweeps every 300 seconds by default.
+Without an allowlist, discovery combines Fleet, lifecycle, participant and original PR escalation evidence, not just `list_known_repos`.
+Discovery and active polling exhaust bounded lifecycle pages. A store error or empty or repeated continuation cursor aborts the pass before GitHub reads.
+
+### Checkpoints and linked work
+
+[Sweeps](./src/reconciler/sweep.rs) persist the initial one-hour lookback per repository before the first request.
+Only a complete sweep (including a valid conditional `304` and any due active pass) advances the boundary to the sweep start minus 30 seconds.
+List ETags live in memory. A failed sweep retries the same window even after restart.
+Sweeps batch only returned non-backlog keys; direct reconciliation reads one issue. Both reuse stored evidence on `304`.
+
+[Active polling](./src/reconciler/active.rs) includes participant-only work and merged issues awaiting closure.
+Incomplete PR links have a separate in-memory retry budget: up to ten terminal issues per repository per pass, ten attempts each.
+An authoritative write or Backlog exclusion clears the retry; exhaustion warns but does not prevent a later sweep.
+PR snapshot ETags are per repository, issue and PR. New or restored links require full snapshots until the lifecycle records the matching PR and opening time.
+Corrected blocker or merge evidence on an escalation PR refreshes linked terminal issues from stored timelines. Failed refreshes stay pending across `304` responses and recorded merges.
+The separate [merge CI pass](../../docs/operations.md#default-branch-ci-evidence) revisits closed deliveries from a durable queue.
+
+### Evidence and publication order
+
+[Issue reconciliation](./src/reconciler/issue.rs) persists evidence and publishes newly accepted [milestones](./src/reconciler/milestones.rs) with their stored sequences.
+After human handoff a confirmed merge permits `pr.merged_reconciled`; only actual closure permits `issue.completed_reconciled`. They commit independently.
+[Lifecycle derivation](./src/reconciler/lifecycle.rs) uses explicit evidence and time, not I/O. Corrected durations come from the current lifecycle, not rewritten stream records.
+
+`replace_unit_topology_projection` commits the lifecycle, visits, transitions and loop cycles together per `(repo, workflow, issue_trace_id)`, even for empty replacements.
+Only success advances issue snapshot and timeline ETags and publishes `lifecycle.updated`. Failure preserves the prior projection.
+Fleet publication runs last, even after a partially committed pass.
+First-pass, backward-loop and intra-phase retry time partition post-claim time without adding to the seven lead-time buckets.
+GitHub-only issues retain pre-claim waits but do not enter topology distributions ([ADR 0017](../../docs/adrs/0017-workflow-topology-observability-and-longitudinal-progression.md)).
+
+[Backfill](./src/reconciler/backfill.rs) replays stored traces and timelines or indexed runs without GitHub requests or a startup scan.
+Each active tick processes up to `ReconcilerConfig.topology_backfill_limit` units (default 100, zero disables) within the allowlist or across all repositories.
+It preserves unrelated lifecycle fields including rework. Empty projections count as processed. The cursor skips failures and wraps for retry; restart resumes at the first pending key.
+
+### Webhook delivery and repair
+
+The [optional receiver](../../docs/operations.md#optional-shared-app-webhook) defaults to `404`.
+Set `TelemetryServerConfig.github_webhook` with a nonzero App ID, webhook secret, exact installation/repository mapping and the reconciler's `webhook_notify()` handle.
+The receiver admits 32 concurrent requests with a nine-second budget through commit. It verifies HMAC-SHA256 over at most 1 MiB of unencoded JSON before [normalization](./src/webhook.rs).
+Malformed or mismatched deliveries never echo input. Pings, unrelated actions and `fabrica/*` Check Runs produce no work.
+Overload, timeout and commit failures return `503` and log `telemetry.webhook_failed` with a fixed reason.
+Only a new receipt commit signals the worker and publishes a [live hint](#private-github-wakeups).
+
+The [drainer](./src/reconciler/drain.rs) scans on startup, coalesced signals and active ticks, 32 eligible receipts at a time.
+It records attempts before [projection](./src/reconciler/projection.rs) and completes only after persisting effects and repair targets.
+Failures remain unhealthy until success and wait until the next active tick even during bursts or clock rollback.
+Replay never emits wakeups or advances REST cursors. Healthy recent receipts can defer that repository's active poll to its sweep, never receipt or repair retries.
+Configured webhook repositories join dynamic REST discovery, not the reverse ([ADR 0024](../../docs/adrs/0024-github-app-webhooks.md)).
+
+Each active tick visits up to 32 durable repair targets within the REST allowlist, resuming after the last key.
+Repairs bypass validators. A `304`, incomplete history or failed lifecycle write keeps the target pending.
+Complete REST coverage atomically replaces earlier provisional facts but preserves simultaneous and later evidence.
+Retire the target only after rebuilding affected lifecycles and checking for remaining provisional facts.
+Only runner evidence or verified connections link PRs to issues. Conflicting simultaneous links wait for complete REST repair.
+Delayed linkage preserves one merge snapshot per linked issue. The central Backlog has no lifecycle, but complete reads still retire provisional transitions.
+
 ## Work-level escalations
+
+Fleet snapshots and stream updates classify liveness at query time from heartbeat and stop evidence. [Runner revisions](../../docs/operations.md#verify-runner-revisions-in-fleet) and escalations are independent of liveness.
 
 `GET /v1/fleet/agents`, agent activity `fleet_states` and SSE `fleet.updated` use the same `FleetAgentView`. For each `(repo, agent)`, `outstanding_escalation_count` counts distinct outstanding work items. The optional `escalation` selects the newest outstanding item, or the newest unknown or resolved item if none are outstanding. Equal trigger times prefer the lexically greatest `event_id`. No trigger means no summary and a zero count.
 
 The summary reports `occurred_at`, `state`, known `resolved_at`, and the original issue, trace, PR, stage, `reason_code`, label, `assigned_to`, `diagnostic_comment` and `checks` when available. References contain identifiers, not diagnostic text or URLs. PR-only triggers stay PR-only. Current work, liveness, `last_error` and historical escalation metrics are independent.
+
+`GET /v1/fleet/escalations?repo=octo/demo&agent=a%5Bbot%5D` uses Fleet read authorization and requires one nonblank `repo` and `agent` each. It returns `items` in descending `(occurred_at, event_id)` order, with no time window. Only confirmed outstanding work whose latest trigger belongs to that agent appears. A dual-target handoff counts once. `total` matches Fleet's outstanding count; `issue_count` counts items with an original issue number, not results from the separately filtered Issues view. Both counts cover the full scope on every page.
+
+Use a positive `limit` (default 50, capped at 500). Pass the opaque `next_cursor` as `cursor` with the same scope until it is absent. Each page reads the current projection; restart from the first page after changes. Empty results return `200` with `items: []`. Invalid scope, limits or cursors, including cursors from a different scope, return `400`.
 
 Migration `0008` seeds the indexed `fleet_escalations` projection. Ingestion and reconciliation update affected work in the evidence transaction. Fleet reads do not replay history or call GitHub. Changes to the selected summary or count publish a fresh Fleet view even without another heartbeat, including when the resolving actor differs from the triggering agent. After a projection reconnect, reload the scoped REST snapshot.
 
@@ -153,22 +222,59 @@ The [standalone `wakeups` topic](../../docs/operations.md#private-repository-wak
 
 Each subscribed repository has a bounded broadcast channel in the same process (default 1,024 entries), released when its last listener disconnects. A burst cannot evict dashboard events or cause another repository to lag. Connections start at the live tail, ignore `Last-Event-ID` and never consult the replay store. Neither `github.wakeup` nor the 15-second heartbeat carries a sequence or SSE `id`. On lag, `stream.resync_required` reports `stream_lagged` with `replay_window: 0`; refresh from GitHub rather than replaying hints.
 
+## Delivery costs
+
+`TelemetryStore::delivery_costs` is a backend read for [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md), not a new HTTP route. It selects distinct `feature_delivery` PRs by repository and `merged_at` in UTC `[from, to)`, including reconciled human merges. An optional author filter selects `owner_agent`, not the merger or reviewer. It keeps all participants' costs. The existing period spend and credits-per-merge KPIs still use the activity window.
+
+The read includes calls through merge, even before `from`. A PR number must match the delivered PR; earlier calls without a PR number use its unique issue trace. Follow-up and decomposition are excluded. The store deduplicates event IDs. Within a run, the calculation pairs `copilot.invoked` and `copilot.completed` by session and counts a replay once. Legacy completions without a session use their event ID. Conflicting records, unmatched starts and absent or invalid credits leave a call unpriced. Neither duration nor lifecycle or visit credit totals fill missing usage.
+
+* `measured_credits / measured` uses only deliveries with at least one invocation and all observed calls priced. An explicit zero counts. No measured deliveries means no mean. Compare `measured` with `delivered` and `priced` with `invocations`. Known spend from incomplete changes stays in `partial_credits`. Missing PR links, ambiguous ownership, untracked or pending history and absent calls have separate counts.
+* `groups` partitions measured credits by invocation. The stored stage visit owns the charge: a local retry inside a backward cycle counts once as rework, while an initial retry is separate. An unmatched visit leaves cost unattributed. `rework_share` uses only fully attributed deliveries for both numerator and denominator and is undefined for zero attributed credits.
+* Each snapshot includes the scope and runner event sequence watermark. Reads reject windows longer than 90 days. Above 10,000 lifecycle rows or 100,000 combined invocation and visit rows, the snapshot reports the rows read including the overflow probe and withholds `totals`. Narrow the scope rather than extrapolating. Rerun after reconciliation or late usage to refresh an earlier merge cohort.
+
 ## Analytical Query Strategy and Performance Revisit Trigger
 
-Change the aliases and validation rules for stored `copilot.completed` usage in [copilot_usage::decode](./src/copilot_usage.rs).
-Agent analytics, KPI summaries, issue stage breakdowns and lifecycle reconciliation share this decoder.
+Analytical services aggregate filtered store reads in memory rather than duplicating aggregation SQL in SQLite and PostgreSQL.
+Use event-name, time and work-item filters and batch lifecycle lookups. Analytics and reconciliation exhaust bounded pages; store errors and empty or repeated continuation cursors fail the query instead of returning partial totals.
+**Performance revisit trigger:** Consider SQL pushdown for hot aggregations if p95 query latency becomes a bottleneck on large PostgreSQL deployments.
+
+### Usage and issue history
+
+Agent analytics, KPI summaries, issue stage breakdowns and lifecycle reconciliation share [copilot_usage::decode](./src/copilot_usage.rs) for stored `copilot.completed` usage.
+The decoder and delivery costs share [CopilotUsage::event_credits](../fabrica-core/src/telemetry.rs) for credit aliases and validation.
 Only an absent `ai_credits` key permits legacy `credits`. Credits must be finite and non-negative.
 Input and output tokens are independent unsigned integers. Each measurement preserves explicit zero separately from missing or invalid data.
 Services own event selection and presentation. KPI spend falls back to merged lifecycle totals only when the window contains no matching completions.
 
-Analytical query services in `fabrica-telemetry` compute aggregations in memory over time-bounded, event-name-filtered, and work-item-scoped reads (`TelemetryStore::list_events_by_names`, `TelemetryStore::list_events_for_work_items`, `TelemetryStore::get_issue_lifecycle`, `TelemetryStore::get_issue_lifecycles_batch`, `TelemetryStore::list_known_repos`, and related primitives) rather than pushing dialect-specific aggregation SQL down into both `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`. This keeps `TelemetryStore` compact, avoids duplicating aggregation SQL across SQLite and PostgreSQL, and keeps domain math directly testable against in-memory contract doubles.
+[Issue timelines](./src/issues.rs) group invocations by stage, model, reasoning effort and context tier.
+Missing and null settings group together, separately from explicit `default` and `none`.
+Each total has its own measurement count; older responses without counts have unknown coverage.
+`post_escalation_requeue_ms` is a subset of `summary.unattributed_gap_ms`, defaults to zero without evidence and is not persisted on lifecycles.
+
+[Stage 7 follow-ups](./src/followups.rs) prefer measured completions, breaking ties by timestamp and event ID.
+The timeline reuses its trace. The summary uses scoped reads and lifecycle ownership, batching missing parents on agent slices rather than fetching individual traces.
+See [outcomes and rates](../../docs/operations.md#inspecting-stage-7-follow-ups).
+
+### KPI cohorts
 
 Agent analytics and KPI summaries use [shared lifecycle queries](./src/lifecycle_queries.rs).
 The store selects merged rows by repository, optional author and inclusive effective recency (`merged_at`, then `closed_at`, then `updated_at`).
-Selected traces retain their full history for merge attribution and phase reconstruction. Reconciled follow-ups use the completion window, with a batched ownership lookup for missing parents on agent slices.
+Selected traces retain their full history for merge attribution and phase reconstruction. Reconciled follow-ups use the completion window.
 
-Live work selects only `in_progress`, `awaiting_review`, `awaiting_human_merge` and `escalated`, without a time cutoff.
-`active_work` and `active_conwip` respect the author filter. Repository capacity ignores it and reuses the same live rows when no author is selected.
-Analytics and reconciliation follow bounded pages to exhaustion. A store error or an empty or repeated continuation cursor fails the query instead of returning partial totals.
+* [Summary](./src/kpis/summary.rs) combines scoped events and merged lifecycles. [Merge identity](./src/merges.rs) prefers repository and issue, then repository and PR, then event ID. In-scope links absorb PR-only duplicates without collapsing distinct issues. Unmatched PRs still count.
+* [Throughput](./src/kpis/throughput.rs) uses merged lifecycle projections only, optionally filtered by workflow. The core calculator clips and zero-fills up to 366 UTC hour, day or week buckets, marks partial boundaries and uses elapsed window time for rates.
+* [Attribution](./src/kpis/attribution.rs) treats handoffs as human merges. Otherwise a non-bot merger distinct from the owner counts as human unless a runner emitted `pr.merged` for the issue, PR or trace, even outside the author or time slice. This extra evidence never adds merges. Reconciled events supply separate human evidence for the summary.
+* [Active throughput](./src/kpis/active.rs) uses a [separate activity clock](../../docs/operations.md#active-throughput). One bounded read supplies clipped UTC buckets, trailing ratios and revision-bound contributor pages.
+* [Live capacity](./src/kpis/capacity.rs) selects `in_progress`, `awaiting_review`, `awaiting_human_merge` and `escalated` without a time cutoff. `active_work` and `active_conwip` respect the author filter. Repository capacity ignores it, uses liveness-aware Fleet caps and reuses the same live rows when no author is selected.
+* [Phase samples](./src/kpis/phases.rs) measure lead and cycle time independently. The seven wall-clock distributions require post-claim telemetry. Split first-pass and rework time per merge. For legacy rows missing subtotals, recompute from the timeline or preserve raw phases and zero unattributable rework to avoid double-counting.
 
-**Performance revisit trigger:** Migrate hot analytical aggregations from in-memory filtered reads to SQL pushdown if p95 analytical query latency becomes a bottleneck on large PostgreSQL deployments.
+`phase_breakdown.copilot_llm_ms` and `local_checks_ms` are non-additive diagnostics.
+Each sums measured completions across all passes per tracked merge, including rework and execution before the reporting window.
+Missing measurements are omitted independently, not counted as zero.
+
+### Review wait pairing
+
+[Review effectiveness](./src/reviews.rs) pairs claims and submissions in `(timestamp, seq)` order.
+Each submission consumes the newest eligible wait for that work item and reviewer, even when the submission falls outside the report.
+Retries supersede abandoned claims. Without a matching wait, use `review_queue_wait_ms`, then `queue_wait_ms` on the submission.
+The [core helper](../fabrica-core/src/telemetry_api.rs) `peer_review_claim_wait_ms` excludes Tier 1 reclaims, so they cannot replace a pending peer wait.

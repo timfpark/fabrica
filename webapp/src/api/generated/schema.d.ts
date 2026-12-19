@@ -98,6 +98,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fleet/escalations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists current outstanding handoffs, newest trigger first, without a time window. */
+        get: operations["list_fleet_escalations_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/health": {
         parameters: {
             query?: never;
@@ -714,6 +731,21 @@ export interface components {
         };
         FleetAgentsResponse: {
             agents: components["schemas"]["FleetAgentView"][];
+        };
+        /** @description Confirmed outstanding handoffs for one repository and triggering agent. */
+        FleetEscalationPage: {
+            /**
+             * Format: int64
+             * @description Work with an original issue number across the entire matching set.
+             */
+            issue_count: number;
+            items: components["schemas"]["FleetEscalationSummary"][];
+            next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description All outstanding work in this scope, including earlier pages.
+             */
+            total: number;
         };
         /** @enum {string} */
         FleetEscalationState: "outstanding" | "resolved" | "unknown";
@@ -1719,6 +1751,62 @@ export interface operations {
                 };
             };
             /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_fleet_escalations_handler: {
+        parameters: {
+            query: {
+                /** @description Exact nonblank `owner/name` repository. */
+                repo: string;
+                /** @description Exact nonblank login of the triggering agent. */
+                agent: string;
+                /** @description Positive page size (default 50, capped at 500). */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the same repository and agent. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Outstanding work and full-scope counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetEscalationPage"];
+                };
+            };
+            /** @description Invalid query or cursor */
             400: {
                 headers: {
                     [name: string]: unknown;

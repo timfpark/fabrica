@@ -13,7 +13,7 @@ import {
   isPositiveInteger,
   isValidRepoSlug,
 } from "../../lib/githubLinks";
-import { buildIssuePath, buildOutstandingIssuesPath } from "../../lib/routes";
+import { buildIssuePath } from "../../lib/routes";
 import styles from "./FleetAgentCard.module.css";
 import type { FleetAgentView } from "./fleetHelpers";
 
@@ -144,21 +144,16 @@ function workLabel(entry: FleetAgentView, summary: Summary): string {
 interface FleetEscalationProps {
   readonly entry: FleetAgentView;
   readonly summary: Summary;
-  readonly searchParams: URLSearchParams;
 }
 
-export function FleetEscalation({
-  entry,
-  summary,
-  searchParams,
-}: FleetEscalationProps) {
+export function FleetEscalation({ entry, summary }: FleetEscalationProps) {
   const outstanding = summary.state === "outstanding";
   const resolved = summary.state === "resolved";
   const timestamp = resolved ? summary.resolved_at : summary.occurred_at;
   const { now, expired } = useHandoffTime(timestamp, resolved);
   if (expired) return null;
 
-  const { repo, agent, outstanding_escalation_count: count = 0 } = entry;
+  const { repo } = entry;
   const { issue_number: issue, pr_number: pr } = summary;
   const validRepo = isValidRepoSlug(repo);
   const assignee = summary.assigned_to?.trim().replace(/^@/, "");
@@ -237,11 +232,6 @@ export function FleetEscalation({
             {label}
           </a>
         ))}
-        {validRepo && outstanding && count > 1 ? (
-          <Link to={buildOutstandingIssuesPath(repo, agent, searchParams)}>
-            {count} outstanding items · View outstanding issues
-          </Link>
-        ) : null}
       </div>
     </div>
   );

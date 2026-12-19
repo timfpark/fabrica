@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
-use fabrica_core::escalations::{EscalationSnapshot, EscalationStatus};
+use fabrica_core::escalations::{EscalationSnapshot, EscalationStatus, FleetEscalationPage};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, DiagnosticTarget, HostProfile, LogRecord, MAX_HEARTBEAT_ERROR_BYTES,
@@ -5455,6 +5455,148 @@ async fn fleet_ingest_commit_failure_rolls_back_without_notifying() {
 }
 
 #[tokio::test]
+async fn fleet_escalation_pages() {
+    async fn check(store: Arc<dyn TelemetryStore>) {
+        let now = dt("2026-12-14T12:00:00Z");
+        let repo = "test/pages";
+        for (r, agent) in [(repo, "a"), (repo, "b"), ("test/other", "a")] {
+            let state = make_fleet_state(r, agent, "run", RunnerState::Idle, None, now);
+            store.upsert_fleet_state(&state).await.unwrap();
+        }
+        let mut triggers = Vec::new();
+        let mut labels = Vec::new();
+        for (id, r, agent, issue, pr, minutes) in [
+            ("z-old", repo, "a", None, Some(11), 4),
+            ("c", repo, "a", Some(2), Some(12), 2),
+            ("a", repo, "a", None, Some(13), 2),
+            ("b", repo, "a", None, Some(14), 2),
+            ("new", repo, "a", Some(5), None, 1),
+            ("owner", repo, "b", None, Some(16), 1),
+            ("previous", repo, "a", None, Some(16), 3),
+            ("other", "test/other", "a", None, Some(11), 1),
+            ("unknown", repo, "a", Some(7), None, 1),
+            ("resolved", repo, "a", Some(8), None, 1),
+        ] {
+            let mut trigger = make_event(
+                id,
+                events::ESCALATION_TRIGGERED,
+                r,
+                agent,
+                now - Duration::minutes(minutes),
+                issue,
+                None,
+            );
+            trigger.pr_number = pr;
+            trigger.fields.insert("label".into(), json!("needs-human"));
+            triggers.push(trigger);
+            if !matches!(id, "unknown" | "previous") {
+                labels.push(StoredGitHubTimelineEvent {
+                    repo: r.into(),
+                    entity_type: if issue.is_some() { "issue" } else { "pr" }.into(),
+                    entity_number: issue.or(pr).unwrap(),
+                    github_event_id: format!("label-{id}"),
+                    event_type: "labeled".into(),
+                    label_name: Some("needs-human".into()),
+                    actor: None,
+                    pr_number: None,
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: now - Duration::minutes(5),
+                });
+            }
+        }
+        store.ingest_events(&triggers).await.unwrap();
+        store.upsert_github_timeline_events(&labels).await.unwrap();
+        store
+            .ingest_events(&[make_event(
+                "closed",
+                events::ISSUE_COMPLETED,
+                repo,
+                "b",
+                now,
+                Some(8),
+                None,
+            )])
+            .await
+            .unwrap();
+
+        let fleet = FleetLivenessService::new(store.clone());
+        let mut pagination = PaginationQuery {
+            limit: Some(2),
+            cursor: None,
+        };
+        let mut items = Vec::new();
+        for expected in [2, 2, 1] {
+            let page = fleet
+                .page_fleet_escalations(repo, "a", &pagination)
+                .await
+                .unwrap();
+            assert_eq!((page.total, page.issue_count), (5, 2));
+            assert_eq!(page.items.len(), expected);
+            items.extend(page.items);
+            pagination.cursor = page.next_cursor;
+            assert_eq!(pagination.cursor.is_some(), expected == 2);
+        }
+        let view = fleet
+            .list_fleet_agents(Some(repo), Some("a"), now)
+            .await
+            .unwrap();
+        assert_eq!(view.agents[0].outstanding_escalation_count, 5);
+        assert_eq!(view.agents[0].escalation.as_ref(), items.first());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "c", "b", "a", "z-old"]
+        );
+        assert_eq!(
+            (items[1].issue_number, items[1].pr_number),
+            (Some(2), Some(12))
+        );
+        assert!(items[2..].iter().all(|item| item.issue_number.is_none()));
+        for (r, agent, id) in [(repo, "b", "owner"), ("test/other", "a", "other")] {
+            let page = fleet
+                .page_fleet_escalations(r, agent, &pagination)
+                .await
+                .unwrap();
+            assert_eq!((page.total, page.issue_count), (1, 0));
+            assert_eq!(page.items[0].event_id, id);
+            assert!(page.next_cursor.is_none());
+        }
+
+        // A resolution between requests can empty the suffix, not the entire scope.
+        pagination.limit = Some(4);
+        pagination.cursor = fleet
+            .page_fleet_escalations(repo, "a", &pagination)
+            .await
+            .unwrap()
+            .next_cursor;
+        let mut merged = make_event("merge", events::PR_MERGED, repo, "b", now, None, None);
+        merged.pr_number = Some(11);
+        store.ingest_events(&[merged]).await.unwrap();
+        let tail = fleet
+            .page_fleet_escalations(repo, "a", &pagination)
+            .await
+            .unwrap();
+        assert_eq!(
+            tail,
+            FleetEscalationPage {
+                total: 4,
+                issue_count: 2,
+                ..Default::default()
+            }
+        );
+    }
+    check(Arc::new(InMemoryTelemetryStore::default())).await;
+    check(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
+    if let Some(env) = IsolatedPostgresSchema::setup().await {
+        check(Arc::new(env.store.clone())).await;
+        env.teardown().await;
+    }
+}
+
+#[tokio::test]
 async fn fleet_escalation_delivery() {
     fleet_escalations(Arc::new(InMemoryTelemetryStore::default())).await;
     let dir = tempfile::tempdir().unwrap();
@@ -6216,6 +6358,339 @@ async fn topology_backfill_store_conformance() {
         env.teardown().await;
     }
     server.abort();
+}
+
+async fn delivery_cost_conformance(store: &dyn TelemetryStore) {
+    use fabrica_core::delivery_cost::{CostPass, DeliveryCostQuery};
+    use fabrica_core::topology::{WorkflowUnitAttributionInput, attribute_workflow_unit};
+
+    let repo = "test/topology";
+    let from = dt("2026-05-01T00:00:00Z");
+    let query = DeliveryCostQuery {
+        repo: Some(repo.into()),
+        author: Some("author".into()),
+        from,
+        to: from + Duration::days(7),
+    };
+    let mut records = Vec::new();
+    for number in 1..=6 {
+        let merge = if number == 5 {
+            query.to
+        } else {
+            from + Duration::hours(2)
+        };
+        let mut lifecycle = make_lifecycle(
+            repo,
+            number,
+            IssueLifecycleStatus::Merged,
+            Some("author"),
+            merge,
+        );
+        lifecycle.has_runner_telemetry = true;
+        let start = records.len();
+        match number {
+            1 => {
+                lifecycle.handoff_at = Some(from + Duration::hours(1));
+                lifecycle.merged_by = Some("maintainer".into());
+            }
+            3 => {
+                lifecycle.status = IssueLifecycleStatus::InProgress;
+                lifecycle.merged_at = None;
+            }
+            4 => lifecycle.owner_agent = Some("peer".into()),
+            6 => {
+                lifecycle.workflow = WorkflowId::new("other").unwrap();
+            }
+            _ => {}
+        }
+        for (index, (stage, agent, credits)) in [
+            (Stage::Implementation, "author", Some(4.0)),
+            (Stage::Review, "peer", (number != 2).then_some(2.0)),
+            (Stage::Feedback, "author", Some(2.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = from + Duration::minutes(i64::try_from(index).unwrap() * 10 - 5);
+            let mut event = make_event(
+                &format!("{number}-{index}"),
+                events::COPILOT_COMPLETED,
+                repo,
+                agent,
+                ts,
+                Some(number),
+                Some(stage),
+            );
+            event.workflow = lifecycle.workflow.clone();
+            event.copilot_session_id = Some(event.event_id.clone());
+            event.fields.insert("ai_credits".into(), json!(credits));
+            event.fields.insert("duration_ms".into(), json!(60_000));
+            event
+                .fields
+                .insert("model".into(), json!(format!("model-{agent}")));
+            if index > 0 {
+                event.pr_number = lifecycle.pr_number;
+            }
+            records.push(event);
+        }
+        for (minute, name, stage, fields) in [
+            (
+                -10,
+                events::WORK_CLAIMED,
+                Stage::Implementation,
+                json!({"tier":3}),
+            ),
+            (
+                6,
+                events::REVIEW_SUBMITTED,
+                Stage::Review,
+                json!({"verdict":"REQUEST_CHANGES"}),
+            ),
+            (
+                7,
+                events::STAGE_TRANSITION,
+                Stage::Feedback,
+                json!({"to":"feedback"}),
+            ),
+            (
+                14,
+                events::COMMAND_COMPLETED,
+                Stage::Feedback,
+                json!({"source":"runner_gate","passed":false,"exit_code":1,"duration_ms":60000}),
+            ),
+            (
+                16,
+                events::COMMAND_COMPLETED,
+                Stage::Feedback,
+                json!({"source":"runner_gate","passed":true,"exit_code":0,"duration_ms":60000}),
+            ),
+            (
+                20,
+                events::REVIEW_SUBMITTED,
+                Stage::Review,
+                json!({"verdict":"APPROVE"}),
+            ),
+            (
+                120,
+                events::PR_MERGED_RECONCILED,
+                Stage::Feedback,
+                json!({}),
+            ),
+        ] {
+            let mut event = make_event(
+                &format!("{number}-at-{minute}"),
+                name,
+                repo,
+                if stage == Stage::Review {
+                    "peer"
+                } else {
+                    "author"
+                },
+                from + Duration::minutes(minute),
+                Some(number),
+                Some(stage),
+            );
+            event.fields.clone_from(fields.as_object().unwrap());
+            event.pr_number = lifecycle.pr_number;
+            records.push(event);
+        }
+        let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: repo.into(),
+            workflow: lifecycle.workflow.clone(),
+            unit_key: lifecycle.issue_trace_id.clone(),
+            issue_number: Some(number),
+            merged_at: lifecycle.merged_at,
+            closed_at: None,
+            as_of: Some(merge),
+            runner_events: records[start..].to_vec(),
+            github_events: Vec::new(),
+        });
+        if number == 1 {
+            assert!(
+                unit.loop_cycles
+                    .iter()
+                    .any(|c| c.loop_id == "local_check_retry")
+            );
+            assert!(
+                unit.loop_cycles
+                    .iter()
+                    .any(|c| c.loop_id == "review_feedback")
+            );
+        }
+        store
+            .replace_unit_topology_projection(&unit, Some(&lifecycle))
+            .await
+            .unwrap();
+    }
+    let mut replay = records[2].clone();
+    replay.event_id = "retry-replay".into();
+    records.push(replay);
+    for (id, stage, time) in [
+        ("followup", Stage::Followup, from),
+        ("late", Stage::Feedback, query.to),
+    ] {
+        let mut other = records[0].clone();
+        other.event_id = id.into();
+        other.copilot_session_id = Some(id.into());
+        other.stage = Some(stage.into());
+        other.ts = time;
+        records.push(other);
+    }
+    store.ingest_events(&records).await.unwrap();
+    store.ingest_events(&records).await.unwrap();
+    let snapshot = store.delivery_costs(&query).await.unwrap();
+    let totals = snapshot.totals.unwrap();
+    assert_eq!((totals.delivered, totals.measured), (2, 1));
+    assert_eq!(totals.credits_per_change(), Some(8.0));
+    assert_eq!((totals.invocations, totals.priced), (6, 5));
+    assert!((totals.partial_credits - 6.0).abs() < f64::EPSILON);
+    assert_eq!(totals.rework_share(), Some(0.25));
+    assert!((totals.groups.values().sum::<f64>() - 8.0).abs() < f64::EPSILON);
+    assert!(
+        totals
+            .groups
+            .iter()
+            .any(|(key, &credits)| key.pass == CostPass::Rework
+                && key.stage.as_ref().unwrap().as_str() == "feedback"
+                && (credits - 2.0).abs() < f64::EPSILON)
+    );
+    assert!(
+        totals
+            .groups
+            .iter()
+            .any(|(key, &credits)| key.model.as_deref() == Some("model-peer")
+                && key.pass == CostPass::FirstPass
+                && (credits - 2.0).abs() < f64::EPSILON)
+    );
+    let empty = DeliveryCostQuery {
+        repo: Some("test/empty".into()),
+        ..query
+    };
+    let totals = store.delivery_costs(&empty).await.unwrap().totals.unwrap();
+    assert_eq!(totals.delivered, 0);
+    assert_eq!(totals.credits_per_change(), None);
+    assert_eq!(totals.rework_share(), None);
+    let invalid = DeliveryCostQuery {
+        to: from + Duration::days(91),
+        ..empty
+    };
+    assert!(matches!(
+        store.delivery_costs(&invalid).await,
+        Err(TelemetryStoreError::Validation(_))
+    ));
+}
+
+async fn delivery_cost_gaps(store: &dyn TelemetryStore) {
+    use fabrica_core::delivery_cost::{CostPass, DeliveryCostQuery};
+    let from = dt("2026-05-01T00:00:00Z");
+    let repo = "test/gaps";
+    let query = DeliveryCostQuery {
+        repo: Some(repo.into()),
+        author: None,
+        from,
+        to: from + Duration::days(1),
+    };
+    for number in 1..=6 {
+        let mut lc = make_lifecycle(repo, number, IssueLifecycleStatus::Merged, None, from);
+        lc.has_runner_telemetry = number != 6;
+        if number == 4 {
+            lc.pr_number = Some(103);
+        }
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+    }
+    let mut zero = make_event(
+        "zero",
+        events::COPILOT_COMPLETED,
+        repo,
+        "agent",
+        from,
+        Some(1),
+        Some(Stage::Implementation),
+    );
+    zero.fields.insert("ai_credits".into(), json!(0));
+    let mut invoked = make_event(
+        "start",
+        events::COPILOT_INVOKED,
+        repo,
+        "agent",
+        from,
+        Some(2),
+        Some(Stage::Implementation),
+    );
+    invoked.copilot_session_id = Some("session".into());
+    store.ingest_events(&[zero, invoked.clone()]).await.unwrap();
+    let totals = store.delivery_costs(&query).await.unwrap().totals.unwrap();
+    assert_eq!(
+        (totals.delivered, totals.measured, totals.ambiguous),
+        (5, 1, 1)
+    );
+    assert_eq!((totals.no_invocations, totals.backfilling), (1, 1));
+    assert_eq!((totals.invocations, totals.priced), (2, 1));
+    assert_eq!(totals.credits_per_change(), Some(0.0));
+    assert_eq!(totals.rework_share(), None);
+
+    let mut late = invoked;
+    late.event = events::COPILOT_COMPLETED.into();
+    late.event_id = "late-usage".into();
+    late.fields.insert("ai_credits".into(), json!(6));
+    store.ingest_events(&[late.clone()]).await.unwrap();
+    let totals = store.delivery_costs(&query).await.unwrap().totals.unwrap();
+    assert_eq!(totals.credits_per_change(), Some(3.0));
+    assert_eq!(totals.attributed_changes, 0);
+    assert!(
+        totals
+            .groups
+            .keys()
+            .all(|g| g.pass == CostPass::Unattributed && g.model.is_none())
+    );
+
+    late.event_id = "conflict".into();
+    late.fields.insert("ai_credits".into(), json!(8));
+    store.ingest_events(&[late]).await.unwrap();
+    let totals = store.delivery_costs(&query).await.unwrap().totals.unwrap();
+    assert_eq!(totals.conflicted_invocations, 1);
+    assert_eq!(totals.measured, 1);
+}
+
+#[tokio::test]
+async fn delivery_cost_overflow_withholds_the_entire_aggregate() {
+    use fabrica_core::delivery_cost::DeliveryCostQuery;
+    use fabrica_core::telemetry_api::MAX_TOPOLOGY_UNITS;
+
+    let from = dt("2026-05-01T00:00:00Z");
+    let store = InMemoryTelemetryStore::default();
+    for n in 1..=u64::try_from(MAX_TOPOLOGY_UNITS + 1).unwrap() {
+        let lifecycle = make_lifecycle("test/large", n, IssueLifecycleStatus::Merged, None, from);
+        store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+    }
+    let result = store
+        .delivery_costs(&DeliveryCostQuery {
+            repo: None,
+            author: None,
+            from,
+            to: from + Duration::days(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.lifecycle_rows, MAX_TOPOLOGY_UNITS + 1);
+    assert_eq!(result.evidence_rows, 0);
+    assert!(result.totals.is_none());
+}
+
+#[tokio::test]
+async fn delivery_cost_store_conformance() {
+    let memory = InMemoryTelemetryStore::default();
+    let sqlite = SqliteTelemetryStore::open_in_memory().unwrap();
+    for store in [&memory as &dyn TelemetryStore, &sqlite] {
+        delivery_cost_conformance(store).await;
+        delivery_cost_gaps(store).await;
+    }
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        env.store.migrate().await.unwrap();
+        delivery_cost_conformance(&env.store).await;
+        delivery_cost_gaps(&env.store).await;
+        env.teardown().await;
+    }
 }
 
 #[tokio::test]

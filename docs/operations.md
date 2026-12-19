@@ -654,6 +654,8 @@ curl -sf \
 
 Fleet's `outstanding_escalation_count` and optional `escalation` refer to work escalated by that agent in that repository, not necessarily its current task. An `unknown` state means evidence is insufficient; it does not count as outstanding. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations) for selection and live update rules.
 
+To inspect all confirmed handoffs, including PR-only work, use Fleet read access with `GET /v1/fleet/escalations?repo=octo/demo&agent=a%5Bbot%5D`. Supply the exact repository and triggering login. Pass `next_cursor` back as `cursor` with the same scope for subsequent pages. `total` covers all outstanding work; `issue_count` counts only items with an original issue number. Neither count uses the Issues page's time window or filters.
+
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
 
 ### Active throughput

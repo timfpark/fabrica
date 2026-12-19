@@ -2,6 +2,13 @@ use chrono::{DateTime, Utc};
 use fabrica_core::active_throughput::{
     ActiveEvidence, ActiveScope, Completion, Execution, snapshot_pr,
 };
+use fabrica_core::delivery_cost::{
+    CostVisit, DeliveryCostQuery, DeliveryCostSnapshot, DeliveryEvidence, MAX_COST_ROWS,
+};
+use fabrica_core::escalations::{
+    Escalation, EscalationStatus, FleetEscalationPage, FleetEscalationQuery, FleetEscalations,
+    affects_escalations, derive_escalations,
+};
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
 #[cfg(test)]
 use fabrica_core::telemetry::{
@@ -104,6 +111,7 @@ struct StoreState {
     metric_ids: HashSet<String>,
     metrics: Vec<MetricRecord>,
     fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
+    escalations: BTreeMap<String, Vec<Escalation>>,
     baseline_event_ids: HashSet<String>,
     baselines: Vec<ExecutionBaselineRecord>,
     github_events: Vec<StoredGitHubTimelineEvent>,
@@ -117,6 +125,33 @@ struct StoreState {
 }
 
 impl StoreState {
+    fn refresh_escalations(&mut self, repo: &str) {
+        let Some(latest) = self.escalations.get_mut(repo) else {
+            return;
+        };
+        let snapshot = derive_escalations(
+            repo,
+            &self.events,
+            &self.events,
+            &self.github_events,
+            &self.lifecycles,
+        );
+        *latest = snapshot
+            .items
+            .into_values()
+            .map(|item| item.latest)
+            .collect();
+        latest.sort_by(|a, b| (b.occurred_at, &b.event_id).cmp(&(a.occurred_at, &a.event_id)));
+    }
+
+    fn agent_escalations(&self, repo: &str, agent: &str) -> impl Iterator<Item = &Escalation> {
+        self.escalations
+            .get(repo)
+            .into_iter()
+            .flatten()
+            .filter(move |e| e.agent == agent)
+    }
+
     fn active_evidence(&self, scope: &ActiveScope) -> ActiveEvidence {
         use fabrica_core::telemetry::events;
         let mut evidence = ActiveEvidence::default();
@@ -321,6 +356,7 @@ impl StoreState {
             (summary.repo.clone(), summary.issue_number),
             summary.clone(),
         );
+        self.refresh_escalations(&summary.repo);
         Ok(())
     }
 }
@@ -458,6 +494,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut duplicates = 0usize;
             let mut accepted_event_ids = Vec::new();
             let mut accepted_event_seqs = Vec::new();
+            let mut refresh = BTreeSet::new();
 
             for record in events {
                 if !state.event_ids.insert(record.event_id.clone()) {
@@ -467,6 +504,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 state.next_seq += 1;
                 let seq = state.next_seq;
                 state.index_event(record);
+                if affects_escalations(&record.event) {
+                    if record.event == fabrica_core::telemetry::events::ESCALATION_TRIGGERED {
+                        state.escalations.entry(record.repo.clone()).or_default();
+                    }
+                    refresh.insert(&record.repo);
+                }
                 state.events.push(StoredTelemetryEvent {
                     seq,
                     record: record.clone(),
@@ -476,6 +519,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 accepted += 1;
             }
 
+            for repo in refresh {
+                state.refresh_escalations(repo);
+            }
             Ok(IngestEventsOutcome {
                 response: IngestResponse {
                     accepted,
@@ -711,7 +757,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
             if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
                 return Err(TelemetryStoreError::Connection(msg));
             }
+            let mut refresh = BTreeSet::new();
             if let Some(coverage) = batch.replacement_coverage()? {
+                refresh.insert(coverage.repo.clone());
                 state.github_events.retain(|row| {
                     !(row.repo == coverage.repo
                         && row.entity_type == coverage.target.entity_type()
@@ -722,6 +770,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             }
             let mut inserted = 0usize;
             for ev in batch.events {
+                refresh.insert(ev.repo.clone());
                 if ev.is_provisional() {
                     state.repairs.insert((
                         ev.repo.clone(),
@@ -748,6 +797,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     state.github_events.push(ev);
                     inserted += 1;
                 }
+            }
+            for repo in refresh {
+                state.refresh_escalations(&repo);
             }
             Ok(inserted)
         })
@@ -790,7 +842,6 @@ impl TelemetryStore for InMemoryTelemetryStore {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<fabrica_core::escalations::FleetEscalations, TelemetryStoreError>>
     {
-        use fabrica_core::escalations::{EscalationStatus, FleetEscalations, derive_escalations};
         Box::pin(async move {
             let state = self.inner.lock().unwrap();
             let mut result = FleetEscalations::new();
@@ -798,31 +849,46 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 if repo.is_some_and(|v| v != r) || agent.is_some_and(|v| v != a) {
                     continue;
                 }
-                let mut snapshot = derive_escalations(
-                    r,
-                    &state.events,
-                    &state.events,
-                    &state.github_events,
-                    &state.lifecycles,
-                );
-                snapshot.items.retain(|_, item| item.latest.agent == *a);
-                let count = snapshot.outstanding_count() as u64;
-                let selected = snapshot
-                    .items
-                    .into_values()
-                    .map(|h| h.latest)
-                    .max_by_key(|e| {
-                        (
-                            e.status == EscalationStatus::Outstanding,
-                            e.occurred_at,
-                            e.event_id.clone(),
-                        )
-                    });
-                if let Some(e) = selected {
-                    result.insert((r.clone(), a.clone()), (e.into(), count));
+                let mut outstanding = state
+                    .agent_escalations(r, a)
+                    .filter(|e| e.status == EscalationStatus::Outstanding);
+                if let Some(first) = outstanding.next() {
+                    result.insert(
+                        (r.clone(), a.clone()),
+                        (first.clone().into(), 1 + outstanding.count() as u64),
+                    );
+                } else if let Some(first) = state.agent_escalations(r, a).next() {
+                    result.insert((r.clone(), a.clone()), (first.clone().into(), 0));
                 }
             }
             Ok(result)
+        })
+    }
+
+    fn page_fleet_escalations(
+        &self,
+        query: FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<FleetEscalationPage, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut items = Vec::new();
+            let (mut total, mut issue_count) = (0, 0);
+            for e in state
+                .agent_escalations(&query.repo, &query.agent)
+                .filter(|e| e.status == EscalationStatus::Outstanding)
+            {
+                total += 1;
+                issue_count += u64::from(e.issue_number.is_some());
+                if items.len() < query.fetch_limit()
+                    && query
+                        .before
+                        .as_ref()
+                        .is_none_or(|(at, id)| (e.occurred_at, &e.event_id) < (*at, id))
+                {
+                    items.push(e.clone().into());
+                }
+            }
+            query.finish(items, total, issue_count)
         })
     }
 
@@ -1324,6 +1390,114 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<DeliveryCostSnapshot, TelemetryStoreError>> {
+        Box::pin(async move {
+            query.validate()?;
+            let state = self.inner.lock().unwrap();
+            let mut prs = BTreeMap::new();
+            let mut traces = BTreeMap::new();
+            let mut units = Vec::new();
+            for lc in state.lifecycles.values().filter(|lc| {
+                lc.status == IssueLifecycleStatus::Merged
+                    && lc.workflow.as_str() == DEFAULT_WORKFLOW
+            }) {
+                *prs.entry((&lc.repo, lc.pr_number)).or_insert(0) += 1;
+                *traces.entry((&lc.repo, &lc.issue_trace_id)).or_insert(0) += 1;
+                if lc
+                    .merged_at
+                    .is_some_and(|t| t >= query.from && t < query.to)
+                    && query.repo.as_ref().is_none_or(|r| r == &lc.repo)
+                    && query
+                        .author
+                        .as_ref()
+                        .is_none_or(|a| Some(a) == lc.owner_agent.as_ref())
+                {
+                    units.push(DeliveryEvidence {
+                        lifecycle: lc.clone(),
+                        ambiguous: false,
+                        backfilling: false,
+                        visits: Vec::new(),
+                        events: Vec::new(),
+                    });
+                    if units.len() > MAX_TOPOLOGY_UNITS {
+                        return Ok(DeliveryCostSnapshot::calculate(
+                            query.clone(),
+                            state.next_seq,
+                            units,
+                        ));
+                    }
+                }
+            }
+            let mut by_trace = BTreeMap::new();
+            let mut by_pr = BTreeMap::new();
+            let mut remaining = MAX_COST_ROWS + 1;
+            for (i, unit) in units.iter_mut().enumerate() {
+                let lc = &unit.lifecycle;
+                let key = (
+                    lc.workflow.clone(),
+                    lc.repo.clone(),
+                    lc.issue_trace_id.clone(),
+                );
+                let indexed = state.topology.get(&key);
+                unit.backfilling = indexed.is_some_and(|u| u.projection.is_none());
+                unit.ambiguous = prs[&(&lc.repo, lc.pr_number)] > 1
+                    || traces[&(&lc.repo, &lc.issue_trace_id)] > 1;
+                if unit.ambiguous || !lc.has_runner_telemetry {
+                    continue;
+                }
+                let Some(pr) = lc.pr_number.filter(|n| *n > 0) else {
+                    continue;
+                };
+                by_trace.insert((lc.repo.clone(), lc.issue_trace_id.clone()), i);
+                by_pr.insert((lc.repo.clone(), pr), i);
+                if let Some(p) = indexed.and_then(|u| u.projection.as_ref()) {
+                    for v in p.stage_executions.iter().take(remaining) {
+                        unit.visits.push(CostVisit {
+                            stage: v.stage.as_ref().map(ToString::to_string),
+                            local_checks: v.node_id == "local_checks",
+                            started_at: v.started_at,
+                            ended_at: v.ended_at,
+                            pass: v.pass_kind,
+                        });
+                        remaining -= 1;
+                    }
+                }
+            }
+            for stored in &state.events {
+                if remaining == 0 {
+                    break;
+                }
+                let e = &stored.record;
+                if e.workflow.as_str() != DEFAULT_WORKFLOW
+                    || !matches!(e.event.as_str(), "copilot.invoked" | "copilot.completed")
+                {
+                    continue;
+                }
+                let idx = match e.pr_number {
+                    Some(pr) => by_pr.get(&(e.repo.clone(), pr)),
+                    None => e
+                        .issue_trace_id
+                        .as_ref()
+                        .and_then(|t| by_trace.get(&(e.repo.clone(), t.clone()))),
+                };
+                if let Some(&i) = idx
+                    && Some(e.ts) <= units[i].lifecycle.merged_at
+                {
+                    units[i].events.push(e.clone());
+                    remaining -= 1;
+                }
+            }
+            Ok(DeliveryCostSnapshot::calculate(
+                query.clone(),
+                state.next_seq,
+                units,
+            ))
+        })
+    }
+
     fn list_merged_issue_throughput_records<'a>(
         &'a self,
         repo: Option<&'a str>,
@@ -1426,6 +1600,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .lifecycles
                 .remove(&(repo.to_string(), issue_number))
                 .is_some();
+            if removed_lifecycle {
+                state.refresh_escalations(repo);
+            }
             state
                 .topology
                 .retain(|(_, r, _), unit| !(r == repo && unit.issue_number == Some(issue_number)));

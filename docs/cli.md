@@ -41,6 +41,14 @@ The built-in and generated configurations set `models.default` to `gpt-6.3-astra
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. In `manual` or `auto`, the proposing agent creates children only after [human approval](./operations.md#approve-a-proposed-split).
 
+### Backlog conflict policy
+
+Omit `backlog.conflict_policy` or set it to `off` (the default) to keep human priority among eligible issues, with no extra scheduling reads or writes. No onboarding, permissions or labels are required.
+
+The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline](./adrs/0035-subsystem-aware-backlog-selection.md#production-experiment). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
+
+Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check. **Live claims still follow human priority in both modes.**
+
 ### Trusted agent logins
 
 For a multi-agent `GH_TOKEN` pool, list **all automated agents, never human reviewers**, on every runner. For example, set `trusted_logins: [agent-alpha, agent-beta]` under `agents` as shown in the [pool setup example](./operations.md#configure-a-machine-user-pool). A single non-bot agent can leave the list empty.
@@ -276,7 +284,7 @@ fabrica doctor --json
 
 ### `fabrica render-prompt`
 
-By default, this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and `.fabrica/prompts/` overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
+By default (`--source origin`), this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and prompt overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
 Stage 7 previews use a synthetic empty open-work list, not a live GitHub lookup.
 
 ```bash
@@ -290,12 +298,26 @@ fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fa
 | `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                                          |
 | `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                                               |
 | `--changed-file <path>`   | Repeatable path for Stage 4 scoped guides; in fixture mode, adds to `changed_files` for guide and ADR selection                                                 |
-| `--fixture <path>`        | Offline, non-production preview with a local JSON issue and worktree guides and ADRs                                                                            |
+| `--source <source>`       | `origin` (default) or `worktree` for guides, ADRs and prompt overrides. Neither value can be specified with `--fixture`.                                        |
+| `--fixture <path>`        | Offline, non-production preview with a local JSON issue, worktree guides and ADRs, and built-in templates only.                                                 |
 | *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 #### Preview an unmerged guide
 
-Save your edit to `crates/AGENTS.md` without committing it. From the repository root, run:
+Save your edit to `crates/AGENTS.md` or `.fabrica/prompts/review.append.md` without committing it. To check both with synthetic issue and PR text, run inside the Git worktree:
+
+```bash
+fabrica render-prompt --source worktree --stage review --issue 42 --pr 55 \
+  --changed-file crates/fabrica-core/src/config.rs
+```
+
+`worktree` reads local files, including untracked edits, from the repository root. It uses the same guide and ADR selection as `--fixture`. For review, this includes ancestor `AGENTS.md` files, `.github/copilot-instructions.md` and instructions whose `applyTo` globs match a changed path. Under `prompts.dir` (default `.fabrica/prompts`), `<stage>.md` replaces the built-in template if present, followed by `common.append.md` and `<stage>.append.md` in that order. Missing guides or overrides never fall back to origin.
+
+Both sources use the usual config lookup: `--config` takes precedence over `origin/<default>:.fabrica/config.yml`, then the local config and built-in defaults. Pass `--config .fabrica/config.yml` to try an uncommitted directory or budget change. Use repository-relative paths for `prompts.dir` and `--changed-file`, without `.` or `..` components. Symlinks in guide or template paths and invalid templates fail without printing a prompt.
+
+Worktree diagnostics on stderr identify `local-worktree (non-production)` and include `prompt.truncated` warnings when content is clipped. Stdout contains only the prompt, which can still mention `origin/<default>`. `fabrica run` has no source switch and never uses worktree guides or overrides in place of default-branch policy.
+
+To supply issue text and exercise ADR citations **without** repository prompt overrides, use `--fixture` instead. From the repository root, run:
 
 ```bash
 preview=$(mktemp -d)
@@ -318,7 +340,7 @@ Check `selection.matched_scoped_guides` for `crates/AGENTS.md` and `.github/inst
 
 Fixture mode reads guides and accepted ADRs from the worktree root (current directory outside Git), including untracked changes. It uses built-in templates without prompt overrides, and skips automatic config lookup; pass `--config .fabrica/config.yml` to exercise local budgets. It never runs Copilot, executes fixture content, contacts GitHub, or changes the checkout. Production Stage 4 still reads policy exclusively from `origin/<default>`.
 
-**Stdout** contains only the shared renderer's prompt, including its normal `origin/<default>` wording. **Stderr** identifies the actual `local-worktree (non-production)` source, fixture, root, branch, and config in one JSON report. It lists scoped matches before clipping, complete ADRs after packing, section byte counts, `rendered_bytes` (excluding the CLI newline), limits and `truncations`. The index and summaries share `adrs_bytes`; lower it under `prompts.budgets` to inspect omissions. Invalid input exits nonzero with an error instead of a prompt.
+In fixture mode, **stdout** contains only the shared renderer's prompt. **Stderr** identifies the `local-worktree (non-production)` source, fixture, root, branch, and config in one JSON report. It lists scoped matches before clipping, complete ADRs after packing, section byte counts, `rendered_bytes` (excluding the CLI newline), limits and `truncations`. The index and summaries share `adrs_bytes`; lower it under `prompts.budgets` to inspect omissions. Invalid input exits nonzero with an error instead of a prompt.
 
 ### `fabrica pool`
 

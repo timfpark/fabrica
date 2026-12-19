@@ -59,24 +59,30 @@ impl Draft {
 
     fn snapshot(&self) -> Value {
         let pr = self.pull_request();
+        let live_base = json!({"name":"main","target":{"oid":"c".repeat(40)}});
         let actor = json!({"__typename":"User","login":"agent-alpha"});
-        let mut history = vec![json!({
-            "__typename":"LabeledEvent","label":{"name":"needs-review"},"actor":actor,
-            "id":"queued","createdAt":"2026-12-10T20:00:00Z"
-        })];
+        let mut history = vec![
+            json!({"__typename":"ConvertToDraftEvent","actor":actor,
+                   "id":"rework","createdAt":"2026-12-10T20:00:00Z"}),
+            json!({"__typename":"LabeledEvent","label":{"name":"needs-review"},"actor":actor,
+                   "id":"queued","createdAt":"2026-12-10T20:01:00Z"}),
+        ];
         if let Some(at) = self.ready {
             history.push(json!({"__typename":"ReadyForReviewEvent","actor":actor,"id":"ready","createdAt":at}));
         }
         json!({"data":{"repository":{
-            "defaultBranchRef":{"name":"main","target":{"oid":pr["base"]["sha"]}},
+            "defaultBranchRef":live_base,
             "pullRequest":{
                 "number":42,"id":pr["node_id"],"isDraft":pr["draft"],"title":pr["title"],"body":pr["body"],
                 "state":"OPEN","author":actor,"headRefName":pr["head"]["ref"],"headRefOid":HEAD,
                 "headRepository":{"nameWithOwner":REPO},"baseRefName":"main","baseRefOid":pr["base"]["sha"],
-                "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,
+                "baseRef":live_base,
+                "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"CHANGES_REQUESTED",
                 "autoMergeRequest":null,"mergeQueueEntry":null,
                 "labels":{"totalCount":1,"nodes":pr["labels"]},
-                "latestOpinionatedReviews":{"totalCount":0,"nodes":[]},
+                "latestOpinionatedReviews":{"totalCount":1,"nodes":[
+                    {"state":"CHANGES_REQUESTED","commit":{"oid":"d".repeat(40)}}
+                ]},
                 "closingIssuesReferences":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{
                     "number":22,"state":"OPEN","repository":{"nameWithOwner":REPO},
                     "labels":{"totalCount":0,"nodes":[]},"assignees":{"totalCount":1,"nodes":[actor]}
@@ -122,6 +128,7 @@ impl Draft {
                     return Err(GhError::SpawnFailed("lost response after Ready".into()));
                 }
                 assert!(query.starts_with("query") && query.contains("timelineItems"));
+                assert!(query.contains("baseRef { name target { oid } }"));
                 assert_eq!(payload["variables"]["number"], 42);
                 self.snapshot()
             }

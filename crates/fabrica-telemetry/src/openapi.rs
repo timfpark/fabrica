@@ -11,7 +11,9 @@ use crate::stream::{
     TelemetryStreamEvent,
 };
 use fabrica_core::config::LogLevel;
-use fabrica_core::escalations::{FleetEscalationState, FleetEscalationSummary};
+use fabrica_core::escalations::{
+    FleetEscalationPage, FleetEscalationState, FleetEscalationSummary,
+};
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{
     HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
@@ -79,6 +81,7 @@ impl Modify for SecurityAddon {
         ingest::ingest_metrics_handler,
         ingest::ingest_ndjson_handler,
         agents::list_fleet_agents_handler,
+        agents::list_fleet_escalations_handler,
         agents::list_agents_handler,
         agents::get_agent_activity_handler,
         issues::list_issues_handler,
@@ -122,6 +125,7 @@ impl Modify for SecurityAddon {
             FleetAgentStatus,
             FleetAgentView,
             FleetAgentsResponse,
+            FleetEscalationPage,
             FleetEscalationState,
             FleetEscalationSummary,
             FleetUpdatedEvent,
