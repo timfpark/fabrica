@@ -664,7 +664,7 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         &'a self,
         repo: &'a str,
         issue_number: u64,
-        backlog_issue_number: u64,
+        backlog_issue_number: Option<u64>,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
         Box::pin(async move {
@@ -1301,7 +1301,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             let resolver = PrerequisiteResolver::new(
                 &self.gh,
                 repo,
-                backlog_issue_number,
+                target,
                 self.telemetry.as_ref(),
                 corr.clone(),
             )
