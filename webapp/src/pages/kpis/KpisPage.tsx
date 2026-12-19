@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiClient } from "../../api/client";
 import {
   ISSUE_COMPLETION_EVENTS,
@@ -19,6 +19,7 @@ import {
 } from "../../components";
 import { cx } from "../../lib/cx";
 import { formatDurationMs, formatPercent } from "../../lib/format";
+import { useCoalescedRefresh } from "../../lib/useCoalescedRefresh";
 import { useShell } from "../../shell/ShellContext";
 import {
   buildKpisScopeKey,
@@ -180,175 +181,50 @@ export function KpisPage() {
   const conwipError = isConwipCurrentScope ? conwipState.error : null;
   const isConwipLoading = !isConwipCurrentScope;
 
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-  const conwipRequestSeqRef = useRef<number>(0);
-  const conwipInFlightRef = useRef<{
-    readonly key: string;
-    readonly seq: number;
-  } | null>(null);
-  const conwipPendingRefreshRef = useRef<boolean>(false);
-  const conwipDebounceTimerRef = useRef<number | null>(null);
-  const conwipMaxWaitTimerRef = useRef<number | null>(null);
-
-  const clearConwipTimers = useCallback((): void => {
-    if (conwipDebounceTimerRef.current !== null) {
-      window.clearTimeout(conwipDebounceTimerRef.current);
-      conwipDebounceTimerRef.current = null;
-    }
-    if (conwipMaxWaitTimerRef.current !== null) {
-      window.clearTimeout(conwipMaxWaitTimerRef.current);
-      conwipMaxWaitTimerRef.current = null;
-    }
-  }, []);
-
-  const refreshLiveConwip = useCallback(async (): Promise<void> => {
-    const targetKey = currentScopeKey;
-    if (
-      conwipInFlightRef.current !== null &&
-      conwipInFlightRef.current.key === targetKey
-    ) {
-      conwipPendingRefreshRef.current = true;
-      return;
-    }
-
-    let shouldFetch = true;
-    while (shouldFetch) {
-      shouldFetch = false;
-      clearConwipTimers();
-      conwipPendingRefreshRef.current = false;
-      const conwipSeq = conwipRequestSeqRef.current + 1;
-      conwipRequestSeqRef.current = conwipSeq;
-      conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
+  const { refresh, schedule: scheduleConwipRefresh } = useCoalescedRefresh({
+    scopeKey: currentScopeKey,
+    debounceMs: CONWIP_SSE_DEBOUNCE_MS,
+    maxWaitMs: CONWIP_SSE_MAX_WAIT_MS,
+    load: () => {
       const { from, to } = getTimeBounds();
-
-      let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
-      try {
-        result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
-      } finally {
-        if (conwipInFlightRef.current?.seq === conwipSeq) {
-          conwipInFlightRef.current = null;
-        }
+      return fetchKpisSummary(filters.repo, filters.agent, from, to);
+    },
+    onResult: (result, kind) => {
+      if (kind === "full") {
+        setSummaryState((prev) => ({
+          key: currentScopeKey,
+          summary:
+            result.data ??
+            (!result.notFound && prev?.key === currentScopeKey
+              ? prev.summary
+              : null),
+          error: result.error,
+        }));
       }
-
-      if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
-        return;
-      }
-
       setConwipState((prev) => {
         if (result.data !== null) {
           return {
-            key: targetKey,
+            key: currentScopeKey,
             capacity: result.data.conwip_capacity ?? null,
             error: null,
           };
         }
         const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
+          !result.notFound && prev?.key === currentScopeKey;
         return {
-          key: targetKey,
+          key: currentScopeKey,
           capacity: retainPrevious ? prev.capacity : null,
           error: result.error,
         };
       });
+    },
+  });
 
-      if (conwipPendingRefreshRef.current) {
-        conwipPendingRefreshRef.current = false;
-        shouldFetch = true;
-      }
-    }
-  }, [
-    clearConwipTimers,
-    currentScopeKey,
-    filters.repo,
-    filters.agent,
-    getTimeBounds,
-  ]);
-
-  const loadKpis = useCallback(async (): Promise<void> => {
-    clearConwipTimers();
-    conwipPendingRefreshRef.current = false;
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const conwipSeq = conwipRequestSeqRef.current + 1;
-    conwipRequestSeqRef.current = conwipSeq;
-    const targetKey = currentScopeKey;
-    conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
-    const { from, to } = getTimeBounds();
-
-    let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
-    try {
-      result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
-    } finally {
-      if (conwipInFlightRef.current?.seq === conwipSeq) {
-        conwipInFlightRef.current = null;
-      }
-    }
-
-    if (!activeRef.current) {
-      return;
-    }
-    if (requestSeqRef.current === requestSeq) {
-      setSummaryState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            summary: result.data,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          summary: retainPrevious ? prev.summary : null,
-          error: result.error,
-        };
-      });
-    }
-    if (conwipRequestSeqRef.current === conwipSeq) {
-      setConwipState((prev) => {
-        if (result.data !== null) {
-          return {
-            key: targetKey,
-            capacity: result.data.conwip_capacity ?? null,
-            error: null,
-          };
-        }
-        const retainPrevious =
-          !result.notFound && prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          capacity: retainPrevious ? prev.capacity : null,
-          error: result.error,
-        };
-      });
-      if (conwipPendingRefreshRef.current) {
-        conwipPendingRefreshRef.current = false;
-        void refreshLiveConwip();
-      }
-    }
-  }, [
-    clearConwipTimers,
-    currentScopeKey,
-    filters.repo,
-    filters.agent,
-    getTimeBounds,
-    refreshLiveConwip,
-  ]);
+  const loadKpis = useCallback(() => refresh("full"), [refresh]);
 
   useEffect(() => {
-    activeRef.current = true;
     void loadKpis();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-      conwipRequestSeqRef.current += 1;
-      conwipInFlightRef.current = null;
-      conwipPendingRefreshRef.current = false;
-      clearConwipTimers();
-    };
-  }, [loadKpis, clearConwipTimers]);
+  }, [loadKpis]);
 
   useEffect(() => {
     return subscribeToRefresh((reason) => {
@@ -361,26 +237,6 @@ export function KpisPage() {
 
   useEffect(() => {
     let completionTimer: number | undefined;
-    const flushConwipRefresh = (): void => {
-      clearConwipTimers();
-      void refreshLiveConwip();
-    };
-
-    const scheduleConwipRefresh = (): void => {
-      if (conwipDebounceTimerRef.current !== null) {
-        window.clearTimeout(conwipDebounceTimerRef.current);
-      }
-      conwipDebounceTimerRef.current = window.setTimeout(
-        flushConwipRefresh,
-        CONWIP_SSE_DEBOUNCE_MS,
-      );
-      if (conwipMaxWaitTimerRef.current === null) {
-        conwipMaxWaitTimerRef.current = window.setTimeout(
-          flushConwipRefresh,
-          CONWIP_SSE_MAX_WAIT_MS,
-        );
-      }
-    };
 
     const unsubscribe = subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
@@ -421,15 +277,13 @@ export function KpisPage() {
     return () => {
       unsubscribe();
       window.clearTimeout(completionTimer);
-      clearConwipTimers();
     };
   }, [
     subscribeToStream,
     filters.repo,
     filters.agent,
     loadKpis,
-    refreshLiveConwip,
-    clearConwipTimers,
+    scheduleConwipRefresh,
   ]);
 
   const handleRetry = useCallback(() => {
@@ -453,8 +307,8 @@ export function KpisPage() {
         ? { ...prev, error: null }
         : null,
     );
-    void refreshLiveConwip();
-  }, [currentScopeKey, refreshLiveConwip]);
+    void refresh();
+  }, [currentScopeKey, refresh]);
 
   const sortedEscalations = useMemo(
     () =>

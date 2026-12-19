@@ -282,6 +282,7 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -1167,6 +1168,58 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(
       screen.getByText("stage.started").closest("li"),
     ).not.toHaveTextContent("Timeline match");
+  });
+
+  it("renders a slow timeline response while one coalesced lifecycle refresh is pending", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const { requestedUrls } = stubTimelineFetch(() => {
+      const call = ++calls;
+      if (call === 1) {
+        return Response.json(makeTimeline());
+      }
+      const timeline = makeTimeline({
+        entries: [
+          {
+            ts: "2026-12-12T09:30:00Z",
+            source: "runner",
+            event: call === 2 ? "pr.opened" : "review.claimed",
+            details: {},
+          },
+        ],
+      });
+      return new Promise<Response>((resolve) => {
+        window.setTimeout(() => resolve(Response.json(timeline)), 1_500);
+      });
+    });
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    await advance(0);
+    expect(screen.getByText("issue.created")).toBeInTheDocument();
+    const stream = StubEventSource.instances[0]!;
+    for (let frame = 0; frame < 6; frame += 1) {
+      act(() => {
+        stream.emitNamedEvent(SSE_EVENT_LIFECYCLE_UPDATED, {
+          lifecycle: makeSummary(),
+        });
+      });
+      await advance(250);
+    }
+    expect(requestedUrls).toHaveLength(2);
+    await advance(250);
+    expect(screen.getByText("pr.opened")).toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(3);
+    await advance(2_500);
+    expect(screen.getByText("review.claimed")).toBeInTheDocument();
+    expect(requestedUrls).toHaveLength(3);
   });
 
   it("renders untrusted timeline strings safely as text nodes with zero inline styles", async () => {
