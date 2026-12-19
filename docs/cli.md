@@ -2,7 +2,7 @@
 title: Fabrica CLI Reference
 description: Canonical reference for the fabrica CLI subcommands, configuration precedence, environment overrides, and exit codes
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - cli
@@ -272,6 +272,14 @@ Online `trusted_agent_logins` counts distinct [configured peers](#trusted-agent-
 
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
+Online `fabrica doctor` and `fabrica run` preflight check whether the runner can publish `fabrica/*` Check Runs ([ADR 0020](./adrs/0020-native-github-checks-api-and-unified-ci-gating.md)). `checks.github_check_runs.mode` controls the `checks_write` diagnostic:
+
+* `auto` (default): A writer App with `checks: write` can publish. A missing grant or a `GH_TOKEN` identity produces `WARN`. The runner continues with PR feedback but does not publish Check Runs.
+* `off`: Skip the diagnostic and publication. External CI checks still run.
+* `enforce`: Both commands exit `1` if the writer App lacks `checks: write` or the runner uses `GH_TOKEN`. Only a GitHub App can publish.
+
+Commit Status polling is independent. With `checks.include_commit_statuses: true` (default), missing `statuses: read` produces `WARN` even in `enforce` and does not by itself cause a nonzero exit. Look for `statuses_read` on the writer App and `read_only_github_credential` for the shared read-only App. With `checks.include_commit_statuses: false`, both verified Apps report `PASS` with `Commit Status polling disabled`, not proof of a grant.
+
 Online `doctor` and every `run` preflight enforce [ADR 0021](./adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md) `rulesets_audit`. Tier 1 checks active rules on GitHub's default branch, including inherited rules. Missing, contradictory, or unreadable core protections fail with exit `1`, including classic Branch Protection alone and GitHub Free private repositories. The Enterprise `commit_message_pattern` rule is optional.
 
 Tier 2 inspects individual branch and push Rulesets for hazards such as agent bypasses. Inaccessible policies (`403`/`404`) are skipped. Omitted `bypass_actors` means inspection requires ruleset write access, not that the list is empty. Both `doctor` and `pool status` warn about `administration: write` on agent App installations.
@@ -358,9 +366,13 @@ By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/p
 |-------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `roster`    | List Spanish A–Z agent identities and derived GitHub App names                                              | `--repo`, `--org`, `--per-repo`, `--prefix`, `--count <1-26>` (default `3`), `--name <name>`, `--json`                                                                                                                                                           |
 | `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--webhook-url`, `--webhook-secret-file`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
-| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                                                                   |
+| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--config <path>`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                                                |
 | `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                                                                       |
 | `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                                                           |
+
+**Permission policy:** `fabrica pool status --config <path>` reads the specified policy. Select the target with `--repo <owner>/<repo>` (defaults to Git `origin`). Without `--config`, the command uses the current checkout only if its `origin` matches the target case-insensitively. It looks for `.fabrica/config.yml` on the local `origin/<default>` ref first, then in the worktree. With no matching checkout or no config, it uses built-in defaults.
+
+`fabrica pool status` applies the [doctor policy](#fabrica-doctor) to each installation. Missing `checks: write` on any writer means `WARN` in `auto` or exit `1` in `enforce`. `--json` reports `checks_write` only for writers and omits it in `off`. Missing `statuses: read` only warns. With `checks.include_commit_statuses: false`, the report says `Commit Status polling disabled` and JSON omits `statuses_read` for both App roles. Warnings alone exit `0`. See [upgrading existing Apps](./operations.md#upgrade-existing-github-app-permissions).
 
 **Optional webhook:** Only when creating the shared read-only App, pair `--webhook-url <https-url>` (no credentials, query or fragment) with `--webhook-secret-file <absolute-output-path>`. The HTTPS receiver is separate from the local browser redirect. Use an existing Unix directory outside Git checkouts that is not group- or world-writable. The output must be new and distinct from pool metadata and keys. Fabrica creates it atomically with mode `0600`; never pass a secret value. `--dry-run` previews the events offline without creating files. `--skip-readonly` conflicts with these flags. Omit both on reruns and use [App settings for existing Apps or recovery](./operations.md#optional-shared-app-webhook).
 
