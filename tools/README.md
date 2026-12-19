@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - tools
@@ -34,7 +34,6 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
 | Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
-| Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            |
 
 ## `tools/setup`
 
@@ -79,9 +78,13 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 ./tools/setup --repo owner/name
 ```
 
-## `tools/agent-pool` (deprecated)
+## Pool command migration
 
-`tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Invoke `fabrica pool` (or `./tools/cli pool`) directly instead; see the [`fabrica pool` CLI reference](../docs/cli.md#fabrica-pool) for all subcommands, flags, and examples.
+Replace the removed `tools/agent-pool` in scripts and aliases with
+[`fabrica pool`](../docs/cli.md#fabrica-pool) or `./tools/cli pool` from source.
+Keep the same subcommand and flags. If your script sets `FABRICA_BIN`, invoke
+that executable directly, for example `"$FABRICA_BIN" pool roster --json`.
+Existing `pool.json` files and PEM keys need no migration.
 
 ## Backlog lock migration
 
