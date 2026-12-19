@@ -46,6 +46,7 @@ use std::time::Duration;
 // ---------- Standard ADR 0002 label constants ----------
 
 pub const LABEL_NEEDS_REVIEW: &str = "needs-review";
+pub const LABEL_PENDING: &str = "fabrica:pending";
 pub const LABEL_NEEDS_CLARIFICATION: &str = "needs-clarification";
 pub const LABEL_NEEDS_HUMAN: &str = "needs-human";
 pub const LABEL_NEEDS_TRIAGE: &str = "needs-triage";
@@ -156,6 +157,14 @@ pub struct NeedsHumanEvent {
     pub applied: bool,
     pub actor: Actor,
     pub created_at: DateTime<Utc>,
+}
+
+/// Uncached review eligibility evidence. A never-paused issue has no release timestamp.
+#[derive(Debug, Clone)]
+pub struct ReviewWaitHistory {
+    pub pr_eligible_since: DateTime<Utc>,
+    pub issue_eligible_since: Option<DateTime<Utc>>,
+    pub pr_unlabels: Vec<NeedsHumanUnlabelEvent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1593,6 +1602,12 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
     ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
 
+    /// Fresh, unfiltered open issues and PRs (including drafts). Never return a partial list.
+    fn followup_open_work<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>>;
+
     fn get_issue_uncached<'a>(
         &'a self,
         repo: &'a str,
@@ -1778,6 +1793,14 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
+
+    /// Read both complete timelines. Missing queue entry or ambiguous transitions are errors.
+    fn review_wait_history<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        issue: u64,
+    ) -> BoxFuture<'a, Result<ReviewWaitHistory, AgentPortError>>;
 
     /// Complete, uncached, oldest-first label history for an issue or PR.
     fn needs_human_history<'a>(

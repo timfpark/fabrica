@@ -35,6 +35,8 @@ use tokio::sync::watch;
 
 #[path = "support/delivery.rs"]
 mod delivery;
+#[path = "support/webhook_parity.rs"]
+mod webhook_parity;
 
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
@@ -813,6 +815,21 @@ impl GhExecutor for MultiAgentMockGh {
             return Ok(http_ok(json!({ "check_runs": runs })));
         }
 
+        if method == "GET" && endpoint.ends_with("/issues?state=open&per_page=100") {
+            let mut work = vec![json!({
+                "number": 401, "state": "open", "title": "Update examples",
+                "body": "Refresh the feature guide examples.", "pull_request": {}, "draft": true
+            })];
+            for (number, (title, body, ..)) in &st.issues {
+                if !st.closed_issues.contains(number) {
+                    work.push(json!({
+                        "number": number, "state": "open", "title": title, "body": body
+                    }));
+                }
+            }
+            return Ok(http_ok(Value::Array(work)));
+        }
+
         // Assigned open issues list
         if method == "GET" && endpoint.contains("/issues?state=open&assignee=") {
             let assignee = endpoint
@@ -1381,8 +1398,10 @@ elif grep -q 'stage (`conflict_resolution`)' "$PROMPT_FILE"; then
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"conflict_resolution\",\"summary\":\"Kept both functions\",\"status\":\"resolved\",\"resolved_files\":[{\"path\":\"src/lib.rs\",\"resolution_summary\":\"Preserved both functions\"}],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
+  grep -q 'issue #13 .*Dependent story' "$PROMPT_FILE"
+  grep -q 'PR #401 .*Refresh the feature guide examples' "$PROMPT_FILE"
   cat <<'EOF'
-{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"Identified one conventions update from peer review.\",\"proposals\":[{\"category\":\"conventions\",\"title\":\"Document feature return-value invariant in src/AGENTS.md\",\"rationale\":\"Peer review flagged undocumented return-value convention.\",\"subsystems\":[\"agent\",\"docs\"],\"body_markdown\":\"## Context\\n\\nDocument the feature() invariant in src/AGENTS.md.\",\"source_refs\":[\"PR #100 review thread PRRT_1_0\"]}]}\n```\n<!-- fabrica:output:end -->"}}
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"PR #401 covers examples, not the return-value convention.\",\"proposals\":[{\"open_work_check\":\"distinct\",\"category\":\"conventions\",\"title\":\"Document feature return-value invariant in src/AGENTS.md\",\"rationale\":\"Peer review flagged undocumented return-value convention.\",\"subsystems\":[\"agent\",\"docs\"],\"body_markdown\":\"## Context\\n\\nDocument the feature() invariant in src/AGENTS.md.\",\"source_refs\":[\"PR #100 review thread PRRT_1_0\"]}]}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 else
   exit 1
@@ -1820,7 +1839,19 @@ fi
 }
 
 #[tokio::test]
-async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths() {
+async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths_webhook_parity() {
+    let polling = reserved_path_handoff(false).await;
+    let assisted = reserved_path_handoff(true).await;
+    for (assignments, actor) in polling.iter().zip(["agent-adam", "agent-betty"]) {
+        assert_eq!(
+            assignments.iter().filter(|login| *login == actor).count(),
+            1
+        );
+    }
+    assert_eq!(assisted, polling);
+}
+
+async fn reserved_path_handoff(webhooks: bool) -> [Vec<String>; 2] {
     let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
     let wt_tmp = tempdir().unwrap();
     let bin_tmp = tempdir().unwrap();
@@ -1923,7 +1954,7 @@ fi
         author_logs.clone(),
         rx.clone(),
     );
-    let mut peer = build_agent_runner(
+    let peer = build_agent_runner(
         "agent-betty",
         "gho_synthetic_peer_token_44444",
         &clone_peer,
@@ -1945,6 +1976,7 @@ fi
         other => panic!("expected PrOpened, got {other:?}"),
     };
     let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let mut peer = webhook_parity::wait_for_external_ci(peer, &gh_state, &head_sha, webhooks).await;
     gh_state.lock().unwrap().check_runs_by_sha.insert(
         head_sha,
         vec![json!({
@@ -2044,6 +2076,14 @@ fi
         author_log_after.contains("\"event\":\"backlog.reconciled\""),
         "expected backlog.reconciled telemetry event in NDJSON logs"
     );
+    let state = gh_state.lock().unwrap();
+    [20, 100].map(|number| {
+        state.timelines[&number]
+            .iter()
+            .filter(|entry| entry["event"] == "assigned")
+            .map(|entry| entry["assignee"]["login"].as_str().unwrap().to_owned())
+            .collect()
+    })
 }
 
 #[tokio::test]

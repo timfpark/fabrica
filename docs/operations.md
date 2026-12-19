@@ -35,6 +35,12 @@ fabrica init --repo <owner>/<repo>
 
 Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on the default branch alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
 
+### Pending PR index
+
+New installations include `fabrica:pending`. To upgrade an existing repository, rerun `fabrica onboard` in its checkout. Review the preview and confirm the missing label before applying. Existing labels keep their spelling, color and description. Rerun to verify that the label no longer appears in the creation plan. The `init` commands above and the [shell fallback](../tools/README.md#toolssetup) use the same label definition. Provisioning does not enable server-side branch updates, auto-merge or Merge Queue. The runner still syncs locally and merges directly.
+
+The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md) checkpoints live in standalone `fabrica:idempotency` comments from the PR author. A label alone cannot authorize work. If a write or read-back fails, inspect the PR conversation and GitHub's actual operation state before intervening. Never resubmit because a response or label is missing. Trusted intent can restore the index; remove it only after durable retirement or `done`. Check `marker.rejected` for the reason a checkpoint was ignored, without logging comment bodies.
+
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.
@@ -389,6 +395,12 @@ On the next eligible fix, compare `## Prior finding verification` in the substit
 
 For `denied_or_unsupported`, report the repository, PR, review ID and `status_code` to the operator. For `unknown`, `stale` or `already_superseded`, inspect the PR timeline and refresh the head and **all** review pages. A new push, newer request or absent review is not proof of dismissal. Do not retry the write, switch targets or resolve conversations as a substitute. Bring the original reviewer back to re-review any remaining request, or have an authorized human reconcile it. With no active claim, `polling.blocking_reviewer_timeout_seconds` still bounds the wait. Restarting the substitute does not replay an approval as dismissal authority.
 
+### Blocking reviewer timeout
+
+The author counts only the current uninterrupted review window. The timer starts no earlier than the latest `needs-review` application, return to Ready, reopening or release of `needs-human` on the PR or linked issue. For example, if you restore `needs-review` at 16:47:19 and release the issue at 16:47:22, the default one-hour timeout cannot expire before 17:47:22, even on the same commit.
+
+A later blocking review, verified author feedback, authorized PR reset or required external CI completion moves the start forward. An active review claim prevents escalation. Polls and restarts reuse GitHub timestamps; they do not restart the timer. If the runner cannot establish the window, inspect `review.blocking_timeout_deferred` and its `reason` alongside both GitHub timelines. The runner rechecks both histories before escalating.
+
 ### Recovering a paused peer verification
 
 `review_verification_unrenderable` means the substitute could not start a complete review. The runner removes `needs-review`, places `needs-human` on the PR and attempts the same hold on the linked issue. Check both labels. No approval or dismissal occurred. Restarting the runner or increasing `limits.max_review_failures` does not fix the input.
@@ -412,9 +424,30 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
 2. **Manual alternative:** Register one shared GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json), install it on participating repositories, and supply `FABRICA_GITHUB_READ_APP_ID` + mode-`0400` `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
 3. For small setups without a read-only GitHub App, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
 
+### Default-branch CI evidence
+
+Migration `0016` queues `feature_delivery` PRs from `pr.merged` or `pr.merged_reconciled` events and merged issue lifecycles, including human merges without a Stage 6 handoff. New events and lifecycle updates enter the same queue, once per repository and PR. The telemetry API's read-only GitHub reconciler respects the repository allowlist. No webhook, runner change, new permission or `fabrica onboard` write is needed. Without read credentials the queue waits.
+
+The worker verifies the PR's base repository, current default branch, merge actor, timestamp and SHA, unique PR association and first parent. It supports a single Actions `push` run of `.github/workflows/ci.yml` or `ci.yaml` on that branch and SHA. The applicable jobs are the complete attempt-specific job lists of that workflow, including matrix names. Other workflows, PR heads, merge groups, duration baselines and nearby commits cannot supply a pass. A custom workflow without this convention has no measured result.
+
+At startup and every five minutes the worker takes up to four due PRs across repositories. Each uses at most nine REST reads before authentication retries: PR, association, commit, run list and up to five attempts. Collections must fit one 100-item page. Ambiguity, missing attempts or overflow prevent measurement. Authentication and throttling failures stop the batch. Look for `merge_ci` diagnostics in server logs. Failed reads retry after an hour, retaining prior observations as incomplete. Successful reads revisit the first day hourly and at the 24-hour boundary, then weekly until a read at age 30 days or later. Unverified candidates retry weekly. Restarting resumes the persisted schedule.
+
+To verify access, check the shared App installation or fine-grained token for read access to Metadata, Contents, Pull requests and Actions on the repository. If missing, the App owner must request those read permissions and the installation administrator must approve them. Compare a known merged PR and its push run in GitHub with the following read-only query on the telemetry database:
+
+```sql
+SELECT repo, pr_number, checked_at, next_check, evidence
+FROM merge_ci WHERE repo = 'sample/widget' AND pr_number = 7;
+```
+
+Replace the sample key. A null `checked_at` means queued. Check `delivery.sha`, `delivery.default_branch`, `run.run_id`, job IDs, attempts and `source_through`. `read_failure` must be null. No run means missing evidence, not success. [ADR 0032](./adrs/0032-delivery-efficiency-analytics.md) counts a failing or timed-out job in the first 24 hours once per merge even after a successful rerun. Both the observation watermark and reporting cutoff must reach that boundary. Later reruns remain visible but do not change the measured result. Cancelled, skipped-only, incomplete and pending results are not passes.
+
+Compare matching logical jobs only with the exact first parent. Its initial CI may finish after the child merges, but must finish within the parent's own 24-hour window. A retry must turn green before the child merges to establish a recurrence. A repeated failure is not proof of a new regression.
+
 ### Optional shared App webhook
 
-Polling remains the default. [ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
+Polling remains the default. **Behind NAT**, run `fabrica run` without `--wakeup-url` and leave App hooks inactive. Allow outbound GitHub access; open no inbound ports. The runner discovers work and checks external CI on its own timers. Optional telemetry can still reconcile by outbound REST.
+
+[ADR 0024](./adrs/0024-github-app-webhooks.md) uses **one receiver and secret per shared read-only App across all installations**, not one per repository or writer. Use a separate receiver configuration and secret for each App. Provisioning does not deploy a receiver, grant more permissions or change runner startup. `fabrica onboard` never enables or rotates hooks.
 
 **Receiver activation:** On a fresh installation or upgrade without [webhook settings](./cli.md#telemetry-api-webhook-configuration), verify that `POST /v1/webhooks/github` returns `404` on the private listener. No new secret or public route is required. Rerunning `fabrica onboard` leaves the App subscription and receiver settings unchanged.
 
@@ -428,11 +461,7 @@ fabrica-telemetry-api --database-url ./fabrica-telemetry.db \
 
 For an explicitly configured receiver, proxy only that POST route over HTTPS, preserving headers and body bytes. Limit unencoded `application/json` to 1 MiB, bound concurrency and set a request timeout. Keep the UI, SSE and ingest routes private. Use the shared App's webhook secret, never writer credentials. Neither a bearer token nor `--allow-insecure-no-auth` replaces `X-Hub-Signature-256`. Allowlist installation and repository ID pairs with exact canonical names; REST discovery grants no access.
 
-Verify a signed ping (`204`), then a supported change (`202` after commit) and redelivery of the same UUID (`204` without another hint). Ignored actions also return `204`. On `503`, check private `telemetry.webhook_failed` diagnostics and redeliver or backfill from GitHub. GitHub does not retry failed deliveries automatically.
-
 Receipt acceptance does not mean the dashboard has updated. The API signals the worker and publishes a live hint only after commit. Restarting with the same database recovers committed receipts without repeating live hints. Failed projections retry on the next active tick (default 60 seconds).
-
-**Drain or roll back:** Disable delivery in App settings first. Restart the API with `--webhook-paused` and the same receiver settings. Verify `404` and keep REST access and repository coverage in place until `github_webhook_deliveries` has no rows with `completed_at IS NULL` and `github_timeline_repairs` is empty. A partial refresh or `304` does not clear a repair, even for a closed PR. For rollback remove all webhook settings, including the pause flag, withdraw the proxy route and keep REST polling. For rotation replace the secret at both ends, remove the pause flag, verify delivery and backfill the gap.
 
 **REST recovery:** The telemetry reconciler checks active work and human handoffs at startup and every `--reconciler-active-interval` (60 seconds by default). For each repository with healthy processing and a newly accepted delivery within the last `--reconciler-sweep-interval` (300 seconds by default), it runs that check with the sweep instead. It still checks linked PRs when the issue is unchanged. Pending receipts and timeline repairs keep the active schedule. Failures or a full sweep interval of silence restore ordinary polling. Pings, rejections, duplicates and traffic in other repositories do not extend the interval. Runner timers are unchanged.
 
@@ -454,7 +483,62 @@ fabrica pool provision --readonly-only --dry-run \
 
 Mount the generated `0600` file read-only at the receiver, not in runner containers. Never put it in arguments, `pool.json`, `pool env` or repository configuration. Restrict the receiver to the intended installations and repositories. For additional installations or repeat provisioning, omit both [webhook flags](./cli.md#fabrica-pool); Fabrica reuses the App without changing delivery.
 
-**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Reactivate delivery, check **Advanced > Recent Deliveries** and verify that the receiver accepted a signed delivery. Reconcile any gap from GitHub.
+**Existing App or failed setup:** If the secret is missing or could not be saved, disable the webhook until repaired. Do not register again. As the App owner, open **Settings > Developer settings > GitHub Apps > Edit** for the shared read-only App. Under **General > Webhook**, clear **Active** while configuring or rotating the HTTPS URL and a new high-entropy secret at both ends. Keep SSL verification enabled. Under **Permissions & events**, subscribe only to `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `check_run`, `check_suite` and `workflow_run`. Follow the rollout below before enabling delivery.
+
+### Webhook rollout and rollback
+
+#### Automated evidence without GitHub
+
+Run from the repository root on Unix. The [two-agent rehearsal](../crates/fabrica-runner/tests/support/webhook_parity.rs) compares polling with signed App requests through the API router and authenticated SSE frames delivered to the runner's wakeup port. It checks fresh reads before the deadline, pending external CI despite a completion hint, subscriber loss, claims, review, human handoff and backlog cleanup. The [API binary rehearsal](../crates/fabrica-telemetry-api/tests/store_conformance/webhook_api.rs) replays that handoff on a fixed clock, delivers a duplicate merge and an older label, rejects an oversized closure and restarts without ingress. It checks the pre-outage REST boundary, identical final lifecycles and one merge and completion each. No production credentials, public endpoint or live GitHub calls are involved.
+
+```bash
+cargo test --locked --no-default-features -p fabrica-runner --test peer_review_convergence webhook_parity
+cargo test --locked --no-default-features -p fabrica-telemetry-api --test store_conformance webhook_parity -- --nocapture
+```
+
+SQLite runs locally. For both stores, set `FABRICA_TEST_POSTGRES_URL` to a [disposable PostgreSQL 16+ database](./development.md) with schema creation rights before the second command, as in [CI](../.github/workflows/ci.yml). A skipped PostgreSQL case is **not** evidence of a pass on that backend.
+
+For local event inspection only, `gh webhook forward --repo=demo/widget --events=issues,pull_request --url=http://127.0.0.1:9000/capture` forwards repository or organization hooks to a disposable private collector, **not GitHub App deliveries**. Use the isolated signed tests above or a disposable App and test repository with a certificate-verified HTTPS tunnel restricted to the single POST route. Never disable HMAC or reuse production secrets.
+
+#### Stage a paused receiver
+
+The [Compose override](../deploy/compose.webhook.example.yml) is not loaded by the [base example](../deploy/compose.example.yml). It reuses the API's loopback port and database, removes `--allow-insecure-no-auth` and starts **paused**. It does not subscribe runners. Keep one API process for ingress and private SSE: shared PostgreSQL does not fan out live hints across replicas.
+
+1. Keep App delivery off while staging. For a new manifest that activates delivery immediately, pause it in App settings after exchange and plan to backfill the setup gap. Start with a successful polling-only sweep. Use the [observability profile](#start-the-local-compose-observability-profile) with distinct ingest and read tokens. Set `FABRICA_GITHUB_READ_APP_ID`, `FABRICA_RO_APP_KEY_PATH` and `FABRICA_TELEMETRY_WEBHOOK_REPOS` (for example `456:789:demo/widget`). Check the [ID and REST coverage rules](./cli.md#telemetry-api-webhook-configuration).
+2. Set `FABRICA_WEBHOOK_SECRET_PATH` to the **host path**, not the value. Only the API gets `/run/secrets/github-hook`. File-backed Compose secrets can retain host ownership and mode: provision an owner-only file readable by container UID `10001` and check the read-only App PEM separately. Never grant group or world read access. Protect the environment file and do not print rendered secrets.
+3. Validate the merged configuration and start only the API. Verify private health, an advancing sweep, `404` on the paused POST and no public API port.
+
+```bash
+compose=(docker compose --env-file deploy/.env -f deploy/compose.example.yml
+  -f deploy/compose.webhook.example.yml --profile observability)
+"${compose[@]}" config --quiet
+"${compose[@]}" up -d telemetry-api
+"${compose[@]}" exec telemetry-api fabrica-telemetry-api healthcheck
+```
+
+Use the standalone [host Caddyfile](../deploy/Caddyfile.webhook.example), **not** the dashboard proxy. Set `HOOK_HOST` to the callback hostname, `HOOK_CHAIN` and `HOOK_KEY` to a trusted full certificate chain and its key, and `FABRICA_TELEMETRY_PORT` to the same loopback port as Compose (default `8080`). Validate with `caddy validate --adapter caddyfile --config deploy/Caddyfile.webhook.example`. The example binds loopback until you explicitly set `HOOK_BIND` to the intended interface. Have the proxy operator publish only HTTPS on port 443, maintain certificate renewal and keep GitHub SSL verification enabled. No App key, hook secret or bearer belongs at this proxy.
+
+The proxy passes only exact `POST /v1/webhooks/github`, without decoding, rewriting or resigning the body. It preserves GitHub event, delivery and signature headers, caps requests at 1 MiB, limits concurrent upstream requests to 16 and bounds read, dial and response times. Keep diagnostics private and do not log bodies or signatures.
+
+#### Optional live canary and go/no-go checks
+
+1. Verify the hostname and certificate chain without skipping verification. Expect `404` externally for `/`, `/v1/health`, `/v1/stream/events`, `/v1/ingest/events` and GET on the hook. Set `FABRICA_TELEMETRY_WEBHOOK_PAUSED=false` and recreate the API. An unsigned JSON POST must return `401`. **Stop** on any exposed private route, signature bypass, failed sweep or unexpected mount.
+2. With operator approval enable the shared App subscription. In **Advanced > Recent Deliveries** verify a signed ping (`204`), then a supported change (`202` after commit within ten seconds). Select the same delivery and **Redeliver**: expect `204`, a duplicate count and no second hint or milestone. Ignored actions also return `204`; a ping alone does not prove repository authorization.
+3. Opt in one trusted runner using [private repository wakeups](#private-repository-wakeups) and a separate private HTTPS origin pointing to this same API. The read bearer grants **API-wide** access, not just the filtered repository. Verify fresh discovery and watched-head CI reads, normal polling after disconnect and no claim or approval from a notification alone. Expand only if the queue drains, REST stays current and the linked handoff has exactly one merge and one completion after closure.
+
+GitHub does not automatically retry failures. For `503` or timeouts, check private diagnostics and storage, correct the cause, then redeliver manually or let REST recover. For `401` check the secret and unmodified bytes; for `403` verify IDs and canonical name. GitHub can omit large events and some external checks or legacy statuses have no matching delivery. For omissions or `413`, rely on runner polling and the next complete REST sweep, not retries of an oversized body. Never advance a cursor by hand.
+
+#### Drain, rotate or roll back
+
+1. Disable the subscription in App settings first. Set `FABRICA_TELEMETRY_WEBHOOK_PAUSED=true`, recreate the API with the same database, credentials and allowlist, and verify `404`. Keep recovery running until both queries return zero. If blocked, repair REST access or storage before proceeding; a partial read or `304` cannot retire a pending repair.
+
+   ```sql
+   SELECT COUNT(*) FROM github_webhook_deliveries WHERE completed_at IS NULL;
+   SELECT COUNT(*) FROM github_timeline_repairs;
+   ```
+
+2. Confirm normal active reconciliation resumes after a sweep interval without new deliveries. Verify a successful sweep covers the gap on each repository. **To rotate**, replace the secret in App settings and at the receiver while paused, recreate the container to remount it, then unpause, reactivate, verify a signed change and backfill through the rotation interval.
+3. **To roll back**, withdraw the public route and recreate the API with only the base Compose file and `--profile observability`, keeping its database, private read/ingest authentication, REST credentials and repository coverage. Remove all webhook settings including the pause flag and mount. Restart runners without `--wakeup-url` or the runner read bearer. Verify the private POST returns `404`, ordinary discovery and external CI polling continue, and `/v1/health` reports fresh `repo_sync` after a sweep. No GitHub ownership, runner state or dashboard migration is needed.
 
 ## 5. Multi-agent container deployment and egress sandboxing
 
@@ -712,6 +796,18 @@ The runner merges directly and refreshes PR branches locally. No new repository 
 
 ### Inspecting Stage 7 follow-ups
 
+With telemetry enabled, read `followups` on `GET /v1/issues/13/timeline?repo=example-org/example-repo`.
+`discovery_outcome` is `measured`, `skipped_or_failed` or `unknown`. Check `proposed` against `filed`, `filing_outcome` and `issue_numbers`.
+For example, two proposals and one successful create give `proposed: 2`, `filed: 1` and `filing_outcome: partial`. A `null` count means missing evidence, not zero.
+
+For a delivery cohort, read `followups` on `GET /v1/kpis/summary` with optional `repo`, `agent`, `from` and `to`.
+The inclusive bounds select completion events, not merges or subsequent triage activity. Each `feature_delivery` parent counts once per repository in the window, regardless of PR or child count.
+The runner completing the issue supplies the author. A reconciled close alone counts as unknown, never as a measurement, and needs a known lifecycle owner to appear in an agent slice.
+
+* `mean_proposed` and `zero_proposal_fraction` divide `total_proposed` and `zero_proposals` by `measured_discoveries`. Compare `skipped_or_failed` and `unknown_discoveries` with `completions` to check coverage.
+* `mean_filed` divides `total_filed` by `measured_filings`. This includes known legacy counts and counts only successful writes, even for partial or failed filing. It excludes skipped discovery.
+* A measured zero contributes to the sample. Means and fractions are `null` without samples. Two measured parents with zero and two proposals and zero and one filings give means of 1 and 0.5 and a zero-proposal fraction of 0.5.
+
 Filter the runner's stderr NDJSON for one parent and PR. The same [completion fields](./adrs/0003-stage-prompts-contracts-observability.md#stage-7-follow-up-counts) travel with optional telemetry. No collector or replay is needed.
 
 ```bash
@@ -721,9 +817,39 @@ jq 'select(.event == "issue.completed" and .repo == "example-org/example-repo"
        followup_filing_outcome, followup_issues_filed, followup_issue_numbers}' runner.ndjson
 ```
 
-For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. A valid empty response is a measured zero, even if an internal lookup failed without signaling it to the runner. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
+For ordinary Backlog deliveries, measure the share with `followup_proposals == 0` among those with a numeric count. Count only verified distinct proposals after deduplication, before issue creation. Empty and fully covered results are measured zeros. Exclude `completed_followup_skipped` (`null`) and older records without a count. Zero filings alone cannot tell you how many proposals there were.
 
 Compare proposals with `followup_issues_filed` and the child numbers in `followup_issue_numbers`. For `followup_filing_outcome: partial` or `failed`, inspect `followup.failed` on the same `issue_trace_id`. Do not replay sessions or file test issues.
+
+### Checking Stage 7 discovery
+
+No onboarding changes, new permissions or settings are needed. After merge the
+runner uses its existing Issues and Pull requests access to list open work,
+including drafts, held, prioritized and `needs-triage` items. It skips the
+Backlog Issue and completed pair. The lookup allows 15 seconds and three
+uncached pages of 100 items, without retries. The existing read-only session
+gets every number and title. The runner adjusts the per-body cap from 512
+down to 128 UTF-8 bytes to fit the space left after merge evidence, marking
+omissions and skipping discovery if the complete index still cannot fit.
+It may use up to five targeted read-only views to clarify plausible matches
+if read access is provisioned. It compares triggers, causes and fixes, not
+keywords. Only `open_work_check: distinct` permits filing.
+
+On the next normal delivery, compare `followup.discovery` counts and redacted
+summary with `gh issue list --state open --limit 300` and
+`gh pr list --state open --limit 300` in the repository. Check
+`issue.completed.followup_issue_numbers` against the new `needs-triage` issues.
+The snapshot is not a lock against simultaneous filings. Measure overlap among
+new filings on subsequent deliveries, tracking skipped comparisons separately;
+do not replay merges or bulk-edit old tickets.
+
+For `followup.failed` with `open_work_unavailable`, check access, pagination and
+`gh api rate_limit`. For `open_work_incomplete`, compare the reported bytes with
+`prompts.budgets.total_prompt_bytes`: the index never displaces merge evidence.
+Both skip discovery without posting a comment. For `open_work_unverified`,
+inspect the cited work manually; independently verified proposals can still
+be filed. A skipped discovery emits `issue.completed` with
+`outcome: completed_followup_skipped`, not a successful no-match result.
 
 ### Releasing a paired hold
 

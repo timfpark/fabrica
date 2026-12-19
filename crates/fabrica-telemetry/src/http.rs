@@ -1395,7 +1395,7 @@ pub(crate) async fn list_issues_handler(
 }
 
 /// Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,
-/// and per-stage breakdown for a single repository-scoped issue.
+/// per-stage breakdown and Stage 7 follow-up evidence for a single repository-scoped issue.
 #[utoipa::path(
     get,
     path = "/v1/issues/{issue_number}/timeline",
@@ -1452,6 +1452,7 @@ pub(crate) async fn get_issue_timeline_handler(
 /// Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,
 /// active CONWIP and backlog anomalies. For the non-additive Copilot and local check
 /// distributions, the window selects tracked merges, not individual execution events.
+/// Stage 7 follow-up rates use parent completion times, not merge times.
 #[utoipa::path(
     get,
     path = "/v1/kpis/summary",

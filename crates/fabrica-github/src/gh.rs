@@ -2,7 +2,8 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    LabelApplication, MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome,
+    LABEL_NEEDS_REVIEW, LabelApplication, MergePullRequestResult, NeedsHumanEvent,
+    ReviewRequestOutcome, ReviewWaitHistory,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -961,6 +962,75 @@ struct RawTimelineEvent {
     created_at: Option<DateTime<Utc>>,
 }
 
+/// Ignore unrelated activity, but never skip a malformed transition and use an older interval.
+fn review_eligible_since(
+    events: &[RawTimelineEvent],
+    number: u64,
+    is_pr: bool,
+) -> Result<Option<DateTime<Utc>>, GhError> {
+    let invalid = || {
+        GhError::Json(format!(
+            "ambiguous review eligibility timeline on #{number}"
+        ))
+    };
+    let mut ids = HashSet::new();
+    let mut queued = Some(false);
+    let mut unheld = Some(true);
+    let mut open = Some(true);
+    // A PR may have been opened either Ready or Draft.
+    let mut ready = None;
+    let mut since = None;
+    for event in events {
+        let kind = event
+            .event
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        let (gate, eligible) = match kind {
+            "labeled" | "unlabeled" => {
+                let name = &event.label.as_ref().ok_or_else(invalid)?.name;
+                if name.trim().is_empty() {
+                    return Err(invalid());
+                }
+                if is_pr && name.eq_ignore_ascii_case(LABEL_NEEDS_REVIEW) {
+                    (&mut queued, kind == "labeled")
+                } else if name.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+                    (&mut unheld, kind == "unlabeled")
+                } else {
+                    continue;
+                }
+            }
+            "closed" | "reopened" => (&mut open, kind == "reopened"),
+            "convert_to_draft" | "ready_for_review" if is_pr => {
+                (&mut ready, kind == "ready_for_review")
+            }
+            _ => continue,
+        };
+        let at = event.created_at.ok_or_else(invalid)?;
+        let id = event
+            .id
+            .as_u64()
+            .filter(|id| *id != 0)
+            .ok_or_else(invalid)?;
+        if gate.replace(eligible) == Some(eligible)
+            || !ids.insert(id)
+            || since.is_some_and(|last| last > at)
+        {
+            return Err(invalid());
+        }
+        since = Some(at);
+    }
+    if [unheld, open, ready].contains(&Some(false)) {
+        return Err(GhError::Json(format!(
+            "review eligibility paused on #{number}"
+        )));
+    }
+    if is_pr && queued != Some(true) {
+        return Ok(None);
+    }
+    Ok(since)
+}
+
 #[derive(Debug, Deserialize)]
 struct RepoOwnerInfo {
     #[serde(rename = "type", default)]
@@ -1748,6 +1818,42 @@ impl<E: GhExecutor> GhClient<E> {
             .filter(|item| item.pull_request.is_none())
             .collect();
         Ok((issues_only, resp))
+    }
+
+    /// The repository issues collection also includes open PRs, including drafts.
+    pub(crate) async fn followup_open_work(&self, repo: &str) -> Result<Vec<GhIssue>, GhError> {
+        let limit = self.max_pagination_pages.min(3);
+        let mut endpoint = format!("/repos/{repo}/issues?state=open&per_page=100");
+        let mut work = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..limit {
+            let response = self
+                .request("GET", &endpoint, None, false, RequestPolicy::SingleAttempt)
+                .await?;
+            let page: Vec<GhIssue> = serde_json::from_str(&response.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+            if response.status_code != 200
+                || page.len() > 100
+                || page.iter().any(|item| {
+                    !item.state.eq_ignore_ascii_case("open") || !seen.insert(item.number)
+                })
+            {
+                return Err(GhError::Pagination("inconsistent open work page".into()));
+            }
+            work.extend(page);
+            let Some(link) = response.link else {
+                return Ok(work);
+            };
+            let Some(next) = parse_next_link_endpoint(&link, &self.api_base_url)
+                .map_err(|e| GhError::Pagination(self.redact(&e.to_string())))?
+            else {
+                return Ok(work);
+            };
+            endpoint = next;
+        }
+        Err(GhError::Pagination(format!(
+            "open work exceeds the {limit}-page limit"
+        )))
     }
 
     pub(crate) async fn list_decomposition_candidates(
@@ -3759,10 +3865,11 @@ mutation($threadId: ID!) {
         pr_number: u64,
     ) -> Result<Vec<PrConversationComment>, GhError> {
         let raw = self.conversation_comments(repo, pr_number, false).await?;
-        Ok(raw
-            .into_iter()
-            .filter_map(|c| {
-                let created_at = c.created_at?;
+        raw.into_iter()
+            .map(|c| {
+                let created_at = c.created_at.ok_or_else(|| {
+                    GhError::Json("missing PR conversation comment creation time".into())
+                })?;
                 let (author_login, author_user_type) = match c.user {
                     Some(u) => (
                         u.login,
@@ -3770,7 +3877,7 @@ mutation($threadId: ID!) {
                     ),
                     None => ("unknown".to_string(), None),
                 };
-                Some(PrConversationComment {
+                Ok(PrConversationComment {
                     id: c.id.to_string(),
                     author_login,
                     author_user_type,
@@ -3779,7 +3886,7 @@ mutation($threadId: ID!) {
                     body: c.body.unwrap_or_default(),
                 })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn needs_human_history(
@@ -3787,10 +3894,7 @@ mutation($threadId: ID!) {
         repo: &str,
         number: u64,
     ) -> Result<Vec<NeedsHumanEvent>, GhError> {
-        let endpoint = format!("/repos/{repo}/issues/{number}/timeline?per_page=100");
-        let (events, _) = self
-            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
-            .await?;
+        let events = self.uncached_timeline(repo, number).await?;
         let invalid = || GhError::Json(format!("ambiguous needs-human timeline on #{number}"));
         let mut history = Vec::new();
         let mut ids = HashSet::new();
@@ -3831,6 +3935,33 @@ mutation($threadId: ID!) {
         Ok(history)
     }
 
+    pub(crate) async fn review_wait_history(
+        &self,
+        repo: &str,
+        pr: u64,
+        issue: u64,
+    ) -> Result<ReviewWaitHistory, GhError> {
+        let pr_events = self.uncached_timeline(repo, pr).await?;
+        let pr_eligible_since = review_eligible_since(&pr_events, pr, true)?
+            .ok_or_else(|| GhError::Json(format!("missing needs-review application on #{pr}")))?;
+        let issue_events = self.uncached_timeline(repo, issue).await?;
+        Ok(ReviewWaitHistory {
+            pr_eligible_since,
+            issue_eligible_since: review_eligible_since(&issue_events, issue, false)?,
+            pr_unlabels: self.verified_pr_unlabels(repo, pr_events).await?,
+        })
+    }
+
+    async fn uncached_timeline(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<RawTimelineEvent>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{number}/timeline?per_page=100");
+        let (events, _) = self.get_paginated_list(&endpoint, false).await?;
+        Ok(events)
+    }
+
     /// Fetches all `needs-human` `unlabeled` timeline events on a PR across all pages and
     /// verifies each actor's repository write/maintain/admin permission per ADR 0003 Section 4.
     pub async fn get_needs_human_unlabel_events(
@@ -3838,11 +3969,15 @@ mutation($threadId: ID!) {
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<NeedsHumanUnlabelEvent>, GhError> {
-        let endpoint = format!("/repos/{repo}/issues/{pr_number}/timeline?per_page=100");
-        let (raw_events, _) = self
-            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
-            .await?;
+        let raw_events = self.uncached_timeline(repo, pr_number).await?;
+        self.verified_pr_unlabels(repo, raw_events).await
+    }
 
+    async fn verified_pr_unlabels(
+        &self,
+        repo: &str,
+        raw_events: Vec<RawTimelineEvent>,
+    ) -> Result<Vec<NeedsHumanUnlabelEvent>, GhError> {
         let matching: Vec<(String, String, DateTime<Utc>)> = raw_events
             .into_iter()
             .filter(|ev| ev.event.as_deref() == Some("unlabeled"))
@@ -6587,6 +6722,62 @@ X-RateLimit-Remaining: 4990\r\n\
             .without_sleep()
     }
 
+    #[tokio::test]
+    async fn followup_reads_unfiltered_open_issues_and_draft_prs_across_pages() {
+        let client = check_client(vec![
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/issues?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+                r#"[{"number":8,"title":"Meter","state":"open","body":"Lost on restart","labels":[{"name":"needs-human"}]},
+                    {"number":7,"title":"Queue","state":"open","body":"Already prioritized"}]"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"number":6,"title":"Persist","state":"open","body":"Store before exit","pull_request":{},"draft":true}]"#,
+            ),
+        ]);
+        let work = client.followup_open_work("example/demo").await.unwrap();
+        assert_eq!(work.len(), 3);
+        assert_eq!(work[0].labels[0].name, "needs-human");
+        assert_eq!(work[1].number, 7);
+        assert!(work[2].pull_request.is_some());
+        assert_eq!(work[2].body.as_deref(), Some("Store before exit"));
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].args[4],
+            "/repos/example/demo/issues?state=open&per_page=100"
+        );
+        assert!(calls.iter().all(|call| call.args[3] == "GET"));
+    }
+
+    #[tokio::test]
+    async fn followup_never_returns_partial_or_rate_limited_results() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/demo/issues?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":8,"title":"Meter","state":"open","body":"Lost on restart"}]"#,
+        );
+        let capped = check_client(vec![first.clone()]).with_max_pagination_pages(1);
+        assert!(matches!(
+            capped.followup_open_work("example/demo").await,
+            Err(GhError::Pagination(_))
+        ));
+        let limited = check_client(vec![
+            first,
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 429 Too Many Requests\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+        ]);
+        assert!(matches!(
+            limited.followup_open_work("example/demo").await,
+            Err(GhError::ApiStatus {
+                status_code: 429,
+                ..
+            })
+        ));
+    }
+
     fn existing_run() -> GhCommandOutput {
         http_200_with_headers(
             "",
@@ -6898,6 +7089,77 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn review_wait_history_uses_latest_queue_entry_and_later_issue_release() {
+        let first = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example/demo/issues/85/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[
+                {"id":1,"event":"labeled","label":{"name":"needs-review"},"created_at":"2026-12-10T13:00:00Z"},
+                {"id":2,"event":"unlabeled","label":{"name":"needs-review"},"created_at":"2026-12-10T13:30:00Z"}
+            ]"#,
+        );
+        let last = http_200_with_headers(
+            "",
+            r#"[{"id":3,"event":"labeled","label":{"name":"Needs-Review"},"created_at":"2026-12-10T16:47:19Z"}]"#,
+        );
+        let issue = http_200_with_headers(
+            "",
+            r#"[
+                {"id":4,"event":"labeled","label":{"name":"needs-human"},"created_at":"2026-12-10T13:31:00Z"},
+                {"id":5,"event":"unlabeled","label":{"name":"Needs-Human"},"created_at":"2026-12-10T16:47:22Z"},
+                {"event":"commented","created_at":"2026-12-10T16:48:00Z"}
+            ]"#,
+        );
+        let mock = MockGhExecutor::new(vec![first, last, issue]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let history = client
+            .review_wait_history("example/demo", 85, 45)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.pr_eligible_since,
+            "2026-12-10T16:47:19Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            history.issue_eligible_since,
+            Some("2026-12-10T16:47:22Z".parse().unwrap())
+        );
+        assert_eq!(history.pr_unlabels, []);
+    }
+
+    #[tokio::test]
+    async fn review_wait_history_rejects_missing_or_inconsistent_transitions() {
+        let queued = r#"{"id":1,"event":"labeled","label":{"name":"needs-review"},"created_at":"2026-12-10T13:00:00Z"}"#;
+        let held = r#"{"id":2,"event":"labeled","label":{"name":"needs-human"},"created_at":"2026-12-10T13:30:00Z"}"#;
+        for (pr, issue) in [
+            (String::new(), ""),
+            (format!("{queued},{queued}"), ""),
+            (
+                format!(
+                    r#"{queued},{{"id":3,"event":"unlabeled","label":{{"name":"needs-review"}},"created_at":"2026-12-10T14:00:00Z"}}"#
+                ),
+                "",
+            ),
+            (queued.into(), held),
+            (
+                queued.into(),
+                r#"{"id":3,"event":"unlabeled","label":{"name":"needs-human"}}"#,
+            ),
+        ] {
+            let mock = MockGhExecutor::new(vec![
+                http_200_with_headers("", &format!("[{pr}]")),
+                http_200_with_headers("", &format!("[{issue}]")),
+            ]);
+            let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+            assert!(
+                client
+                    .review_wait_history("example/demo", 85, 45)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn paired_hold_history_paginates_and_refuses_incomplete_newer_evidence() {
         let first = http_200_with_headers(
             "Link: <https://api.github.com/repos/example/demo/issues/42/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
@@ -7125,6 +7387,21 @@ X-RateLimit-Remaining: 4990\r\n\
                 .args
                 .contains(&"/repositories/42/issues/77/timeline?per_page=100&page=2".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_history_cannot_silently_omit_an_undated_comment() {
+        let mock = MockGhExecutor::new(vec![http_200_with_headers(
+            "",
+            r#"[{"id":1,"user":{"login":"agent-a"},"body":"<!-- fabrica:idempotency v=1 key=delivery:23:17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:merge_queue:intent -->"}]"#,
+        )]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        assert!(matches!(
+            client
+                .get_pr_conversation_comments("example-org/example-repo", 23)
+                .await,
+            Err(GhError::Json(_))
+        ));
     }
 
     #[tokio::test]

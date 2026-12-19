@@ -218,7 +218,7 @@ Redirected input requires `--stdin`, with one answer per prompt, skipping existi
 
 ### `fabrica init`
 
-Idempotently provisions all [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels. Provisioning `needs-decomposition` does not enable [split proposals](./operations.md#approve-a-proposed-split).
+Idempotently provisions the [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the `fabrica:pending` [delivery index](./operations.md#pending-pr-index), the configured backlog, `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels. Provisioning `needs-decomposition` does not enable [split proposals](./operations.md#approve-a-proposed-split).
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run
@@ -277,6 +277,7 @@ fabrica doctor --json
 ### `fabrica render-prompt`
 
 By default, this dry run uses synthetic issue and PR text, the ADR index (without summaries), and guides and `.fabrica/prompts/` overrides from the local `origin/<default>` ref. It resolves the branch from `origin/HEAD`, falling back to `main`. `--config` alone does not switch guide sources.
+Stage 7 previews use a synthetic empty open-work list, not a live GitHub lookup.
 
 ```bash
 fabrica render-prompt --stage readiness --issue 42
@@ -411,7 +412,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 
 Use a persistent SQLite file or PostgreSQL with migrations through `0014`. Provide `FABRICA_GITHUB_READ_APP_ID` matching the webhook App and `FABRICA_GITHUB_READ_APP_KEY_FILE`, or a dedicated `FABRICA_GITHUB_READ_TOKEN` without the App pair. The polling-only `GH_TOKEN` fallback cannot enable delivery. For a custom REST endpoint, `--github-api-base-url` overrides the reconciler's GitHub API base URL. Use only a trusted HTTPS origin or loopback HTTP for testing; the reconciler sends GitHub credentials there.
 
-Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [activation, verification and rollback](./operations.md#optional-shared-app-webhook).
+Each installation must map to one owner and vice versa. Repository IDs and names must be unique. If `--repos` / `FABRICA_TELEMETRY_REPOS` restricts REST, include all webhook repositories. Otherwise REST also discovers repositories from telemetry. Neither REST selection nor a bearer token grants webhook access. See [shared App provisioning](./operations.md#optional-shared-app-webhook) and [webhook rollout and rollback](./operations.md#webhook-rollout-and-rollback) for the paused Compose override, HTTPS proxy, parity tests and recovery checks.
 
 ## Environment variables
 

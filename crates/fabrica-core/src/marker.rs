@@ -29,6 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
+pub mod delivery;
+
 /// Maximum permitted UTF-8 byte length for a candidate marker line (ADR 0016 Section 1).
 pub const MAX_MARKER_LINE_BYTES: usize = 1024;
 
@@ -1309,6 +1311,8 @@ pub struct MarkerVerificationContext<'a> {
     /// Independently supplied target surface and entity number for ADR 0007 outbox (and other
     /// non-companion) `fabrica:idempotency` markers.
     pub expected_idempotency_target: Option<IdempotencyTarget>,
+    /// Independently pinned delivery scope and verified PR-body trace (ADR 0023).
+    pub delivery: Option<(&'a delivery::DeliveryTarget, &'a VerifiedTraceAnchor)>,
     /// Runner-computed 16-hex finding fingerprint (required for `fabrica:security-finding`
     /// verification).
     pub expected_finding_fp: Option<&'a str>,
@@ -1341,6 +1345,7 @@ impl<'a> MarkerVerificationContext<'a> {
             expected_target_binding: None,
             expected_idempotency_key: None,
             expected_idempotency_target: None,
+            delivery: None,
             expected_finding_fp: None,
         }
     }
@@ -1532,6 +1537,16 @@ impl<'a> MarkerVerificationContext<'a> {
     }
 
     #[must_use]
+    pub const fn with_delivery(
+        mut self,
+        target: &'a delivery::DeliveryTarget,
+        trace: &'a VerifiedTraceAnchor,
+    ) -> Self {
+        self.delivery = Some((target, trace));
+        self
+    }
+
+    #[must_use]
     pub const fn with_expected_finding_fp(mut self, fp: &'a str) -> Self {
         self.expected_finding_fp = Some(fp);
         self
@@ -1654,7 +1669,7 @@ pub fn extract_verified_markers(
     // Verify `fabrica:idempotency` after companion `fabrica:lineage` / `fabrica:security-finding`
     // markers in the same body so companion-scope checks evaluate against verified markers only.
     for marker in idempotency_markers {
-        match verify_idempotency_marker(&marker, &verified, ctx, policy) {
+        match verify_idempotency_marker(body, &marker, &verified, ctx, policy) {
             Ok(()) => verified.push(marker),
             Err(rejection) => rejections.push(rejection),
         }
@@ -2821,6 +2836,7 @@ fn verify_human_command_marker(
 }
 
 fn verify_idempotency_marker(
+    body: &str,
     marker: &ParsedMarker,
     verified_companions: &[ParsedMarker],
     ctx: &MarkerVerificationContext<'_>,
@@ -2943,6 +2959,10 @@ fn verify_idempotency_marker(
             ));
         };
         verify_idempotency_target_binding(marker, expected_target, ctx.entity_number)?;
+        if namespace == "delivery" {
+            let checkpoint = delivery::verify(body, marker, ctx)?;
+            delivery::verify_scope(marker, &checkpoint, ctx)?;
+        }
     }
 
     Ok(())

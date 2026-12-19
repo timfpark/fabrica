@@ -9,7 +9,7 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
     IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
-    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, Tier1Backlog,
+    MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, ReviewWaitHistory, Tier1Backlog,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -271,6 +271,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
             Ok(prs.into_iter().map(map_pr).collect())
+        })
+    }
+
+    fn followup_open_work<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .followup_open_work(repo)
+                .await
+                .map(|items| items.into_iter().map(map_issue).collect())
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 
@@ -683,6 +696,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .get_needs_human_unlabel_events(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn review_wait_history<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        issue: u64,
+    ) -> BoxFuture<'a, Result<ReviewWaitHistory, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .review_wait_history(repo, pr, issue)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

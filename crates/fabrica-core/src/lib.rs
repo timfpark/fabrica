@@ -17,6 +17,7 @@ pub mod http;
 pub mod init;
 pub mod markdown;
 pub mod marker;
+pub mod merge_ci;
 pub mod output;
 pub mod pool;
 pub mod prompt;
