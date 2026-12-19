@@ -2,8 +2,9 @@ use crate::attempt::{
     MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
 };
 use crate::backlog::{
-    BacklogDocument, BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason,
-    RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells, unescape_gfm_pipes,
+    BacklogDocument, BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
+    IssueStateReason, RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells,
+    unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -458,9 +459,34 @@ pub struct BacklogScanSnapshot {
     pub malformed_row_count: usize,
 }
 
+/// Owner identities and tags from the same document as the eligibility scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BacklogOwners(pub Vec<(String, EligibleBacklogItem)>);
+
+impl BacklogOwners {
+    pub fn from_document(doc: &BacklogDocument) -> Self {
+        Self(
+            doc.rows
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.conwip_owner.clone()?,
+                        EligibleBacklogItem {
+                            issue_number: row.parsed_issue_number()?,
+                            subsystems: row
+                                .as_valid()
+                                .map_or_default(|valid| valid.subsystems.clone()),
+                        },
+                    ))
+                })
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BacklogScanResult {
-    Ready(BacklogScanSnapshot),
+    Ready(BacklogScanSnapshot, BacklogOwners),
     MarkdownSchemaError(BacklogSchemaError),
     BackendError {
         reason_code: String,
@@ -2180,6 +2206,24 @@ pub trait GitHubAgentPort: Send + Sync {
     }
 }
 
+/// Feature delivery rechecks its decision against the exact document being
+/// patched. No I/O is allowed between the server-time fence and the write.
+pub trait Tier3ClaimGuard: Sync {
+    fn revalidate<'a>(
+        &'a self,
+        scan: &'a BacklogScanSnapshot,
+        owners: &'a BacklogOwners,
+    ) -> BoxFuture<'a, Result<Option<ClaimConwipLimit>, AgentPortError>>;
+
+    fn permits_write(&self, server_date: Option<DateTime<Utc>>) -> bool;
+}
+
+#[derive(Clone, Copy)]
+pub enum ClaimCheck<'a> {
+    Priority { extra_pr_only_count: usize },
+    Guarded(&'a dyn Tier3ClaimGuard),
+}
+
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
     /// Open issues with this label on valid rows, regardless of claim eligibility.
@@ -2214,19 +2258,22 @@ pub trait BacklogPort: Send + Sync {
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
 
-    /// Applies a Stage 1 Tier 3 `BacklogMutation::Claim` with the Stage 1 scan's count of
-    /// open `issue/<n>-...` PRs whose issue is not owned in the backlog so the coordinator
-    /// enforces `limits.max_active_backlog_items` atomically inside `refs/fabrica/locks/backlog`.
+    /// Applies a Stage 1 Tier 3 claim with the ordinary PR-only count or a
+    /// mandatory recheck under the backlog lease (ADR 0035).
     fn apply_claim_mutation<'a>(
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
-        extra_pr_only_count: usize,
+        check: ClaimCheck<'a>,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-        let _ = extra_pr_only_count;
+        if matches!(check, ClaimCheck::Guarded(_)) {
+            return Box::pin(async {
+                Err(AgentPortError::Backlog("guarded claims unsupported".into()))
+            });
+        }
         self.apply_mutation(repo, target, config, mutation, corr)
     }
 

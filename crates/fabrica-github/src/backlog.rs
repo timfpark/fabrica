@@ -4,8 +4,8 @@ use crate::backlog_lock::{
 use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
 use fabrica_core::agent::{
-    AgentPullRequest, check_issue_eligible_for_in_lock_claim,
-    extract_pr_linked_issues_without_trace, pr_links_issue,
+    AgentPortError, AgentPullRequest, BacklogOwners, Tier3ClaimGuard,
+    check_issue_eligible_for_in_lock_claim, extract_pr_linked_issues_without_trace, pr_links_issue,
 };
 use fabrica_core::backlog::{
     BacklogDocument, BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit,
@@ -27,6 +27,13 @@ use std::time::Duration;
 
 const STAGE6_EXHAUSTION_RETRY_DELAY_SECS: u64 = 10;
 
+fn stale_claim(reason: &str) -> BacklogMutationOutcome {
+    BacklogMutationOutcome::AbortedIneligible {
+        reason: reason.into(),
+        claim_rolled_back: false,
+    }
+}
+
 enum RetryPrecheck {
     CanRetry,
     Reapply(Box<PatchedBacklog>),
@@ -35,6 +42,9 @@ enum RetryPrecheck {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BacklogCoordinatorError {
+    #[error("claim revalidation failed: {0}")]
+    ClaimCheck(#[from] AgentPortError),
+
     #[error("GitHub API error: {0}")]
     Gh(#[from] GhError),
 
@@ -123,6 +133,7 @@ pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRunt
     telemetry: &'a dyn TelemetrySink,
     corr: CorrelationContext,
     claim_conwip_limit: Option<ClaimConwipLimit>,
+    claim_guard: Option<&'a dyn Tier3ClaimGuard>,
     dependency_source: DependencySource,
     trusted_actor_policy: TrustedActorPolicy,
 }
@@ -195,6 +206,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             telemetry,
             corr,
             claim_conwip_limit: None,
+            claim_guard: None,
             dependency_source: DependencySource::Table,
             trusted_actor_policy,
         }
@@ -205,6 +217,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
     #[must_use]
     pub const fn with_claim_conwip(mut self, limit: ClaimConwipLimit) -> Self {
         self.claim_conwip_limit = Some(limit);
+        self
+    }
+
+    pub(crate) fn with_claim_guard(mut self, guard: &'a dyn Tier3ClaimGuard) -> Self {
+        self.claim_guard = Some(guard);
         self
     }
 
@@ -239,6 +256,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         &self,
         mutation: &BacklogMutation,
     ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        if self.claim_guard.is_some()
+            && !matches!(mutation, BacklogMutation::Claim { agent, .. } if agent.eq_ignore_ascii_case(self.lock_client.holder()))
+        {
+            return Err(BacklogCoordinatorError::HolderMismatch);
+        }
         if let BacklogMutation::ReplaceRow { agent, .. } | BacklogMutation::Decompose { agent, .. } =
             mutation
             && !format_agent_owner_cell(agent)?
@@ -458,13 +480,42 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 
         let mut fencing_restarts: u32 = 0;
         let mut original_rescope: Option<PatchedBacklog> = None;
+        let mut guarded_retry = None;
+        let mut verify_attempt = 0;
 
-        loop {
-            let (backlog_issue, _) = self
-                .gh
-                .get_issue_uncached(&self.repo, self.backlog_issue_number)
-                .await?;
-            let current_body = backlog_issue.body.unwrap_or_default();
+        'write: loop {
+            let current_body = if let Some(body) = guarded_retry.take() {
+                body
+            } else {
+                self.gh
+                    .get_issue_uncached(&self.repo, self.backlog_issue_number)
+                    .await?
+                    .0
+                    .body
+                    .unwrap_or_default()
+            };
+            let claim_limit = if let Some(guard) = self.claim_guard {
+                let doc = parse_backlog_document(&current_body, Some(&self.repo))
+                    .map_err(BacklogPatchError::SchemaError)?;
+                let resolver = PrerequisiteResolver::new(
+                    self.gh,
+                    &self.repo,
+                    self.backlog_issue_number,
+                    self.telemetry,
+                    self.corr_for(Some(mutation.issue_number())),
+                )
+                .with_dependency_source(self.dependency_source);
+                let scan = crate::agent_adapter::scan_document(resolver, &doc).await?;
+                let Some(limit) = guard
+                    .revalidate(&scan, &BacklogOwners::from_document(&doc))
+                    .await?
+                else {
+                    return Ok(stale_claim("selection changed under backlog lease"));
+                };
+                Some(limit)
+            } else {
+                self.claim_conwip_limit
+            };
             let candidate = if let Some(original) = &original_rescope {
                 // Rebuild on the new lease's body without accepting a new parent baseline.
                 match original.retry_precondition(
@@ -498,7 +549,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     Some(&self.repo),
                     mutation,
                     &[],
-                    self.claim_conwip_limit,
+                    claim_limit,
                     &complete_options,
                 )
             };
@@ -558,6 +609,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 issue_number,
                 agent,
             } = mutation
+                && self.claim_guard.is_none()
                 && let Err(reason) = self
                     .verify_in_lock_claim_eligibility(*issue_number, agent)
                     .await?
@@ -599,7 +651,20 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             let lease_ref = active_lease
                 .as_ref()
                 .expect("active lease present before pre-write fencing");
-            if let Err(err) = self.lock_client.verify_pre_write_fencing(lease_ref).await {
+            let fence = self
+                .lock_client
+                .verify_pre_write_fencing_with_date(lease_ref)
+                .await;
+            if let Some(guard) = self.claim_guard {
+                match fence {
+                    Ok((_, date)) if guard.permits_write(date) => {}
+                    Ok(_) => return Ok(stale_claim("deferral age no longer verified")),
+                    Err(LockError::OwnershipLost { .. } | LockError::InsufficientTtl { .. }) => {
+                        return Ok(stale_claim("backlog lease lost or expiring"));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            } else if let Err(err) = fence {
                 match err {
                     LockError::OwnershipLost { .. } | LockError::InsufficientTtl { .. } => {
                         if let Some(old_lease) = active_lease.take() {
@@ -637,13 +702,21 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 }
             }
 
-            // Submit the surgical patch.
-            self.gh
-                .update_issue_body(&self.repo, self.backlog_issue_number, &patched.body)
-                .await?;
+            // A lost PATCH response can still mean success. Settle and read
+            // back under the lease; never let transport retries reuse a fence.
+            let write_error = if self.claim_guard.is_some() {
+                self.gh
+                    .update_issue_body_once(&self.repo, self.backlog_issue_number, &patched.body)
+                    .await
+                    .err()
+            } else {
+                self.gh
+                    .update_issue_body(&self.repo, self.backlog_issue_number, &patched.body)
+                    .await?;
+                None
+            };
 
             // Semantic post-write verification and bounded concurrent human edit reconciliation.
-            let mut verify_attempt: u32 = 0;
             loop {
                 self.lock_client.runtime().sleep(verify_delay).await;
 
@@ -660,6 +733,32 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     self.dependency_source,
                 );
 
+                // A preference retry is another fenced write of the *same*
+                // decision. Rebuild the entire window, not just the target.
+                if self.claim_guard.is_some() && verification != VerificationOutcome::Verified {
+                    if let Some(error) = write_error {
+                        return Err(error.into());
+                    }
+                    let doc = parse_backlog_document(&fresh_body, Some(&self.repo))
+                        .map_err(BacklogPatchError::SchemaError)?;
+                    let Some((_, _, target)) = doc.find_valid_row(mutation.issue_number()) else {
+                        return Err(AgentPortError::Backlog(
+                            "claim row missing or malformed after write".into(),
+                        )
+                        .into());
+                    };
+                    if target.owner.is_some() || verify_attempt >= max_verify_retries {
+                        self.emit_verification_failed(mutation, verify_attempt);
+                        return Err(AgentPortError::Backlog(
+                            "claim not verified after write".into(),
+                        )
+                        .into());
+                    }
+                    verify_attempt += 1;
+                    self.emit_conflict_retrying(mutation, verify_attempt, &[]);
+                    guarded_retry = Some(fresh_body);
+                    continue 'write;
+                }
                 match verification {
                     VerificationOutcome::Verified => {
                         self.emit_backlog_updated(mutation, verify_attempt);
@@ -2767,6 +2866,136 @@ mod tests {
                         .any(|e| e.event == events::BACKLOG_CONFLICT_ABORTED
                             && e.fields["reason_code"] == "human_superseded")
                 );
+            }
+        }
+    }
+
+    struct AgeFence(DateTime<Utc>);
+
+    impl Tier3ClaimGuard for AgeFence {
+        fn revalidate<'a>(
+            &'a self,
+            scan: &'a fabrica_core::agent::BacklogScanSnapshot,
+            owners: &'a BacklogOwners,
+        ) -> fabrica_core::copilot::BoxFuture<'a, Result<Option<ClaimConwipLimit>, AgentPortError>>
+        {
+            Box::pin(async move {
+                assert_eq!(owners.0[0].0, "other");
+                assert_eq!(owners.0[0].1.subsystems, ["agent"]);
+                Ok((scan
+                    .eligible_items
+                    .iter()
+                    .map(|item| item.issue_number)
+                    .collect::<Vec<_>>()
+                    == [8, 9])
+                .then_some(ClaimConwipLimit {
+                    max_active_backlog_items: 3,
+                    extra_pr_only_count: 0,
+                }))
+            })
+        }
+
+        fn permits_write(&self, date: Option<DateTime<Utc>>) -> bool {
+            date.is_some_and(|date| date < self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn tier3_checks_server_age_and_rebuilds_the_window_before_every_patch() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 7 | #7 Busy | `agent` | `@other` | In progress | None |
+| 8 | #8 First | `agent` | | Ready | None |
+| 9 | #9 Second | `docs` | | Ready | None |
+";
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+        let states = || {
+            http_resp(
+                200,
+                "OK",
+                EDIT_DATE,
+                r#"{"data":{"repository":{
+            "i7":{"__typename":"Issue","state":"OPEN"},
+            "i8":{"__typename":"Issue","state":"OPEN"},
+            "i9":{"__typename":"Issue","state":"OPEN"}}}}"#,
+            )
+        };
+        let fence = |date| http_resp(200, "OK", date, r#"{"object":{"sha":"lease"}}"#);
+        for (expiry, blocked, writes) in [
+            (10, false, 0),
+            (11, false, 1),
+            (12, true, 1),
+            (12, false, 2),
+        ] {
+            let mut responses = acquire_sequence("lease");
+            responses.extend([issue_resp(1, body), states(), fence(EDIT_DATE)]);
+            let mut human_edit = format!("Keep this edit\n\n{body}");
+            if blocked {
+                human_edit = human_edit.replace("Ready | None", "Ready | #7");
+            }
+            let claimed =
+                human_edit.replace("`docs` | | Ready", "`docs` | `@agent-alpha` | In progress");
+            if writes > 0 {
+                responses.extend([
+                    http_resp(200, "OK", EDIT_DATE, "{}"),
+                    issue_resp(1, &human_edit),
+                    states(),
+                ]);
+                if !blocked {
+                    responses.push(fence("Thu, 10 Dec 2026 18:30:11 GMT"));
+                }
+            }
+            if writes == 2 {
+                responses.extend([
+                    // The retry persisted despite a lost response. A transport
+                    // replay would send a third, unfenced PATCH.
+                    http_resp(502, "Bad Gateway", EDIT_DATE, "{}"),
+                    issue_resp(1, &claimed),
+                ]);
+            }
+            responses.extend(release_sequence("lease"));
+            let gh =
+                GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
+                    .without_sleep();
+            let sink = RecordingSink::new();
+            let guard = AgeFence(now + chrono::TimeDelta::seconds(expiry));
+            let outcome = BacklogCoordinator::with_runtime(
+                &gh,
+                "example-org/example-repo",
+                1,
+                Some("main".into()),
+                LocksConfig::default(),
+                "agent-alpha",
+                "run-1",
+                &sink,
+                &NoopMetricsSinkPort,
+                corr(),
+                TestRuntime::new(now),
+            )
+            .with_claim_guard(&guard)
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+            let calls = gh.executor_for_test().calls();
+            let patches = patched_bodies(&calls);
+            assert_eq!(patches.len(), writes);
+            assert_eq!(calls.last().unwrap().method, "DELETE");
+            assert!(calls.last().unwrap().endpoint.ends_with("locks/backlog"));
+            if writes == 2 {
+                assert_eq!(patches[1], claimed);
+                assert_eq!(
+                    outcome,
+                    BacklogMutationOutcome::Updated {
+                        verify_retries: 1,
+                        no_op: false
+                    }
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    BacklogMutationOutcome::AbortedIneligible { .. }
+                ));
             }
         }
     }

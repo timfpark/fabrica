@@ -2681,6 +2681,25 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
+    /// Only the lease coordinator may retry after checking a fresh write fence.
+    pub(crate) async fn update_issue_body_once(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<GhApiResponse, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let body = serde_json::json!({ "body": self.redact(body_markdown) });
+        self.request(
+            "PATCH",
+            &endpoint,
+            Some(&body),
+            false,
+            RequestPolicy::SingleAttempt,
+        )
+        .await
+    }
+
     /// Resolves the repository's default branch name via `GET /repos/{owner}/{repo}`.
     pub async fn get_repo_default_branch(&self, repo: &str) -> Result<String, GhError> {
         let endpoint = format!("/repos/{repo}");

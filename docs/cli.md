@@ -47,9 +47,13 @@ Omit `backlog.conflict_policy` or set it to `off` (the default) to keep human pr
 
 The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline](./adrs/0035-subsystem-aware-backlog-selection.md#production-experiment). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
 
-Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check. **Live claims still follow human priority in both modes.**
+Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check.
+
+Only Stage 1 Tier 3 uses `prefer`. Among the first five live-eligible issues, it chooses the one sharing subsystems with the fewest owned backlog issues. Human priority breaks ties and applies when ownership or tag evidence is incomplete. PR-only work counts toward the repository cap, not the score. Selection never moves rows or changes prerequisites.
 
 The age check for `prefer` measures GitHub server time since the latest verified removal of `needs-triage`, not issue creation or poll count. Restarts, skips and reordering never reset age. Only issues a tentative winner would bypass need a lookup (at most four, outside the lease). If any has reached the limit or has a missing, uncertain or future timestamp, keep the first eligible issue. Incomplete history, timeout or rate pressure cancels the preference. A changed candidate window invalidates the evidence; each write, including a verification retry, requires a fresh server-time check.
+
+A preference is not a reservation. The runner rechecks the policy, eligible window, ownership, tags and both capacity limits under the backlog lease. A lost claim returns to Tier 1 without another preference that poll. Users undo only their tentative assignment on a confirmed loss. Apps never self-assign. An uncertain write requires a live readback before rollback or dispatch to Stage 2.
 
 ### Trusted agent logins
 
