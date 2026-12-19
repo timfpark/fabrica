@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import {
+  ISSUE_COMPLETION_EVENTS,
   SSE_EVENT_FLEET_UPDATED,
   SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
 } from "../../api/stream";
 import { ConwipCapacityBar } from "../../charts/ConwipCapacityBar";
 import { PhaseWaitStackedBar } from "../../charts/PhaseWaitStackedBar";
@@ -16,7 +18,7 @@ import {
   StateNotice,
 } from "../../components";
 import { cx } from "../../lib/cx";
-import { formatDurationMs } from "../../lib/format";
+import { formatDurationMs, formatPercent } from "../../lib/format";
 import { useShell } from "../../shell/ShellContext";
 import {
   buildKpisScopeKey,
@@ -86,6 +88,68 @@ async function fetchKpisSummary(
       error: "Unable to reach /v1/kpis/summary telemetry endpoint",
     };
   }
+}
+
+function FollowupsPanel({
+  followups,
+}: {
+  followups: KpisSummaryResponse["followups"];
+}) {
+  if (!followups) {
+    return <Panel title="Stage 7 follow-ups">Unavailable</Panel>;
+  }
+  const { measured_discoveries, measured_filings, zero_proposal_fraction } =
+    followups;
+  const rate = (
+    total: number,
+    mean: number | null | undefined,
+    samples: number,
+  ) => {
+    const perCompletion =
+      samples > 0 && mean != null
+        ? `${mean.toFixed(2)} per completion`
+        : "Rate unavailable";
+    return `${formatInteger(total)} total · ${perCompletion} (${formatInteger(samples)} measured)`;
+  };
+  const zeroShare =
+    measured_discoveries > 0 && zero_proposal_fraction != null
+      ? formatPercent(zero_proposal_fraction)
+      : "Share unavailable";
+
+  return (
+    <Panel
+      title="Stage 7 follow-ups"
+      subtitle={`Parent completions: ${formatInteger(followups.completions)} · Discovery checks: ${formatInteger(followups.skipped_or_failed)} skipped or failed · ${formatInteger(followups.unknown_discoveries)} unknown`}
+    >
+      <KeyValueList
+        items={[
+          {
+            label: "Proposals",
+            value: rate(
+              followups.total_proposed,
+              followups.mean_proposed,
+              measured_discoveries,
+            ),
+            mono: true,
+          },
+          {
+            label: "Filings",
+            value: rate(
+              followups.total_filed,
+              followups.mean_filed,
+              measured_filings,
+            ),
+            mono: true,
+          },
+          {
+            label: "Zero proposals",
+            value: `${formatInteger(followups.zero_proposals)} total · ${zeroShare} (${formatInteger(measured_discoveries)} measured checks)`,
+            mono: true,
+          },
+        ]}
+      />
+    </Panel>
+  );
 }
 
 export function KpisPage() {
@@ -296,6 +360,7 @@ export function KpisPage() {
   }, [subscribeToRefresh, loadKpis]);
 
   useEffect(() => {
+    let completionTimer: number | undefined;
     const flushConwipRefresh = (): void => {
       clearConwipTimers();
       void refreshLiveConwip();
@@ -318,6 +383,23 @@ export function KpisPage() {
     };
 
     const unsubscribe = subscribeToStream((frame) => {
+      if (frame.type === SSE_EVENT_TELEMETRY_EVENT) {
+        const { record } = frame.data;
+        if (
+          completionTimer === undefined &&
+          ISSUE_COMPLETION_EVENTS.has(record.event) &&
+          (filters.repo === null || record.repo === filters.repo) &&
+          (filters.agent === null ||
+            record.agent === filters.agent ||
+            record.event === "issue.completed_reconciled")
+        ) {
+          completionTimer = window.setTimeout(() => {
+            completionTimer = undefined;
+            void loadKpis();
+          }, CONWIP_SSE_DEBOUNCE_MS);
+        }
+        return;
+      }
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         if (filters.repo !== null && frame.data.agent.repo !== filters.repo) {
           return;
@@ -338,9 +420,17 @@ export function KpisPage() {
 
     return () => {
       unsubscribe();
+      window.clearTimeout(completionTimer);
       clearConwipTimers();
     };
-  }, [subscribeToStream, filters.repo, refreshLiveConwip, clearConwipTimers]);
+  }, [
+    subscribeToStream,
+    filters.repo,
+    filters.agent,
+    loadKpis,
+    refreshLiveConwip,
+    clearConwipTimers,
+  ]);
 
   const handleRetry = useCallback(() => {
     setSummaryState((prev) =>
@@ -676,6 +766,8 @@ export function KpisPage() {
             {windowScopeBadge}
           </span>
         </div>
+
+        {summary !== null && <FollowupsPanel followups={summary.followups} />}
 
         {summary !== null ? (
           <Panel
