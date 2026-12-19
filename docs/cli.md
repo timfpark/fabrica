@@ -41,6 +41,14 @@ The built-in and generated configurations set `models.default` to `gpt-6.3-astra
 
 The optional [ADR 0011 decomposition settings](./adrs/0011-automated-issue-decomposition.md#4-guardrails-configuration-and-observability) default to `mode: off`. Drafting inherits `models.default`; independent critique inherits the effective `models.review`. In `manual` or `auto`, the proposing agent creates children only after [human approval](./operations.md#approve-a-proposed-split).
 
+### Backlog conflict policy
+
+Omit `backlog.conflict_policy` or set it to `off` (the default) to keep human priority among eligible issues, with no extra scheduling reads or writes. No onboarding, permissions or labels are required.
+
+The only other value, `prefer`, configures [subsystem-aware selection](./adrs/0035-subsystem-aware-backlog-selection.md) for the central Backlog Issue. It requires `backlog.max_deferral_age_seconds` as a positive whole number of seconds. There is no default limit. Stay `off` until you have a [measured baseline](./adrs/0035-subsystem-aware-backlog-selection.md#production-experiment). Only trusted YAML from `origin/<default>` or an explicit `--config` file can opt in, not an implicit worktree fallback.
+
+Run `fabrica doctor --json` and check `config_source` and the `backlog_conflict_policy` result. Expect `off` unless you opted in. For `prefer`, the check reports the validated limit or warns that `project_v2` falls back to `off`. This fallback does not bypass the separate backend availability check. **Live claims still follow human priority in both modes.**
+
 ### Trusted agent logins
 
 For a multi-agent `GH_TOKEN` pool, list **all automated agents, never human reviewers**, on every runner. For example, set `trusted_logins: [agent-alpha, agent-beta]` under `agents` as shown in the [pool setup example](./operations.md#configure-a-machine-user-pool). A single non-bot agent can leave the list empty.
