@@ -19,7 +19,8 @@ use crate::topology;
 use crate::watermark::acquire_ingest_seq_lock;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
-use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
+use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
+use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
@@ -694,7 +695,11 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
             query(
-                "UPDATE merge_ci SET checked_at = $3, next_check = $4, evidence = $5, ci_at = $6
+                "UPDATE merge_ci SET checked_at = $3, next_check = $4, evidence = $5, ci_at = $6,
+                   regression_evidence = CASE WHEN evidence -> 'delivery' = $5::jsonb -> 'delivery' THEN regression_evidence END,
+                   regression_checked_at = CASE WHEN evidence -> 'delivery' = $5::jsonb -> 'delivery' THEN regression_checked_at END,
+                   regression_next_check = CASE WHEN evidence -> 'delivery' = $5::jsonb -> 'delivery'
+                     THEN regression_next_check ELSE 'epoch' END
                    WHERE repo = $1 AND pr_number = $2 AND (checked_at IS NULL OR checked_at < $3)",
             )
             .bind(update.key.repo)
@@ -719,6 +724,69 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .bind(&key.repo).bind(u64_to_i64(key.pr_number, "pr_number")?)
                 .fetch_optional(&self.pool).await.map_err(merge_ci_error)?;
             row.map(|r| r.try_get::<Json<MergeCi>, _>("evidence").map(|v| v.0))
+                .transpose()
+                .map_err(merge_ci_error)
+        })
+    }
+
+    fn due_regressions<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedMerge>, TelemetryStoreError>> {
+        Box::pin(async move {
+            query(
+                "SELECT evidence -> 'delivery' FROM merge_ci
+                 WHERE ci_at IS NOT NULL AND regression_next_check <= $1
+                 AND (cardinality($2::text[]) = 0 OR repo = ANY($2))
+                 ORDER BY regression_next_check, pr_number DESC, repo LIMIT $3",
+            )
+            .bind(now)
+            .bind(repos)
+            .bind(i64::from(REGRESSION_BATCH))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(merge_ci_error)?
+            .iter()
+            .map(|row| {
+                row.try_get::<Json<VerifiedMerge>, _>(0)
+                    .map(|v| v.0)
+                    .map_err(merge_ci_error)
+            })
+            .collect()
+        })
+    }
+
+    fn record_regressions(
+        &self,
+        update: RegressionUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let key = &update.evidence.delivery.key;
+            query(
+                "UPDATE merge_ci SET regression_checked_at = $3, regression_next_check = $4, regression_evidence = $5
+                 WHERE repo = $1 AND pr_number = $2 AND evidence -> 'delivery' = $5::jsonb -> 'delivery'
+                 AND (regression_checked_at IS NULL OR regression_checked_at < $3)",
+            )
+            .bind(&key.repo)
+            .bind(u64_to_i64(key.pr_number, "pr_number")?)
+            .bind(update.checked_at)
+            .bind(update.next_check)
+            .bind(Json(&update.evidence))
+            .execute(&self.pool).await.map_err(merge_ci_error)?;
+            Ok(())
+        })
+    }
+
+    fn regressions<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<RegressionEvidence>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let row = query("SELECT regression_evidence FROM merge_ci WHERE repo = $1 AND pr_number = $2 AND regression_evidence IS NOT NULL")
+                .bind(&key.repo).bind(u64_to_i64(key.pr_number, "pr_number")?)
+                .fetch_optional(&self.pool).await.map_err(merge_ci_error)?;
+            row.map(|r| r.try_get::<Json<RegressionEvidence>, _>(0).map(|v| v.0))
                 .transpose()
                 .map_err(merge_ci_error)
         })

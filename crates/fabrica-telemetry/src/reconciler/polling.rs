@@ -6,6 +6,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::merge_ci::{
     CI_WINDOW, CiOutcome, CiReadFailure, MergeCi, MergeCiUpdate, MergeKey,
 };
+use fabrica_core::regression::{REGRESSION_WINDOW, RegressionEvidence, RegressionUpdate};
 use fabrica_core::telemetry_api::{
     GitHubTimelineClient, GitHubTimelineClientError, IssuesQuery, RepoSyncStatus, TelemetryStore,
     TelemetryStoreError, TimeRangeQuery,
@@ -120,7 +121,68 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             if let Err(err) = self.reconcile_merge_ci(Utc::now()).await {
                 self.log_reconcile_error("merge_ci", "*", None, &err);
             }
+            if let Err(err) = self.reconcile_regressions(Utc::now()).await {
+                self.log_reconcile_error("regressions", "*", None, &err);
+            }
         }
+    }
+
+    /// A closed PR can receive a correction long after CI polling has stopped.
+    pub async fn reconcile_regressions(&self, now: DateTime<Utc>) -> Result<(), ReconcilerError> {
+        let repos = self.config.allowlist();
+        for merge in self.store.due_regressions(&repos, now).await? {
+            let mut stop = false;
+            let deadline = merge.merged_at + REGRESSION_WINDOW;
+            let evidence = match self.client.fetch_regressions(&merge).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    stop = matches!(
+                        err,
+                        GitHubTimelineClientError::RateLimited(_)
+                            | GitHubTimelineClientError::Auth(_)
+                    );
+                    self.log_reconcile_error(
+                        "regressions",
+                        &merge.key.repo,
+                        Some(merge.key.pr_number),
+                        &err.into(),
+                    );
+                    let mut previous = self
+                        .store
+                        .regressions(&merge.key)
+                        .await?
+                        .filter(|prior| prior.delivery == merge)
+                        .unwrap_or(RegressionEvidence {
+                            delivery: merge,
+                            reports: Vec::new(),
+                            source_through: None,
+                        });
+                    previous.source_through = None;
+                    previous
+                }
+            };
+            let next_check = if now < deadline {
+                (now + ChronoDuration::hours(1)).min(deadline)
+            } else if evidence
+                .source_through
+                .is_none_or(|through| through < deadline)
+            {
+                now + ChronoDuration::hours(1)
+            } else {
+                now + ChronoDuration::days(7)
+            };
+            self.store
+                .record_regressions(RegressionUpdate {
+                    checked_at: now,
+                    next_check,
+                    evidence,
+                })
+                .await?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn observe_merge(&self, key: &MergeKey) -> Result<MergeCi, TelemetryStoreError> {
@@ -151,13 +213,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
     /// Independent of active lifecycle polling: closed deliveries still need late CI.
     pub async fn reconcile_merge_ci(&self, now: DateTime<Utc>) -> Result<(), ReconcilerError> {
-        let repos: Vec<_> = self
-            .config
-            .repos
-            .iter()
-            .map(|r| r.trim().to_owned())
-            .filter(|r| !r.is_empty())
-            .collect();
+        let repos = self.config.allowlist();
         for key in self.store.due_merge_ci(&repos, now).await? {
             let evidence = self.observe_merge(&key).await?;
             if evidence.read_failure.is_none() && evidence.outcome() == CiOutcome::Incomplete {
