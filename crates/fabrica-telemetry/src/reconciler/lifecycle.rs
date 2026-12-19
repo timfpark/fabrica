@@ -325,6 +325,7 @@ pub(crate) fn materialize_issue_projection(
         human_wait_ms: breakdown.human_wait_ms,
         unattributed_gap_ms: breakdown.unattributed_gap_ms,
         rework_ms: breakdown.rework_ms,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: breakdown.rework_active_agent_execution_ms,
         rework_remote_ci_wait_ms: breakdown.rework_remote_ci_wait_ms,
         rework_peer_review_queue_wait_ms: breakdown.rework_peer_review_queue_wait_ms,

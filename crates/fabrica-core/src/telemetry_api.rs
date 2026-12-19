@@ -1643,6 +1643,9 @@ pub struct IssueLifecycleSummary {
     pub human_wait_ms: u64,
     pub unattributed_gap_ms: u64,
     pub rework_ms: u64,
+    /// Local replay could not recover a split. Keep the historical total for issue reads.
+    #[serde(skip)]
+    pub rework_unavailable: bool,
     #[serde(default)]
     pub rework_active_agent_execution_ms: u64,
     #[serde(default)]
@@ -1673,6 +1676,15 @@ pub struct IssueLifecycleSummary {
 }
 
 impl IssueLifecycleSummary {
+    #[must_use]
+    pub fn needs_rework_backfill(&self) -> bool {
+        !self.rework_unavailable
+            && self.rework_ms > 0
+            && self.rework_active_agent_execution_ms == 0
+            && self.rework_remote_ci_wait_ms == 0
+            && self.rework_peer_review_queue_wait_ms == 0
+    }
+
     /// Returns the effective recency timestamp (`merged_at`, else `closed_at`, else `updated_at`)
     /// used for `/v1/issues` time-window filtering, ordering, and keyset cursor pagination.
     #[must_use]
@@ -3409,6 +3421,8 @@ pub struct TopologyBackfillUnit {
     /// Issue trace ID for issue units, workflow run ID otherwise.
     pub unit_key: String,
     pub issue_number: Option<u64>,
+    /// Only the legacy rework split is pending. Do not replace completed topology.
+    pub rework_only: bool,
 }
 
 /// Historical writers must still own a pending unit and the lifecycle snapshot
@@ -3417,6 +3431,8 @@ pub struct TopologyBackfillUnit {
 pub enum TopologyWrite {
     Live,
     Backfill(Option<Box<IssueLifecycleSummary>>),
+    /// Update the lifecycle only if it still matches the snapshot used for replay.
+    ReworkOnly(Box<IssueLifecycleSummary>),
 }
 
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
@@ -3695,7 +3711,7 @@ pub trait TelemetryStore: Send + Sync {
         unit_limit: usize,
     ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>>;
 
-    /// Return a deterministic batch of issue traces and workflow runs not yet projected.
+    /// Return pending projections and legacy rework repairs in a single deterministic batch.
     fn list_topology_backfill_units<'a>(
         &'a self,
         repo: Option<&'a str>,

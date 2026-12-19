@@ -153,7 +153,10 @@ GitHub-only issues retain pre-claim waits but do not enter topology distribution
 
 [Backfill](./src/reconciler/backfill.rs) replays stored traces and timelines or indexed runs without GitHub requests or a startup scan.
 Each active tick processes up to `ReconcilerConfig.topology_backfill_limit` units (default 100, zero disables) within the allowlist or across all repositories.
-It preserves unrelated lifecycle fields including rework. Empty projections count as processed. The cursor skips failures and wraps for retry; restart resumes at the first pending key.
+The same page includes legacy issues with a positive rework total and three zero subtotals, even after topology is complete.
+Each trace is replayed once for both tasks. A repair alone leaves completed topology and the original phase totals untouched.
+If history is missing or the split no longer fits those totals, a durable marker suppresses retries and KPI fallback reads without discarding the historical total.
+Empty projections count as processed. The cursor skips failures and wraps for retry; restart resumes at the first pending key.
 
 ### Webhook delivery and repair
 
@@ -304,7 +307,7 @@ Selected traces retain their full history for merge attribution and phase recons
 * [Active throughput](./src/kpis/active.rs) uses a [separate activity clock](../../docs/operations.md#active-throughput). One bounded read supplies clipped UTC buckets, trailing ratios and revision-bound contributor pages.
 * [Live capacity](./src/kpis/capacity.rs) selects `in_progress`, `awaiting_review`, `awaiting_human_merge` and `escalated` without a time cutoff. `active_work` and `active_conwip` respect the author filter. Repository capacity ignores it, uses liveness-aware Fleet caps and reuses the same live rows when no author is selected.
   * `GET /v1/kpis/conwip` returns the summary's `conwip_capacity` object directly for one `?repo=owner/name` or all repositories when omitted. It reads only live lifecycles and Fleet state, skipping event history and phase calculations.
-* [Phase samples](./src/kpis/phases.rs) measure lead and cycle time independently. The seven wall-clock distributions require post-claim telemetry. Split first-pass and rework time per merge. For legacy rows missing subtotals, recompute from the timeline or preserve raw phases and zero unattributable rework to avoid double-counting.
+* [Phase samples](./src/kpis/phases.rs) measure lead and cycle time independently. The seven wall-clock distributions require post-claim telemetry. Split first-pass and rework time per merge. Recompute legacy subtotals only while backfill is pending. For unrecoverable splits, preserve raw phases and report zero attributable rework to avoid double-counting.
 
 `phase_breakdown.copilot_llm_ms` and `local_checks_ms` are non-additive diagnostics.
 Each sums measured completions across all passes per tracked merge, including rework and execution before the reporting window.

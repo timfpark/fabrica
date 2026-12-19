@@ -18,6 +18,97 @@ use tokio::sync::watch;
 mod projection;
 
 #[tokio::test]
+async fn rework_backfill_shares_the_page_and_preserves_completed_topology_without_github() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let repo = "octo/demo";
+    let now = dt("2026-12-04T00:00:00Z");
+    let reconciler = GitHubTimelineReconciler::new(
+        store.clone(),
+        Arc::new(MockGitHubTimelineClient::default()),
+        ReconcilerConfig {
+            topology_backfill_limit: 1,
+            ..ReconcilerConfig::for_repos([repo])
+        },
+    );
+    let mut legacy = pre_seeded_backlog_lifecycle(repo, 1);
+    legacy.closed_at = legacy.merged_at;
+    legacy.rework_ms = 60_000;
+    legacy.active_agent_execution_ms = 60_000;
+    store.upsert_issue_lifecycle(&legacy).await.unwrap();
+    let event = |name, stage, minute, fields| {
+        make_runner_event(
+            name,
+            "agent",
+            Some(stage),
+            1,
+            legacy.pr_number,
+            dt("2026-12-02T00:00:00Z") + ChronoDuration::minutes(minute),
+            fields,
+        )
+    };
+    store
+        .ingest_events(&[
+            event(events::WORK_CLAIMED, Stage::Implementation, 0, Map::new()),
+            event(
+                events::REVIEW_SUBMITTED,
+                Stage::Review,
+                1,
+                Map::from_iter([("verdict".into(), json!("request_changes"))]),
+            ),
+            event(
+                events::COPILOT_COMPLETED,
+                Stage::Feedback,
+                2,
+                Map::from_iter([("duration_ms".into(), json!(60_000))]),
+            ),
+        ])
+        .await
+        .unwrap();
+    reconciler.backfill_topology(now, None).await.unwrap();
+    let repaired = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
+    assert_eq!(repaired.rework_active_agent_execution_ms, 60_000);
+    assert!(repaired.has_runner_telemetry);
+    assert_eq!(
+        store.list_topology_backfill_units(None, 2).await.unwrap(),
+        Vec::new()
+    );
+
+    // A different legacy trace has completed topology, but its raw history was pruned.
+    let mut pruned = pre_seeded_backlog_lifecycle(repo, 2);
+    pruned.issue_trace_id = "b".into();
+    store.upsert_issue_lifecycle(&pruned).await.unwrap();
+    reconciler.backfill_topology(now, None).await.unwrap();
+    pruned.rework_ms = 123;
+    pruned.first_pass_ms = 456;
+    store.upsert_issue_lifecycle(&pruned).await.unwrap();
+    let mut pending = pre_seeded_backlog_lifecycle(repo, 3);
+    pending.issue_trace_id = "c".into();
+    store.upsert_issue_lifecycle(&pending).await.unwrap();
+
+    let cursor = reconciler
+        .backfill_topology(now, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor.issue_number, Some(2));
+    let row = store.get_issue_lifecycle(repo, 2).await.unwrap().unwrap();
+    assert_eq!((row.rework_ms, row.first_pass_ms), (123, 456));
+    assert!(row.rework_unavailable);
+    let left = store.list_topology_backfill_units(None, 3).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].issue_number, Some(3));
+    reconciler
+        .backfill_topology(now, Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_topology_backfill_units(None, 3).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(reconciler.client.state.lock().unwrap().calls, 0);
+}
+
+#[tokio::test]
 async fn topology_backfill_advances_past_failed_pages_and_retries_without_github() {
     let store = Arc::new(InMemoryTelemetryStore::new());
     let now = dt("2026-12-04T00:00:00Z");
@@ -3054,6 +3145,7 @@ async fn cross_referenced_pr_mentions_do_not_link_unrelated_open_issues_or_poiso
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -3345,6 +3437,7 @@ fn pre_seeded_backlog_lifecycle(repo: &str, issue_number: u64) -> IssueLifecycle
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,

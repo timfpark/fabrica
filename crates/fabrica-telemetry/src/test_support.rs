@@ -1046,6 +1046,24 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 projection.repo.clone(),
                 projection.unit_key.clone(),
             );
+            if let TopologyWrite::ReworkOnly(previous) = &mode {
+                let Some(summary) = lifecycle else {
+                    return Err(TelemetryStoreError::Validation(
+                        "missing rework lifecycle".into(),
+                    ));
+                };
+                projection.validate_lifecycle(summary)?;
+                if !previous.needs_rework_backfill()
+                    || state
+                        .lifecycles
+                        .get(&(summary.repo.clone(), summary.issue_number))
+                        != Some(previous.as_ref())
+                {
+                    return Ok(false);
+                }
+                state.upsert_lifecycle(summary)?;
+                return Ok(true);
+            }
             if let TopologyWrite::Backfill(previous) = mode {
                 if state.topology.get(&key).is_none_or(|unit| {
                     unit.projection.is_some() || unit.issue_number != projection.issue_number
@@ -1175,7 +1193,14 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .topology
                 .iter()
                 .filter(|((workflow, r, key), unit)| {
-                    unit.projection.is_none()
+                    (unit.projection.is_none()
+                        || unit.issue_number.is_some_and(|n| {
+                            state.lifecycles.get(&(r.clone(), n)).is_some_and(|lc| {
+                                lc.workflow == *workflow
+                                    && lc.issue_trace_id == *key
+                                    && lc.needs_rework_backfill()
+                            })
+                        }))
                         && (repos.is_empty() || repos.contains(r))
                         && after.is_none_or(|a| {
                             (workflow, r, key) > (&a.workflow, &a.repo, &a.unit_key)
@@ -1187,6 +1212,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     workflow: workflow.clone(),
                     unit_key: key.clone(),
                     issue_number: unit.issue_number,
+                    rework_only: unit.projection.is_some(),
                 })
                 .collect())
         })
@@ -2622,6 +2648,7 @@ mod tests {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -2744,6 +2771,7 @@ mod tests {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,

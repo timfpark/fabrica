@@ -165,7 +165,7 @@ pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace
     rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
     total_ai_credits, total_input_tokens, total_output_tokens, updated_at, workflow, \
     has_runner_telemetry, pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, \
-    intra_phase_loop_ms, backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json FROM issue_lifecycles";
+    intra_phase_loop_ms, backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json, rework_unavailable FROM issue_lifecycles";
 
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
@@ -434,7 +434,7 @@ pub fn push_list_issue_lifecycles_query<'a>(
          l.review_rounds, l.escalation_count, l.total_ai_credits, l.total_input_tokens, \
          l.total_output_tokens, l.updated_at, l.workflow, l.has_runner_telemetry, \
          l.pre_claim_human_wait_ms, l.first_pass_ms, l.backward_loop_ms, l.intra_phase_loop_ms, \
-         l.backward_loop_cycles, l.intra_phase_loop_cycles, l.loop_summary_json FROM issue_lifecycles l WHERE TRUE",
+         l.backward_loop_cycles, l.intra_phase_loop_cycles, l.loop_summary_json, l.rework_unavailable FROM issue_lifecycles l WHERE TRUE",
     );
     if let Some((repos, numbers)) = key_columns {
         qb.push(" AND (l.repo, l.issue_number) IN (SELECT * FROM UNNEST(")
@@ -1024,6 +1024,9 @@ pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, Tele
         human_wait_ms: get_u64("human_wait_ms")?,
         unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
         rework_ms: get_u64("rework_ms")?,
+        rework_unavailable: row
+            .try_get("rework_unavailable")
+            .map_err(|e| map_row_err("rework_unavailable", &e))?,
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,

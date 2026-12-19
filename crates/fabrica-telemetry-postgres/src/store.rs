@@ -442,7 +442,7 @@ pub(crate) async fn upsert_lifecycle(
             escalation_count, total_ai_credits, total_input_tokens,
             total_output_tokens, updated_at, workflow, has_runner_telemetry,
             pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
-            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json, rework_unavailable
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10,
@@ -453,7 +453,7 @@ pub(crate) async fn upsert_lifecycle(
             $21, $22, $23,
             $24, $25, $26, $27,
             $28, $29, $30,
-            $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43
+            $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44
          )
          ON CONFLICT (repo, issue_number) DO UPDATE SET
             issue_trace_id = EXCLUDED.issue_trace_id,
@@ -496,7 +496,8 @@ pub(crate) async fn upsert_lifecycle(
             intra_phase_loop_ms = EXCLUDED.intra_phase_loop_ms,
             backward_loop_cycles = EXCLUDED.backward_loop_cycles,
             intra_phase_loop_cycles = EXCLUDED.intra_phase_loop_cycles,
-            loop_summary_json = EXCLUDED.loop_summary_json",
+            loop_summary_json = EXCLUDED.loop_summary_json,
+            rework_unavailable = EXCLUDED.rework_unavailable",
     )
     .bind(&summary.repo)
     .bind(issue_number)
@@ -586,6 +587,7 @@ pub(crate) async fn upsert_lifecycle(
         serde_json::to_string(&summary.loop_breakdown)
             .map_err(|e| TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}")))?,
     )
+    .bind(summary.rework_unavailable)
     .execute(&mut **tx)
     .await
     .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}")))?;
