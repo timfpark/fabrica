@@ -42,7 +42,7 @@ pub enum Command {
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
     Pool(PoolArgs),
 
-    /// Manage manual Backlog leases and migrate work-graph dependencies.
+    /// Inspect backlog capacity, manage leases and migrate work-graph dependencies.
     Backlog(BacklogArgs),
 
     /// Print `SemVer`, commit SHA, target triple, and supported schema versions.
@@ -487,11 +487,28 @@ pub struct BacklogArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BacklogCommand {
+    /// Report live Tier 3 supply, repository slots and human unblock scenarios (read-only).
+    Capacity {
+        #[command(flatten)]
+        target: BacklogTargetArgs,
+
+        /// Inspect the first N table rows, including malformed rows (1-100).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(1..=100))]
+        window: u8,
+    },
+
     /// Guard manual Backlog Issue edits with the ADR 0004 Git-ref lease.
     Lock(BacklogLockArgs),
 
     /// Idempotently backfill native GitHub `blocked_by` links from valid Markdown `Prerequisite` cells (dry-run by default).
-    SyncDependencies(BacklogSyncDependenciesArgs),
+    SyncDependencies {
+        #[command(flatten)]
+        target: BacklogTargetArgs,
+
+        /// Apply changes to GitHub by creating missing native `blocked_by` links (defaults to dry-run).
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -578,7 +595,7 @@ fn lock_purposes()
 }
 
 #[derive(Debug, Args)]
-pub struct BacklogSyncDependenciesArgs {
+pub struct BacklogTargetArgs {
     /// Target GitHub repository in `<owner>/<name>` form (overrides `FABRICA_REPO`, `.fabrica/config.yml`, and git `origin`).
     #[arg(long)]
     pub repo: Option<String>,
@@ -591,10 +608,6 @@ pub struct BacklogSyncDependenciesArgs {
     #[arg(long)]
     pub backlog_issue: Option<u64>,
 
-    /// Apply changes to GitHub by creating missing native `blocked_by` links (defaults to dry-run).
-    #[arg(long)]
-    pub apply: bool,
-
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -605,16 +618,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capacity_has_a_bounded_window_and_no_write_mode() {
+        let parse = |arg| Cli::try_parse_from(["fabrica", "backlog", "capacity", arg]);
+        assert!(parse("--window=100").is_ok());
+        assert!(parse("--window=101").is_err());
+        assert!(parse("--window=0").is_err());
+        assert!(parse("--apply").is_err());
+    }
+
+    #[test]
     fn parses_backlog_sync_dependencies_defaults_to_dry_run_and_supports_apply() {
         let dry = Cli::try_parse_from(["fabrica", "backlog", "sync-dependencies"])
             .expect("backlog sync-dependencies parses");
         let Command::Backlog(BacklogArgs {
-            command: BacklogCommand::SyncDependencies(args),
+            command:
+                BacklogCommand::SyncDependencies {
+                    target: args,
+                    apply,
+                },
         }) = dry.command
         else {
             panic!("expected Backlog SyncDependencies command");
         };
-        assert!(!args.apply);
+        assert!(!apply);
         assert!(!args.json);
         assert!(args.repo.is_none());
         assert!(args.backlog_issue.is_none());
@@ -632,12 +658,16 @@ mod tests {
         ])
         .expect("backlog sync-dependencies --apply parses");
         let Command::Backlog(BacklogArgs {
-            command: BacklogCommand::SyncDependencies(args),
+            command:
+                BacklogCommand::SyncDependencies {
+                    target: args,
+                    apply,
+                },
         }) = apply.command
         else {
             panic!("expected Backlog SyncDependencies command");
         };
-        assert!(args.apply);
+        assert!(apply);
         assert!(args.json);
         assert_eq!(args.repo.as_deref(), Some("acme/demo"));
         assert_eq!(args.backlog_issue, Some(7));
