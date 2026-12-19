@@ -2,7 +2,7 @@
 title: fabrica-core
 description: Pure, I/O-free Contract crate owning Fabrica configuration, domain types, secret redaction, routing, and diagnostic calculations
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - rust
@@ -83,7 +83,7 @@ estimated_reading_time: 1
 * `backlog`: ADR 0004 & ADR 0019 backend-agnostic backlog target contracts (`BacklogTarget`, `ProjectOwner`, `DependencySource`, `PrerequisiteRef`), Backlog Issue Markdown table parser (fence/comment/marker handling, escaped pipes, CRLF/LF, malformed/duplicate row classification, CONWIP counter), prerequisite parser, unified three-color DFS cycle detector over merged `(table_edges, native_edges)`, surgical line/cell row patcher with pre-write invariant self-check, and semantic post-write verification/precondition evaluators.
   * ADR 0011 adds `BacklogMutation` variants for anchored insertion, ordered replacement, prerequisite rewrites and atomic decomposition. `BacklogDocument::verify_acyclic` checks the candidate table against supplied same-repository native edges. Use `PatchedBacklog::verify` to check the actual pre-write target sets after a write, including when a parent is rescoped rather than replaced.
   * For `BacklogMutation::Decompose`, `ParentDisposition::RescopeParent { outcome, child_prerequisites }` keeps the parent in place. Supply issue numbers from `children` in blocking order: `[12, 11, 12]` appends only missing `#12` and `#11` in that order. `[]` preserves existing prerequisites without adding any. Containment implies no dependency. A child can list the retained parent if the final graph is acyclic. Use `downstream` only for other rows.
-* `backlog_lock`: Canonical `refs/fabrica/locks/backlog` commit metadata parser/formatter (including `groom` and `decompose` purposes), TTL clamping, server-clock expiry + grace math, pre-write ownership/TTL fencing, equal-jitter backoff, and stale-delete jitter calculations.
+* `backlog_lock`: Canonical Backlog and named workflow lock metadata, including `security_review` and optional `renewed_at`. `parse_for_ref` binds both the subject and `lock_ref` to the requested ref. TTL clamping uses the selected lock's configured duration. Server-clock expiry, grace, pre-write fencing, equal-jitter backoff and stale-delete jitter are shared.
 * `runner_lease`: [ADR 0013](../../docs/adrs/0013-runner-process-lifecycle-singleton-locking-and-supervision.md) `RunnerLease` port, version probes, holder and contention metadata, per-agent ref naming, and server-clock expiry with the runner's 60–900 second TTL bounds. `config` validates the renewal interval against the effective TTL and remaining-time margin.
 * `telemetry`: Deterministic `issue_trace_id`, W3C `TRACEPARENT` and `OTEL_RESOURCE_ATTRIBUTES` builders, command classification and fingerprinting, typed CI run telemetry (`CiRunOutcome`, `CiBranchContext`), `--usage-output-file` parsing, canonical NDJSON log records and event/field constants (including `LogRecord::stage_completed` for `events::STAGE_COMPLETED` intervals, ADR 0016 `MarkerRejectionDeduplicator`, and `build_marker_rejected_record`), and telemetry/metrics port traits.
   * Without an aggregate credit total, `CopilotUsage` sums credits only when every model reports a valid measurement. Missing credits do not discard token counts or premium requests.

@@ -2,7 +2,7 @@
 title: Operations and Multi-Agent Pool Runbook
 description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: how-to
 keywords:
   - operations
@@ -379,6 +379,12 @@ fabrica backlog lock acquire --repo example/demo --gh-user operator --purpose gr
 5. Even on error, run `fabrica backlog lock release -R example/demo -u operator --sha "$lock_sha"` for your own acquisition only.
 
 For automation, `fabrica backlog lock exec -R example/demo -u operator --purpose groom -- ./reviewed-edit-script` handles acquisition and cleanup. The script must perform steps 2–4, using `fabrica backlog lock verify --repo "$GH_REPO" --sha "$FABRICA_BACKLOG_LOCK_SHA"` immediately before each write. Only run trusted scripts: the child receives the selected identity.
+
+### Workflow locks and watermarks
+
+The [ADR 0015](./adrs/0015-periodic-security-review-workflow-topology.md) adapters reuse the existing Git contents write grant. New and upgraded installations need no onboarding changes or pre-created refs. Security review defaults to disabled and the runner does not schedule it yet.
+
+`refs/fabrica/locks/security_review` uses a separate 900-second default lease, independent of the Backlog and runner locks. `refs/fabrica/watermarks/security_review` stores only cursor metadata, not findings. Verify renewal, lease loss and cursor conflicts without writing to GitHub using `cargo test --locked -p fabrica-github backlog_lock::tests::workflow`.
 
 ### Manual identity setup
 
