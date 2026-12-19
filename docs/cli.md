@@ -220,7 +220,7 @@ If installation is pending, finish the browser steps, rerun `fabrica onboard` an
 
 After selection, Fabrica rechecks merged ownership, active protections and the Backlog pin. It reads the pinned issue and checks the table with the [runner's Backlog parser](./adrs/0004-backlog-schema-parser-and-lock-protocol.md). An empty starter table or an isolated malformed row does not block launch. If the issue is unreadable or its table schema is invalid, restore access or repair the table under the [Backlog lock](#fabrica-backlog-lock). Onboarding never rewrites the issue body.
 
-Fabrica then runs online `doctor` for each selected write App with the merged config, shared read-only App and only the other selected peers. A required failure withholds **all** launch blocks. Fix the reported check and rerun with the same selection. Warnings alone do not block launch.
+Fabrica then runs online `doctor` for each selected write App with the merged config, shared read-only App and only the other selected peers. Before launch, it prints each distinct warning on stderr with the check name, redacted detail and all affected identities. Warnings alone do not block launch. A required failure withholds **all** launch blocks but still shows warnings. Fix the reported check and rerun with the same selection.
 
 **Launch ready** links the pinned Backlog and prints one POSIX shell block per agent. Each creates a new HTTPS clone under `$HOME`, enters it and runs `fabrica run --repo` with explicit App IDs and key paths. In token-only mode, supply `COPILOT_GITHUB_TOKEN` independently in each shell. Blocks contain no tokens or key material. They do not change the pool-wide trust list emitted by `fabrica pool env`.
 
