@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::agent::WorkflowPushCapability;
 use fabrica_core::copilot::{
     BoxFuture, CredentialLeaseError, ReadOnlyCredentialProvider, ReadOnlyTokenLease,
 };
@@ -633,9 +634,20 @@ pub async fn mint_agent_installation_token_with_base_url(
 #[derive(Debug, Clone)]
 struct CachedAgentToken {
     token: SecretString,
+    installation_id: u64,
+    workflow_push: WorkflowPushCapability,
     expires_at: DateTime<Utc>,
     capabilities: AgentAppCapabilities,
     generation: u64,
+}
+
+// Both maps have already passed baseline validation, including contents: write.
+fn workflow_grant(permissions: &BTreeMap<String, String>) -> WorkflowPushCapability {
+    match permissions.get("workflows").map(String::as_str) {
+        Some("write") => WorkflowPushCapability::Verified,
+        None | Some("read" | "none") => WorkflowPushCapability::Missing,
+        Some(_) => WorkflowPushCapability::Unknown,
+    }
 }
 
 /// Auto-refreshing per-agent GitHub App installation token provider (ADR 0006).
@@ -684,7 +696,10 @@ impl AgentAppTokenProvider {
     }
 
     /// Recheck the live installation even while the current token is still valid.
-    pub(crate) async fn verify_delivery_grants(&self, repo: &str) -> Result<(), GitHubAppError> {
+    pub(crate) async fn verify_delivery_grants(
+        &self,
+        repo: &str,
+    ) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
         if !self.repo.eq_ignore_ascii_case(repo) {
             return Err(GitHubAppError::InvalidRepo(repo.into()));
         }
@@ -701,8 +716,33 @@ impl AgentAppTokenProvider {
                 "agent installation is suspended".into(),
             ));
         }
-        installation.verify_agent()?;
-        Ok(())
+        installation.verify_agent()
+    }
+
+    pub(crate) async fn workflow_push_capability(&self, repo: &str) -> WorkflowPushCapability {
+        use WorkflowPushCapability::{Missing, Unknown, Verified};
+        if !self.repo.eq_ignore_ascii_case(repo) || self.current_token().await.is_err() {
+            return Unknown;
+        }
+        let Ok((id, permissions)) = self.verify_delivery_grants(repo).await else {
+            return Unknown;
+        };
+        let cache = self.cached_token.lock().await;
+        let Some(token) = cache.as_ref() else {
+            return Unknown;
+        };
+        if token.installation_id != id
+            || token.token.is_empty()
+            || token.expires_at
+                <= Utc::now() + chrono::Duration::seconds(AGENT_TOKEN_REFRESH_MARGIN_SECS)
+        {
+            return Unknown;
+        }
+        match (token.workflow_push, workflow_grant(&permissions)) {
+            (Verified, Verified) => Verified,
+            (Missing, _) | (_, Missing) => Missing,
+            _ => Unknown,
+        }
     }
 
     /// Resolves and caches the `<slug>[bot]` actor identity via `GET /app`.
@@ -778,23 +818,25 @@ impl AgentAppTokenProvider {
         let expires_at = minted
             .expires_at
             .unwrap_or_else(|| now + chrono::Duration::minutes(55));
-        Ok(self.install_token(&mut guard, minted.token, expires_at, minted.capabilities))
+        Ok(self.install_token(&mut guard, minted, expires_at))
     }
 
     fn install_token(
         &self,
         cache: &mut Option<CachedAgentToken>,
-        token: SecretString,
+        minted: MintedAgentToken,
         expires_at: DateTime<Utc>,
-        capabilities: AgentAppCapabilities,
     ) -> SecretString {
+        let token = minted.token;
         if let Ok(mut w) = self.redactor.write() {
             w.register(&token);
         }
         *cache = Some(CachedAgentToken {
             token: token.clone(),
+            installation_id: minted.installation_id,
+            workflow_push: workflow_grant(&minted.permissions),
             expires_at,
-            capabilities,
+            capabilities: minted.capabilities,
             generation: cache.as_ref().map_or(1, |cached| cached.generation + 1),
         });
         token
@@ -805,12 +847,17 @@ impl AgentAppTokenProvider {
         let mut cache = self.cached_token.lock().await;
         self.install_token(
             &mut cache,
-            SecretString::new("synthetic-installation-token"),
-            Utc::now() + chrono::Duration::hours(1),
-            AgentAppCapabilities {
-                statuses_read,
-                ..Default::default()
+            MintedAgentToken {
+                token: SecretString::new("synthetic-installation-token"),
+                installation_id: 1,
+                expires_at: None,
+                permissions: BTreeMap::new(),
+                capabilities: AgentAppCapabilities {
+                    statuses_read,
+                    ..Default::default()
+                },
             },
+            Utc::now() + chrono::Duration::hours(1),
         );
     }
 }
@@ -1013,6 +1060,98 @@ mod tests {
         .unwrap();
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_push_requires_both_current_token_and_live_installation_grants() {
+        use WorkflowPushCapability::{Missing, Unknown, Verified};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("app.pem");
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["genrsa", "-out"])
+                .arg(&key)
+                .arg("2048")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = AgentAppTokenProvider::new(
+            "12345",
+            key,
+            "octo/demo",
+            Arc::new(RwLock::new(SecretRedactor::new())),
+        )
+        .with_api_base_url(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for (mint, id, workflow) in [
+                (false, 7, true),
+                (true, 7, false),
+                (false, 7, true),
+                (false, 7, true),
+                (true, 7, true),
+                (false, 7, true),
+                (false, 7, false),
+                (false, 8, true),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut body = serde_json::json!({
+                    "id": id, "permissions": {
+                        "contents":"write", "actions":"write", "issues":"write", "pull_requests":"write"
+                    }
+                });
+                if workflow {
+                    body["permissions"]["workflows"] = "write".into();
+                }
+                if mint {
+                    assert!(req.starts_with("POST /app/installations/7/access_tokens "));
+                    body["token"] = "synthetic-installation-token".into();
+                    body["expires_at"] = (Utc::now() + chrono::Duration::hours(1))
+                        .to_rfc3339()
+                        .into();
+                } else {
+                    assert!(req.starts_with("GET /repos/octo/demo/installation "));
+                }
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert_eq!(
+            provider.workflow_push_capability("octo/other").await,
+            Unknown
+        );
+        assert_eq!(
+            provider.workflow_push_capability("octo/demo").await,
+            Missing
+        );
+        *provider.cached_token.lock().await = None;
+        assert_eq!(
+            provider.workflow_push_capability("octo/demo").await,
+            Verified
+        );
+        assert_eq!(
+            provider.workflow_push_capability("octo/demo").await,
+            Missing
+        );
+        assert_eq!(
+            provider.workflow_push_capability("octo/demo").await,
+            Unknown
+        );
+        server.await.unwrap();
+        assert_eq!(
+            provider.workflow_push_capability("octo/demo").await,
+            Unknown
+        );
     }
 
     #[tokio::test]

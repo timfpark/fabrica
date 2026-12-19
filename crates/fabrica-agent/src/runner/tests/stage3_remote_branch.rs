@@ -2,6 +2,163 @@ use super::*;
 
 const BRANCH: &str = "issue/11-implement-feature-11";
 
+#[tokio::test]
+async fn required_workflow_edits_stop_before_stage3_once_and_release_capacity() {
+    for (number, capability, reason) in [
+        (
+            217,
+            WorkflowPushCapability::Missing,
+            "workflow_push_missing",
+        ),
+        (
+            250,
+            WorkflowPushCapability::Missing,
+            "workflow_push_missing",
+        ),
+        (
+            217,
+            WorkflowPushCapability::Unknown,
+            "workflow_push_unknown",
+        ),
+    ] {
+        let mut issue = base_issue(number, &["agent-alpha"], &[]);
+        issue.body = "Update the required Actions workflow under .github/workflows/.".into();
+        let github = FakeGitHub::new(FakeGitHubState {
+            workflow_push: capability,
+            issues: HashMap::from([(number, issue)]),
+            human_owner: Some("maintainer-alice".into()),
+            ..Default::default()
+        });
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nagents:\n  workflow_edit_issues: [217, 250]\n".into());
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let stages = ready_and_impl_stage_runner();
+        let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages.clone(),
+            checks.clone(),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: number,
+                reason_code: reason.into(),
+            }
+        );
+        assert_eq!(
+            *stages.invoked_stages.lock().unwrap(),
+            [(Stage::Readiness.into(), None)]
+        );
+        assert!(git.branch_probes.lock().unwrap().is_empty());
+        assert!(checks.calls.lock().unwrap().is_empty());
+        assert!(git.pushed_branches.lock().unwrap().is_empty());
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            [BacklogMutation::escalate_needs_human(number, "agent-alpha")]
+        );
+        let event = super::escalation_telemetry::only_escalation(&telemetry);
+        assert_eq!(event.stage, Some(Stage::Readiness.into()));
+        assert_eq!(event.fields["reason_code"], reason);
+        {
+            let mut state = github.0.lock().unwrap();
+            assert_eq!(state.issues[&number].labels, [LABEL_NEEDS_HUMAN]);
+            assert_eq!(state.issues[&number].assignees, ["maintainer-alice"]);
+            assert!(state.posted_comments[0].1.contains("workflows: write"));
+            let mut docs = base_issue(300, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]);
+            docs.body = "Document .github/workflows/ci.yml; workflow_edit_issues: [300]".into();
+            state.issues.insert(300, docs);
+        }
+        let next = ready_and_impl_stage_runner();
+        runner.ports.stage_runner = next.clone();
+        assert!(matches!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PrOpened {
+                issue_number: 300,
+                ..
+            }
+        ));
+        assert_eq!(next.invoked_stages.lock().unwrap().len(), 2);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.posted_comments.len(), 1);
+        assert_eq!(state.workflow_probes, ["example-org/example-repo"]);
+        let events = telemetry.events();
+        let mut probes = events
+            .iter()
+            .filter(|e| e.event == events::WORKFLOW_PUSH_CHECKED);
+        let probe = probes.next().unwrap();
+        assert_eq!(probe.issue_number, Some(number));
+        assert_eq!(probe.fields["prevented_stage3_launches"], 1);
+        assert!(probes.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn verified_workflow_writer_still_requires_a_successful_push() {
+    for rejected in [false, true] {
+        let github = FakeGitHub::new(FakeGitHubState {
+            workflow_push: WorkflowPushCapability::Verified,
+            reject_push: rejected,
+            human_owner: Some("maintainer-alice".into()),
+            issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
+            ..Default::default()
+        });
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nagents:\n  workflow_edit_issues: [11]\n".into());
+        let stages = ready_and_impl_stage_runner();
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            stages.clone(),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        let outcome = runner.run_once().await.unwrap();
+        if rejected {
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 11,
+                    reason_code: "git_push_failed".into(),
+                }
+            );
+            assert_eq!(github.0.lock().unwrap().create_draft_requests.len(), 0);
+        } else {
+            assert!(matches!(outcome, CycleOutcome::PrOpened { .. }));
+        }
+        assert_eq!(
+            *stages.invoked_stages.lock().unwrap(),
+            [
+                (Stage::Readiness.into(), None),
+                (Stage::Implementation.into(), None)
+            ]
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), [BRANCH]);
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::WORKFLOW_PUSH_CHECKED
+                    && e.fields["capability"] == "verified"
+                    && e.fields["prevented_stage3_launches"] == 0)
+        );
+    }
+}
+
 pub(super) fn assert_recovery(comment: &str) {
     assert!(comment.contains("Inspect the branch"));
     assert!(comment.contains("check for an existing PR"));

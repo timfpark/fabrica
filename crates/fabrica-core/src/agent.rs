@@ -1800,6 +1800,15 @@ pub trait WorktreeLease: Send + Sync {
     fn cleanup(self: Box<Self>) -> Result<(), AgentPortError>;
 }
 
+/// Evidence about the Git push credential, not permission to merge the resulting PR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkflowPushCapability {
+    Verified,
+    Missing,
+    #[default]
+    Unknown,
+}
+
 /// Outbound port for GitHub issue/PR queries and mutations (implemented by `fabrica-github`).
 pub trait GitHubAgentPort: Send + Sync {
     /// Read uncached ADR 0023 evidence with the identity that would dispatch the write.
@@ -2274,6 +2283,14 @@ pub trait GitHubAgentPort: Send + Sync {
         assignees: &'a [String],
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
 
+    /// Check the same provider used by `current_git_push_token`, never the stage credential.
+    fn workflow_push_capability<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, WorkflowPushCapability> {
+        Box::pin(async { WorkflowPushCapability::Unknown })
+    }
+
     /// Returns the live Git push token (for example an auto-refreshed GitHub App installation
     /// token), or `Ok(None)` when the runner should fall back to static `RunnerContext::gh_token`.
     fn current_git_push_token(
@@ -2455,6 +2472,9 @@ pub trait GitWorkspacePort: Send + Sync {
 
     /// Reads the exact `refs/heads/<branch>` on origin. Only confirmed absence returns `Ok(None)`.
     fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError>;
+
+    /// Whether the effective origin push destination uses the supplied HTTPS token for `repo`.
+    fn uses_push_token_for(&self, repo: &str) -> bool;
 
     fn create_feature_worktree(
         &self,

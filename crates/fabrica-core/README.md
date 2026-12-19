@@ -60,6 +60,7 @@ estimated_reading_time: 1
   * `BacklogScanResult::Ready` pairs the scan with `BacklogOwners` from the same document. `ClaimCheck::Guarded` requires a `Tier3ClaimGuard` to revalidate the decision under the lease and check the server clock at each write fence.
   * `DeferralEvidence` binds the oldest verified triage time among bypassed issues to the repository, effective policy, ordered eligible rows and tentative winner. `permits` checks the same evidence against each write fence's GitHub `Date` without I/O. It never grants claim authority.
   * `IssueLinkMutation` distinguishes native sub-issue attachment from adding or removing a blocker. Targets use repository issue numbers; related issues use GitHub database IDs.
+  * `WorkflowPushCapability` separates verified, missing and unknown publication rights for [trusted workflow requirements](../../docs/cli.md#required-workflow-edits) from the Stage 6 merge gate.
   * `GitWorkspacePort::remote_branch_sha` distinguishes a live origin branch head, confirmed absence and lookup failure for Stage 3. Stage 3 escalation comments give recovery steps for existing and newly pushed branches.
   * `AgentPullRequest.closing_issues` supplies local issue numbers for linkage and trace verification. A complete empty list overrides Markdown closing keywords. Older snapshots without the field use repository-aware keyword extraction. Branch links remain independent.
   * `ReviewWaitHistory` separates the current review eligibility timestamps on the PR and linked issue from the PR release events used to authorize retry resets.

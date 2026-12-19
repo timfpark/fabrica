@@ -1030,6 +1030,7 @@ pub mod events {
     pub const RUNNER_STOPPED: &str = "runner.stopped";
     pub const TELEMETRY_SHIP_DROPPED: &str = "telemetry.ship_dropped";
     pub const STAGE_TRANSITION: &str = "stage.transition";
+    pub const WORKFLOW_PUSH_CHECKED: &str = "workflow_push.checked";
     pub const STAGE_COMPLETED: &str = "stage.completed";
     pub const WORK_CLAIMED: &str = "work.claimed";
     pub const WORK_CLAIM_LOST: &str = "work.claim_lost";

@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
     LABEL_NEEDS_REVIEW, LabelApplication, MergePullRequestResult, NeedsHumanEvent,
-    ReviewRequestOutcome, ReviewWaitHistory, TriageObservation,
+    ReviewRequestOutcome, ReviewWaitHistory, TriageObservation, WorkflowPushCapability,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -1376,6 +1376,13 @@ impl<E: GhExecutor> GhClient<E> {
     pub fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
         self.max_pagination_pages = max_pages.max(1);
         self
+    }
+
+    pub(crate) async fn workflow_push_capability(&self, repo: &str) -> WorkflowPushCapability {
+        match &self.auth {
+            GhAuth::AgentApp(provider) => provider.workflow_push_capability(repo).await,
+            GhAuth::StaticToken(_) => WorkflowPushCapability::Unknown,
+        }
     }
 
     /// Resolves the active `GH_TOKEN` (minting/refreshing when backed by an Agent GitHub App).
@@ -6897,6 +6904,19 @@ X-RateLimit-Remaining: 4990\r\n\
     fn check_client(responses: Vec<GhCommandOutput>) -> GhClient<MockGhExecutor> {
         GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
             .without_sleep()
+    }
+
+    #[tokio::test]
+    async fn static_push_credentials_cannot_prove_workflow_write_access() {
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![]),
+            Some(SecretString::new("synthetic-writer")),
+            SecretRedactor::new(),
+        );
+        assert_eq!(
+            client.workflow_push_capability("octo/demo").await,
+            WorkflowPushCapability::Unknown
+        );
     }
 
     #[tokio::test]
