@@ -3,8 +3,8 @@ use crate::attempt::{
 };
 use crate::backlog::{
     BacklogDocument, BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
-    IssueStateReason, RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities, pipe_row_cells,
-    unescape_gfm_pipes,
+    IssueStateReason, IssueTypeCatalog, RowMalformedReason, ValidBacklogRow, WorkGraphCapabilities,
+    pipe_row_cells, unescape_gfm_pipes,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
@@ -2237,6 +2237,7 @@ pub trait GitHubAgentPort: Send + Sync {
         body: &'a str,
         labels: &'a [String],
         assignees: &'a [String],
+        issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
 
     /// Returns the live Git push token (for example an auto-refreshed GitHub App installation
@@ -2357,6 +2358,12 @@ pub trait BacklogPort: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
         Box::pin(async move { Ok(self.tier1_backlog(repo, target, owner_login).await?.owned) })
     }
+
+    fn probe_issue_types<'a>(
+        &'a self,
+        repo: &'a str,
+        owner: Option<RepoOwnerType>,
+    ) -> BoxFuture<'a, IssueTypeCatalog>;
 
     /// Probes the target repository's GitHub host for ADR 0019 native work-graph capabilities
     /// (for example when a config reload transitions `backlog.dependency_source` from `table` to

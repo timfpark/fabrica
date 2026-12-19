@@ -7,7 +7,7 @@ use crate::attempt::{PrConversationComment, is_valid_sha40, parse_trace_anchor};
 use crate::convergence::{PrReview, is_decisive_review_state};
 use crate::diagnostics::is_bot_login;
 use crate::marker::{HoldPurpose, TrustedActorPolicy, VerifiedTraceAnchor};
-use crate::output::{FollowupCategory, FollowupProposal};
+use crate::output::FollowupProposal;
 use chrono::{DateTime, Utc};
 use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
@@ -426,12 +426,7 @@ pub fn format_followup_issue_body(
     merged_pr_number: u64,
     merge_commit_sha: &str,
 ) -> String {
-    let category_label = match proposal.category {
-        FollowupCategory::Feature => "feature",
-        FollowupCategory::Bug => "bug",
-        FollowupCategory::TechDebt => "tech_debt",
-        FollowupCategory::Conventions => "conventions",
-    };
+    let category_label = proposal.category.as_str();
 
     let body = proposal.body_markdown.trim();
     let (embedded_tags, fields) = parse_issue_subsystems(body);
@@ -574,6 +569,7 @@ pub fn format_stage6_backlog_fallback_note(pr_number: u64, detail: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::FollowupCategory;
     use chrono::TimeZone;
 
     #[test]

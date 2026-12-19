@@ -192,7 +192,7 @@ pub(super) struct FakeGitHubState {
     pub(super) parents: Vec<u64>,
     pub(super) links: Vec<IssueLinkMutation>,
     pub(super) fail_link: Option<IssueLinkMutation>,
-    pub(super) child_types: Vec<Option<String>>,
+    pub(super) created_types: Vec<Option<String>>,
     pub(super) label_actor: Option<Actor>,
     pub(super) label_applied_at: Option<DateTime<Utc>>,
     pub(super) label_actor_error: Option<AgentPortError>,
@@ -1513,12 +1513,7 @@ impl GitHubAgentPort for FakeGitHub {
         labels: &'a [String],
         issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
-        self.0
-            .lock()
-            .unwrap()
-            .child_types
-            .push(issue_type.map(str::to_owned));
-        self.create_issue(repo, title, body, labels, &[])
+        self.create_issue(repo, title, body, labels, &[], issue_type)
     }
 
     fn apply_issue_link<'a>(
@@ -1543,6 +1538,7 @@ impl GitHubAgentPort for FakeGitHub {
         body: &'a str,
         labels: &'a [String],
         assignees: &'a [String],
+        issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
         Box::pin(async move {
             let mut guard = self.0.lock().unwrap();
@@ -1555,6 +1551,7 @@ impl GitHubAgentPort for FakeGitHub {
             }
             let num = guard.next_issue_number;
             guard.next_issue_number += 1;
+            guard.created_types.push(issue_type.map(str::to_owned));
             guard.created_issues.push((
                 num,
                 title.to_string(),
@@ -1767,6 +1764,16 @@ impl BacklogPort for FakeBacklog {
                     no_op: false,
                 });
             Ok(next)
+        })
+    }
+
+    fn probe_issue_types<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<fabrica_core::telemetry::RepoOwnerType>,
+    ) -> BoxFuture<'a, IssueTypeCatalog> {
+        Box::pin(async {
+            IssueTypeCatalog::Organization(BTreeSet::from(["Defect".into(), "Feature".into()]))
         })
     }
 

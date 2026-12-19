@@ -477,29 +477,31 @@ impl IssueAgentRunner {
         let diff_map = parse_diff_commentable_lines(&diff_snapshot.unified_diff);
 
         // 3. Load linked issue context (best-effort) and trusted `origin/main` guides + `scoped_guides`.
-        let (issue_title, issue_body, issue_comments, subsystems) =
-            if let Some(issue_num) = linked_issue_number {
-                match self
+        let (issue_title, issue_type, issue_body, issue_comments, subsystems) =
+            if let Some(issue_num) = linked_issue_number
+                && let Ok(issue) = self
                     .ports
                     .github
                     .get_issue_uncached(&self.ctx.repo, issue_num)
                     .await
-                {
-                    Ok(issue) => {
-                        let comments = self
-                            .ports
-                            .github
-                            .get_issue_comments(&self.ctx.repo, issue_num)
-                            .await
-                            .unwrap_or_default();
-                        let entries = comments.iter().map(CommentEntry::from).collect();
-                        let subs = extract_subsystems_from_issue_body(&issue.body);
-                        (issue.title, issue.body, entries, subs)
-                    }
-                    Err(_) => (pr.title.clone(), pr.body.clone(), Vec::new(), Vec::new()),
-                }
+            {
+                let comments = self
+                    .ports
+                    .github
+                    .get_issue_comments(&self.ctx.repo, issue_num)
+                    .await
+                    .unwrap_or_default();
+                let entries = comments.iter().map(CommentEntry::from).collect();
+                let subs = extract_subsystems_from_issue_body(&issue.body);
+                (issue.title, issue.issue_type, issue.body, entries, subs)
             } else {
-                (pr.title.clone(), pr.body.clone(), Vec::new(), Vec::new())
+                (
+                    pr.title.clone(),
+                    None,
+                    pr.body.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             };
 
         let (agents_guide, adr_index, relevant_adrs) =
@@ -585,6 +587,7 @@ impl IssueAgentRunner {
             repo: self.ctx.repo.clone(),
             issue_number: linked_issue_number.unwrap_or(pr.number),
             issue_title,
+            issue_type,
             issue_body,
             issue_comments,
             adr_index,

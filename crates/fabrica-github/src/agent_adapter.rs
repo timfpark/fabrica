@@ -15,8 +15,8 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
     BacklogDocument, BacklogMutation, BacklogSchemaError, ClaimConwipLimit, DependencySource,
-    PrerequisiteStateEvaluation, WorkGraphCapabilities, evaluate_live_prerequisite_state,
-    parse_backlog_document,
+    IssueTypeCatalog, PrerequisiteStateEvaluation, WorkGraphCapabilities,
+    evaluate_live_prerequisite_state, parse_backlog_document,
 };
 use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
@@ -33,7 +33,7 @@ use fabrica_core::delivery::{
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::routing::HumanOwnerResolution;
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
+    CorrelationContext, LogRecord, MetricsSinkPort, RepoOwnerType, TelemetrySink, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1073,10 +1073,11 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         body: &'a str,
         labels: &'a [String],
         assignees: &'a [String],
+        issue_type: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .create_issue(repo, title, body, labels, assignees)
+                .create_issue(repo, title, body, labels, assignees, issue_type)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
@@ -1453,6 +1454,14 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 }
             }
         })
+    }
+
+    fn probe_issue_types<'a>(
+        &'a self,
+        repo: &'a str,
+        owner: Option<RepoOwnerType>,
+    ) -> BoxFuture<'a, IssueTypeCatalog> {
+        Box::pin(self.gh.probe_issue_types(repo, owner))
     }
 
     fn probe_work_graph_capabilities<'a>(

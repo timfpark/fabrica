@@ -272,6 +272,8 @@ Online `trusted_agent_logins` counts distinct [configured peers](#trusted-agent-
 
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
+With [`backlog.issue_types.enabled: true`](./operations.md#verify-github-issue-types), online `doctor` and `run` validate `followup_map` against the organization's enabled Issue Types, even with `dependency_source: table`. Personal repositories and unavailable mappings emit `backlog.capability_unavailable` once per run with `capability: issue_types` and `fallback: labels`. The default is `false`, with no catalog lookup.
+
 Online `fabrica doctor` and `fabrica run` preflight check whether the runner can publish `fabrica/*` Check Runs ([ADR 0020](./adrs/0020-native-github-checks-api-and-unified-ci-gating.md)). `checks.github_check_runs.mode` controls the `checks_write` diagnostic:
 
 * `auto` (default): A writer App with `checks: write` can publish. A missing grant or a `GH_TOKEN` identity produces `WARN`. The runner continues with PR feedback but does not publish Check Runs.
@@ -338,6 +340,7 @@ preview=$(mktemp -d)
 cat > "$preview/issue.json" <<'JSON'
 {
   "issue_title": "Check review suggestions",
+  "issue_type": "Task",
   "issue_body": "Follow ADR 0022.\n\n## Subsystems\nagent",
   "issue_comments": ["Check how the change handles multiline suggestions."],
   "changed_files": ["crates/fabrica-core/src/config.rs"]
@@ -350,7 +353,7 @@ cat "$preview/report.json"
 
 Check `selection.matched_scoped_guides` for `crates/AGENTS.md` and `.github/instructions/rust.instructions.md`, then look for your edit in `prompt.md`. The explicit citation puts `docs/adrs/0022-native-pull-request-ergonomics.md` first in `selection.packed_adrs` despite its late index position. Try a Markdown path instead of the Rust path to drop the Rust instructions.
 
-`issue_title` and `issue_body` are required nonblank strings. `issue_comments` and `changed_files` are optional arrays of strings. Unknown fields are errors. Use repository-relative paths with `/` separators and no `.` or `..` components. The paths select guides and ADRs; the command does not read changed file contents or generate a diff. PR fields remain synthetic.
+`issue_title` and `issue_body` are required nonblank strings. The optional `issue_type` string previews `<untrusted_issue_metadata>`; omit it or use `null` to leave out the block. `issue_comments` and `changed_files` are optional arrays of strings. Unknown fields are errors. Use repository-relative paths with `/` separators and no `.` or `..` components. The paths select guides and ADRs; the command does not read changed file contents or generate a diff. PR fields remain synthetic.
 
 Fixture mode reads guides and accepted ADRs from the worktree root (current directory outside Git), including untracked changes. It uses built-in templates without prompt overrides, and skips automatic config lookup; pass `--config .fabrica/config.yml` to exercise local budgets. It never runs Copilot, executes fixture content, contacts GitHub, or changes the checkout. Production Stage 4 still reads policy exclusively from `origin/<default>`.
 

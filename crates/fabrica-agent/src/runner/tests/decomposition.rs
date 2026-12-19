@@ -503,7 +503,16 @@ async fn decomposition_triggers_handoff_a_single_injected_proposal() {
             if manual { vec![] } else { vec![readiness()] },
         );
         f.runner.config.limits.max_credits_per_issue = Some(12.0);
+        f.github
+            .0
+            .lock()
+            .unwrap()
+            .issues
+            .get_mut(&11)
+            .unwrap()
+            .issue_type = Some("Story".into());
         f.respond(move |snapshot, budget| {
+            assert_eq!(snapshot.prompt.issue_type.as_deref(), Some("Story"));
             assert_eq!(budget.limit(), Some(12.0));
             assert_eq!(budget.spent(), if manual { 0.0 } else { 0.5 });
             assert_eq!(snapshot.request.backlog_snapshot[&12], [11]);
@@ -1160,6 +1169,7 @@ const TABLE: &str = "\
 #[tokio::test]
 async fn split_materializes_in_dependency_order_and_replaces_parent_atomically() {
     let (mut f, id) = pending_plan(dependent_children(None)).await;
+    f.runner.ctx.explicit_config_path = Some("test.yml".into());
     f.runner.config.backlog.issue_types.enabled = true;
     f.github
         .0
@@ -1174,7 +1184,7 @@ async fn split_materializes_in_dependency_order_and_replaces_parent_atomically()
     let state = f.github.0.lock().unwrap();
     assert_eq!(state.created_issues.len(), 2);
     assert_eq!(
-        state.child_types,
+        state.created_types,
         [Some("Feature".into()), Some("Feature".into())]
     );
     assert_eq!(
@@ -1340,6 +1350,7 @@ async fn split_keeps_independent_child_separate_from_explicit_parent_dependencie
     let (mut f, id) = pending_plan(rescope_with_existing_blocker(17)).await;
     f.runner.config.backlog.dependency_source = DependencySource::Native;
     f.runner.config.decomposition.native_sub_issues = false;
+    f.runner.ctx.explicit_config_path = Some("test.yml".into());
     f.runner.config.backlog.issue_types.enabled = true;
     f.runner.config.backlog.issue_types.inherit_on_decompose = false;
     {
@@ -1350,7 +1361,7 @@ async fn split_keeps_independent_child_separate_from_explicit_parent_dependencie
     send_command(&f, &format!("approve-split {id}"));
     f.runner.run_once().await.unwrap();
     let state = f.github.0.lock().unwrap();
-    assert_eq!(state.child_types, [None, None]);
+    assert_eq!(state.created_types, [None, None]);
     assert_eq!(
         state.links,
         [

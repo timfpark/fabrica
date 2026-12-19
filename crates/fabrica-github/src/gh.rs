@@ -8,7 +8,9 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
-use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilities};
+use fabrica_core::backlog::{
+    IssueStateReason, IssueTypeCatalog, LiveIssueState, WorkGraphCapabilities,
+};
 use fabrica_core::check_run::{CheckAnnotation, CheckRunRequest, CheckRunResult, PreparedCheckRun};
 use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
@@ -329,6 +331,7 @@ pub struct GhIssue {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhIssueType {
     pub name: String,
+    pub is_enabled: Option<bool>,
 }
 
 impl GhIssue {
@@ -2654,6 +2657,41 @@ impl<E: GhExecutor> GhClient<E> {
         })
     }
 
+    pub async fn probe_issue_types(
+        &self,
+        repo: &str,
+        owner: Option<RepoOwnerType>,
+    ) -> IssueTypeCatalog {
+        let owner = match owner {
+            Some(owner) => owner,
+            None => self.resolve_repo_owner_type_best_effort(repo).await,
+        };
+        if owner == RepoOwnerType::User {
+            return IssueTypeCatalog::Personal;
+        }
+        let Some((org, _)) = repo.split_once('/') else {
+            return IssueTypeCatalog::OrganizationUnavailable(
+                "expected owner/name repository".into(),
+            );
+        };
+        let endpoint = format!("/orgs/{org}/issue-types");
+        match self
+            .get_paginated_list::<GhIssueType>(&endpoint, false)
+            .await
+        {
+            Ok((types, _)) => IssueTypeCatalog::Organization(
+                types
+                    .into_iter()
+                    .filter(|t| t.is_enabled != Some(false))
+                    .map(|t| t.name)
+                    .collect(),
+            ),
+            Err(error) => IssueTypeCatalog::OrganizationUnavailable(
+                self.redact(&format!("could not read organization Issue Types: {error}")),
+            ),
+        }
+    }
+
     async fn resolve_repo_owner_type_best_effort(&self, repo: &str) -> RepoOwnerType {
         let endpoint = format!("/repos/{repo}");
         if let Ok(resp) = self.api_request("GET", &endpoint, None, true).await
@@ -4576,6 +4614,7 @@ mutation($threadId: ID!) {
         body_markdown: &str,
         labels: &[String],
         assignees: &[String],
+        issue_type: Option<&str>,
     ) -> Result<CreatedIssue, GhError> {
         self.create_issue_with_options(
             repo,
@@ -4584,8 +4623,8 @@ mutation($threadId: ID!) {
             labels,
             IssueCreation {
                 assignees,
+                issue_type,
                 retry_server_errors: true,
-                ..Default::default()
             },
         )
         .await
@@ -5821,6 +5860,7 @@ X-RateLimit-Remaining: 4990\r\n\
                 "Update AGENTS.md",
                 &["needs-triage".to_string()],
                 &["alice".to_string()],
+                None,
             )
             .await
             .unwrap();
@@ -5846,6 +5886,47 @@ X-RateLimit-Remaining: 4990\r\n\
             calls[3]
                 .args
                 .contains(&"/repos/example-org/example-repo/issues".to_string())
+        );
+        assert!(check_body(&calls[3]).get("type").is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_types_preserve_followup_labels_and_assignees() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let client = Arc::new(check_client(vec![
+            http_200_with_headers(
+                "",
+                r#"[{"name":"Defect"},{"name":"Retired","is_enabled":false}]"#,
+            ),
+            http_200_with_headers("", r#"{"number":42}"#),
+        ]));
+        let repo = "example/demo";
+        let catalog = client
+            .probe_issue_types(repo, Some(RepoOwnerType::Organization))
+            .await;
+        assert!(
+            matches!(catalog, IssueTypeCatalog::Organization(names) if names == BTreeSet::from(["Defect".into()]))
+        );
+        GitHubAgentAdapter::new(client.clone())
+            .create_issue(
+                repo,
+                "Follow-up",
+                "Details",
+                &["needs-triage".into(), "bug".into()],
+                &["owner".into()],
+                Some("Defect"),
+            )
+            .await
+            .unwrap();
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls[0].args[4], "/orgs/example/issue-types");
+        assert_eq!(
+            check_body(&calls[1]),
+            serde_json::json!({
+                "title":"Follow-up", "body":"Details", "labels":["needs-triage","bug"], "assignees":["owner"], "type":"Defect"
+            })
         );
     }
 

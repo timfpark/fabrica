@@ -30,7 +30,7 @@ use fabrica_core::convergence::{
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::marker::HoldPurpose;
-use fabrica_core::output::{OpenWorkCheck, OutputValidationContext, StageOutput};
+use fabrica_core::output::{FollowupCategory, OpenWorkCheck, OutputValidationContext, StageOutput};
 use fabrica_core::prompt::{CommentEntry, PromptContext, PromptError};
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
@@ -1221,9 +1221,18 @@ impl IssueAgentRunner {
                 Ok(res) => res.assignee.into_iter().collect(),
                 Err(_) => Vec::new(),
             };
-            let labels = vec![LABEL_NEEDS_TRIAGE.to_string()];
+            let types = &self.config.backlog.issue_types;
 
             for proposal in distinct {
+                let mut labels = vec![LABEL_NEEDS_TRIAGE.to_string()];
+                if proposal.category == FollowupCategory::Bug {
+                    labels.push("bug".into());
+                }
+                let issue_type = types
+                    .followup_map
+                    .get(proposal.category.as_str())
+                    .filter(|_| types.enabled)
+                    .map(String::as_str);
                 let title = self.redact(proposal.title.trim());
                 let body = self.redact(&format_followup_issue_body(
                     proposal,
@@ -1234,7 +1243,14 @@ impl IssueAgentRunner {
                 match self
                     .ports
                     .github
-                    .create_issue(&self.ctx.repo, &title, &body, &labels, &assignees)
+                    .create_issue(
+                        &self.ctx.repo,
+                        &title,
+                        &body,
+                        &labels,
+                        &assignees,
+                        issue_type,
+                    )
                     .await
                 {
                     Ok(created) => filed_numbers.push(created.number),

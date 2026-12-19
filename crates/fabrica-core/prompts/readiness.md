@@ -39,7 +39,7 @@ Assess whether Issue #{{issue_number}} is ready for autonomous implementation ag
 
 ### Issue title
 
-{{issue_title}}
+{{issue_title}}{{issue_metadata}}
 
 ### Issue body
 

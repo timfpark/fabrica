@@ -63,6 +63,11 @@ pub fn native_preview(cfg: &FabricaConfig, graph: Option<&WorkGraphCapabilities>
     } else {
         "Sub-issues: runtime - approved splits attach children where supported; verify parent links and lineage markers."
     }.into());
+    lines.push(if cfg.backlog.issue_types.enabled {
+        "Issue Type writes: runtime - verify organization type names with doctor; labels remain in use."
+    } else {
+        "Issue Type writes: disabled - backlog.issue_types.enabled=false; prompt metadata is read-only."
+    }.into());
     lines.push(match cfg.checks.github_check_runs.mode {
         GitHubCheckRunsMode::Off => "Check Runs: explicitly disabled - mode=off; no publication.",
         GitHubCheckRunsMode::Auto => "Check Runs: pending identity selection - mode=auto; without checks: write, rely on PR feedback.",

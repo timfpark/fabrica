@@ -1,6 +1,6 @@
 use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
-use fabrica_core::backlog::WorkGraphCapabilities;
+use fabrica_core::backlog::{IssueTypeCatalog, WorkGraphCapabilities};
 use fabrica_core::config::{
     BacklogBackend, BacklogConflictPolicy, CliOverrides, DependencySource, EffectiveConflictPolicy,
     FabricaConfig, GitHubCheckRunsMode, LogFormat, ModelDiversityWarning,
@@ -157,6 +157,7 @@ pub struct DoctorOutcome {
     pub checks_write: bool,
     pub config: Option<FabricaConfig>,
     pub work_graph_capabilities: Option<WorkGraphCapabilities>,
+    pub issue_type_catalog: Option<IssueTypeCatalog>,
     pub redactor: SecretRedactor,
 }
 
@@ -340,6 +341,7 @@ where
             checks_write: false,
             config: loaded_config,
             work_graph_capabilities: None,
+            issue_type_catalog: None,
             redactor,
         };
     }
@@ -664,6 +666,7 @@ where
     // 7. Central Backlog target discovery and ADR 0019 work-graph capability preflight
     let mut backlog_issue: Option<u64> = None;
     let mut work_graph_capabilities: Option<WorkGraphCapabilities> = None;
+    let mut issue_type_catalog = None;
     if let Some(cfg) = loaded_config.as_ref() {
         checks.extend(draft_workflow_advisory(
             repo_root.as_deref().unwrap_or(&opts.repo_dir),
@@ -759,6 +762,29 @@ where
                         }
                     }
                 }
+                if cfg.backlog.issue_types.enabled {
+                    let owner = work_graph_capabilities
+                        .as_ref()
+                        .map(|caps| caps.repo_owner_type);
+                    let catalog = gh_client.probe_issue_types(repo, owner).await;
+                    let (status, detail) = match catalog.fallback(&cfg.backlog.issue_types) {
+                        Some(warning) => (
+                            CheckStatus::Warn,
+                            redactor
+                                .redact(&format!("{}; falling back to labels", warning.details)),
+                        ),
+                        None => (
+                            CheckStatus::Pass,
+                            "validated organization Issue Type mapping".into(),
+                        ),
+                    };
+                    checks.push(CheckResult {
+                        name: "backlog_issue_types".into(),
+                        status,
+                        detail,
+                    });
+                    issue_type_catalog = Some(catalog);
+                }
             } else {
                 checks.push(CheckResult {
                     name: "backlog_issue".to_string(),
@@ -823,6 +849,7 @@ where
         checks_write: verified_app.is_some_and(|(_, caps)| caps.checks_write),
         config: loaded_config,
         work_graph_capabilities,
+        issue_type_catalog,
         redactor: final_redactor,
     }
 }

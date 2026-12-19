@@ -39,10 +39,11 @@ async fn deliver(
     let state = github.0.lock().unwrap();
     assert!(state.followup_work.is_none());
     assert_eq!(state.created_issues.len(), expected);
+    assert!(state.created_types.iter().all(Option::is_none));
     assert_eq!(state.posted_comments, Vec::<(u64, String)>::new());
     for issue in &state.created_issues {
         assert_eq!(issue.1, "Reject negative credit amounts");
-        assert_eq!(issue.3, [LABEL_NEEDS_TRIAGE]);
+        assert_eq!(issue.3, [LABEL_NEEDS_TRIAGE, "bug"]);
     }
     telemetry.events()
 }

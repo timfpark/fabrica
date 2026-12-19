@@ -1,7 +1,7 @@
 use crate::backlog_lock::LockPurpose;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::secret::SecretRedactor;
-use crate::telemetry::RepoOwnerType;
+use crate::telemetry::{BacklogCapability, BacklogCapabilityUnavailableFields, RepoOwnerType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -3508,6 +3508,48 @@ fn normalize_login_for_compare(login: &str) -> String {
         .trim_matches('`')
         .trim_start_matches('@')
         .to_string()
+}
+
+/// Repository-scoped evidence for optional Issue Type writes, reused on config reloads.
+#[derive(Debug, Clone)]
+pub enum IssueTypeCatalog {
+    Personal,
+    Organization(BTreeSet<String>),
+    OrganizationUnavailable(String),
+}
+
+impl IssueTypeCatalog {
+    pub fn fallback(
+        &self,
+        config: &crate::config::IssueTypesConfig,
+    ) -> Option<BacklogCapabilityUnavailableFields> {
+        if !config.enabled {
+            return None;
+        }
+        let (repo_owner_type, details) = match self {
+            Self::Personal => (
+                RepoOwnerType::User,
+                "Issue Types require an organization repository".into(),
+            ),
+            Self::OrganizationUnavailable(reason) => (RepoOwnerType::Organization, reason.clone()),
+            Self::Organization(names) => {
+                let missing = config
+                    .followup_map
+                    .values()
+                    .find(|name| !names.contains(*name))?;
+                (
+                    RepoOwnerType::Organization,
+                    format!("organization Issue Type '{missing}' is missing or disabled"),
+                )
+            }
+        };
+        Some(BacklogCapabilityUnavailableFields {
+            capability: BacklogCapability::IssueTypes,
+            repo_owner_type,
+            fallback: "labels".into(),
+            details,
+        })
+    }
 }
 
 /// Host GitHub work-graph capabilities discovered via capability probing (ADR 0019 Section 6).

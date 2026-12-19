@@ -141,13 +141,23 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
         outcome.config.as_ref(),
     );
 
-    // Emit once-per-run `backlog.capability_unavailable` on stderr when `merged` falls back to
-    // `table` because native `blocked_by` is unsupported on the target host (ADR 0019 Section 6).
-    if let Some(cfg) = outcome.config.as_ref()
-        && cfg.backlog.dependency_source == DependencySource::Merged
-        && let Some(caps) = outcome.work_graph_capabilities.as_ref()
-        && !caps.blocked_by
-    {
+    if let Some(cfg) = outcome.config.as_ref() {
+        let blocked_by = outcome
+            .work_graph_capabilities
+            .as_ref()
+            .filter(|caps| {
+                cfg.backlog.dependency_source == DependencySource::Merged && !caps.blocked_by
+            })
+            .map(|caps| BacklogCapabilityUnavailableFields {
+                capability: BacklogCapability::BlockedBy,
+                repo_owner_type: caps.repo_owner_type,
+                fallback: DependencySource::Table.as_str().to_string(),
+                details: caps.blocked_by_reason_or_default().into(),
+            });
+        let issue_types = outcome
+            .issue_type_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.fallback(&cfg.backlog.issue_types));
         let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
         let logger = StructuredLogger::stderr(format, cfg.observability.log_level, shared_redactor);
         let corr = CorrelationContext {
@@ -160,19 +170,16 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
             run_id: Uuid::new_v4().to_string(),
             ..Default::default()
         };
-        let payload = BacklogCapabilityUnavailableFields {
-            capability: BacklogCapability::BlockedBy,
-            repo_owner_type: caps.repo_owner_type,
-            fallback: DependencySource::Table.as_str().to_string(),
-            details: outcome.redactor.redact(caps.blocked_by_reason_or_default()),
-        };
-        logger.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::BACKLOG_CAPABILITY_UNAVAILABLE,
-            &corr,
-            Utc::now(),
-            payload.into_fields_map(),
-        ));
+        for mut payload in [blocked_by, issue_types].into_iter().flatten() {
+            payload.details = outcome.redactor.redact(&payload.details);
+            logger.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::BACKLOG_CAPABILITY_UNAVAILABLE,
+                &corr,
+                Utc::now(),
+                payload.into_fields_map(),
+            ));
+        }
     }
 
     let rendered = match format {
@@ -953,7 +960,8 @@ async fn run_session(session: RunSession) -> ExitCode {
         .with_observation(gh_client)
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
-        .with_work_graph_capabilities(outcome.work_graph_capabilities);
+        .with_work_graph_capabilities(outcome.work_graph_capabilities)
+        .with_issue_type_catalog(outcome.issue_type_catalog);
     let wakeup_worker = if let Some(client) = wakeups {
         let (receiver, worker) = client.start(shutdown_rx.clone(), |error| {
             eprintln!("warning: {error}; continuing to poll");

@@ -466,6 +466,17 @@ pub enum FollowupCategory {
     Conventions,
 }
 
+impl FollowupCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Bug => "bug",
+            Self::TechDebt => "tech_debt",
+            Self::Conventions => "conventions",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenWorkCheck {

@@ -17,7 +17,7 @@ Assess `{{repo}}` issue #{{issue_number}} against `origin/{{base_branch}}` in a 
 
 ## Parent and planning inputs
 
-{{issue_title}}
+{{issue_title}}{{issue_metadata}}
 
 {{issue_body}}
 
