@@ -1,11 +1,24 @@
+use super::extract::store_error_response;
+use super::ingest::RejectionWindow;
 use super::*;
+use crate::ingestion::{RejectionCounts, RejectionReason};
 use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, header};
-use chrono::Duration as ChronoDuration;
+use axum::http::{Method, StatusCode, header};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use fabrica_core::secret::SecretString;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::RunnerState;
-use std::net::{IpAddr, Ipv4Addr};
+use fabrica_core::telemetry_api::{
+    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse, HealthResponse,
+    IngestEventsRequest, IngestResponse, IssueTimelineResponse, IssuesListResponse,
+    KpisSummaryResponse, LocksHealthResponse, TelemetryStoreError, ThroughputBucketUnit,
+    ThroughputSeriesResponse,
+};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::Instant;
 use tower::ServiceExt;
 
 fn loopback_addr() -> SocketAddr {
@@ -274,6 +287,77 @@ async fn router_handles_health_ingest_fleet_auth_and_404() {
     let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(err_json.error, "invalid_query");
+}
+
+#[tokio::test]
+async fn read_queries_preserve_filter_and_validation_boundaries() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let heartbeat = sample_heartbeat_event(
+        "filter-heartbeat",
+        "octo/demo",
+        "agent-a",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        None,
+        30,
+        Utc::now(),
+    );
+    TelemetryIngestionService::new(store.clone())
+        .ingest_events(IngestEventsRequest {
+            events: vec![heartbeat],
+        })
+        .await
+        .unwrap();
+    let app = build_telemetry_router(
+        store,
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig::default(),
+    );
+    for (uri, expected) in [
+        ("/v1/fleet/agents?repo=%20&agent=%20", 1),
+        (
+            "/v1/fleet/agents?repo=%20octo/demo%20&agent=%20agent-a%20",
+            1,
+        ),
+        ("/v1/fleet/agents?repo=octo/other&agent=%20", 0),
+        ("/v1/fleet/agents?repo=%20&agent=agent-b", 0),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let fleet: FleetAgentsResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fleet.agents.len(), expected, "{uri}");
+    }
+
+    for (uri, code) in [
+        ("/v1/issues?cursor=not-a-cursor", "validation_error"),
+        ("/v1/issues?limit=invalid", "invalid_query"),
+        (
+            "/v1/issues?from=2026-12-12T00:00:00Z&to=2026-12-11T00:00:00Z",
+            "validation_error",
+        ),
+        (
+            "/v1/agents/agent-a/activity?from=2026-12-12T00:00:00Z&to=2026-12-11T00:00:00Z",
+            "invalid_query",
+        ),
+        ("/v1/kpis/active-throughput?agent=%20", "validation_error"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ApiErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.error, code, "{uri}");
+    }
 }
 
 #[tokio::test]

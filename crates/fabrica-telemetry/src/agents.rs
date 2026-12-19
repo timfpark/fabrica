@@ -1,5 +1,6 @@
 use crate::lifecycle_queries;
 use crate::merges::{MergedPrKey, MergedPrs};
+use crate::query::{normalize_filter, normalized_range};
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
@@ -96,13 +97,8 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
         query: &TimeRangeQuery,
         now: DateTime<Utc>,
     ) -> Result<AgentsSummaryResponse, TelemetryStoreError> {
-        let repo = normalize_filter(query.repo.as_deref());
-        let effective_query = TimeRangeQuery {
-            repo: repo.map(ToString::to_string),
-            agent: None,
-            from: query.from,
-            to: query.to,
-        };
+        let effective_query = normalized_range(query.repo.as_deref(), None, query.from, query.to);
+        let repo = effective_query.repo.as_deref();
 
         let fleet_states = self.store.list_fleet_agents(repo, None).await?;
         let participants = self
@@ -252,13 +248,9 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             ));
         }
 
-        let repo = normalize_filter(query.repo.as_deref());
-        let effective_query = TimeRangeQuery {
-            repo: repo.map(ToString::to_string),
-            agent: Some(agent.to_string()),
-            from: query.from,
-            to: query.to,
-        };
+        let effective_query =
+            normalized_range(query.repo.as_deref(), Some(agent), query.from, query.to);
+        let repo = effective_query.repo.as_deref();
 
         let fleet_states = crate::fleet::FleetLivenessService::new(self.store.clone())
             .list_fleet_agents(repo, Some(agent), now)
@@ -511,10 +503,6 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             next_cursor: events_page.next_cursor,
         })
     }
-}
-
-fn normalize_filter(opt: Option<&str>) -> Option<&str> {
-    opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::query::{normalized_range, validate_time_range};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     LocksHealthResponse, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
@@ -37,25 +38,8 @@ impl<S: TelemetryStore + ?Sized> LocksHealthQueryService<S> {
         &self,
         query: &TimeRangeQuery,
     ) -> Result<LocksHealthResponse, TelemetryStoreError> {
-        if let (Some(from), Some(to)) = (query.from, query.to)
-            && from > to
-        {
-            return Err(TelemetryStoreError::Validation(
-                "`from` must not be later than `to`".to_string(),
-            ));
-        }
-
-        let effective_query = TimeRangeQuery {
-            repo: query
-                .repo
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            agent: None,
-            from: query.from,
-            to: query.to,
-        };
+        validate_time_range(query.from, query.to)?;
+        let effective_query = normalized_range(query.repo.as_deref(), None, query.from, query.to);
 
         let raw_events = self
             .store
