@@ -18,8 +18,14 @@ use std::sync::LazyLock;
 use uuid::Uuid;
 
 mod revision;
+mod security_review;
 pub use revision::{
     RevisionStatus, RevisionTracker, RunnerRevision, UpdateMode, UpdateObservation,
+};
+pub use security_review::{
+    DeduplicationReason, FindingCap, FindingTarget, SecurityReviewEvent, SecurityReviewFailure,
+    SecurityReviewPhase, SecurityReviewSink, SecurityReviewSkip, VerificationCounts,
+    WatermarkBackend,
 };
 
 /// Default workflow identifier applied when a producer omits `workflow`.
@@ -55,6 +61,10 @@ impl WorkflowId {
     /// Returns the default `feature_delivery` workflow identifier.
     pub fn feature_delivery() -> Self {
         Self(DEFAULT_WORKFLOW.to_string())
+    }
+
+    pub fn security_review() -> Self {
+        Self(crate::topology::SECURITY_REVIEW_WORKFLOW.into())
     }
 
     /// Returns `true` if `s` matches `^[a-z][a-z0-9_-]*$`.
@@ -995,6 +1005,18 @@ pub fn fields_from_serialize<T: Serialize>(payload: &T) -> Map<String, Value> {
 
 /// Canonical ADR 0003 & ADR 0007 event catalog names.
 pub mod events {
+    pub const SECURITY_REVIEW_STARTED: &str = "security_review.started";
+    pub const SECURITY_REVIEW_SCAN_COMPLETED: &str = "security_review.scan_completed";
+    pub const SECURITY_REVIEW_VERIFY_COMPLETED: &str = "security_review.verify_completed";
+    pub const SECURITY_REVIEW_FINDING_FILED: &str = "security_review.finding_filed";
+    pub const SECURITY_REVIEW_FINDING_DEDUPLICATED: &str = "security_review.finding_deduplicated";
+    pub const SECURITY_REVIEW_FINDING_RATE_LIMITED: &str = "security_review.finding_rate_limited";
+    pub const SECURITY_REVIEW_FILING_BLOCKED: &str = "security_review.filing_blocked";
+    pub const SECURITY_REVIEW_WATERMARK_UPDATED: &str = "security_review.watermark_updated";
+    pub const SECURITY_REVIEW_WATERMARK_RESET: &str = "security_review.watermark_reset";
+    pub const SECURITY_REVIEW_SKIPPED: &str = "security_review.skipped";
+    pub const SECURITY_REVIEW_COMPLETED: &str = "security_review.completed";
+    pub const SECURITY_REVIEW_FAILED: &str = "security_review.failed";
     pub const DECOMPOSITION_STARTED: &str = "decomposition.started";
     pub const DECOMPOSITION_CRITIQUE_COMPLETED: &str = "decomposition.critique_completed";
     pub const DECOMPOSITION_PROPOSED: &str = "decomposition.proposed";
