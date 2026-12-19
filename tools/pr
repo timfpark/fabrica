@@ -1,0 +1,460 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly CONVENTIONAL_COMMIT_REGEX='^(feat|fix|refactor|perf|style|test|docs|build|ops|ci|chore|revert)(\([A-Za-z0-9._/-]+\))?(!)?: [^[:space:]].*$'
+readonly MAX_COMMIT_SUBJECT_LENGTH=100
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+
+REMOTE="origin"
+BASE_BRANCH=""
+COMMIT_MESSAGE=""
+COMMIT_BODIES=()
+STAGE_ALL="false"
+PR_TITLE=""
+PR_BODY=""
+PR_BODY_SET="false"
+PR_BODY_FILE=""
+PR_DRAFT="false"
+PR_LABELS=()
+DRY_RUN="false"
+
+usage() {
+  cat <<'EOF'
+Usage: tools/pr [options]
+
+Validate changes on the current feature branch, create a Conventional Commit
+when changes are present, push the branch, and open a GitHub pull request.
+
+Workflow:
+  1. Verify the repository is on a non-default feature branch
+  2. Run tools/check to validate branch, commits, and repository checks
+  3. Commit changes with a Conventional Commit message (if working tree is dirty)
+  4. Push the branch to the remote
+  5. Open a pull request (or report the existing open pull request for the branch)
+
+Options:
+  -m, --message <msg>     Conventional Commit message (required when uncommitted changes exist)
+      --commit-body <txt> Additional commit body paragraph (repeatable)
+  -a, --all               Stage all modified and untracked changes before committing
+  -t, --title <title>     Pull request title (default: commit subject or latest branch commit)
+  -b, --body <body>       Pull request body (default: generated from branch commits)
+  -F, --body-file <file>  Read pull request body from a file
+  -B, --base <branch>     Target base branch (default: repository default branch)
+  -r, --remote <name>     Git remote to push to (default: origin)
+  -l, --label <label>     Label to apply to the pull request (repeatable)
+  -d, --draft             Create the pull request as a draft
+  -n, --dry-run           Run tools/check and preview actions without modifying Git or GitHub
+  -h, --help              Show this help message and exit
+EOF
+}
+
+log() {
+  printf '%s\n' "$*"
+}
+
+err() {
+  printf 'error: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    err "Required command '${cmd}' not found in PATH."
+    exit 1
+  fi
+}
+
+resolve_default_branch() {
+  local remote_head=""
+  if remote_head="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short "refs/remotes/${REMOTE}/HEAD" 2>/dev/null)"; then
+    printf '%s\n' "${remote_head#"${REMOTE}/"}"
+    return 0
+  fi
+  if remote_head="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
+    printf '%s\n' "${remote_head#origin/}"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+is_protected_branch() {
+  local branch="$1"
+  local default_branch="$2"
+  [[ "$branch" == "$default_branch" || "$branch" == "main" || "$branch" == "master" ]]
+}
+
+resolve_base_ref() {
+  local base_branch="$1"
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/remotes/${REMOTE}/${base_branch}" >/dev/null 2>&1; then
+    printf 'refs/remotes/%s/%s\n' "$REMOTE" "$base_branch"
+    return 0
+  fi
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/${base_branch}" >/dev/null 2>&1; then
+    printf 'refs/heads/%s\n' "$base_branch"
+    return 0
+  fi
+  return 1
+}
+
+format_ref_name() {
+  local ref="$1"
+  ref="${ref#refs/remotes/}"
+  ref="${ref#refs/heads/}"
+  printf '%s\n' "$ref"
+}
+
+validate_commit_subject() {
+  local subject="$1"
+  if [[ ! "$subject" =~ $CONVENTIONAL_COMMIT_REGEX ]]; then
+    return 1
+  fi
+  if [[ ${#subject} -gt "$MAX_COMMIT_SUBJECT_LENGTH" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+has_working_tree_changes() {
+  [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]
+}
+
+has_unstaged_or_untracked() {
+  local line xy y
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    xy="${line:0:2}"
+    y="${line:1:1}"
+    if [[ "$xy" == "??" || "$y" != " " ]]; then
+      return 0
+    fi
+  done < <(git -C "$REPO_ROOT" status --porcelain)
+  return 1
+}
+
+build_default_pr_body() {
+  local base_ref="$1"
+  local pending_subject="${2:-}"
+  local subjects=()
+  local line
+
+  if [[ -n "$base_ref" ]]; then
+    while IFS= read -r line; do
+      if [[ -n "$line" ]]; then
+        subjects+=("$line")
+      fi
+    done < <(git -C "$REPO_ROOT" log --no-merges --reverse --format='%s' "${base_ref}..HEAD")
+  fi
+
+  if [[ -n "$pending_subject" ]]; then
+    subjects+=("$pending_subject")
+  fi
+
+  printf '## Summary\n\n'
+  if [[ ${#subjects[@]} -gt 0 ]]; then
+    local item
+    for item in "${subjects[@]}"; do
+      printf '* %s\n' "$item"
+    done
+  else
+    printf '* Changes from branch\n'
+  fi
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -m|--message)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        COMMIT_MESSAGE="$2"
+        shift 2
+        ;;
+      --message=*)
+        COMMIT_MESSAGE="${1#*=}"
+        shift
+        ;;
+      --commit-body)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        COMMIT_BODIES+=("$2")
+        shift 2
+        ;;
+      --commit-body=*)
+        COMMIT_BODIES+=("${1#*=}")
+        shift
+        ;;
+      -a|--all)
+        STAGE_ALL="true"
+        shift
+        ;;
+      -t|--title)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        PR_TITLE="$2"
+        shift 2
+        ;;
+      --title=*)
+        PR_TITLE="${1#*=}"
+        shift
+        ;;
+      -b|--body)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        PR_BODY="$2"
+        PR_BODY_SET="true"
+        shift 2
+        ;;
+      --body=*)
+        PR_BODY="${1#*=}"
+        PR_BODY_SET="true"
+        shift
+        ;;
+      -F|--body-file)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        PR_BODY_FILE="$2"
+        shift 2
+        ;;
+      --body-file=*)
+        PR_BODY_FILE="${1#*=}"
+        shift
+        ;;
+      -B|--base)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        BASE_BRANCH="$2"
+        shift 2
+        ;;
+      --base=*)
+        BASE_BRANCH="${1#*=}"
+        shift
+        ;;
+      -r|--remote)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        REMOTE="$2"
+        shift 2
+        ;;
+      --remote=*)
+        REMOTE="${1#*=}"
+        shift
+        ;;
+      -l|--label)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        PR_LABELS+=("$2")
+        shift 2
+        ;;
+      --label=*)
+        PR_LABELS+=("${1#*=}")
+        shift
+        ;;
+      -d|--draft)
+        PR_DRAFT="true"
+        shift
+        ;;
+      -n|--dry-run)
+        DRY_RUN="true"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        err "Unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "$PR_BODY_SET" == "true" && -n "$PR_BODY_FILE" ]]; then
+    err "Cannot specify both --body and --body-file."
+    exit 2
+  fi
+
+  if [[ -n "$PR_BODY_FILE" ]]; then
+    if [[ ! -f "$PR_BODY_FILE" ]]; then
+      err "Pull request body file not found: ${PR_BODY_FILE}"
+      exit 1
+    fi
+    PR_BODY_FILE="$(cd "$(dirname "$PR_BODY_FILE")" && pwd)/$(basename "$PR_BODY_FILE")"
+  fi
+
+  require_cmd git
+  if [[ "$DRY_RUN" != "true" ]]; then
+    require_cmd gh
+  fi
+
+  if ! git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    err "Not inside a Git repository: ${REPO_ROOT}"
+    exit 1
+  fi
+
+  local branch=""
+  if ! branch="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null)"; then
+    err "Repository is in a detached HEAD state. Check out a feature branch before opening a PR (e.g., git checkout -b feat/short-description)."
+    exit 1
+  fi
+
+  local default_branch
+  default_branch="$(resolve_default_branch)"
+  if [[ -z "$BASE_BRANCH" ]]; then
+    BASE_BRANCH="$default_branch"
+  fi
+
+  if is_protected_branch "$branch" "$default_branch" || [[ "$branch" == "$BASE_BRANCH" ]]; then
+    err "Cannot commit or open a PR from branch '${branch}'. Create a feature branch first (e.g., git checkout -b feat/short-description)."
+    exit 1
+  fi
+
+  local base_ref=""
+  if base_ref="$(resolve_base_ref "$BASE_BRANCH")"; then
+    :
+  else
+    base_ref=""
+  fi
+
+  log "Running validation checks..."
+  "${SCRIPT_DIR}/check"
+
+  local dirty="false"
+  if has_working_tree_changes; then
+    dirty="true"
+  fi
+
+  local pending_subject=""
+  if [[ "$dirty" == "true" ]]; then
+    if [[ -z "$COMMIT_MESSAGE" ]]; then
+      err "Uncommitted changes detected. Provide a Conventional Commit message with --message (-m)."
+      exit 1
+    fi
+
+    local commit_subject="${COMMIT_MESSAGE%%$'\n'*}"
+    commit_subject="${commit_subject%$'\r'}"
+    if ! validate_commit_subject "$commit_subject"; then
+      err "Commit message does not follow Conventional Commits: ${commit_subject}"
+      err "  Expected '<type>[(<scope>)][!]: <description>' (<= ${MAX_COMMIT_SUBJECT_LENGTH} chars)."
+      exit 1
+    fi
+
+    if [[ "$STAGE_ALL" != "true" ]] && has_unstaged_or_untracked; then
+      err "Working tree has unstaged or untracked changes. Stage them with 'git add' or pass '--all' (-a) to stage all changes."
+      exit 1
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+      if [[ "$STAGE_ALL" == "true" ]]; then
+        log "[dry-run] Would stage all changes (git add -A)."
+      fi
+      log "[dry-run] Would create commit: ${commit_subject}"
+      pending_subject="$commit_subject"
+    else
+      if [[ "$STAGE_ALL" == "true" ]]; then
+        git -C "$REPO_ROOT" add -A
+      fi
+
+      local commit_args=(-m "$COMMIT_MESSAGE")
+      if [[ ${#COMMIT_BODIES[@]} -gt 0 ]]; then
+        local body_part
+        for body_part in "${COMMIT_BODIES[@]}"; do
+          commit_args+=(-m "$body_part")
+        done
+      fi
+
+      git -C "$REPO_ROOT" commit "${commit_args[@]}"
+      log "Created commit: ${commit_subject}"
+    fi
+  else
+    if [[ -n "$COMMIT_MESSAGE" || ${#COMMIT_BODIES[@]} -gt 0 ]]; then
+      err "Working tree is clean; nothing to commit. Omit --message/--commit-body to push existing commits and open a PR."
+      exit 1
+    fi
+
+    if [[ -n "$base_ref" ]]; then
+      local ahead_count
+      ahead_count="$(git -C "$REPO_ROOT" rev-list --count "${base_ref}..HEAD")"
+      if [[ "$ahead_count" -eq 0 ]]; then
+        err "No uncommitted changes and no commits ahead of '$(format_ref_name "$base_ref")'."
+        exit 1
+      fi
+    fi
+  fi
+
+  if ! git -C "$REPO_ROOT" remote get-url "$REMOTE" >/dev/null 2>&1; then
+    err "Git remote '${REMOTE}' is not configured."
+    exit 1
+  fi
+
+  local resolved_title="$PR_TITLE"
+  if [[ -z "$resolved_title" ]]; then
+    if [[ -n "$pending_subject" ]]; then
+      resolved_title="$pending_subject"
+    else
+      resolved_title="$(git -C "$REPO_ROOT" log -1 --format='%s' HEAD)"
+    fi
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[dry-run] Would push branch '${branch}' to '${REMOTE}' (git push -u ${REMOTE} ${branch})."
+    local draft_note=""
+    if [[ "$PR_DRAFT" == "true" ]]; then
+      draft_note=" [draft]"
+    fi
+    log "[dry-run] Would open pull request${draft_note}: '${resolved_title}' (${branch} -> ${BASE_BRANCH})."
+    if [[ ${#PR_LABELS[@]} -gt 0 ]]; then
+      local labels_joined
+      labels_joined="$(IFS=,; printf '%s' "${PR_LABELS[*]}")"
+      log "[dry-run] Would apply labels: ${labels_joined}"
+    fi
+    return 0
+  fi
+
+  log "Pushing branch '${branch}' to '${REMOTE}'..."
+  git -C "$REPO_ROOT" push -u "$REMOTE" "$branch"
+
+  local existing_pr_url=""
+  existing_pr_url="$(
+    cd "$REPO_ROOT"
+    gh pr list --head "$branch" --state open --json url --jq '.[0].url // empty'
+  )"
+
+  if [[ -n "$existing_pr_url" ]]; then
+    log "Pull request already open for branch '${branch}': ${existing_pr_url}"
+    return 0
+  fi
+
+  local pr_args=(pr create --base "$BASE_BRANCH" --head "$branch" --title "$resolved_title")
+
+  if [[ -n "$PR_BODY_FILE" ]]; then
+    pr_args+=(--body-file "$PR_BODY_FILE")
+  elif [[ "$PR_BODY_SET" == "true" ]]; then
+    pr_args+=(--body "$PR_BODY")
+  else
+    local generated_body
+    generated_body="$(build_default_pr_body "$base_ref")"
+    pr_args+=(--body "$generated_body")
+  fi
+
+  if [[ "$PR_DRAFT" == "true" ]]; then
+    pr_args+=(--draft)
+  fi
+
+  if [[ ${#PR_LABELS[@]} -gt 0 ]]; then
+    local label
+    for label in "${PR_LABELS[@]}"; do
+      pr_args+=(--label "$label")
+    done
+  fi
+
+  log "Creating pull request (${branch} -> ${BASE_BRANCH})..."
+  local pr_url
+  pr_url="$(
+    cd "$REPO_ROOT"
+    gh "${pr_args[@]}"
+  )"
+  log "Created pull request: ${pr_url}"
+}
+
+main "$@"

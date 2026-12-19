@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.merge_group.head_sha || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # Empty on PRs and pushes, preserving checkout's default ref and SHA.
+          ref: ${{ github.event.merge_group.head_sha }}
+          # Full history lets tools/check resolve origin/main and validate PR commits.
+          fetch-depth: 0
+
+      - &verify-merge-group
+        name: Verify merge group checkout
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [[ "$actual" != "$GROUP_SHA" || "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checked out $actual, expected merge group $GROUP_SHA and event SHA $GITHUB_SHA"
+            exit 1
+          fi
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+
+      - name: Run repository checks
+        run: ./tools/check --skip-rust --skip-webapp
+
+  webapp:
+    name: Webapp validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+      - *verify-merge-group
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci --no-audit --no-fund
+
+      - name: Check OpenAPI generated types
+        working-directory: webapp
+        run: npm run api:check
+
+      - name: Check formatting
+        working-directory: webapp
+        run: npm run format:check
+
+      - name: Run linter
+        working-directory: webapp
+        run: npm run lint
+
+      - name: Run typecheck
+        working-directory: webapp
+        run: npm run typecheck
+
+      - name: Run unit tests
+        working-directory: webapp
+        run: npm run test
+
+      - name: Build production bundle
+        working-directory: webapp
+        run: npm run build
+
+      - name: Upload webapp dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-fmt:
+    name: Rust formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *verify-merge-group
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  rust-clippy:
+    name: Rust clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *verify-merge-group
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "clippy"
+
+      - name: Run clippy (headless)
+        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+
+      - name: Check fabrica-core and its tests in isolation
+        run: cargo check --locked -p fabrica-core --all-targets
+
+  rust-test:
+    name: Rust build & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fabrica_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d fabrica_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - *checkout
+      - *verify-merge-group
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "test"
+
+      - name: Build workspace (headless)
+        run: cargo build --workspace --no-default-features --locked
+
+      - name: Test workspace (headless)
+        env:
+          FABRICA_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/fabrica_test
+        run: cargo test --workspace --no-default-features --locked
+
+  rust-embed-ui:
+    name: Rust embedded UI verification
+    needs: [webapp]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *verify-merge-group
+
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "embed-ui"
+
+      - name: Run clippy with embedded UI
+        run: cargo clippy -p fabrica-telemetry-api --all-targets --locked -- -D warnings
+
+      - name: Test fabrica-telemetry-api with embedded UI
+        run: cargo test -p fabrica-telemetry-api --locked
+
+  webapp-e2e:
+    name: Webapp browser E2E
+    needs: [webapp]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *verify-merge-group
+
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        working-directory: webapp
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "webapp-e2e"
+
+      - name: Build fabrica-telemetry-api with embedded UI
+        run: cargo build -p fabrica-telemetry-api --features embed-ui --locked
+
+      - name: Run Playwright E2E suite
+        working-directory: webapp
+        env:
+          FABRICA_TELEMETRY_API_BIN: ${{ github.workspace }}/target/debug/fabrica-telemetry-api
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-artifacts
+          path: |
+            webapp/test-results
+            webapp/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7

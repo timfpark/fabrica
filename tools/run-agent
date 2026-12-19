@@ -1,0 +1,626 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Development-time self-updating supervisor for running local Fabrica Issue Agents.
+#
+# Watches `origin/main` at safe phase/idle boundaries via `fabrica run --exit-on-main-update`:
+# when `main` advances, `fabrica` finishes its current phase, exits with code 75, and this
+# wrapper acquires a local update lock, builds the fetched commit in a detached worktree,
+# and restarts from an immutable per-SHA release binary.
+#
+# Designed to be self-contained and removable once deployments switch to versioned releases.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+
+readonly UPDATE_AVAILABLE_EXIT_CODE=75
+readonly DUPLICATE_INSTANCE_EXIT_CODE=78
+readonly MAX_CACHED_BINS=5
+
+AGENT_NAME=""
+REMOTE="origin"
+BRANCH=""
+NO_PULL="false"
+RETRY_DELAY=10
+MAX_RUNS=0
+FORWARDED_ARGS=()
+USER_PASSED_ONCE="false"
+FORWARDED_REPO=""
+
+STOP_REQUESTED=0
+CHILD_PID=""
+LOCK_DIR=""
+LOCK_HELD=0
+BUILD_WORKTREE=""
+TEMP_DIRTY_BIN=""
+
+usage() {
+  cat <<'EOF'
+Usage: tools/run-agent [options] [-- <fabrica run args...>]
+
+Run a local Fabrica Issue Agent with automatic `main` updates between phases.
+
+Each time `origin/main` advances, the agent finishes its current phase (or idle poll),
+exits with code 75, and this wrapper fetches `main`, builds an isolated per-SHA
+release binary, and restarts the agent without interrupting in-flight work. Multiple
+concurrent agents may run from the same checkout safely.
+
+Wrapper options:
+  --agent <name>         Load pooled agent env via the staged fabrica binary (`pool env`)
+  --remote <name>        Git remote to fetch from (default: origin)
+  --branch <name>        Git branch to fetch (default: default branch, usually `main`)
+  --no-pull              Build the local checkout instead; disable automatic updates
+  --retry-delay <secs>   Delay before retrying after a non-zero exit (default: 10)
+  --max-runs <n>         Stop after <n> agent runs (0 = unlimited, default: 0)
+  -h, --help             Show this help text
+
+Any unrecognized options (or options after `--`) are forwarded verbatim to `fabrica run`.
+
+Examples:
+  ./tools/run-agent --agent beatriz --log-format pretty
+  eval "$(./tools/cli pool env --name alejandro)" && ./tools/run-agent --log-format pretty
+  ./tools/run-agent --agent beatriz -- --repo owner/name --log-format json
+EOF
+}
+
+log() {
+  printf '[run-agent] %s\n' "$*" >&2
+}
+
+err() {
+  printf '[run-agent] error: %s\n' "$*" >&2
+}
+
+ensure_cargo_in_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+  if [[ -x "${cargo_bin}/cargo" ]]; then
+    export PATH="${cargo_bin}:${PATH}"
+  fi
+}
+
+require_non_negative_int() {
+  local flag="$1"
+  local val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    err "${flag} must be a non-negative integer (got '${val}')."
+    exit 1
+  fi
+}
+
+resolve_default_branch() {
+  local remote_head=""
+  if remote_head="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short "refs/remotes/${REMOTE}/HEAD" 2>/dev/null)"; then
+    printf '%s\n' "${remote_head#${REMOTE}/}"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+release_update_lock() {
+  if [[ -n "$BUILD_WORKTREE" ]]; then
+    if ! git -C "$REPO_ROOT" worktree remove --force "$BUILD_WORKTREE"; then
+      err "Could not remove build worktree ${BUILD_WORKTREE}; inspect with 'git worktree list' before manual cleanup."
+    fi
+    BUILD_WORKTREE=""
+  fi
+  if [[ "$LOCK_HELD" -eq 1 && -n "$LOCK_DIR" ]]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+
+cleanup_temp_dirty_bin() {
+  if [[ -n "$TEMP_DIRTY_BIN" ]]; then
+    rm -f "$TEMP_DIRTY_BIN" 2>/dev/null || true
+    TEMP_DIRTY_BIN=""
+  fi
+}
+
+cleanup() {
+  release_update_lock
+  cleanup_temp_dirty_bin
+}
+
+handle_signal() {
+  local sig="$1"
+  STOP_REQUESTED=1
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    log "Received SIG${sig}; forwarding to fabrica (pid ${CHILD_PID})..."
+    kill "-${sig}" "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+
+acquire_update_lock() {
+  local git_common_dir=""
+  if ! git_common_dir="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null)" || [[ -z "$git_common_dir" ]]; then
+    err "Failed to locate Git common directory for ${REPO_ROOT}."
+    return 1
+  fi
+  if [[ "$git_common_dir" != /* ]]; then
+    git_common_dir="${REPO_ROOT}/${git_common_dir}"
+  fi
+  LOCK_DIR="${git_common_dir}/fabrica-run-agent-update.lock"
+
+  local logged_wait=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      return 1
+    fi
+
+    if [[ -f "${LOCK_DIR}/pid" ]]; then
+      local holder_pid=""
+      holder_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+      if [[ -n "$holder_pid" && "$holder_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$holder_pid" 2>/dev/null; then
+        log "Removing stale update lock from dead pid ${holder_pid}."
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        continue
+      fi
+    fi
+
+    if [[ "$logged_wait" -eq 0 ]]; then
+      log "Waiting for another local agent's fetch/build lock..."
+      logged_wait=1
+    fi
+    sleep 1
+  done
+
+  LOCK_HELD=1
+  if ! printf '%s\n' "$$" > "${LOCK_DIR}/pid"; then
+    release_update_lock
+    return 1
+  fi
+  return 0
+}
+
+prune_cached_bins() {
+  local cache_dir="$1"
+  local keep_bin="$2"
+  local existing=()
+  local file
+  while IFS= read -r file; do
+    if [[ -n "$file" ]]; then
+      existing+=("$file")
+    fi
+  done < <(ls -1t "${cache_dir}"/fabrica-* 2>/dev/null | grep -v -- '-dirty-' | grep -v '\.tmp\.' || true)
+
+  if [[ ${#existing[@]} -le "$MAX_CACHED_BINS" ]]; then
+    return 0
+  fi
+
+  local idx
+  for (( idx = MAX_CACHED_BINS; idx < ${#existing[@]}; idx++ )); do
+    if [[ "${existing[$idx]}" != "$keep_bin" ]]; then
+      rm -f "${existing[$idx]}" 2>/dev/null || true
+    fi
+  done
+}
+
+binary_matches_sha() {
+  local bin_path="$1"
+  local expected_sha="$2"
+  local version_out=""
+  if ! version_out="$("$bin_path" version 2>/dev/null)"; then
+    return 1
+  fi
+  local first_line="${version_out%%$'\n'*}"
+  [[ "$first_line" == *"(${expected_sha},"* ]]
+}
+
+# Outputs two values via global variables: STAGED_BIN and BASELINE_SHA.
+# Note: called inside `if ! prepare_binary; then`, where Bash disables `set -e`,
+# so every fallible command below is checked explicitly.
+prepare_binary() {
+  STAGED_BIN=""
+  BASELINE_SHA=""
+
+  if ! acquire_update_lock; then
+    return 1
+  fi
+
+  local status=0
+  prepare_locked || status=$?
+  release_update_lock
+  return "$status"
+}
+
+prepare_locked() {
+  local head_sha="" short_sha="" dirty_after=""
+  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  if [[ "$NO_PULL" == "true" ]]; then
+    if ! head_sha="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{commit}')" ||
+       ! dirty_after="$(git -C "$REPO_ROOT" status --porcelain)"; then
+      err "Cannot verify local checkout for --no-pull; check HEAD and working tree."
+      return 1
+    fi
+  else
+    # Neither another fetch's FETCH_HEAD nor a stale tracking ref identifies our build.
+    local fetched_ref="refs/fabrica/run-agent/source"
+    if ! git check-ref-format "refs/heads/${BRANCH}" ||
+       ! GIT_TERMINAL_PROMPT=0 git -C "$REPO_ROOT" fetch --no-write-fetch-head --no-tags \
+         --no-prune --no-recurse-submodules --refmap= -- "$REMOTE" \
+         "+refs/heads/${BRANCH}:${fetched_ref}" >/dev/null 2>&1; then
+      err "git fetch ${REMOTE} ${BRANCH} failed; check the remote, branch, connectivity and Git credentials. Not starting a local fallback."
+      return 1
+    fi
+    if ! head_sha="$(git -C "$REPO_ROOT" rev-parse --verify "${fetched_ref}^{commit}")"; then
+      err "Cannot verify fetched ${REMOTE}/${BRANCH} as a commit; check the remote branch."
+      return 1
+    fi
+    # Never consume Cargo outputs or cached binaries from interactive or --no-pull builds.
+    target_dir="${CARGO_TARGET_DIR:-${LOCK_DIR%/*}}/fabrica-run-agent"
+  fi
+  short_sha="${head_sha:0:12}"
+  if [[ "$target_dir" != /* ]]; then
+    target_dir="${PWD}/${target_dir}"
+  fi
+
+  local release_bin
+  if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+    release_bin="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica"
+  else
+    release_bin="${target_dir}/release/fabrica"
+  fi
+
+  local cache_dir="${target_dir}/fabrica-agent-bins"
+  if ! mkdir -p "$cache_dir"; then
+    err "Failed to create binary cache directory: ${cache_dir}"
+    return 1
+  fi
+
+  cleanup_temp_dirty_bin
+
+  local cached_bin="${cache_dir}/fabrica-${short_sha}"
+  local use_cached=0
+  if [[ -z "$dirty_after" && -x "$cached_bin" ]]; then
+    if binary_matches_sha "$cached_bin" "$short_sha"; then
+      use_cached=1
+    else
+      log "Cached binary ${cached_bin} does not match commit ${short_sha}; removing and rebuilding..."
+      rm -f "$cached_bin" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$use_cached" -eq 1 ]]; then
+    STAGED_BIN="$cached_bin"
+    log "Using cached release binary for ${short_sha}."
+  else
+    local build_root="$REPO_ROOT"
+    if [[ "$NO_PULL" == "false" ]]; then
+      if ! build_root="$(mktemp -d "${TMPDIR:-/tmp}/fabrica-run-agent.XXXXXX")"; then
+        err "Cannot allocate a temporary build directory; check temporary storage."
+        return 1
+      fi
+      if ! git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --quiet --detach "$build_root" "$head_sha"; then
+        rmdir "$build_root" 2>/dev/null || true
+        err "Cannot create detached worktree for ${head_sha}; check disk space and 'git worktree list'."
+        return 1
+      fi
+      BUILD_WORKTREE="$build_root"
+      local checked_out="" changes=""
+      if ! checked_out="$(git -C "$build_root" rev-parse --verify HEAD)" || [[ "$checked_out" != "$head_sha" ]] ||
+         ! changes="$(git -C "$build_root" status --porcelain)" || [[ -n "$changes" ]]; then
+        err "Expected a clean worktree at ${head_sha}; inspect Git checkout filters."
+        return 1
+      fi
+    fi
+    log "Building fabrica release binary for ${short_sha}${dirty_after:+ (dirty)}..."
+    if ! (
+      # Rustup selects the toolchain from the working directory, not --manifest-path.
+      cd "$build_root" || exit 1
+      CARGO_TARGET_DIR="$target_dir" FABRICA_GIT_SHA="$short_sha" cargo build \
+        --release \
+        --manifest-path "${build_root}/Cargo.toml" \
+        --package fabrica-runner \
+        --bin fabrica
+    ) >&2; then
+      err "cargo build failed for ${head_sha}; check the toolchain and Cargo diagnostics above. Not launching a stale binary."
+      return 1
+    fi
+
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      return 1
+    fi
+
+    if [[ ! -x "$release_bin" ]]; then
+      err "Built CLI binary not found or not executable: ${release_bin}"
+      return 1
+    fi
+
+    local tmp="${cached_bin}.tmp.$$"
+    if ! cp "$release_bin" "$tmp" || ! chmod 0755 "$tmp"; then
+      rm -f "$tmp"
+      err "Failed to stage release binary: ${tmp}"
+      return 1
+    fi
+    if ! binary_matches_sha "$tmp" "$short_sha"; then
+      rm -f "$tmp"
+      err "Built binary ${release_bin} did not report expected commit ${short_sha}; refusing to cache."
+      return 1
+    fi
+
+    if [[ -z "$dirty_after" ]]; then
+      if ! mv -f "$tmp" "$cached_bin"; then
+        rm -f "$tmp" 2>/dev/null || true
+        err "Failed to stage cached release binary: ${cached_bin}"
+        return 1
+      fi
+      prune_cached_bins "$cache_dir" "$cached_bin"
+      STAGED_BIN="$cached_bin"
+    else
+      TEMP_DIRTY_BIN="${cache_dir}/fabrica-${short_sha}-dirty-$$"
+      if ! mv -f "$tmp" "$TEMP_DIRTY_BIN"; then
+        rm -f "$tmp"
+        cleanup_temp_dirty_bin
+        err "Failed to stage dirty release binary."
+        return 1
+      fi
+      STAGED_BIN="$TEMP_DIRTY_BIN"
+    fi
+  fi
+
+  if [[ "$NO_PULL" == "false" ]]; then
+    log "Verified ${REMOTE}/${BRANCH} at ${head_sha}: ${STAGED_BIN}"
+    if [[ "$USER_PASSED_ONCE" == "false" ]]; then
+      BASELINE_SHA="$head_sha"
+    fi
+  fi
+
+  return 0
+}
+
+parse_args() {
+  local passthrough=0
+  while [[ $# -gt 0 ]]; do
+    if [[ "$passthrough" -eq 1 ]]; then
+      if [[ "$1" == "--once" ]]; then
+        USER_PASSED_ONCE="true"
+      elif [[ "$1" == "--repo" && $# -ge 2 ]]; then
+        FORWARDED_REPO="$2"
+      elif [[ "$1" == --repo=* ]]; then
+        FORWARDED_REPO="${1#--repo=}"
+      fi
+      FORWARDED_ARGS+=("$1")
+      shift
+      continue
+    fi
+
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --agent)
+        if [[ $# -lt 2 ]]; then
+          err "--agent requires a value."
+          exit 1
+        fi
+        AGENT_NAME="$2"
+        shift 2
+        ;;
+      --agent=*)
+        AGENT_NAME="${1#--agent=}"
+        shift
+        ;;
+      --remote)
+        if [[ $# -lt 2 ]]; then
+          err "--remote requires a value."
+          exit 1
+        fi
+        REMOTE="$2"
+        shift 2
+        ;;
+      --remote=*)
+        REMOTE="${1#--remote=}"
+        shift
+        ;;
+      --branch)
+        if [[ $# -lt 2 ]]; then
+          err "--branch requires a value."
+          exit 1
+        fi
+        BRANCH="$2"
+        shift 2
+        ;;
+      --branch=*)
+        BRANCH="${1#--branch=}"
+        shift
+        ;;
+      --no-pull)
+        NO_PULL="true"
+        shift
+        ;;
+      --retry-delay)
+        if [[ $# -lt 2 ]]; then
+          err "--retry-delay requires a value."
+          exit 1
+        fi
+        require_non_negative_int "--retry-delay" "$2"
+        RETRY_DELAY="$2"
+        shift 2
+        ;;
+      --retry-delay=*)
+        RETRY_DELAY="${1#--retry-delay=}"
+        require_non_negative_int "--retry-delay" "$RETRY_DELAY"
+        shift
+        ;;
+      --max-runs)
+        if [[ $# -lt 2 ]]; then
+          err "--max-runs requires a value."
+          exit 1
+        fi
+        require_non_negative_int "--max-runs" "$2"
+        MAX_RUNS="$2"
+        shift 2
+        ;;
+      --max-runs=*)
+        MAX_RUNS="${1#--max-runs=}"
+        require_non_negative_int "--max-runs" "$MAX_RUNS"
+        shift
+        ;;
+      --)
+        passthrough=1
+        shift
+        ;;
+      --once)
+        USER_PASSED_ONCE="true"
+        FORWARDED_ARGS+=("$1")
+        shift
+        ;;
+      --repo)
+        if [[ $# -ge 2 ]]; then
+          FORWARDED_REPO="$2"
+          FORWARDED_ARGS+=("$1" "$2")
+          shift 2
+        else
+          FORWARDED_ARGS+=("$1")
+          shift
+        fi
+        ;;
+      --repo=*)
+        FORWARDED_REPO="${1#--repo=}"
+        FORWARDED_ARGS+=("$1")
+        shift
+        ;;
+      *)
+        FORWARDED_ARGS+=("$1")
+        shift
+        ;;
+    esac
+  done
+}
+
+sleep_interruptible() {
+  local remaining="$1"
+  while [[ "$remaining" -gt 0 && "$STOP_REQUESTED" -eq 0 ]]; do
+    sleep 1
+    remaining=$((remaining - 1))
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  if ! command -v git >/dev/null 2>&1; then
+    err "Required command 'git' not found in PATH."
+    exit 1
+  fi
+  ensure_cargo_in_path
+  if ! command -v cargo >/dev/null 2>&1; then
+    err "Required command 'cargo' (Rust toolchain) not found in PATH."
+    exit 1
+  fi
+
+  if [[ -z "$BRANCH" ]]; then
+    BRANCH="$(resolve_default_branch)"
+  fi
+
+  trap cleanup EXIT
+  trap 'handle_signal INT' INT
+  trap 'handle_signal TERM' TERM
+
+  local runs=0
+  while [[ "$STOP_REQUESTED" -eq 0 ]]; do
+    if ! prepare_binary; then
+      if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+        break
+      fi
+      log "Binary preparation failed; retrying in ${RETRY_DELAY}s..."
+      sleep_interruptible "$RETRY_DELAY"
+      continue
+    fi
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      break
+    fi
+
+    local agent_exports=""
+    if [[ -n "$AGENT_NAME" ]]; then
+      local env_cmd=("$STAGED_BIN" pool env --name "$AGENT_NAME")
+      if [[ -n "$FORWARDED_REPO" ]]; then
+        env_cmd+=(--repo "$FORWARDED_REPO")
+      fi
+      if ! agent_exports="$("${env_cmd[@]}")"; then
+        err "Failed to load pooled credentials for agent '${AGENT_NAME}' via $(basename "$STAGED_BIN")."
+        exit 1
+      fi
+      log "Loaded pooled credentials for agent '${AGENT_NAME}' via $(basename "$STAGED_BIN")."
+    fi
+
+    local cmd=("$STAGED_BIN" run)
+    if [[ -n "$BASELINE_SHA" ]]; then
+      cmd+=(
+        --exit-on-main-update
+        --update-baseline-sha "$BASELINE_SHA"
+        --update-repo-dir "$REPO_ROOT"
+      )
+    fi
+    if [[ ${#FORWARDED_ARGS[@]} -gt 0 ]]; then
+      cmd+=("${FORWARDED_ARGS[@]}")
+    fi
+
+    runs=$((runs + 1))
+    log "Starting agent run #${runs} ($(basename "$STAGED_BIN"))..."
+
+    if [[ -n "$AGENT_NAME" ]]; then
+      (
+        trap - EXIT INT TERM
+        eval "$agent_exports"
+        exec "${cmd[@]}"
+      ) &
+    else
+      "${cmd[@]}" &
+    fi
+    CHILD_PID=$!
+
+    local exit_code=0
+    while true; do
+      if wait "$CHILD_PID"; then
+        exit_code=0
+        break
+      else
+        exit_code=$?
+        if kill -0 "$CHILD_PID" 2>/dev/null; then
+          # `wait` was interrupted by a trapped signal; keep waiting for child to exit cleanly.
+          continue
+        fi
+        break
+      fi
+    done
+    CHILD_PID=""
+
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      log "Stopped cleanly after signal."
+      exit 0
+    fi
+
+    if [[ "$MAX_RUNS" -gt 0 && "$runs" -ge "$MAX_RUNS" ]]; then
+      log "Reached --max-runs (${MAX_RUNS}); exiting with status ${exit_code}."
+      exit "$exit_code"
+    fi
+
+    if [[ "$exit_code" -eq "$UPDATE_AVAILABLE_EXIT_CODE" ]]; then
+      log "Update requested; fetching ${REMOTE}/${BRANCH} and verifying the release before restart..."
+      continue
+    fi
+
+    if [[ "$exit_code" -eq "$DUPLICATE_INSTANCE_EXIT_CODE" ]]; then
+      err "Duplicate runner instance detected (exit code ${DUPLICATE_INSTANCE_EXIT_CODE}); exiting without retry."
+      exit "$exit_code"
+    fi
+
+    if [[ "$exit_code" -eq 0 ]]; then
+      log "Agent exited cleanly (status 0)."
+      exit 0
+    fi
+
+    log "Agent exited with status ${exit_code}; retrying in ${RETRY_DELAY}s..."
+    sleep_interruptible "$RETRY_DELAY"
+  done
+}
+
+main "$@"

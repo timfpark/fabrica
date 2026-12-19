@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fabrica-core",
+    "crates/fabrica-git",
+    "crates/fabrica-github",
+    "crates/fabrica-observability",
+    "crates/fabrica-copilot",
+    "crates/fabrica-agent",
+    "crates/fabrica-stage-decomposition",
+    "crates/fabrica-telemetry",
+    "crates/fabrica-telemetry-api",
+    "crates/fabrica-runner",
+    "crates/fabrica-telemetry-sqlite",
+    "crates/fabrica-telemetry-postgres",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT"
+repository = "https://github.com/timfpark/fabrica"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+fabrica-agent = { path = "crates/fabrica-agent" }
+fabrica-copilot = { path = "crates/fabrica-copilot" }
+fabrica-core = { path = "crates/fabrica-core" }
+fabrica-git = { path = "crates/fabrica-git" }
+fabrica-github = { path = "crates/fabrica-github" }
+fabrica-observability = { path = "crates/fabrica-observability" }
+fabrica-stage-decomposition = { path = "crates/fabrica-stage-decomposition" }
+fabrica-telemetry = { path = "crates/fabrica-telemetry" }
+fabrica-telemetry-postgres = { path = "crates/fabrica-telemetry-postgres" }
+fabrica-telemetry-sqlite = { path = "crates/fabrica-telemetry-sqlite" }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false }
+globset = "0.4"
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+mime = "0.3"
+process-wrap = { version = "8", default-features = false, features = ["tokio1", "process-session"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rust-embed = { version = "8", features = ["debug-embed", "mime-guess"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+sqlx-core = { version = "0.8", default-features = false }
+sqlx-postgres = { version = "0.8", default-features = false }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+url = "2"
+utoipa = { version = "5", features = ["chrono"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }

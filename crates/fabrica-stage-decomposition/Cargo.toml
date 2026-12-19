@@ -1,0 +1,21 @@
+[package]
+name = "fabrica-stage-decomposition"
+description = "Read-only single-issue decomposition planning and independent critique"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[package.metadata.fabrica]
+kind = "implementation"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabrica-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
