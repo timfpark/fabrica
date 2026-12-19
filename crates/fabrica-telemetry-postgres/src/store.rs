@@ -4,16 +4,16 @@ use crate::projection::{
     runner_state_as_str,
 };
 use crate::query::{
-    EventsCursor, ISSUE_LIFECYCLE_SELECT, IssuesCursor, build_get_issue_lifecycles_batch_query,
+    EventsCursor, ISSUE_LIFECYCLE_SELECT, build_get_issue_lifecycles_batch_query,
     build_list_agent_events_query, build_list_events_after_seq_query,
     build_list_events_by_names_query, build_list_events_for_work_items_query,
     build_list_fleet_agents_query, build_list_issue_lifecycles_query,
     build_list_issue_participants_query, build_list_merged_issue_throughput_records_query,
-    build_query_execution_baselines_query, decode_events_cursor, decode_issues_cursor,
-    issue_role_as_str, issue_status_as_str, log_level_as_str, metric_kind_as_str,
-    normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
-    row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
-    row_to_merged_issue_throughput_record, row_to_stored_event, u32_to_i32, u64_to_i64,
+    build_query_execution_baselines_query, decode_events_cursor, issue_role_as_str,
+    issue_status_as_str, log_level_as_str, metric_kind_as_str, normalize_page_limit,
+    row_to_execution_baseline, row_to_fleet_state, row_to_github_timeline_event,
+    row_to_issue_lifecycle, row_to_issue_participant, row_to_merged_issue_throughput_record,
+    row_to_stored_event, u32_to_i32, u64_to_i64,
 };
 use crate::topology;
 use crate::watermark::acquire_ingest_seq_lock;
@@ -28,10 +28,11 @@ use fabrica_core::telemetry_api::{
     EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch,
     GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
     IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
+    IssuesQuery, LegacyIssuesCursor, MergedIssueThroughputRecord, ObservedWorkflow,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
+    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
+    UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -1673,7 +1674,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(async move {
             let limit = normalize_page_limit(pagination.limit);
             let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-            let cursor = decode_issues_cursor(pagination)?;
+            let cursor = query.decode_cursor(pagination, LegacyIssuesCursor::Base64Json)?;
 
             let key_columns = keys.map(issue_key_columns).transpose()?;
             let mut qb =
@@ -1682,34 +1683,11 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to list_issue_lifecycles: {e}"))
             })?;
 
-            let mut issues: Vec<IssueLifecycleSummary> = rows
+            let issues: Vec<IssueLifecycleSummary> = rows
                 .iter()
                 .map(row_to_issue_lifecycle)
                 .collect::<Result<_, _>>()?;
-            let has_more = issues.len() > limit;
-            if has_more {
-                issues.truncate(limit);
-            }
-            let next_cursor = if has_more {
-                issues
-                    .last()
-                    .map(|last| -> Result<String, TelemetryStoreError> {
-                        Ok(IssuesCursor {
-                            updated_at: last.effective_recency_at(),
-                            repo: last.repo.clone(),
-                            issue_number: u64_to_i64(last.issue_number, "issue_number")?,
-                        }
-                        .encode())
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-
-            Ok(IssuesListResponse {
-                issues,
-                next_cursor,
-            })
+            query.finish_page(issues, limit)
         })
     }
 

@@ -31,6 +31,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 
+mod issues_cursor;
+pub use issues_cursor::{IssuesCursor, LegacyIssuesCursor};
+
 /// Type alias for boxed async port futures in `fabrica-core` (keeps the contract crate
 /// free of Tokio runtime dependencies).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -602,6 +605,8 @@ pub enum IssueEscalationFilter {
 pub struct IssuesQuery {
     #[serde(flatten)]
     pub range: TimeRangeQuery,
+    #[serde(default)]
+    pub sort: IssuesSortMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statuses: Vec<IssueLifecycleStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
