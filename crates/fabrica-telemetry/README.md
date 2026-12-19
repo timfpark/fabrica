@@ -69,10 +69,31 @@ estimated_reading_time: 1
   * `kpis::active` serves [GET /v1/kpis/active-throughput](../../docs/operations.md#active-throughput) independently of the legacy lifecycle clock. It computes clipped UTC buckets, trailing ratios and revision-bound contributor pages from one bounded read.
 * `locks`: Read-only analytical query service for `GET /v1/locks/health` (acquisitions, contention events/rate, stale lock deletions, acquire exhaustion counts, conflict retries, and `lock_wait_ms`/`lock_hold_ms` distributions) across single-repo and all-repo scopes.
 * `reviews`: Read-only analytical query service for `GET /v1/reviews/effectiveness` aggregating peer review findings, dispositions (`fixed`, `disputed`, `deferred`), first-pass approval rate, mean rework rounds, and `review_queue_wait_ms` distributions grouped by `(author_model, reviewer_model)`.
-* `http`: Axum HTTP router and bearer-token authentication middleware implementing `/v1/health`, `/v1/ingest/*`, `/v1/fleet/agents`, `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{issue_number}/timeline`, `/v1/kpis/summary`, `/v1/kpis/throughput`, `/v1/locks/health`, `/v1/reviews/effectiveness`, `/v1/baselines/commands`, `/v1/baselines/ci`, and `/v1/stream/events` per ADRs 0007, 0008, and 0018. These handlers use private typed extractors (`ApiQuery`, `ApiPath`, `ApiJson`, and `ApiText`) instead of bare Axum `Query`/`Path`/`Json`/`String` extractors so every query, path, and body rejection returns `application/json` `ApiErrorResponse` (`invalid_query`, `invalid_path`, or `invalid_body` with preserved 4xx status codes). The optional webhook route reads raw bytes and returns the same error envelope.
+* `http`: [Router, shared state and public imports](./src/http.rs), [bearer-token policy](./src/http/auth.rs) and [typed extractors and JSON errors](./src/http/extract.rs). See [HTTP endpoints](#http-endpoints).
 * `ui`: Embedded web UI static asset and SPA fallback handler (`UiAssetSource`) enforcing immutable `/assets/*` caching, `no-cache` SPA fallback preserving percent-encoded `[bot]` and dotted routes, missing-asset / static-extension 404s, `/v1/*` JSON 404 isolation, and ADR 0008 security headers.
 * `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay, [snapshot recovery](#sse-reconnect-and-resync-semantics), and periodic `stream.heartbeat` keep-alives.
 * `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and SSE component schemas per ADR 0009.
+
+## HTTP endpoints
+
+Start at the route in [http.rs](./src/http.rs). The same handler name appears in [OpenAPI registration](./src/openapi.rs).
+Each adapter below groups its HTTP request types, `utoipa` declarations and calls to the service.
+
+| Route under `/v1`                                              | Adapter                                                      | Service                                                                                    |
+| -------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `/health`, `/locks/health`                                     | [Health](./src/http/health.rs)                               | Storage schema and repo sync providers, [locks](./src/locks.rs)                            |
+| `/ingest/events`, `/ingest/metrics`, `/ingest/ndjson`          | [Batch decoding and rejection windows](./src/http/ingest.rs) | [Ingestion](./src/ingestion.rs)                                                            |
+| `/webhooks/github` (optional)                                  | [Signed raw body](./src/http/github_webhook.rs)              | [Webhook normalization](./src/webhook.rs)                                                  |
+| `/fleet/agents`, `/agents`, `/agents/{agent}/activity`         | [Agents](./src/http/agents.rs)                               | [Fleet](./src/fleet.rs), [agent analytics](./src/agents.rs)                                |
+| `/issues`, `/issues/{issue_number}/timeline`                   | [Issues](./src/http/issues.rs)                               | [Issue queries](./src/issues.rs)                                                           |
+| `/kpis/summary`, `/kpis/throughput`, `/kpis/active-throughput` | [KPIs](./src/http/kpis.rs)                                   | [KPI queries](./src/kpis.rs), [active throughput and its query type](./src/kpis/active.rs) |
+| `/reviews/effectiveness`                                       | [Reviews](./src/http/reviews.rs)                             | [Review effectiveness](./src/reviews.rs)                                                   |
+| `/baselines/commands`, `/baselines/ci`                         | [Baselines](./src/http/baselines.rs)                         | [Baseline queries](./src/baselines.rs)                                                     |
+| `/stream/events`                                               | [SSE](./src/http/stream.rs)                                  | [Stream engine](./src/stream.rs)                                                           |
+
+[Shared query helpers](./src/query.rs) trim optional filters, normalize cursors and check inclusive bounds without depending on Axum.
+Services retain their own scope and validation rules. For example, inverted issue recency bounds produce `validation_error`, while the roster rejects them as `invalid_query`.
+Active throughput uses a half-open interval and rejects blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
 
 ## Private unit tests
 

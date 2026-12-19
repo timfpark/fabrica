@@ -12,6 +12,7 @@ mod lifecycle_queries;
 pub mod locks;
 mod merges;
 pub mod openapi;
+mod query;
 pub mod reconciler;
 pub mod reviews;
 pub mod stream;
