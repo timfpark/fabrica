@@ -51,6 +51,8 @@ mod active_throughput;
 mod activity_spend;
 #[path = "store_conformance/merge_ci.rs"]
 mod merge_ci;
+#[path = "store_conformance/requirement_cost.rs"]
+mod requirement_cost;
 #[path = "store_conformance/webhook_api.rs"]
 mod webhook_api;
 #[path = "store_conformance/webhooks.rs"]

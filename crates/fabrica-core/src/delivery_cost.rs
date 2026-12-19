@@ -119,16 +119,10 @@ pub(crate) struct Invocation<'a> {
     pub(crate) conflict: bool,
 }
 
-pub(crate) fn model(record: &LogRecord) -> Option<&str> {
-    record
-        .fields
-        .get("model")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub(crate) type InvocationKey<'a> = (&'a str, &'a str, &'a str, bool, &'a str);
 
-pub(crate) fn invocation_key(event: &LogRecord) -> (&str, &str, &str, bool, &str) {
+pub(crate) fn invocation_key(event: &LogRecord) -> InvocationKey<'_> {
+    // Older terminal-only records have no session; only their event ID is stable.
     let session = event
         .copilot_session_id
         .as_deref()
@@ -142,7 +136,23 @@ pub(crate) fn invocation_key(event: &LogRecord) -> (&str, &str, &str, bool, &str
     )
 }
 
+pub(crate) fn model(record: &LogRecord) -> Option<&str> {
+    record
+        .fields
+        .get("model")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl<'a> Invocation<'a> {
+    pub(crate) fn credits(&self) -> Option<f64> {
+        if self.conflict {
+            return None;
+        }
+        CopilotUsage::event_credits(&self.completed?.fields)
+    }
+
     pub(crate) fn observe(&mut self, record: &'a LogRecord) {
         let slot = if record.event == events::COPILOT_COMPLETED {
             &mut self.completed
@@ -263,7 +273,6 @@ impl DeliveryEvidence {
                 totals.ambiguous += 1;
                 return;
             }
-            // Older terminal-only records have no session; only their event ID is stable.
             calls
                 .entry(invocation_key(event))
                 .or_default()
@@ -285,7 +294,7 @@ impl DeliveryEvidence {
             let Some(event) = call.completed else {
                 continue;
             };
-            let Some(credits) = CopilotUsage::event_credits(&event.fields) else {
+            let Some(credits) = call.credits() else {
                 continue;
             };
             let role = event

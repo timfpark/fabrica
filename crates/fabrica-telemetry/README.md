@@ -251,6 +251,17 @@ Compare `recorded` with the operational KPI only for the same scope and completi
 
 The snapshot includes the query and event watermark. Narrow the query if `totals` is absent: reads allow at most 90 days, 10,000 lookup keys or lifecycle rows and 100,000 combined evidence rows, including the calls examined before model filtering. Counts include the overflow probe.
 
+## Original requirement costs
+
+`TelemetryStore::requirement_costs` measures one original issue per repository, not one PR per child. This internal read uses the [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md) requirement clock. It does not change the delivery or period-spend KPIs. Use one repository or all authorized repositories and a UTC `[from, to)` window of at most 90 days. An author filter is an error: the last child's author does not own the family.
+
+Supply independently verified `(repo, issue)` singletons in `verified_unsplit` and any verified native `(repo, child, parent)` links in `native_parents`. The stores do not fetch GitHub data or infer independence from a missing link. The runner checks the proposal and human permissions before emitting `decomposition.approved` and `decomposition.materialized`. The read matches these receipts by parent trace, agent and proposal ID. Matching native links add no members; native links alone, prerequisites, downstream rewrites, previews and issue mentions cannot establish a split. Native links are optional on installations without Sub-issues.
+
+* Replace a superseded parent with its required children, recursively. A retained parent also needs its own merged PR. `completed_at` uses the latest required merge, never administrative closure. `pending` and `ambiguous` identify unresolved groups as of the cutoff without assigning a completion date. Conflicting parents, cycles, rejected lineage and nonunique PR ownership are ambiguous.
+* Count each member's calls through its own merge, plus shared readiness and the approved proposal's draft, revisions and critique once. Planning calls must match the parent, agent and run between `decomposition.started` and `decomposition.proposed`. For example, if four children merge in April and the fifth in May, five changes costing 25 credits each plus three for planning and one for critique yield one May requirement costing 129 credits.
+* `credits_per_requirement()` divides `measured_credits` by `measured` cost-complete roots. `coverage()` divides that sample by `completed`. Both return `None` without a denominator. Compare `measured_members` with `required_members` and `priced` with `invocations`. A missing plan history, untracked member, unmatched start or conflicting usage leaves the completed root in `unpriced` and known costs in `partial_credits`, not in the mean.
+* The same snapshot includes the event watermark, expanded issue count and evidence row count. Split history before `to` and pre-window members count against the limits of 10,000 issues and 100,000 lineage and invocation rows. Overflow withholds `totals`. Narrow the scope or rerun after reconciliation or late evidence.
+
 ## Analytical Query Strategy and Performance Revisit Trigger
 
 Analytical services aggregate filtered store reads in memory rather than duplicating aggregation SQL in SQLite and PostgreSQL.

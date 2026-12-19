@@ -42,3 +42,4 @@ estimated_reading_time: 1
   * Single-delivery projection checks cover runner and verified GitHub links, repository isolation and one visible merge snapshot per linked issue.
   * `store_conformance/merge_ci.rs` exercises migration, retry and replay of default-branch CI observations against synthetic GitHub REST responses.
   * `store_conformance/active_throughput.rs` compares verified completions and overlapping agent effort across stores, including the differences from legacy elapsed-time throughput.
+  * `store_conformance/requirement_cost.rs` checks cross-window [original requirement costs](../fabrica-telemetry/README.md#original-requirement-costs), nested and retained parents, evidence conflicts and coverage.
