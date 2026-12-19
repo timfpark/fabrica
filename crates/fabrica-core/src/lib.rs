@@ -25,6 +25,7 @@ pub mod pool;
 pub mod prompt;
 pub mod regression;
 pub mod requirement_cost;
+pub mod reversal;
 pub mod routing;
 pub mod runner_lease;
 pub mod secret;

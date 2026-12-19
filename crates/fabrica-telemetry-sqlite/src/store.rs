@@ -12,6 +12,7 @@ use crate::topology;
 use chrono::{DateTime, Utc};
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
 use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
+use fabrica_core::reversal::{REVERSAL_BATCH, ReversalEvidence, ReversalUpdate};
 use fabrica_core::telemetry::{
     DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricRecord, WorkflowId, events,
 };
@@ -1222,6 +1223,10 @@ impl TelemetryStore for SqliteTelemetryStore {
             let evidence = serde_json::to_string(&update.evidence).map_err(merge_ci_error)?;
             conn.execute(
                 "UPDATE merge_ci SET checked_at = ?3, next_check = ?4, evidence = ?5, ci_at = ?6,
+                 reversal_evidence = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery' THEN reversal_evidence END,
+                 reversal_checked_at = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery' THEN reversal_checked_at END,
+                 reversal_next_check = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery'
+                    THEN reversal_next_check ELSE '1970-01-01T00:00:00.000000000Z' END,
                  regression_evidence = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery' THEN regression_evidence END,
                  regression_checked_at = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery' THEN regression_checked_at END,
                  regression_next_check = CASE WHEN evidence -> 'delivery' = ?5 -> 'delivery'
@@ -1308,6 +1313,61 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| {
             let raw: Option<String> = conn.query_row(
                 "SELECT regression_evidence FROM merge_ci WHERE repo = ?1 AND pr_number = ?2 AND regression_evidence IS NOT NULL",
+                params![key.repo, key.pr_number], |row| row.get(0)
+            ).optional().map_err(merge_ci_error)?;
+            raw.map(|s| serde_json::from_str(&s)).transpose().map_err(merge_ci_error)
+        }))
+    }
+
+    fn due_reversals<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedMerge>, TelemetryStoreError>> {
+        let repos = serde_json::json!(repos).to_string();
+        Box::pin(self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT evidence -> 'delivery' FROM merge_ci
+                     WHERE ci_at IS NOT NULL AND reversal_next_check <= ?1
+                     AND (?2 = '[]' OR repo IN (SELECT value FROM json_each(?2)))
+                     ORDER BY reversal_next_check, pr_number DESC, repo LIMIT ?3",
+                )
+                .map_err(merge_ci_error)?;
+            stmt.query_map(params![format_ts(now), repos, REVERSAL_BATCH], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(merge_ci_error)?
+            .map(|row| serde_json::from_str(&row.map_err(merge_ci_error)?).map_err(merge_ci_error))
+            .collect()
+        }))
+    }
+
+    fn record_reversals(
+        &self,
+        update: ReversalUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(self.with_conn(move |conn| {
+            let key = &update.evidence.delivery.key;
+            conn.execute(
+                "UPDATE merge_ci SET reversal_checked_at = ?3, reversal_next_check = ?4, reversal_evidence = ?5
+                 WHERE repo = ?1 AND pr_number = ?2 AND evidence -> 'delivery' = ?5 -> 'delivery'
+                 AND (reversal_checked_at IS NULL OR reversal_checked_at < ?3)",
+                params![key.repo, key.pr_number, format_ts(update.checked_at), update.next_check.map(format_ts),
+                    serde_json::to_string(&update.evidence).map_err(merge_ci_error)?],
+            ).map_err(merge_ci_error)?;
+            Ok(())
+        }))
+    }
+
+    fn reversals<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<ReversalEvidence>, TelemetryStoreError>> {
+        let key = key.clone();
+        Box::pin(self.with_conn(move |conn| {
+            let raw: Option<String> = conn.query_row(
+                "SELECT reversal_evidence FROM merge_ci WHERE repo = ?1 AND pr_number = ?2 AND reversal_evidence IS NOT NULL",
                 params![key.repo, key.pr_number], |row| row.get(0)
             ).optional().map_err(merge_ci_error)?;
             raw.map(|s| serde_json::from_str(&s)).transpose().map_err(merge_ci_error)

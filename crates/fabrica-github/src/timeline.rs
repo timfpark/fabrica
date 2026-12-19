@@ -32,6 +32,7 @@ use url::Url;
 
 mod merge_ci;
 mod regressions;
+mod reversals;
 
 /// Default TCP connect timeout for [`HttpGitHubTimelineClient`].
 pub const DEFAULT_TIMELINE_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -1003,11 +1004,11 @@ fn parse_collaborator_permission(raw: &str) -> Option<CollaboratorPermission> {
 }
 
 impl HttpGitHubTimelineClient {
-    async fn query_graphql(
+    async fn graphql_page(
         &self,
         repo: &str,
         payload: &serde_json::Value,
-    ) -> Result<GraphqlResponse, GitHubTimelineClientError> {
+    ) -> Result<RawPage, GitHubTimelineClientError> {
         let base = self.api_base_url.trim_end_matches('/');
         let url = match base.strip_suffix("/api/v3") {
             Some(host) => format!("{host}/api/graphql"),
@@ -1017,13 +1018,7 @@ impl HttpGitHubTimelineClient {
             .send_request(repo, &url, TimelineRequest::Graphql(payload))
             .await?
         {
-            RawConditionalFetch::Modified { page, .. } => {
-                serde_json::from_str(&page.body).map_err(|e| {
-                    GitHubTimelineClientError::Request(
-                        self.redactor_snapshot().redact(&e.to_string()),
-                    )
-                })
-            }
+            RawConditionalFetch::Modified { page, .. } => Ok(page),
             RawConditionalFetch::NotFound { detail } => {
                 Err(GitHubTimelineClientError::Request(detail))
             }
@@ -1031,6 +1026,17 @@ impl HttpGitHubTimelineClient {
                 "unexpected HTTP 304 on uncached GraphQL query".into(),
             )),
         }
+    }
+
+    async fn query_graphql(
+        &self,
+        repo: &str,
+        payload: &serde_json::Value,
+    ) -> Result<GraphqlResponse, GitHubTimelineClientError> {
+        let page = self.graphql_page(repo, payload).await?;
+        serde_json::from_str(&page.body).map_err(|e| {
+            GitHubTimelineClientError::Request(self.redactor_snapshot().redact(&e.to_string()))
+        })
     }
 
     async fn fetch_pr_provenance(
@@ -1344,6 +1350,14 @@ fn normalize_timeline_event(
 }
 
 impl GitHubTimelineClient for HttpGitHubTimelineClient {
+    fn fetch_reversals<'a>(
+        &'a self,
+        prior: &'a fabrica_core::reversal::ReversalEvidence,
+    ) -> BoxFuture<'a, Result<fabrica_core::reversal::ReversalEvidence, GitHubTimelineClientError>>
+    {
+        Box::pin(self.read_reversals(prior))
+    }
+
     fn fetch_regressions<'a>(
         &'a self,
         merge: &'a VerifiedMerge,

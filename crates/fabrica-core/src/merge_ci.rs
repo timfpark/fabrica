@@ -8,6 +8,13 @@ use std::collections::BTreeMap;
 pub const MERGE_CI_BATCH: u32 = 4;
 pub const CI_WINDOW: Duration = Duration::hours(24);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Immature,
+    Missing,
+    Covered,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MergeKey {
     pub repo: String,
