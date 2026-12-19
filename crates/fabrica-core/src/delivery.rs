@@ -60,7 +60,7 @@ pub struct AutoMergeRequest {
 pub struct QueueEntry {
     pub id: String,
     pub queue_id: Option<String>,
-    pub enqueuer: MarkerActor,
+    pub enqueuer: Option<MarkerActor>,
     pub enqueued_at: DateTime<Utc>,
     pub state: String,
     pub base_sha: Option<String>,

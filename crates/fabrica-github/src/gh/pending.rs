@@ -278,7 +278,9 @@ impl<E: GhExecutor> GhClient<E> {
             {
                 return Err(incomplete());
             }
-            if actor(&item["author"])?.login.eq_ignore_ascii_case(author) {
+            if nullable(item, "author", actor)?
+                .is_some_and(|a| a.login.eq_ignore_ascii_case(author))
+            {
                 numbers.push(number);
             }
         }
@@ -446,7 +448,7 @@ fn parse_pr(
             id: text(&r["id"])?,
             state: text(&r["state"])?,
             queue_id: nullable(r, "mergeQueue", |q| text(&q["id"]))?,
-            enqueuer: actor(&r["enqueuer"])?,
+            enqueuer: nullable(r, "enqueuer", actor)?,
             enqueued_at: time(&r["enqueuedAt"])?,
             base_sha: nullable(r, "baseCommit", |c| sha(&c["oid"]))?,
             head_sha: nullable(r, "headCommit", |c| sha(&c["oid"]))?,

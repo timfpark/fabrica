@@ -69,6 +69,38 @@ async fn pending_scan_continues_past_other_authors_and_open_scan_omits_index() {
 }
 
 #[tokio::test]
+async fn discovery_skips_null_authors_but_rejects_missing_authors() {
+    for scan in [DeliveryScan::Open, DeliveryScan::Pending] {
+        let adapter = GitHubAgentAdapter::new(Arc::new(check_client(vec![
+            page(
+                &json!([{"number":1,"author":null,"state":"OPEN"},
+                        {"number":2,"author":bot(),"state":"OPEN"}]),
+                true,
+            ),
+            page(&json!([{"number":3,"author":bot(),"state":"OPEN"}]), false),
+            page(&json!([{"number":1,"state":"OPEN"}]), true),
+        ])));
+        let first = adapter
+            .delivery_page(REPO, "agent[bot]", scan, None)
+            .await
+            .unwrap();
+        assert_eq!(first.numbers, [2]);
+        let last = adapter
+            .delivery_page(REPO, "agent[bot]", scan, first.next.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(last.numbers, [3]);
+        assert!(last.next.is_none());
+        assert!(
+            adapter
+                .delivery_page(REPO, "agent[bot]", scan, None)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn discovery_rejects_an_incomplete_final_page_and_stalled_cursor() {
     let node = json!([{"number":1,"author":bot(),"state":"OPEN"}]);
     let adapter = GitHubAgentAdapter::new(Arc::new(check_client(vec![
@@ -181,12 +213,38 @@ fn history(value: &mut Value, node: &Value, more: bool) {
         "pageInfo":{"hasNextPage":more,"endCursor":cursor}});
 }
 
-#[tokio::test]
-async fn foreign_requests_and_disappearance_preserve_server_order_not_opaque_id_order() {
+fn queued(enqueuer: &Value) -> Value {
     let mut active = pr();
     active["mergeQueueEntry"] = json!({"id":"entry","mergeQueue":{"id":"Q"},"enqueuedAt":AT,
-        "enqueuer":{"__typename":"User","login":"other"},"state":"QUEUED",
+        "enqueuer":enqueuer,"state":"QUEUED",
         "baseCommit":{"oid":"b".repeat(40)},"headCommit":{"oid":"d".repeat(40)}});
+    active
+}
+
+#[tokio::test]
+async fn active_queue_entry_accepts_null_enqueuer_but_rejects_missing_enqueuer() {
+    let active = queued(&Value::Null);
+    let mut missing = active.clone();
+    missing["mergeQueueEntry"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enqueuer");
+    let adapter = GitHubAgentAdapter::new(Arc::new(check_client(vec![
+        snapshot(&active),
+        snapshot(&missing),
+    ])));
+    let read = || adapter.delivery_pr(REPO, 3, NativeFields::All);
+    let RequestState::Active(entry) = read().await.unwrap().queue else {
+        panic!("missing active queue entry")
+    };
+    assert_eq!(entry.id, "entry");
+    assert!(entry.enqueuer.is_none());
+    assert!(read().await.is_err());
+}
+
+#[tokio::test]
+async fn foreign_requests_and_disappearance_preserve_server_order_not_opaque_id_order() {
+    let mut active = queued(&json!({"__typename":"User","login":"other"}));
     let added = event("AddedToMergeQueueEvent", "z");
     history(&mut active, &added, false);
     let mut gone = pr();
@@ -219,7 +277,7 @@ async fn foreign_requests_and_disappearance_preserve_server_order_not_opaque_id_
     let RequestState::Active(entry) = initial.queue else {
         panic!("missing active queue entry")
     };
-    assert_eq!(entry.enqueuer.login, "other");
+    assert_eq!(entry.enqueuer.unwrap().login, "other");
     assert_eq!(entry.head_sha, Some("d".repeat(40)));
     let removed = read().await.unwrap();
     assert_eq!(removed.queue, RequestState::Absent);
