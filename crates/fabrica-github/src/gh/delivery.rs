@@ -244,7 +244,10 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(operations)
     }
 
-    async fn delivery_get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, GhError> {
+    pub(super) async fn delivery_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, GhError> {
         let response = self.api_request("GET", path, None, false).await?;
         serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }

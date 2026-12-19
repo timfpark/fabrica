@@ -18,8 +18,8 @@ use crate::copilot::{
     ThrashingAlert, dirty_worktree_prefix,
 };
 use crate::delivery::{
-    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
-    NativeFields,
+    DeliveryBranch, DeliveryCheck, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr,
+    DeliveryRun, DeliveryScan, NativeFields,
 };
 use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
@@ -1804,6 +1804,39 @@ pub trait GitHubAgentPort: Send + Sync {
         _commit: &'a str,
     ) -> BoxFuture<'a, Result<DeliveryBranch, AgentPortError>> {
         Box::pin(async { Err(AgentPortError::GitHub("delivery branch unavailable".into())) })
+    }
+
+    /// Uncached, complete checks with provider identity, verified against the requested SHA.
+    fn delivery_checks<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+        _include_statuses: bool,
+    ) -> BoxFuture<'a, Result<Vec<DeliveryCheck>, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery checks unavailable".into())) })
+    }
+
+    /// Verify the repository, revision, run ID and every job's attempt before returning.
+    fn delivery_run<'a>(
+        &'a self,
+        _repo: &'a str,
+        _sha: &'a str,
+        _run_id: u64,
+    ) -> BoxFuture<'a, Result<DeliveryRun, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery run unavailable".into())) })
+    }
+
+    /// Full, redacted log for a specific job, never the latest run's aggregate log.
+    fn delivery_job_log<'a>(
+        &'a self,
+        _repo: &'a str,
+        _job_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::GitHub(
+                "delivery job log unavailable".into(),
+            ))
+        })
     }
 
     fn delivery_is_ancestor<'a>(
