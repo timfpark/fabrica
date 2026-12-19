@@ -19,6 +19,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod security_review;
 
+/// Read committed additions only, including the original PR side during an unresolved merge.
+pub fn new_adrs(workdir: &Path, branch: &str) -> Result<Vec<String>, AgentPortError> {
+    let base = format!("refs/remotes/origin/{branch}");
+    let names = crate::worktree::run_git_bytes(
+        workdir,
+        &[
+            "diff",
+            "--merge-base",
+            "--no-renames",
+            "--diff-filter=A",
+            "--name-only",
+            "-z",
+            &base,
+            "HEAD",
+            "--",
+            "docs/adrs/",
+        ],
+        None,
+    )
+    .map_err(|e| AgentPortError::Git(e.to_string()))?;
+    let names =
+        String::from_utf8(names).map_err(|_| AgentPortError::Git("Non-UTF-8 ADR path".into()))?;
+    Ok(names
+        .split_terminator('\0')
+        .filter(|p| fabrica_core::adr::number(p).is_some())
+        .map(str::to_owned)
+        .collect())
+}
+
 const CONFIG_REL_PATH: &str = ".fabrica/config.yml";
 
 /// RAII [`WorktreeLease`] wrapping [`WorktreeGuard`].
@@ -134,6 +163,10 @@ impl GitWorkspaceAdapter {
 }
 
 impl GitWorkspacePort for GitWorkspaceAdapter {
+    fn new_adrs(&self, workdir: &Path) -> Result<Vec<String>, AgentPortError> {
+        new_adrs(workdir, &self.default_branch)
+    }
+
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
         let token = self.resolve_token()?;
         refresh_origin_branch_with_token(&self.repo_root, &self.default_branch, token.as_ref())
@@ -443,6 +476,25 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn adr_additions_ignore_edits_and_use_the_branch_point() {
+        let tmp = tempdir().unwrap();
+        let (_, dir) = init_repo_with_branch(tmp.path(), "records", "trunk");
+        std::fs::create_dir_all(dir.join("docs/adrs")).unwrap();
+        let old = dir.join("docs/adrs/0001-history.md");
+        std::fs::write(&old, "history").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "docs: history"]);
+        git(&dir, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        std::fs::write(&old, "history and amendment").unwrap();
+        git(&dir, &["commit", "-am", "docs: amend"]);
+        assert_eq!(new_adrs(&dir, "trunk").unwrap(), [] as [String; 0]);
+        std::fs::write(dir.join("docs/adrs/0002-new.md"), "new").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "docs: new"]);
+        assert_eq!(new_adrs(&dir, "trunk").unwrap(), ["docs/adrs/0002-new.md"]);
     }
 
     #[test]

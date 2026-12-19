@@ -926,6 +926,34 @@ inspect the cited work manually; independently verified proposals can still
 be filed. A skipped discovery emits `issue.completed` with
 `outcome: completed_followup_skipped`, not a successful no-match result.
 
+### ADR number collisions
+
+New ADRs use existing Contents and Pull requests read access. There is no
+provisioning or upgrade step beyond updating the runner. Verify with
+[`fabrica adr-number`](./cli.md#fabrica-adr-number) before choosing a number.
+The runner checks committed additions before pushing and at convergence.
+Ordinary edits and the local `./tools/check` integrity tests remain offline.
+This is a snapshot, **not a reservation**. Two publications can still race.
+
+1. For `adr_allocation`, check the default branch, read permissions and API
+   limits. Discovery includes drafts targeting the default branch. It compares
+   two uncached indexes (25 PRs per page, 100 PRs maximum), reads the pinned
+   default tree and pages files by 100 (3,000 per competing PR, 10,000 total).
+   Retry changing or incomplete evidence. Split oversized changes or reduce
+   the queue rather than ignoring missing pages.
+2. On the original PR head run `fabrica adr-number --check --pr NUMBER`.
+   Omit `--pr` before a PR exists. A merged decision wins, otherwise the lowest
+   numbered PR wins. Only the loser moves. The foreground author handles
+   semantic conflicts in Stage 5c even when Git reports a clean merge.
+   Leave `needs-human` in place for an authorized human to resolve.
+3. Follow the [authoring checklist](../.github/instructions/adr-authoring.md).
+   Preserve historical links and both decisions; escalate ambiguous prose.
+   Run `./tools/check`, commit, and repeat the live check. If a push succeeded
+   but metadata failed, compare the published slug and head with the PR title
+   and summary and correct only stale metadata. Do not renumber a free retry.
+4. Follow [paired release](#releasing-a-paired-hold) for held PRs. Require
+   fresh CI, peer review and any reserved-path human approval on the new SHA.
+
 ### Releasing a paired hold
 
 1. Resolve the escalation and check both timelines for independent pauses. A non-author human outside the pool with current `write`, `maintain` or `admin` access removes `needs-human` **on the PR**. Do not remove `require-human-merge` or dismiss reviews to resume work.

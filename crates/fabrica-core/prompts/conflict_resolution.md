@@ -14,6 +14,7 @@ Resolve all merge conflicts with `origin/{{base_branch}}` while preserving both 
 ## Execution rules
 
 * Resolve every conflicted file listed below and verify zero unmerged paths remain (`git diff --name-only --diff-filter=U` empty).
+* A new ADR can conflict even when Git merged cleanly. Follow the runner's allocation plan and the repository ADR checklist. Keep the winning record and unrelated history, move only the losing proposal (same slug), and update its title/frontmatter, index, amendment links in both directions, affected references, PR title and summary together. Inspect link targets and the original PR diff; never globally replace a number. Return `unresolvable` for ambiguous references, incomplete evidence or a hold. If there is no merge in progress, commit the semantic repair normally.
 * Complete the merge commit cleanly so `.git/MERGE_HEAD` does not remain, `git status --porcelain` is empty, and `origin/{{base_branch}}` is an ancestor of `HEAD`.
 * Re-run local build, lint, and test checks after resolving conflicts.
 * If resolving conflicts changes an identifier in the PR title or summary (for example, an ADR number), return the corrected `pr_title` and/or the full replacement `pr_summary_bullets`. Leave unchanged fields `null`.

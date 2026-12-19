@@ -2,6 +2,46 @@ use super::*;
 
 const BRANCH: &str = "issue/11-implement-feature-11";
 
+#[tokio::test]
+async fn adr_collision_after_implementation_stops_publication() {
+    let mut live = fabrica_core::adr::Allocations::default();
+    live.open.push((37, 42));
+    let github = FakeGitHub::new(FakeGitHubState {
+        issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
+        human_owner: Some("maintainer-alice".into()),
+        adr_allocations: VecDeque::from([live]),
+        ..Default::default()
+    });
+    let git = FakeGitWorkspace::new();
+    git.new_adrs
+        .lock()
+        .unwrap()
+        .push_back(vec!["docs/adrs/0037-new.md".into()]);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        ready_and_impl_stage_runner(),
+        FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 11,
+            reason_code: "adr_allocation".into()
+        }
+    );
+    assert!(git.pushed_branches.lock().unwrap().is_empty());
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.created_prs.len(), 0);
+    let comment = &state.posted_comments.last().unwrap().1;
+    assert!(comment.contains("#42"));
+    assert!(comment.contains("0038"));
+}
+
 pub(super) fn assert_recovery(comment: &str) {
     assert!(comment.contains("Inspect the branch"));
     assert!(comment.contains("check for an existing PR"));

@@ -19,6 +19,7 @@ estimated_reading_time: 1
 
 `fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, 0004, 0006, 0019, 0020, 0021, 0022, and 0023:
 
+* [`gh::adr`](src/gh/adr.rs): Checks the default tree and paginated open PR files between two matching uncached snapshots. Rejects incomplete or changing evidence.
 * `gh::delivery`: Reads uncached default-branch, protection, queue, method, API and actor evidence for `GhClient::delivery_evidence`. Queue diagnostics use Check Runs and Commit Statuses from a single verified `merge_group` SHA, not the PR head.
 * `gh::ejection`: `GitHubAgentPort::delivery_checks` verifies each revision and pages Check Runs and configured Commit Statuses. `delivery_run` binds a repository, SHA and run ID to the completed attempt and pages its jobs. Missing totals, duplicate IDs and stale jobs fail the read. `delivery_job_log` reads and redacts the specific job log, not the latest workflow log.
 * `gh::pending`: Uncached [ADR 0023](../../docs/adrs/0023-native-merge-and-branch-updates.md) recovery reads through `GitHubAgentPort`. `delivery_page` filters one repository page by author. `delivery_pr` reads identity and merge evidence independently of the branch, preserving GitHub event order across pages. Partial GraphQL results, changing snapshots and incomplete pages fail the read.

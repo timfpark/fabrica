@@ -39,6 +39,19 @@ pub enum Command {
     /// Preview a stage prompt from origin/<default>, the worktree or an offline fixture.
     RenderPrompt(RenderPromptArgs),
 
+    /// Read live ADR allocations before choosing a number or publishing a proposal.
+    AdrNumber {
+        /// GitHub owner/name (defaults to the repository selected by gh).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Current PR number, excluded from competing allocations.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        pr: Option<u64>,
+        /// Verify committed additions instead of printing the next available number.
+        #[arg(long)]
+        check: bool,
+    },
+
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
     Pool(PoolArgs),
 

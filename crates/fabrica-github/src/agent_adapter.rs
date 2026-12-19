@@ -391,6 +391,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn adr_allocations<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        current: Option<u64>,
+    ) -> BoxFuture<'a, Result<fabrica_core::adr::Allocations, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .adr_allocations(repo, branch, current)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn followup_open_work<'a>(
         &'a self,
         repo: &'a str,

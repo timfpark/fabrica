@@ -18,6 +18,7 @@ estimated_reading_time: 1
 
 `fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and telemetry services:
 
+* [`adr`](src/adr.rs): Identifies numbered records, calculates deterministic precedence and replacements, and checks repaired paths and references.
 * `config`: `.fabrica/config.yml` (`version: 1`) schema (including ADR 0016 `agents.trusted_logins` pool allowlist, per-stage `models`, `reasoning_effort`, `context_tier`, and ADR 0019 `backlog` backend/dependency-source/`project_v2`/`issue_types` settings), strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
   * ADR 0019 adds `decomposition.native_sub_issues` (default `true`) for native GitHub hierarchy alongside `fabrica:lineage` markers. This setting does not enable decomposition itself.
   * `BacklogConfig::effective_conflict_policy` resolves the [ADR 0035 preference](../../docs/cli.md#backlog-conflict-policy) for selection and lease rechecks. Only the Issue backend can return `Prefer` with a validated maximum deferral age.

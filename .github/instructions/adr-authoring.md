@@ -46,15 +46,29 @@ but is not an automatically loaded `*.instructions.md` file.
 
 ## Publish and maintain the record
 
-1. Use the next available `NNNN-slug.md` in `docs/adrs/`. Start with
+1. **Only for a new numbered record**, before picking a number run
+   `cargo run --quiet --locked -p fabrica-runner -- adr-number` from this checkout.
+   Supply `--pr NUMBER` for an existing PR. This checks the live default branch
+   and open proposals, not just the local index. If discovery fails, stop and
+   report the diagnostic; do not guess. Use `NNNN-slug.md` in `docs/adrs/`. Start with
    `## Decision summary`. Explain the decision, alternatives, and trade-offs.
    Mirror frontmatter `subsystems` in the `Subsystems` column of the
    [ADR index](../../docs/adrs/README.md).
 2. On the new `Status` line, list `amends [ADR NNNN](./NNNN-slug.md)` with
    a brief scope note for each amendment. On **each** older record's `Status`
    line add `amended YYYY-MM-DD by [ADR NNNN](./NNNN-slug.md)` linking back.
-3. If a concurrent merge takes the number, renumber atomically: filename,
-   frontmatter `title`, index row, every bidirectional `Status` link, and PR
-   title. In a managed stage, return the title change to the runner.
+3. During conflict resolution run the same command with `--check --pr NUMBER`
+   against the original PR head. Merged records win, then the lowest open PR
+   number, then unpublished work. Keep a free or winning number on retries.
+   In an authorized writer stage only, move the losing proposal to the
+   reported number, keeping its slug. Update its title, frontmatter, index row,
+   both directions of all `Status` links, other affected references and PR
+   title and summary together. Compare each reference with the proposal diff
+   and link destination. Never replace numbers globally, drop the winning record
+   or change unrelated history. Escalate unclear references or conflicting
+   evidence. Respect holds and reserved paths. Managed writers return
+   `pr_title` and `pr_summary_bullets` to the runner, never edit GitHub.
 4. Run `./tools/check` before committing. Review the links and scope as well:
    structural checks alone cannot verify that an amendment covers every change.
+   For new records rerun `adr-number --check` on the committed head just before
+   publication or returning to the runner. See [recovery](../../docs/operations.md#adr-number-collisions).

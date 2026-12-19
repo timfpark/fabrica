@@ -272,7 +272,7 @@ If the standalone check fails but the workspace passes, look for features Cargo 
 1. Confirms the repository is on a non-default feature branch.
 2. Runs `./tools/check` and aborts if any validation fails.
 3. When uncommitted changes exist, validates the provided Conventional Commit message, stages changes (when `--all` is passed; otherwise commits staged changes and rejects unstaged or untracked files), and creates the commit.
-4. Pushes the feature branch to the remote with upstream tracking (`git push -u`).
+4. For new numbered ADRs, runs the [live allocation check](../docs/cli.md#fabrica-adr-number) immediately before pushing. Resolve any collision and update the PR title and summary before retrying. Pushes the feature branch to the remote with upstream tracking (`git push -u`).
 5. Opens a pull request targeting the base branch via `gh pr create` (or reports the existing open pull request URL if one is already open for the branch).
 
 ### PR prerequisites

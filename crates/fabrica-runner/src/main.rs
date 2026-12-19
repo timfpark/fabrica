@@ -88,12 +88,62 @@ async fn main() -> ExitCode {
         Command::Version(args) => handle_version(&args),
         Command::Doctor(args) => handle_doctor(&args).await,
         Command::RenderPrompt(args) => handle_render_prompt(&args),
+        Command::AdrNumber { repo, pr, check } => match adr_number(repo, pr, check).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("ADR allocation failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Run(args) => handle_run(args).await,
         Command::Onboard { stdin } => onboard::handle_onboard(stdin).await,
         Command::Init(args) => handle_init(&args).await,
         Command::Pool(args) => pool::handle_pool(&args).await,
         Command::Backlog(args) => backlog_cli::handle_backlog(&args).await,
     }
+}
+
+async fn adr_number(repo: Option<String>, pr: Option<u64>, check: bool) -> Result<(), String> {
+    let root = worktree::resolve_repo_root(std::path::Path::new(".")).map_err(|e| e.to_string())?;
+    let branch = worktree::resolve_local_default_branch(&root);
+    let paths = fabrica_git::agent_adapter::new_adrs(&root, &branch).map_err(|e| e.to_string())?;
+    if check && paths.is_empty() {
+        return Ok(());
+    }
+    let mut redactor = SecretRedactor::new();
+    redactor.register_from_env(&[], |key| std::env::var(key).ok());
+    let gh = GhClient::new(
+        std::env::var("GH_TOKEN").ok().map(SecretString::new),
+        redactor,
+    );
+    let repo = match repo {
+        Some(repo) => repo,
+        None => gh
+            .resolve_repo_from_cwd(&root)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let live = gh
+        .adr_allocations(&repo, &branch, pr)
+        .await
+        .map_err(|e| format!("Check origin/HEAD and GitHub read access, then retry: {e}"))?;
+    if check {
+        let repairs = live.repairs(&paths, pr)?;
+        if !repairs.is_empty() {
+            return Err(repairs
+                .iter()
+                .map(fabrica_core::adr::Repair::instruction)
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+    } else {
+        let reserved = paths
+            .iter()
+            .filter_map(|p| fabrica_core::adr::number(p))
+            .collect();
+        println!("{:04}", live.next(&reserved)?);
+    }
+    Ok(())
 }
 
 fn handle_version(args: &VersionArgs) -> ExitCode {
