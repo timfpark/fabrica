@@ -101,8 +101,8 @@ Stages 4, 6, and 7 use the same intervals for review setup and publication, merg
 
 Run `cargo test --locked -p fabrica-agent --lib -- runner::tests::feature_delivery runner::tests::observation` for [delivery transitions and restart behavior](src/runner/tests/feature_delivery.rs) and [observation reservations and drain](src/runner/tests/observation.rs).
 
-Run `cargo test --locked -p fabrica-agent stage5b_` for [Stage 5b CI watches, attribution and retries](src/runner/tests/stage5b_ci.rs) and related tests in sibling modules.
+Run `cargo test --locked -p fabrica-agent stage5a_` for [Stage 5a review feedback and suggestions](src/runner/tests/stage5a_feedback.rs) or `cargo test --locked -p fabrica-agent stage5b_` for [Stage 5b CI watches, attribution and retries](src/runner/tests/stage5b_ci.rs). Both filters include related tests in sibling modules.
 
 Group new runner tests by behavior under `src/runner/tests/`, following [Stage 1 backlog reconciliation](src/runner/tests/backlog_reconciliation.rs). Declare each module inside `#[cfg(test)] mod tests` in [runner.rs](src/runner.rs) and use `use super::*;` to reuse the [shared test doubles and fixture helpers](src/runner/tests/support.rs).
 
-For a future split, search `runner.rs` for `stage5a_` (review feedback). Keep test function names so existing substring filters still work.
+For future splits, search `runner.rs` for `stage5c_` (branch sync) or `stage6_` (merge and human approval gates). Keep test function names so existing substring filters still work.
