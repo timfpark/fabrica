@@ -2,7 +2,7 @@ use crate::stage_runtime::{StageAttemptOutcome, StagePhase, StageRuntime};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
-    BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
+    BacklogPort, BacklogScanResult, BacklogTarget, ClaimCheck, ClosedBacklogItem, GitHubAgentPort,
     GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
     LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunRequest,
     StageRunnerPort, TIER1_EXCLUDED_LABELS, Tier1Backlog, count_conwip_active_items,
@@ -11,8 +11,8 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
     format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
-    resolve_pr_title, select_relevant_adrs, verify_sole_ownership,
+    is_transient_local_gate_crash, refresh_pr_validation, resolve_pr_title, select_relevant_adrs,
+    verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -72,6 +72,7 @@ pub mod delivery;
 mod observation;
 pub(crate) mod paired_hold;
 mod planning;
+mod tier3;
 mod wakeup;
 
 pub(crate) use wakeup::Poll;
@@ -431,6 +432,7 @@ impl IssueAgentRunner {
         let result = Box::pin(self.run_once_inner(
             (poll != Poll::Once).then_some(&mut workers),
             poll == Poll::Early,
+            true,
         ))
         .await;
         self.drain_observation(workers).await;
@@ -913,6 +915,7 @@ impl IssueAgentRunner {
         &mut self,
         workers: Option<&mut tokio::task::JoinSet<()>>,
         early: bool,
+        allow_claim: bool,
     ) -> Result<CycleOutcome, CycleError> {
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
@@ -1560,6 +1563,9 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
+        if !allow_claim {
+            return Ok(CycleOutcome::Idle);
+        }
         if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off {
             if let Some(outcome) = self.poll_splits().await? {
                 return Ok(outcome);
@@ -1570,15 +1576,7 @@ impl IssueAgentRunner {
         }
 
         // Enforce per-agent active issue cap (`limits.max_active_issues_per_agent`).
-        let owned_active_count = owned_issues
-            .iter()
-            .filter(|issue| {
-                issue.is_open()
-                    && !issue.is_pull_request
-                    && self.ctx.backlog_target.issue_number() != Some(issue.number)
-                    && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
-            })
-            .count();
+        let owned_active_count = self.active_issues(&owned_issues, None);
         if owned_active_count >= self.config.limits.max_active_issues_per_agent as usize {
             return Ok(CycleOutcome::Idle);
         }
@@ -1592,11 +1590,11 @@ impl IssueAgentRunner {
                 &base_corr,
             )
         };
-        let mut scan = match discovery_read!(scan_backlog()) {
+        let (mut scan, mut owners) = match discovery_read!(scan_backlog()) {
             BacklogScanResult::MarkdownSchemaError(_) | BacklogScanResult::BackendError { .. } => {
                 return Ok(CycleOutcome::Idle);
             }
-            BacklogScanResult::Ready(snapshot) => snapshot,
+            BacklogScanResult::Ready(snapshot, owners) => (snapshot, owners),
         };
 
         // Reconcile stale closed/human-merged backlog rows before CONWIP and Tier 3 selection
@@ -1610,12 +1608,12 @@ impl IssueAgentRunner {
                 ClosedBacklogReconcileOutcome::Completed {
                     reconciled_any: true,
                 } => {
-                    scan = match discovery_read!(scan_backlog()) {
+                    (scan, owners) = match discovery_read!(scan_backlog()) {
                         BacklogScanResult::MarkdownSchemaError(_)
                         | BacklogScanResult::BackendError { .. } => {
                             return Ok(CycleOutcome::Idle);
                         }
-                        BacklogScanResult::Ready(snapshot) => snapshot,
+                        BacklogScanResult::Ready(snapshot, owners) => (snapshot, owners),
                     };
                 }
                 ClosedBacklogReconcileOutcome::Completed {
@@ -1631,91 +1629,112 @@ impl IssueAgentRunner {
             return Ok(CycleOutcome::Idle);
         }
 
-        for candidate in scan.eligible_items {
+        let mut candidates = scan.eligible_items.iter();
+        loop {
+            let proposal =
+                discovery_read!(self.select_tier3(&mut candidates, &scan, &owners, &open_prs));
             if self.ports.runtime.is_shutdown() {
                 return Ok(CycleOutcome::Shutdown);
             }
-
-            if let Some(existing_pr) = self
-                .find_open_linked_pr_verified(&open_prs, candidate.issue_number)
-                .await
-            {
-                self.emit_work_claim_skipped(
-                    candidate.issue_number,
-                    existing_pr.number,
-                    "open_pr_exists",
-                    existing_pr.author.as_deref(),
-                );
-                continue;
-            }
-
-            let live_issue = discovery_read!(
-                self.ports
-                    .github
-                    .get_issue_uncached(&self.ctx.repo, candidate.issue_number)
-            );
-            if !is_issue_eligible_for_tier3_claim(&live_issue) {
-                continue;
-            }
+            let Some((selection, live_issue)) = proposal else {
+                return Ok(CycleOutcome::Idle);
+            };
+            let candidate = &selection.target;
+            let claim_corr = self.issue_corr(candidate.issue_number, None);
 
             let verified_issue = if is_bot {
                 // Bot actors cannot be assigned via `/issues/{n}/assignees` (ADR 0006);
                 // atomic `refs/fabrica/locks/backlog` serialization establishes sole ownership.
                 live_issue
             } else {
+                // A user can have been assigned while we checked other rows
+                // and their ages. Never adopt that assignment as tentative.
+                if selection.guarded() && !selection.still_unassigned().await? {
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "assignment_changed",
+                        None,
+                        None,
+                        None,
+                    );
+                    break;
+                }
                 // Two-step claim protocol step 1: assign `@me` to the individual issue.
-                self.ports
+                let assignment = self
+                    .ports
                     .github
                     .add_issue_assignees(
                         &self.ctx.repo,
                         candidate.issue_number,
                         std::slice::from_ref(&self.ctx.agent_login),
                     )
-                    .await?;
+                    .await;
+                if let Err(error) = assignment {
+                    if !selection.guarded() {
+                        return Err(error.into());
+                    }
+                    let current = self
+                        .ports
+                        .github
+                        .get_issue_uncached(&self.ctx.repo, candidate.issue_number)
+                        .await?;
+                    if !current.has_assignee(&self.ctx.agent_login) {
+                        self.emit_work_claim_lost(
+                            &claim_corr,
+                            candidate.issue_number,
+                            "assignment_failed",
+                            None,
+                            Some(&error.to_string()),
+                            None,
+                        );
+                        break;
+                    }
+                }
 
                 // Two-step claim protocol step 2: randomized jitter pause, then verify sole ownership.
                 let jitter = self.ports.runtime.claim_jitter_duration();
                 if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                    self.unassign_self_from_issue_if_user(candidate.issue_number)
-                        .await;
+                    selection.rollback().await?;
                     return Ok(CycleOutcome::Shutdown);
                 }
 
-                let verified = self
-                    .ports
-                    .github
-                    .get_issue_uncached(&self.ctx.repo, candidate.issue_number)
-                    .await?;
-                let timeline = self
-                    .ports
-                    .github
-                    .get_issue_assignment_timeline(&self.ctx.repo, candidate.issue_number)
-                    .await?;
-
-                match verify_sole_ownership(&self.ctx.agent_login, &verified.assignees, &timeline) {
-                    OwnershipVerification::SoleOwner => verified,
-                    OwnershipVerification::LostRace { .. } => {
-                        self.ports
-                            .github
-                            .remove_issue_assignees(
-                                &self.ctx.repo,
-                                candidate.issue_number,
-                                std::slice::from_ref(&self.ctx.agent_login),
-                            )
+                let (verified, ownership) = match selection.verify_assignment().await {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if selection.guarded() {
+                            selection.rollback().await?;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                if ownership != OwnershipVerification::SoleOwner
+                    || (selection.guarded() && verified.assignees.len() != 1)
+                {
+                    if verified.has_assignee(&self.ctx.agent_login) {
+                        self.try_unassign_self_if_user(candidate.issue_number)
                             .await?;
+                    }
+                    if !selection.guarded() {
                         continue;
                     }
-                    OwnershipVerification::NotAssigned => {
-                        continue;
-                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "assignment_lost",
+                        None,
+                        None,
+                        None,
+                    );
+                    break;
                 }
+                verified
             };
 
             // Two-step claim protocol step 3: acquire `refs/fabrica/locks/backlog` and record claim.
-            let claim_corr = self.issue_corr(candidate.issue_number, None);
             let claim_mutation =
                 BacklogMutation::claim(candidate.issue_number, &self.ctx.agent_login);
-            let status = self
+            let result = self
                 .ports
                 .backlog
                 .apply_claim_mutation(
@@ -1723,114 +1742,79 @@ impl IssueAgentRunner {
                     &self.ctx.backlog_target,
                     &self.config,
                     &claim_mutation,
-                    extra_pr_only_count,
+                    if selection.guarded() {
+                        ClaimCheck::Guarded(&selection)
+                    } else {
+                        ClaimCheck::Priority {
+                            extra_pr_only_count,
+                        }
+                    },
                     &claim_corr,
                 )
-                .await?;
-
-            match status {
-                BacklogMutationStatus::Updated { .. } => {
-                    let claimed_at = self.ports.runtime.now_utc();
-                    let triaged_at = self
-                        .ports
-                        .github
-                        .get_issue_triage_timestamp(&self.ctx.repo, candidate.issue_number)
-                        .await
-                        .ok()
-                        .flatten();
-                    let queue_wait_ms =
-                        triaged_at.or(verified_issue.created_at).and_then(|start| {
-                            let ms = claimed_at.signed_duration_since(start).num_milliseconds();
-                            u64::try_from(ms).ok()
-                        });
-                    self.emit_work_claimed(
-                        &claim_corr,
-                        3,
-                        candidate.issue_number,
-                        verified_issue.created_at,
-                        triaged_at,
-                        queue_wait_ms,
-                    );
-                    self.start_observation(workers, Some(verified_issue.number), None);
-                    return Ok(Box::pin(self.execute_claimed_issue(
-                        verified_issue,
-                        candidate.subsystems,
-                        claimed_at,
-                    ))
-                    .await?);
-                }
-                BacklogMutationStatus::AbortedAlreadyClaimed {
-                    current_owner,
-                    claim_rolled_back,
-                } => {
-                    if !claim_rolled_back {
-                        self.unassign_self_from_issue_if_user(candidate.issue_number)
-                            .await;
+                .await;
+            match result {
+                Ok(BacklogMutationStatus::Updated { .. }) => {}
+                Ok(status) => {
+                    let advance = selection.claim_lost(&claim_corr, status).await?;
+                    if selection.guarded() {
+                        break;
                     }
-                    self.emit_work_claim_lost(
-                        &claim_corr,
-                        candidate.issue_number,
-                        "already_claimed",
-                        Some(&current_owner),
-                        None,
-                        None,
-                    );
-                }
-                BacklogMutationStatus::AbortedIneligible {
-                    reason,
-                    claim_rolled_back,
-                } => {
-                    if !claim_rolled_back {
-                        self.unassign_self_from_issue_if_user(candidate.issue_number)
-                            .await;
+                    if advance {
+                        continue;
                     }
-                    self.emit_work_claim_lost(
-                        &claim_corr,
-                        candidate.issue_number,
-                        "ineligible",
-                        None,
-                        Some(&reason),
-                        None,
-                    );
-                }
-                BacklogMutationStatus::AbortedConwipCapReached {
-                    active,
-                    max,
-                    claim_rolled_back,
-                } => {
-                    if !claim_rolled_back {
-                        self.unassign_self_from_issue_if_user(candidate.issue_number)
-                            .await;
-                    }
-                    self.emit_work_claim_lost(
-                        &claim_corr,
-                        candidate.issue_number,
-                        "conwip_cap_reached",
-                        None,
-                        None,
-                        Some((active, max)),
-                    );
                     return Ok(CycleOutcome::Idle);
                 }
-                // Coordinator already rolled back individual issue assignee without escalating.
-                BacklogMutationStatus::AcquireExhaustedClaimRolledBack
-                | BacklogMutationStatus::ConflictAbortedHumanSuperseded {
-                    claim_rolled_back: true,
-                    ..
+                Err(error) if selection.guarded() => {
+                    if !self.reconcile_claim(&claim_mutation, error.clone()).await? {
+                        self.try_unassign_self_if_user(candidate.issue_number)
+                            .await?;
+                        self.emit_work_claim_lost(
+                            &claim_corr,
+                            candidate.issue_number,
+                            "claim_not_persisted",
+                            None,
+                            Some(&error.to_string()),
+                            None,
+                        );
+                        break;
+                    }
                 }
-                | BacklogMutationStatus::VerificationFailedClaimRolledBack { .. } => {
-                    return Ok(CycleOutcome::Idle);
-                }
-                // Any other abort during Stage 1 claim rolls back individual assignment without escalating.
-                _ => {
-                    self.unassign_self_from_issue_if_user(candidate.issue_number)
-                        .await;
-                    return Ok(CycleOutcome::Idle);
-                }
+                Err(error) => return Err(error.into()),
             }
+
+            let claimed_at = self.ports.runtime.now_utc();
+            let triaged_at = self
+                .ports
+                .github
+                .get_issue_triage_timestamp(&self.ctx.repo, candidate.issue_number)
+                .await
+                .ok()
+                .flatten();
+            let queue_wait_ms = triaged_at.or(verified_issue.created_at).and_then(|start| {
+                let ms = claimed_at.signed_duration_since(start).num_milliseconds();
+                u64::try_from(ms).ok()
+            });
+            self.emit_work_claimed(
+                &claim_corr,
+                3,
+                candidate.issue_number,
+                verified_issue.created_at,
+                triaged_at,
+                queue_wait_ms,
+            );
+            self.start_observation(workers, Some(verified_issue.number), None);
+            return Ok(Box::pin(self.execute_claimed_issue(
+                verified_issue,
+                selection.target.subsystems,
+                claimed_at,
+            ))
+            .await?);
         }
 
-        Ok(CycleOutcome::Idle)
+        // Never advance through the stale window or try another preference in
+        // this poll. Give newly owned work and peer review first refusal.
+        self.reset_poll_cycle_caches();
+        Box::pin(self.run_once_inner(workers, early, false)).await
     }
 
     /// Performs a bounded Stage 1 reconciliation pass over backlog rows whose linked
@@ -2656,6 +2640,10 @@ impl IssueAgentRunner {
             observer.revision = yaml_opt
                 .as_deref()
                 .map(|yaml| fabrica_core::telemetry::sha256_hex(yaml.trim().as_bytes()));
+        }
+        if yaml_opt.is_none() {
+            // A deleted origin config must not leave an earlier opt-in active.
+            self.config.backlog.conflict_policy = fabrica_core::config::BacklogConflictPolicy::Off;
         }
         if let Some(yaml) = yaml_opt {
             let mut refreshed = FabricaConfig::load_from_yaml_str(
@@ -4519,11 +4507,12 @@ mod tests {
     use chrono::TimeZone;
     use fabrica_core::agent::NeedsHumanEvent;
     use fabrica_core::agent::{
-        AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
-        CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
-        IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
-        LabelApplication, LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome,
-        ReviewWaitHistory, StageRunError, StageRunResult, TriageObservation, WorktreeLease,
+        AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogOwners,
+        BacklogScanSnapshot, CreatedIssue, CreatedPullRequest, DraftTransitionOutcome,
+        EligibleBacklogItem, IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE,
+        LABEL_REQUIRE_HUMAN_MERGE, LabelApplication, LabeledBacklogItem, MergePullRequestResult,
+        ReviewRequestOutcome, ReviewWaitHistory, StageRunError, StageRunResult, TriageObservation,
+        WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -6168,7 +6157,7 @@ mod tests {
             Arc::new(Self {
                 labeled_items: Mutex::default(),
                 scan_results: Mutex::new(VecDeque::new()),
-                fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(scan, BacklogOwners::default())),
                 mutation_statuses: Mutex::new(statuses.into()),
                 mutation_results: Mutex::new(VecDeque::new()),
                 mutation_wait: None,
@@ -6186,8 +6175,16 @@ mod tests {
             let fallback = scans.last().cloned().unwrap_or_default();
             Arc::new(Self {
                 labeled_items: Mutex::default(),
-                scan_results: Mutex::new(scans.into_iter().map(BacklogScanResult::Ready).collect()),
-                fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
+                scan_results: Mutex::new(
+                    scans
+                        .into_iter()
+                        .map(|scan| BacklogScanResult::Ready(scan, BacklogOwners::default()))
+                        .collect(),
+                ),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(
+                    fallback,
+                    BacklogOwners::default(),
+                )),
                 mutation_statuses: Mutex::new(statuses.into()),
                 mutation_results: Mutex::new(VecDeque::new()),
                 mutation_wait: None,
@@ -24117,6 +24114,36 @@ mod tests {
         fn body(&self) -> String {
             self.body.lock().unwrap().clone()
         }
+
+        fn snapshot(
+            raw: &str,
+        ) -> Result<(BacklogScanSnapshot, BacklogOwners), fabrica_core::backlog::BacklogSchemaError>
+        {
+            let doc = fabrica_core::backlog::parse_backlog_document(raw, None)?;
+            let owners = BacklogOwners::from_document(&doc);
+            let eligible_items = doc
+                .valid_rows()
+                .filter(|(_, v)| v.owner.is_none() && v.prerequisites.is_empty())
+                .map(|(_, v)| EligibleBacklogItem {
+                    issue_number: v.issue_number,
+                    subsystems: v.subsystems.clone(),
+                })
+                .collect();
+            Ok((
+                BacklogScanSnapshot {
+                    active_owner_count: doc.count_active_backlog_items(),
+                    active_owner_issues: owners
+                        .0
+                        .iter()
+                        .map(|(_, item)| item.issue_number)
+                        .collect(),
+                    eligible_items,
+                    closed_items: vec![],
+                    malformed_row_count: doc.malformed_rows().count(),
+                },
+                owners,
+            ))
+        }
     }
 
     impl BacklogPort for SharedAtomicBacklog {
@@ -24162,33 +24189,12 @@ mod tests {
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
-                if let Some(stale) = &self.stale_scan {
-                    return Ok(BacklogScanResult::Ready(stale.clone()));
-                }
-                let raw = self.body.lock().unwrap().clone();
-                let doc = fabrica_core::backlog::parse_backlog_document(&raw, None)
+                let (scan, owners) = Self::snapshot(&self.body())
                     .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
-                let active_owner_issues: BTreeSet<u64> = doc
-                    .rows
-                    .iter()
-                    .filter(|r| r.conwip_owner.is_some())
-                    .filter_map(fabrica_core::backlog::BacklogRow::parsed_issue_number)
-                    .collect();
-                let eligible_items = doc
-                    .valid_rows()
-                    .filter(|(_, v)| v.owner.is_none() && v.prerequisites.is_empty())
-                    .map(|(_, v)| EligibleBacklogItem {
-                        issue_number: v.issue_number,
-                        subsystems: v.subsystems.clone(),
-                    })
-                    .collect();
-                Ok(BacklogScanResult::Ready(BacklogScanSnapshot {
-                    active_owner_count: doc.count_active_backlog_items(),
-                    active_owner_issues,
-                    eligible_items,
-                    closed_items: vec![],
-                    malformed_row_count: 0,
-                }))
+                Ok(BacklogScanResult::Ready(
+                    self.stale_scan.clone().unwrap_or(scan),
+                    owners,
+                ))
             })
         }
 
@@ -24200,7 +24206,16 @@ mod tests {
             mutation: &'a BacklogMutation,
             corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-            self.apply_claim_mutation(repo, target, config, mutation, 0, corr)
+            self.apply_claim_mutation(
+                repo,
+                target,
+                config,
+                mutation,
+                ClaimCheck::Priority {
+                    extra_pr_only_count: 0,
+                },
+                corr,
+            )
         }
 
         fn apply_claim_mutation<'a>(
@@ -24209,17 +24224,36 @@ mod tests {
             target: &'a BacklogTarget,
             config: &'a FabricaConfig,
             mutation: &'a BacklogMutation,
-            extra_pr_only_count: usize,
+            check: ClaimCheck<'a>,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
             Box::pin(async move {
-                let mut body_guard = self.body.lock().unwrap();
-                let conwip_limit = matches!(mutation, BacklogMutation::Claim { .. }).then_some(
-                    fabrica_core::backlog::ClaimConwipLimit {
-                        max_active_backlog_items: config.limits.max_active_backlog_items as usize,
+                let conwip_limit = match check {
+                    ClaimCheck::Priority {
                         extra_pr_only_count,
-                    },
-                );
+                    } => matches!(mutation, BacklogMutation::Claim { .. }).then_some(
+                        fabrica_core::backlog::ClaimConwipLimit {
+                            max_active_backlog_items: config.limits.max_active_backlog_items
+                                as usize,
+                            extra_pr_only_count,
+                        },
+                    ),
+                    ClaimCheck::Guarded(guard) => {
+                        let (scan, owners) = match Self::snapshot(&self.body()) {
+                            Ok(snapshot) => snapshot,
+                            Err(err) => return Ok(BacklogMutationStatus::AbortedSchemaError(err)),
+                        };
+                        let limit = guard.revalidate(&scan, &owners).await?;
+                        if limit.is_none() || !guard.permits_write(Some(DateTime::UNIX_EPOCH)) {
+                            return Ok(BacklogMutationStatus::AbortedIneligible {
+                                reason: "selection stale".into(),
+                                claim_rolled_back: false,
+                            });
+                        }
+                        limit
+                    }
+                };
+                let mut body_guard = self.body.lock().unwrap();
 
                 if let BacklogMutation::Release { issue_number, .. } = mutation {
                     // Snapshot live issue labels/assignees at the exact moment Release executes
@@ -24720,7 +24754,9 @@ mod tests {
                 &BacklogTarget::Issue { issue_number: 1 },
                 &FabricaConfig::default(),
                 &BacklogMutation::claim(45, "fabrica-alejandro[bot]"),
-                0,
+                ClaimCheck::Priority {
+                    extra_pr_only_count: 0,
+                },
                 &CorrelationContext::default(),
             )
             .await
@@ -25046,7 +25082,10 @@ mod tests {
             let backlog = Arc::new(FakeBacklog {
                 labeled_items: Mutex::default(),
                 scan_results: Mutex::new(VecDeque::from([scan_result])),
-                fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(
+                    BacklogScanSnapshot::default(),
+                    BacklogOwners::default(),
+                )),
                 mutation_statuses: Mutex::new(VecDeque::new()),
                 mutation_results: Mutex::new(VecDeque::new()),
                 mutation_wait: None,
