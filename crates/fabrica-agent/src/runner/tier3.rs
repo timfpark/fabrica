@@ -7,8 +7,7 @@ use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, BacklogOwners,
     BacklogScanSnapshot, DeferralEvidence, EligibleBacklogItem, TIER1_EXCLUDED_LABELS,
     TIER3_PREFERENCE_WINDOW, Tier3ClaimGuard, check_issue_eligible_for_in_lock_claim,
-    count_conwip_active_items, count_extra_conwip_pr_items, is_issue_eligible_for_tier3_claim,
-    rank_tier3_candidates,
+    count_extra_conwip_items, is_issue_eligible_for_tier3_claim, rank_tier3_candidates,
 };
 use fabrica_core::backlog::{
     BacklogMutation, ClaimConwipLimit, DependencySource, VerificationOutcome,
@@ -44,7 +43,24 @@ impl IssueAgentRunner {
                         && check_issue_eligible_for_in_lock_claim(issue, &self.ctx.agent_login)
                             .is_ok())
             })
-            .count()
+            .map(|issue| issue.number)
+            .chain(self.pending.issues.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    pub(super) fn claim_capacity(
+        &self,
+        scan: &BacklogScanSnapshot,
+        prs: &[AgentPullRequest],
+    ) -> Option<ClaimConwipLimit> {
+        let max_active_backlog_items = self.config.limits.max_active_backlog_items as usize;
+        let extra_pr_only_count = count_extra_conwip_items(scan, prs, &self.pending.issues);
+        (scan.active_owner_count.saturating_add(extra_pr_only_count) < max_active_backlog_items)
+            .then_some(ClaimConwipLimit {
+                max_active_backlog_items,
+                extra_pr_only_count,
+            })
     }
 
     async fn live_candidate(
@@ -53,6 +69,9 @@ impl IssueAgentRunner {
         number: u64,
         tentative: Option<u64>,
     ) -> Result<Option<AgentIssue>, AgentPortError> {
+        if self.pending.issues.contains(&number) {
+            return Ok(None);
+        }
         if let Some(pr) = self.find_open_linked_pr_verified(prs, number).await {
             if tentative.is_none() {
                 self.emit_work_claim_skipped(
@@ -392,9 +411,9 @@ impl Selection<'_> {
         }
         let prs = github.list_open_prs(&ctx.repo).await?;
         let limits = &runner.config.limits;
-        if count_conwip_active_items(scan, &prs) >= limits.max_active_backlog_items as usize {
+        let Some(capacity) = runner.claim_capacity(scan, &prs) else {
             return Ok(None);
-        }
+        };
         let owned = if runner.is_bot_actor() {
             let mut issues = vec![];
             for (owner, item) in &owners.0 {
@@ -446,12 +465,8 @@ impl Selection<'_> {
         // Identical ordered, tagged candidates and owners imply the same
         // deterministic ranking. Never upgrade a fallback during revalidation.
         Ok(
-            (matched == self.eligible.len() && !runner.ports.runtime.is_shutdown()).then(|| {
-                ClaimConwipLimit {
-                    max_active_backlog_items: limits.max_active_backlog_items as usize,
-                    extra_pr_only_count: count_extra_conwip_pr_items(scan, &prs),
-                }
-            }),
+            (matched == self.eligible.len() && !runner.ports.runtime.is_shutdown())
+                .then_some(capacity),
         )
     }
 }

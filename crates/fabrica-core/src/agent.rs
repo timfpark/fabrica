@@ -930,7 +930,19 @@ pub fn count_extra_conwip_pr_items(
     scan: &BacklogScanSnapshot,
     open_prs: &[AgentPullRequest],
 ) -> usize {
-    let mut extra_pr_issues: BTreeSet<u64> = BTreeSet::new();
+    count_extra_conwip_items(scan, open_prs, &BTreeSet::new())
+}
+
+/// Count pending deliveries and open PRs once, without changing the scanned owner inventory.
+pub fn count_extra_conwip_items(
+    scan: &BacklogScanSnapshot,
+    open_prs: &[AgentPullRequest],
+    pending: &BTreeSet<u64>,
+) -> usize {
+    let mut extra_pr_issues: BTreeSet<_> = pending
+        .difference(&scan.active_owner_issues)
+        .copied()
+        .collect();
     for pr in open_prs {
         if !pr.state.eq_ignore_ascii_case("open") {
             continue;
@@ -1820,6 +1832,29 @@ pub trait GitHubAgentPort: Send + Sync {
         _fields: NativeFields,
     ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
         Box::pin(async { Err(AgentPortError::GitHub("delivery PR unavailable".into())) })
+    }
+
+    /// One attempt only. The caller must re-read the request even after an error.
+    fn withdraw_delivery<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _action: crate::delivery::Withdrawal,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("withdrawal unavailable".into())) })
+    }
+
+    fn delivery_retry_after(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Never retry an ambiguous append; the next poll reads the entire conversation.
+    fn record_delivery_comment<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Option<NonZeroU64>, AgentPortError>> {
+        self.comment_issue_with_id(repo, number, body)
     }
 
     fn delivery_branch<'a>(

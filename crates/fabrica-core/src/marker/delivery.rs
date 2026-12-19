@@ -161,6 +161,15 @@ pub(super) fn verify(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
 ) -> Result<DeliveryCheckpoint, MarkerRejection> {
+    verify_identity(body, marker, ctx, ctx.delivery.map(|(_, trace)| trace))
+}
+
+fn verify_identity(
+    body: &str,
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    trace: Option<&VerifiedTraceAnchor>,
+) -> Result<DeliveryCheckpoint, MarkerRejection> {
     let reject = |reason, message| rejection_for(marker, reason, message);
     if marker.surface != MarkerSurface::PrComment {
         return Err(reject(
@@ -189,7 +198,7 @@ pub(super) fn verify(
             "delivery requires a matching repository, PR and verified issue trace",
         )
     };
-    let (expected, trace) = ctx.delivery.ok_or_else(mismatch)?;
+    let trace = trace.ok_or_else(mismatch)?;
     let repo = ctx.repo.ok_or_else(mismatch)?;
     let checkpoint = parse(marker, repo).ok_or_else(|| {
         reject(
@@ -198,7 +207,9 @@ pub(super) fn verify(
         )
     })?;
     if repo.is_empty()
-        || expected.repo != repo
+        || ctx
+            .delivery
+            .is_some_and(|(expected, _)| expected.repo != repo)
         || ctx.entity_number != Some(checkpoint.target.pr)
         || checkpoint.target.issue != trace.issue
         || trace.trace_id != compute_issue_trace_id(repo, trace.issue)
@@ -252,6 +263,29 @@ pub fn evaluate_delivery(
     comments: &[PrConversationComment],
     policy: &TrustedActorPolicy,
 ) -> DeliveryEvaluation {
+    history(repo, pr, trace, Some(expected), comments, policy)
+}
+
+/// Discover an outstanding author checkpoint without assuming the current policy
+/// or head was the one submitted. The caller must independently check both SHAs.
+pub fn discover_delivery(
+    repo: &str,
+    pr: &AgentPullRequest,
+    trace: Option<&VerifiedTraceAnchor>,
+    comments: &[PrConversationComment],
+    policy: &TrustedActorPolicy,
+) -> DeliveryEvaluation {
+    history(repo, pr, trace, None, comments, policy)
+}
+
+fn history(
+    repo: &str,
+    pr: &AgentPullRequest,
+    trace: Option<&VerifiedTraceAnchor>,
+    expected: Option<&DeliveryTarget>,
+    comments: &[PrConversationComment],
+    policy: &TrustedActorPolicy,
+) -> DeliveryEvaluation {
     let mut result = DeliveryEvaluation::default();
     let mut ordered = Vec::new();
     for comment in comments {
@@ -261,12 +295,12 @@ pub fn evaluate_delivery(
         let mut ctx = MarkerVerificationContext::for_pr_comment(
             &actor,
             pr.author.as_deref().unwrap_or_default(),
-            &expected.head_sha,
+            expected.map_or(&pr.head_sha, |t| &t.head_sha),
         )
         .with_repo(repo)
         .with_entity_number(pr.number);
-        if let Some(trace) = trace {
-            ctx = ctx.with_delivery(expected, trace);
+        if let (Some(target), Some(trace)) = (expected, trace) {
+            ctx = ctx.with_delivery(target, trace);
         }
         let mut reject = |rejection| {
             result.rejections.push(CommentMarkerRejection {
@@ -290,7 +324,7 @@ pub fn evaluate_delivery(
                 continue;
             }
             let checkpoint = match verify_tier1_actor(&marker, &actor, policy)
-                .and_then(|()| verify(&comment.body, &marker, &ctx))
+                .and_then(|()| verify_identity(&comment.body, &marker, &ctx, trace))
             {
                 Ok(checkpoint) => checkpoint,
                 Err(reason) => {
@@ -307,7 +341,9 @@ pub fn evaluate_delivery(
                 result.conflict = true;
                 continue;
             };
-            if let Err(reason) = verify_scope(&marker, &checkpoint, &ctx) {
+            if expected.is_some()
+                && let Err(reason) = verify_scope(&marker, &checkpoint, &ctx)
+            {
                 reject(reason);
             }
             ordered.push((comment.created_at, id, checkpoint, marker));
@@ -321,7 +357,7 @@ pub fn evaluate_delivery(
 fn fold_history(
     ordered: &[(DateTime<Utc>, u64, DeliveryCheckpoint, ParsedMarker)],
     pr: &AgentPullRequest,
-    expected: &DeliveryTarget,
+    expected: Option<&DeliveryTarget>,
     result: &mut DeliveryEvaluation,
 ) {
     let mut ids = BTreeMap::new();
@@ -362,6 +398,14 @@ fn fold_history(
             });
         }
     }
+    let Some(expected) = expected.or_else(|| {
+        records
+            .keys()
+            .copied()
+            .find(|key| records[key].checkpoint.phase != DeliveryPhase::Retired)
+    }) else {
+        return;
+    };
     let current = records.remove(expected);
     // A no-op update can retire without changing the head. Only merge requests
     // consume that head for re-entry; the exact update key remains deduplicated.

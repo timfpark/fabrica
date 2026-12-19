@@ -205,6 +205,37 @@ impl<E: GhExecutor> GitHubAgentAdapter<E> {
 }
 
 impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
+    fn delivery_retry_after(&self) -> std::time::Duration {
+        self.gh.delivery_retry_after()
+    }
+
+    fn record_delivery_comment<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<Option<NonZeroU64>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .record_delivery_comment(repo, number, body)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn withdraw_delivery<'a>(
+        &'a self,
+        node_id: &'a str,
+        action: fabrica_core::delivery::Withdrawal,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .withdraw_delivery(node_id, action)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn delivery_page<'a>(
         &'a self,
         repo: &'a str,

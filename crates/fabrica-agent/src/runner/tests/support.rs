@@ -213,6 +213,14 @@ pub(super) struct FakeGitHubState {
     pub(super) list_pr_error: Option<String>,
     pub(super) list_pr_delay: Option<Duration>,
     pub(super) open_prs: Vec<AgentPullRequest>,
+    pub(super) native: HashMap<u64, DeliveryPr>,
+    pub(super) delivery_tips: HashMap<String, String>,
+    pub(super) delivery_ancestry: HashSet<(String, String)>,
+    pub(super) pending_pages: VecDeque<DeliveryPage>,
+    pub(super) page_reads: Vec<Option<String>>,
+    pub(super) withdrawals: Vec<Withdrawal>,
+    pub(super) after_withdraw: Option<fn(&mut DeliveryPr)>,
+    pub(super) delivery_backoff: Duration,
     pub(super) newly_opened: Vec<AgentPullRequest>,
     pub(super) pr_get_error: Option<String>,
     pub(super) pr_mergeable: HashMap<u64, PrMergeableMeta>,
@@ -327,36 +335,135 @@ impl FakeGitHub {
 }
 
 impl GitHubAgentPort for FakeGitHub {
-    fn delivery_pr<'a>(
+    fn delivery_retry_after(&self) -> Duration {
+        self.0.lock().unwrap().delivery_backoff
+    }
+
+    fn delivery_page<'a>(
         &'a self,
         _: &'a str,
-        _: u64,
-        fields: fabrica_core::delivery::NativeFields,
-    ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryPr, AgentPortError>> {
-        assert_eq!(fields, fabrica_core::delivery::NativeFields::All);
+        author: &'a str,
+        scan: DeliveryScan,
+        cursor: Option<&'a DeliveryCursor>,
+    ) -> BoxFuture<'a, Result<DeliveryPage, AgentPortError>> {
         Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .delivery_pr
-                .clone()
-                .ok_or_else(|| AgentPortError::GitHub("missing PR".into()))
+            let mut state = self.0.lock().unwrap();
+            assert_eq!(scan, DeliveryScan::Pending);
+            state.page_reads.push(cursor.map(|c| c.after.clone()));
+            if let Some(page) = state.pending_pages.pop_front() {
+                return Ok(page);
+            }
+            Ok(DeliveryPage {
+                numbers: state
+                    .open_prs
+                    .iter()
+                    .filter(|pr| {
+                        pr.is_authored_by(author)
+                            && has_any_label_ci(&pr.labels, &[fabrica_core::agent::LABEL_PENDING])
+                    })
+                    .map(|p| p.number)
+                    .collect(),
+                next: None,
+            })
+        })
+    }
+
+    fn delivery_pr<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        fields: NativeFields,
+    ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
+        assert_eq!(fields, NativeFields::All);
+        Box::pin(async move {
+            let state = self.0.lock().unwrap();
+            if let Some(snapshot) = &state.delivery_pr {
+                assert_eq!(snapshot.pr.number, number);
+                return Ok(snapshot.clone());
+            }
+            let pr = state
+                .open_prs
+                .iter()
+                .find(|pr| pr.number == number)
+                .ok_or_else(|| AgentPortError::GitHub("missing PR".into()))?;
+            let mut live = state
+                .native
+                .get(&number)
+                .cloned()
+                .unwrap_or_else(|| DeliveryPr {
+                    repo: repo.into(),
+                    head_repo: Some(repo.into()),
+                    pr: pr.clone(),
+                    base_sha: "b".repeat(40),
+                    merged: None,
+                    auto_merge: RequestState::Absent,
+                    queue: RequestState::Absent,
+                    events: vec![],
+                });
+            live.pr.clone_from(pr);
+            Ok(live)
         })
     }
 
     fn delivery_branch<'a>(
         &'a self,
         _: &'a str,
-        _: &'a str,
+        branch: &'a str,
         commit: &'a str,
-    ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryBranch, AgentPortError>> {
+    ) -> BoxFuture<'a, Result<DeliveryBranch, AgentPortError>> {
         Box::pin(async move {
             let state = self.0.lock().unwrap();
-            assert!(state.delivery_checks.contains_key(commit));
-            Ok(fabrica_core::delivery::DeliveryBranch {
-                tip: None,
+            assert!(
+                state.delivery_checks.contains_key(commit)
+                    || state
+                        .native
+                        .values()
+                        .any(|live| live.merged.as_ref().is_some_and(|m| m.sha == commit))
+            );
+            Ok(DeliveryBranch {
+                tip: state.delivery_tips.get(branch).cloned(),
                 parents: state.group_parents.clone(),
             })
+        })
+    }
+
+    fn delivery_is_ancestor<'a>(
+        &'a self,
+        _: &'a str,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        Box::pin(async move {
+            let state = self.0.lock().unwrap();
+            Ok(ancestor == descendant
+                || state
+                    .delivery_ancestry
+                    .contains(&(ancestor.into(), descendant.into())))
+        })
+    }
+
+    fn withdraw_delivery<'a>(
+        &'a self,
+        node: &'a str,
+        action: Withdrawal,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state.withdrawals.push(action);
+            if let Some(change) = state.after_withdraw {
+                let FakeGitHubState {
+                    open_prs, native, ..
+                } = &mut *state;
+                let pr = open_prs
+                    .iter_mut()
+                    .find(|p| p.node_id.as_deref() == Some(node))
+                    .unwrap();
+                let live = native.get_mut(&pr.number).unwrap();
+                live.pr.clone_from(pr);
+                change(live);
+                pr.clone_from(&live.pr);
+            }
+            Err(AgentPortError::GitHub("response lost".into()))
         })
     }
 
@@ -499,7 +606,12 @@ impl GitHubAgentPort for FakeGitHub {
             if let Some(error) = state.list_pr_error.take() {
                 return Err(AgentPortError::GitHub(error));
             }
-            Ok(state.open_prs.clone())
+            Ok(state
+                .open_prs
+                .iter()
+                .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+                .cloned()
+                .collect())
         })
     }
 

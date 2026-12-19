@@ -41,6 +41,12 @@ New installations include `fabrica:pending`. To upgrade an existing repository, 
 
 The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md) checkpoints live in standalone `fabrica:idempotency` comments from the PR author. A label alone cannot authorize work. If a write or read-back fails, inspect the PR conversation and GitHub's actual operation state before intervening. Never resubmit because a response or label is missing. Trusted intent can restore the index; remove it only after durable retirement or `done`. Check `marker.rejected` for the reason a checkpoint was ignored, without logging comment bodies.
 
+Tier 1 checks indexed PRs in **all states** and inspects authored open PRs even without a Backlog row or `needs-review`. An incomplete scan defers implementation and new claims. Pending issues retain their slots and cannot enter Stage 5. Other eligible work can proceed. The deadline is the original GitHub intent time plus `polling.ci_timeout_seconds`. The existing same-host singleton lock carries the next recovery poll time across restarts, including longer GitHub backoffs. It never establishes ownership.
+
+Recovery runs even under `direct` and `local`. No new setup or opt-in is needed. The author can withdraw its own verified request after a policy change, lost eligibility or timeout. A standalone `fabrica:idempotency` comment with a `withdraw:` key records the attempt **before** the mutation. Only a fresh matching timeline and inactive request confirm removal. A verified merge wins a cancellation race. An unmerged closure routes an unresolved issue to `needs-human` before retirement.
+
+Check `delivery.recovery` in the author's logs against the PR timeline. `completion`, `update`, `withdrawn` and `ejected` identify continuations, not permission to push or submit again. Their downstream handlers are not enabled here. For an unconfirmed withdrawal, missing evidence, timeout or external cancellation, have a human inspect the live request, actor, head and base. Do not release ownership or change labels while cancellation is uncertain. Never reverse a human cancellation.
+
 ### Upgrade an existing repository
 
 1. Run `fabrica onboard` with the replacement binary from the original checkout. Confirm the target for reads. Compare the displayed commit, runtime defaults and explicit opt-outs with the intended policy. Decline the apply prompt to stop without applying that step. If nothing needs changing, there is no apply prompt.

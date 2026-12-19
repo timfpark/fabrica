@@ -9,8 +9,12 @@ use std::time::Duration;
 
 mod checkpoint;
 mod ejection;
+mod pending;
+mod recovery;
 pub use checkpoint::{DeliverySnapshot, DeliveryWrite};
 pub use ejection::{QueueCause, QueueEjection, QueueFailure};
+pub(super) use pending::Pending;
+pub use recovery::Continuation;
 
 /// Read-side metadata only; the workflow never dispatches by telemetry ID.
 pub use fabrica_core::topology::feature_delivery_topology_descriptor as descriptor;

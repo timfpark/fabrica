@@ -210,7 +210,9 @@ elif [[ "$ARGS" == *"GET /versions"* ]]; then
   hdr "200 OK"; echo '["2022-11-28"]'
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
-  if [[ "$BODY_DATA" == *"DeliveryCapabilities"* ]]; then
+  if [[ "$BODY_DATA" == *"DeliveryPage"* ]]; then
+    echo '{{"data":{{"repository":{{"nameWithOwner":"acme/demo","pullRequests":{{"nodes":[],"totalCount":0,"pageInfo":{{"hasNextPage":false}}}}}}}}}}'
+  elif [[ "$BODY_DATA" == *"DeliveryCapabilities"* ]]; then
     queue=null; permission=WRITE; squash=true
     case "${{TEST_DELIVERY:-}}" in
       queue) queue='{{"configuration":{{"mergeMethod":"SQUASH","mergingStrategy":"ALLGREEN"}}}}' ;;

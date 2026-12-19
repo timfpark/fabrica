@@ -323,6 +323,37 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
 }
 
 #[tokio::test]
+async fn guarded_claim_skips_pending_delivery_and_rechecks_capacity_without_double_counting() {
+    use fabrica_core::agent::Tier3ClaimGuard;
+
+    let (github, backlog) = racing_hosts();
+    let yaml = format!("{PREFER}limits:\n  max_active_issues_per_agent: 2\n");
+    let (mut runner, _) = preference_runner("alpha[bot]", github.clone(), backlog, &yaml);
+    runner.refresh_config_from_origin_main().await.unwrap();
+    runner.pending.issues.insert(21);
+    let (scan, owners) = SharedAtomicBacklog::snapshot(QUEUE).unwrap();
+    let (selection, _) = runner
+        .select_tier3(&mut scan.eligible_items.iter(), &scan, &owners, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selection.first, 22);
+    assert_eq!(selection.target.issue_number, 22);
+
+    for linked in [None, Some(21), Some(23)] {
+        github.0.lock().unwrap().open_prs = linked
+            .map(|n| make_pr(50, n, "other", "abc", &[], &[]))
+            .into_iter()
+            .collect();
+        let limit = selection.revalidate(&scan, &owners).await.unwrap();
+        assert_eq!(
+            limit.map(|l| l.extra_pr_only_count),
+            (linked != Some(23)).then_some(1)
+        );
+    }
+}
+
+#[tokio::test]
 async fn tier3_uncertain_write_needs_both_semantic_and_live_ownership() {
     let (github, backlog) = racing_hosts();
     let (runner, _) = preference_runner("agent-alpha", github.clone(), backlog, PREFER);

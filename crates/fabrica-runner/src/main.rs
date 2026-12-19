@@ -476,8 +476,9 @@ async fn handle_run(args: RunArgs) -> ExitCode {
         agent: actor_login.clone(),
         repo_root: repo_root.clone(),
         started_at: Utc::now(),
+        delivery_poll_after: None,
     }) {
-        Ok(guard) => guard,
+        Ok(guard) => Arc::new(guard),
         Err(err @ instance_lock::InstanceLockError::AlreadyRunning { .. }) => {
             eprintln!(
                 "{}",
@@ -614,6 +615,7 @@ async fn handle_run(args: RunArgs) -> ExitCode {
     let redactor = outcome.redactor.clone();
     // Keep synchronous Git work off the renewal worker pool, even on a one-CPU host.
     let session = Box::pin(run_session(RunSession {
+        instance_lock: instance_lock.clone(),
         args,
         outcome,
         config,
@@ -645,6 +647,7 @@ async fn handle_run(args: RunArgs) -> ExitCode {
 }
 
 struct RunSession {
+    instance_lock: Arc<instance_lock::InstanceLockGuard>,
     args: RunArgs,
     outcome: doctor::DoctorOutcome,
     config: fabrica_core::config::FabricaConfig,
@@ -691,6 +694,7 @@ fn wakeup_client(
 
 async fn run_session(session: RunSession) -> ExitCode {
     let RunSession {
+        instance_lock,
         args,
         outcome,
         config,
@@ -950,6 +954,13 @@ async fn run_session(session: RunSession) -> ExitCode {
     };
 
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
+        .with_delivery_cooldown(
+            instance_lock
+                .previous
+                .as_ref()
+                .and_then(|old| old.delivery_poll_after),
+            move |until| instance_lock.save_delivery_poll(until),
+        )
         .with_observation(gh_client)
         .with_checks_write(outcome.checks_write)
         .with_heartbeat(heartbeat_reporter.clone())
