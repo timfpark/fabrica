@@ -447,6 +447,17 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         &self,
         lease: &BacklogLockLease,
     ) -> Result<i64, LockError> {
+        self.verify_pre_write_fencing_with_date(lease)
+            .await
+            .map(|(ttl, _)| ttl)
+    }
+
+    /// Return the original GitHub Date alongside the TTL. A missing Date is
+    /// unknown for deferrals even if the ordinary lock permits a clock fallback.
+    pub async fn verify_pre_write_fencing_with_date(
+        &self,
+        lease: &BacklogLockLease,
+    ) -> Result<(i64, Option<DateTime<Utc>>), LockError> {
         let lookup = self
             .gh
             .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
@@ -463,7 +474,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
         ) {
             FencingCheckResult::Valid {
                 remaining_ttl_seconds,
-            } => Ok(remaining_ttl_seconds),
+            } => Ok((remaining_ttl_seconds, lookup.server_date)),
             FencingCheckResult::OwnershipLost { observed_sha } => {
                 self.emit_ownership_lost(lease, observed_sha.as_deref(), "pre_write", None);
                 Err(LockError::OwnershipLost {
@@ -891,6 +902,7 @@ mod tests {
                 "Thu, 10 Dec 2026 18:30:20 GMT",
                 r#"{"object":{"sha":"lock-sha-1"}}"#,
             ),
+            http_resp(200, "OK", "", r#"{"object":{"sha":"lock-sha-1"}}"#),
             // Release GET ref -> matches lock-sha-1 -> DELETE
             http_resp(
                 200,
@@ -922,8 +934,17 @@ mod tests {
         let lease = client.acquire(LockPurpose::Claim, Some(9)).await.unwrap();
         assert_eq!(lease.lock_sha, "lock-sha-1");
 
-        let remaining = client.verify_pre_write_fencing(&lease).await.unwrap();
+        let (remaining, date) = client
+            .verify_pre_write_fencing_with_date(&lease)
+            .await
+            .unwrap();
         assert_eq!(remaining, 40);
+        assert_eq!(date, Some(now + chrono::TimeDelta::seconds(20)));
+        let (_, retry_date) = client
+            .verify_pre_write_fencing_with_date(&lease)
+            .await
+            .unwrap();
+        assert_eq!(retry_date, None, "never substitute the local lease clock");
 
         let release = client.release(lease).await.unwrap();
         assert!(release.verified);

@@ -4523,7 +4523,7 @@ mod tests {
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
         IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
         LabelApplication, LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome,
-        ReviewWaitHistory, StageRunError, StageRunResult, WorktreeLease,
+        ReviewWaitHistory, StageRunError, StageRunResult, TriageObservation, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4556,6 +4556,7 @@ mod tests {
     mod ci_run_intervals;
     mod closing_linkage;
     mod decomposition;
+    mod deferral;
     mod delivery;
     mod escalation_telemetry;
     mod feature_delivery;
@@ -4754,6 +4755,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        triage_reads: Vec<u64>,
+        triage: VecDeque<Result<Option<TriageObservation>, AgentPortError>>,
+        triage_delay: Duration,
         followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
@@ -5055,6 +5059,29 @@ mod tests {
             _issue_number: u64,
         ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>> {
             Box::pin(async move { Ok(None) })
+        }
+
+        fn deferral_triage<'a>(
+            &'a self,
+            _: &'a str,
+            number: u64,
+        ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>> {
+            Box::pin(async move {
+                let delay = {
+                    let mut state = self.0.lock().unwrap();
+                    state.triage_reads.push(number);
+                    state.triage_delay
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                self.0
+                    .lock()
+                    .unwrap()
+                    .triage
+                    .pop_front()
+                    .expect("unexpected age read")
+            })
         }
 
         fn add_issue_assignees<'a>(
@@ -8226,6 +8253,14 @@ mod tests {
             n: u64,
         ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>> {
             self.inner.get_issue_triage_timestamp(r, n)
+        }
+
+        fn deferral_triage<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>> {
+            self.inner.deferral_triage(r, n)
         }
         fn add_issue_assignees<'a>(
             &'a self,
