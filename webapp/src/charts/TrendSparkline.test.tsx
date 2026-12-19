@@ -205,7 +205,9 @@ describe("TrendSparkline component", () => {
     // and keeps the visible index aligned with the accessible name (WCAG 2.5.3).
     fireEvent.focus(control);
     expect(control).toHaveTextContent("‹ 3/3 ›");
-    expect(control).toHaveAccessibleName(/3\/3/);
+    expect(control).toHaveAccessibleName(
+      /Inspect cargo test PR trend samples ‹ 3\/3 ›/,
+    );
     expect(screen.getByText("4.0s")).toBeInTheDocument();
     expect(screen.getByText("2026-12-12 12:00:00 UTC")).toBeInTheDocument();
     expect(screen.getByText("exit 0")).toBeInTheDocument();
@@ -214,6 +216,7 @@ describe("TrendSparkline component", () => {
     // Left arrow steps chronologically backward across samples and clamps at index 0.
     fireEvent.keyDown(control, { key: "ArrowLeft" });
     expect(control).toHaveTextContent("‹ 2/3 ›");
+    expect(control).toHaveAccessibleName(/samples ‹ 2\/3 ›/);
     expect(screen.getByText("2.0s")).toBeInTheDocument();
     expect(screen.getByText("2026-12-12 11:00:00 UTC")).toBeInTheDocument();
     expect(screen.getByText("exit 1")).toBeInTheDocument();
@@ -297,6 +300,9 @@ describe("TrendSparkline component", () => {
     );
 
     expect(control).toHaveTextContent("1/1");
+    expect(control).toHaveAccessibleName(
+      "Inspect cargo test PR trend sample 1/1",
+    );
     expect(screen.getByText("850ms")).toBeInTheDocument();
     expect(screen.getByText("2026-12-12 10:00:00 UTC")).toBeInTheDocument();
 

@@ -312,6 +312,10 @@
   border-color: var(--color-accent-border);
 }
 
+.traceMatch .sourceRunner {
+  background-color: transparent;
+}
+
 .sourceGitHub {
   color: var(--color-status-active);
   background-color: var(--color-status-active-bg);
