@@ -210,7 +210,7 @@ fn run_git_with_token_raw(
     Ok(String::from_utf8_lossy(&run_git_bytes(repo_dir, args, gh_token)?).into_owned())
 }
 
-fn run_git_with_token(
+pub(crate) fn run_git_with_token(
     repo_dir: &Path,
     args: &[&str],
     gh_token: Option<&SecretString>,

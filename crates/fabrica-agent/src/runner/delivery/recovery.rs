@@ -1,6 +1,7 @@
 //! Reconcile the author's request, never submit or assume that an absent request succeeded.
 
 use super::{AgentError, IssueAgentRunner};
+use crate::stage6_7::{CompletionContext, VerifiedCompletion};
 use fabrica_core::agent::{
     LABEL_NEEDS_HUMAN, LABEL_PENDING, extract_pr_linked_issues_without_trace, has_any_label_ci,
 };
@@ -8,8 +9,7 @@ use fabrica_core::attempt::{PrConversationComment, is_valid_sha40};
 use fabrica_core::config::MergeMode;
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::delivery::{
-    DeliveryEvent, DeliveryEventKind, DeliveryMerge, DeliveryPr, NativeFields, RequestState,
-    Withdrawal,
+    DeliveryEvent, DeliveryEventKind, DeliveryPr, NativeFields, RequestState, Withdrawal,
 };
 use fabrica_core::marker::delivery::{
     DeliveryOperation, DeliveryPhase, DeliveryRecord, DeliveryTarget, discover_delivery,
@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Continuation {
     Waiting,
-    Completion(DeliveryMerge),
+    Completion(VerifiedCompletion),
     Closed,
     Update,
     Ejected(DeliveryEvent),
@@ -144,7 +144,7 @@ fn removal(
 }
 
 impl IssueAgentRunner {
-    fn own_delivery(&self, live: &DeliveryPr, number: u64) -> bool {
+    pub(crate) fn own_delivery(&self, live: &DeliveryPr, number: u64) -> bool {
         live.repo == self.ctx.repo
             && live.pr.number == number
             && live.pr.is_authored_by(&self.ctx.agent_login)
@@ -191,7 +191,32 @@ impl IssueAgentRunner {
                 .tip
             && self.includes_commit(&tip, &merge.sha).await?
         {
-            return Ok(Continuation::Completion(merge.clone()));
+            let Some(trace) = self
+                .verify_pr_trace_anchor(&live.pr, None)
+                .await
+                .filter(|a| a.issue == t.issue)
+            else {
+                return Ok(Continuation::Human("lineage_unverified"));
+            };
+            let completion = self
+                .complete_merge(
+                    live,
+                    merge,
+                    CompletionContext {
+                        issue: t.issue,
+                        first_claimed_at: Some(trace.claimed_at),
+                        pr_opened_at: None,
+                        approver: None,
+                        intent_at: Some(record.intent_at),
+                        base_sha: &t.target_sha,
+                    },
+                )
+                .await?;
+            return Ok(match completion {
+                Some(verified) if verified.backlog_updated => Continuation::Completion(verified),
+                Some(_) => Continuation::Human("backlog_unverified"),
+                None => Continuation::Human("completion_unverified"),
+            });
         }
         Ok(Continuation::Human("merge_unverified"))
     }

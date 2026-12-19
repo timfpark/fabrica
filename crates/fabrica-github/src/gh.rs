@@ -4509,15 +4509,13 @@ mutation($threadId: ID!) {
     }
 
     /// Merges a pull request via `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` pinned to
-    /// `expected_head_sha` and honoring `merge.strategy` and `merge.delete_branch` (ADR 0002).
+    /// `expected_head_sha`. Completion independently verifies GitHub's merge and cleans up.
     pub async fn merge_pull_request(
         &self,
         repo: &str,
         pr_number: u64,
         strategy: MergeStrategy,
         expected_head_sha: &str,
-        head_branch: &str,
-        delete_branch: bool,
     ) -> Result<MergePullRequestResult, GhError> {
         let merge_method = match strategy {
             MergeStrategy::Squash => "squash",
@@ -4530,7 +4528,13 @@ mutation($threadId: ID!) {
             "sha": expected_head_sha,
         });
         let resp = self
-            .api_request("PUT", &endpoint, Some(&payload), false)
+            .request(
+                "PUT",
+                &endpoint,
+                Some(&payload),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
             .await?;
         let parsed: MergePrResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
@@ -4544,18 +4548,8 @@ mutation($threadId: ID!) {
             });
         }
 
-        let mut branch_deleted = false;
-        if delete_branch && !head_branch.trim().is_empty() {
-            let ref_path = format!("heads/{head_branch}");
-            // 404/422 is benign (e.g., GitHub repo auto-delete already removed the head branch).
-            let _ = self.delete_git_ref(repo, &ref_path).await?;
-            branch_deleted = true;
-        }
-
         Ok(MergePullRequestResult {
             merge_commit_sha: parsed.sha,
-            merged_at: resp.server_date,
-            branch_deleted,
         })
     }
 
@@ -4576,8 +4570,14 @@ mutation($threadId: ID!) {
             "state": "closed",
             "state_reason": reason,
         });
-        let _ = self
-            .api_request("PATCH", &endpoint, Some(&payload), false)
+        let policy = if reason == "completed" {
+            RequestPolicy::SingleAttempt
+        } else {
+            RequestPolicy::Standard {
+                allowed_statuses: &[],
+            }
+        };
+        self.request("PATCH", &endpoint, Some(&payload), false, policy)
             .await?;
         Ok(())
     }
@@ -5786,12 +5786,6 @@ X-RateLimit-Remaining: 4990\r\n\
                 .to_string(),
             stderr: String::new(),
         };
-        let delete_ref_404 = GhCommandOutput {
-            status_code: 1,
-            stdout: "HTTP/2.0 404 Not Found\r\nDate: Thu, 10 Dec 2026 21:30:01 GMT\r\n\r\n{\"message\":\"Reference does not exist\"}"
-                .to_string(),
-            stderr: String::new(),
-        };
         let close_resp = GhCommandOutput {
             status_code: 0,
             stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:30:02 GMT\r\n\r\n{\"number\":13,\"state\":\"closed\"}"
@@ -5806,7 +5800,7 @@ X-RateLimit-Remaining: 4990\r\n\
             stderr: String::new(),
         };
 
-        let mock = MockGhExecutor::new(vec![merge_resp, delete_ref_404, close_resp, create_resp]);
+        let mock = MockGhExecutor::new(vec![merge_resp, close_resp, create_resp]);
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
         let merged = client
@@ -5815,14 +5809,10 @@ X-RateLimit-Remaining: 4990\r\n\
                 42,
                 MergeStrategy::Squash,
                 &"a".repeat(40),
-                "issue/13-test",
-                true,
             )
             .await
             .unwrap();
         assert_eq!(merged.merge_commit_sha, "9".repeat(40));
-        assert!(merged.branch_deleted);
-        assert!(merged.merged_at.is_some());
 
         client
             .close_issue("example-org/example-repo", 13)
@@ -5848,17 +5838,12 @@ X-RateLimit-Remaining: 4990\r\n\
                 .contains(&"/repos/example-org/example-repo/pulls/42/merge".to_string())
         );
         assert!(
-            calls[1].args.contains(
-                &"/repos/example-org/example-repo/git/refs/heads/issue/13-test".to_string()
-            )
-        );
-        assert!(
-            calls[2]
+            calls[1]
                 .args
                 .contains(&"/repos/example-org/example-repo/issues/13".to_string())
         );
         assert!(
-            calls[3]
+            calls[2]
                 .args
                 .contains(&"/repos/example-org/example-repo/issues".to_string())
         );
@@ -5870,6 +5855,22 @@ X-RateLimit-Remaining: 4990\r\n\
             stdout: format!("HTTP/2.0 {status} Error\r\n\r\n{{\"message\":\"{message}\"}}"),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn stage6_never_replays_ambiguous_merge_or_close_requests() {
+        let client = check_client(vec![
+            pr_rejected(503, "merge response lost"),
+            pr_rejected(503, "close response lost"),
+        ]);
+        assert!(
+            client
+                .merge_pull_request("org/repo", 42, MergeStrategy::Squash, &"a".repeat(40))
+                .await
+                .is_err()
+        );
+        assert!(client.close_issue("org/repo", 13).await.is_err());
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

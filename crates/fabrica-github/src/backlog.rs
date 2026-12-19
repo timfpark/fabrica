@@ -3774,6 +3774,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage6_complete_after_tier3_verifies_the_locked_table_without_a_second_patch() {
+        let before = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 17 | #17 Done | `agent` | @agent-alpha | In progress | None |
+| 18 | #18 Free | `agent` | | Blocked on prerequisites | #17 |
+| 19 | #19 Waiting | `agent` | | Blocked on prerequisites | #17, #20 |
+| 21 | #21 Owned | `agent` | @agent-beta | Blocked on prerequisites | #17 |
+";
+        let after = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 18 | #18 Free | `agent` | | Ready for implementation | None |
+| 19 | #19 Waiting | `agent` | | Blocked on prerequisites | #20 |
+| 21 | #21 Owned | `agent` | @agent-beta | Blocked on prerequisites | None |
+";
+        let mut responses = acquire_sequence("tier3");
+        responses.push(issue_resp(1, before));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"tier3"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, after));
+        responses.extend(release_sequence("tier3"));
+        responses.extend(acquire_sequence("author").into_iter().skip(1));
+        responses.push(issue_resp(1, after));
+        responses.extend(release_sequence("author"));
+        let gh =
+            GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
+                .without_sleep();
+        let sink = RecordingSink::new();
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".into()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &NoopMetricsSinkPort,
+            corr(),
+            TestRuntime::new(Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap()),
+        );
+        for (mutation, no_op) in [
+            (BacklogMutation::reconcile_complete(17), false),
+            (BacklogMutation::complete(17), true),
+        ] {
+            assert_eq!(
+                coord.apply_mutation(&mutation).await.unwrap(),
+                BacklogMutationOutcome::Updated {
+                    verify_retries: 0,
+                    no_op
+                }
+            );
+        }
+        let calls = gh.executor_for_test().calls();
+        let mut writes = calls.iter().filter(|c| c.method == "PATCH");
+        let body: serde_json::Value =
+            serde_json::from_str(writes.next().unwrap().body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["body"], after);
+        assert!(writes.next().is_none());
+    }
+
+    #[tokio::test]
     async fn stage6_complete_verifies_unblocked_outcome_and_recomputes_on_conflict_retry() {
         let initial_body = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |

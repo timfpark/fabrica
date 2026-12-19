@@ -49,7 +49,7 @@ impl IssueAgentRunner {
         ));
     }
 
-    pub(super) fn unique_link(&self, pr: &AgentPullRequest, issue: u64) -> bool {
+    pub(crate) fn unique_link(&self, pr: &AgentPullRequest, issue: u64) -> bool {
         let linked = extract_pr_linked_issues_without_trace(pr, &self.ctx.repo);
         !pr.is_fork
             && pr.base_ref == self.ctx.default_branch

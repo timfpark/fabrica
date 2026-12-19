@@ -254,8 +254,6 @@ pub enum ReviewRequestOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePullRequestResult {
     pub merge_commit_sha: String,
-    pub merged_at: Option<DateTime<Utc>>,
-    pub branch_deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2233,8 +2231,6 @@ pub trait GitHubAgentPort: Send + Sync {
         pr_number: u64,
         strategy: MergeStrategy,
         expected_head_sha: &'a str,
-        head_branch: &'a str,
-        delete_branch: bool,
     ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>>;
 
     fn close_issue<'a>(
@@ -2472,6 +2468,9 @@ pub trait GitWorkspacePort: Send + Sync {
 
     /// Reads the exact `refs/heads/<branch>` on origin. Only confirmed absence returns `Ok(None)`.
     fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError>;
+
+    /// Delete only the named remote head at the exact expected revision, without a checkout.
+    fn delete_remote_branch(&self, branch: &str, expected_sha: &str) -> Result<(), AgentPortError>;
 
     /// Whether the effective origin push destination uses the supplied HTTPS token for `repo`.
     fn uses_push_token_for(&self, repo: &str) -> bool;

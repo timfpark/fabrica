@@ -3,14 +3,16 @@ use crate::review_requests::HumanReviewRequest;
 use crate::runner::paired_hold::HoldKind;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner};
 use crate::stage_runtime::StageAttemptOutcome;
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN,
     LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease,
     extract_subsystems_from_issue_body, has_any_label_ci,
 };
 use fabrica_core::attempt::PrConversationComment;
-use fabrica_core::backlog::BacklogMutation;
+use fabrica_core::backlog::{
+    BacklogMutation, LiveIssueState, PrerequisiteStateEvaluation, evaluate_live_prerequisite_state,
+};
 use fabrica_core::completion::{
     HumanMergeGateDecision, LifecycleTimestamps, PrMergeFailureKind, classify_pr_merge_failure,
     compute_lifecycle_durations, evaluate_human_merge_gate, find_authorized_human_merge_approver,
@@ -29,13 +31,14 @@ use fabrica_core::convergence::{
     needs_pre_review_sync,
 };
 use fabrica_core::copilot::IssueCreditBudget;
+use fabrica_core::delivery::{DeliveryIssue, DeliveryMerge, DeliveryPr, NativeFields};
 use fabrica_core::marker::HoldPurpose;
 use fabrica_core::output::{OpenWorkCheck, OutputValidationContext, StageOutput};
 use fabrica_core::prompt::{CommentEntry, PromptContext, PromptError};
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_ISSUE_CYCLE_TIME_MS, METRIC_ISSUE_LEAD_TIME_MS,
-    METRIC_PR_MERGED_COUNT, MetricRecord, events,
+    METRIC_PR_MERGED_COUNT, MetricRecord, completion_event_id, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,6 +71,28 @@ pub(crate) struct Stage6RetryState {
 pub(crate) enum Stage6Outcome {
     Completed(CycleOutcome),
     RetryConvergence(Box<Stage6RetryState>),
+}
+
+/// Stage 6 evidence for follow-up, not a terminal delivery checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCompletion {
+    pub repo: String,
+    pub pr: u64,
+    pub issue: u64,
+    pub issue_trace_id: String,
+    pub head_sha: String,
+    pub sha: String,
+    pub at: DateTime<Utc>,
+    pub backlog_updated: bool,
+}
+
+pub(crate) struct CompletionContext<'a> {
+    pub issue: u64,
+    pub first_claimed_at: Option<DateTime<Utc>>,
+    pub pr_opened_at: Option<DateTime<Utc>>,
+    pub approver: Option<&'a str>,
+    pub intent_at: Option<DateTime<Utc>>,
+    pub base_sha: &'a str,
 }
 
 struct MergeEvidence {
@@ -642,11 +667,9 @@ impl IssueAgentRunner {
                 pr_number,
                 self.config.merge.strategy,
                 &head_sha,
-                &live_pr.head_ref,
-                self.config.merge.delete_branch,
             )
             .await;
-        let merge_finished_at = merge.finish();
+        merge.finish();
         let merge_result = match merge_result {
             Ok(res) => res,
             Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
@@ -730,146 +753,54 @@ impl IssueAgentRunner {
             }
         };
 
-        let merge_commit_sha = merge_result.merge_commit_sha.clone();
-        let merged_at = merge_result.merged_at.unwrap_or(merge_finished_at);
-
-        merge_corr.stage = None;
-        merge_corr.merge_commit_sha = Some(merge_commit_sha.clone());
-
-        let claim_to_merge_ms = non_negative_duration_ms(first_claimed_at, Some(merged_at));
-        let pr_open_to_merge_ms =
-            non_negative_duration_ms(s6.merge_detail.created_at, Some(merged_at));
-
-        let mut merged_fields = Map::new();
-        merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));
-        merged_fields.insert(
-            "branch_deleted".to_string(),
-            json!(merge_result.branch_deleted),
-        );
-        merged_fields.insert("claim_to_merge_ms".to_string(), json!(claim_to_merge_ms));
-        merged_fields.insert(
-            "pr_open_to_merge_ms".to_string(),
-            json!(pr_open_to_merge_ms),
-        );
-        if let Some(approver) = &evidence.approver {
-            merged_fields.insert("human_merge_approver".to_string(), json!(approver));
-        }
-        self.ports.telemetry.emit(LogRecord::new(
-            LogLevel::Info,
-            events::PR_MERGED,
-            &merge_corr,
-            merged_at,
-            merged_fields,
-        ));
-
-        let mut merge_metric_labels = BTreeMap::new();
-        merge_metric_labels.insert("repo".to_string(), self.ctx.repo.clone());
-        merge_metric_labels.insert("agent".to_string(), self.ctx.agent_login.clone());
-        merge_metric_labels.insert(
-            "strategy".to_string(),
-            match self.config.merge.strategy {
-                fabrica_core::config::MergeStrategy::Squash => "squash",
-                fabrica_core::config::MergeStrategy::Merge => "merge",
-                fabrica_core::config::MergeStrategy::Rebase => "rebase",
-            }
-            .to_string(),
-        );
-        self.ports.metrics.record(MetricRecord::counter(
-            METRIC_PR_MERGED_COUNT,
-            1.0,
-            merge_metric_labels,
-            merged_at,
-        ));
-
-        let mut s7_corr = merge_corr.clone();
-        s7_corr.stage = Some(Stage::Followup.into());
-        let backlog_phase = self.stage_phase(&s7_corr, "backlog_update");
-
-        // Confirm linked issue closed via `Closes #<n>`; explicitly close if still open,
-        // and best-effort remove any stale `needs-human` label left from a human-merge handoff.
-        if let Ok(post_merge_issue) = self
+        // A successful PUT ends submission. Even a failed confirmation must never re-enter
+        // the merge race retry loop or use the response Date as the time of delivery.
+        let snapshot = self
             .ports
             .github
-            .get_issue_uncached(&self.ctx.repo, live_issue.number)
-            .await
-        {
-            if post_merge_issue.is_open() {
-                let _ = self
-                    .ports
-                    .github
-                    .close_issue(&self.ctx.repo, live_issue.number)
-                    .await;
-            }
-            if post_merge_issue.has_any_label(&[LABEL_NEEDS_HUMAN]) {
-                let _ = self
-                    .ports
-                    .github
-                    .remove_issue_label(&self.ctx.repo, live_issue.number, LABEL_NEEDS_HUMAN)
-                    .await;
-            }
-        } else if live_issue.has_any_label(&[LABEL_NEEDS_HUMAN]) {
-            let _ = self
-                .ports
-                .github
-                .remove_issue_label(&self.ctx.repo, live_issue.number, LABEL_NEEDS_HUMAN)
-                .await;
-        }
-
-        // Acquire `refs/fabrica/locks/backlog`, remove completed row, unblock dependent prerequisites,
-        // verify persistence (with ADR 0004's 10s final retry + diagnostic fallback), release lock.
-        let complete_mutation = BacklogMutation::complete(live_issue.number);
-        drop(backlog_phase);
-        let mutation_result = self
-            .ports
-            .backlog
-            .apply_mutation(
-                &self.ctx.repo,
-                &self.ctx.backlog_target,
-                &self.config,
-                &complete_mutation,
-                &merge_corr,
-            )
+            .delivery_pr(&self.ctx.repo, pr_number, NativeFields::None)
             .await;
-        let cleanup = self.stage_phase(&s7_corr, "cleanup");
-        let backlog_updated = match mutation_result {
-            Ok(BacklogMutationStatus::Updated { .. }) => true,
-            Ok(
-                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
-                | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. },
-            ) => {
-                // BacklogCoordinator already posted the diagnostic note on the closed issue.
-                false
-            }
-            Ok(other) => {
-                let note = self.redact(&format_stage6_backlog_fallback_note(
-                    pr_number,
-                    &format!("backlog mutation status: {other:?}"),
-                ));
-                let _ = self
-                    .ports
-                    .github
-                    .comment_issue(&self.ctx.repo, live_issue.number, &note)
-                    .await;
-                false
-            }
-            Err(err) => {
-                let note = self.redact(&format_stage6_backlog_fallback_note(
-                    pr_number,
-                    &err.to_string(),
-                ));
-                let _ = self
-                    .ports
-                    .github
-                    .comment_issue(&self.ctx.repo, live_issue.number, &note)
-                    .await;
-                false
-            }
+        let completion = if let Ok(live) = &snapshot
+            && self.own_delivery(live, pr_number)
+            && live_pr
+                .node_id
+                .as_ref()
+                .is_none_or(|id| live.pr.node_id.as_ref() == Some(id))
+            && live.pr.head_ref == live_pr.head_ref
+            && live.pr.state.eq_ignore_ascii_case("merged")
+            && let Some(merged) = live.merge_for(&self.ctx.default_branch, &head_sha)
+            && merged.sha == merge_result.merge_commit_sha
+            && fabrica_core::attempt::is_valid_sha40(&merged.sha)
+        {
+            self.complete_merge(
+                live,
+                merged,
+                CompletionContext {
+                    issue: live_issue.number,
+                    first_claimed_at,
+                    pr_opened_at: s6.merge_detail.created_at,
+                    approver: evidence.approver.as_deref(),
+                    intent_at: None,
+                    base_sha: &base_sha,
+                },
+            )
+            .await
+        } else {
+            self.hold_completion(live_pr, live_issue.number, "merge_unverified")
+                .await
         };
-
-        // Remove the local feature worktree (`git worktree remove --force`) and delete the local
-        // feature branch (`git branch -D`) before entering read-only Stage 7.
+        let mut s7_corr = merge_corr;
+        s7_corr.stage = Some(Stage::Followup.into());
+        s7_corr.merge_commit_sha = Some(merge_result.merge_commit_sha);
+        let cleanup = self.stage_phase(&s7_corr, "cleanup");
         let _ = s6.feature_worktree.cleanup();
         drop(cleanup);
+        let Some(verified) = completion? else {
+            return Ok(Stage6Outcome::Completed(CycleOutcome::Escalated {
+                issue_number: live_issue.number,
+                reason_code: "completion_unverified".into(),
+            }));
+        };
 
         // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
         self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
@@ -879,7 +810,7 @@ impl IssueAgentRunner {
                 &live_issue,
                 pr_number,
                 &s6.merge_detail.pr.title,
-                &merge_commit_sha,
+                &verified.sha,
                 &diff_snapshot.unified_diff,
                 &diff_snapshot.diff_stat,
                 &diff_snapshot.changed_files,
@@ -901,18 +832,338 @@ impl IssueAgentRunner {
             .ok()
             .flatten();
         let completed_at = completion.finish();
-
         let timestamps = LifecycleTimestamps {
             issue_created_at: live_issue.created_at,
             triaged_at,
             first_claimed_at,
             pr_opened_at: s6.merge_detail.created_at,
-            merged_at: Some(merged_at),
+            merged_at: Some(verified.at),
             completed_at: Some(completed_at),
         };
-        let durations = compute_lifecycle_durations(&timestamps);
+        let fields = Map::from_iter([
+            ("review_rounds".into(), json!(s6.review_rounds)),
+            ("ci_fix_attempts".into(), json!(s6.ci_fix_attempts)),
+            ("sync_attempts".into(), json!(s6.sync_attempts)),
+            ("total_ai_credits".into(), json!(s6.issue_budget.spent())),
+        ]);
+        self.emit_completion(
+            &s7_corr,
+            &verified,
+            &timestamps,
+            completed_at,
+            &followup,
+            fields,
+        );
+        Ok(Stage6Outcome::Completed(
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: verified.issue,
+                pr_number: verified.pr,
+                merge_commit_sha: verified.sha,
+                backlog_updated: verified.backlog_updated,
+                followup_issues_filed: followup.filed_numbers.len(),
+            },
+        ))
+    }
 
-        let mut completed_fields = Map::new();
+    async fn hold_completion(
+        &self,
+        pr: &AgentPullRequest,
+        issue: u64,
+        reason: &str,
+    ) -> Result<Option<VerifiedCompletion>, AgentError> {
+        if !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN]) {
+            let detail = format!(
+                "Stage 6 stopped after submission (`{reason}`). Verify the merge, closing reference and issue disposition before resuming. Do not resubmit the merge."
+            );
+            if self.unique_link(pr, issue) {
+                self.escalate_pr_to_human(
+                    issue,
+                    pr,
+                    StageId::merge(),
+                    reason,
+                    &detail,
+                    &IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0),
+                )
+                .await?;
+            } else {
+                self.ports
+                    .github
+                    .comment_issue(&self.ctx.repo, pr.number, &detail)
+                    .await?;
+                self.apply_pr_hold(pr, &self.pr_corr(None, pr.number, None), HoldKind::Author)
+                    .await?;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn cleanup_merged_branch(
+        &self,
+        pr: &AgentPullRequest,
+        issue: u64,
+    ) -> Result<bool, AgentError> {
+        if !self.config.merge.delete_branch
+            || pr.head_ref == self.ctx.default_branch
+            || fabrica_core::worktree::parse_issue_number_from_branch(&pr.head_ref) != Some(issue)
+        {
+            return Ok(false);
+        }
+        let git = &self.ports.git;
+        let Some(tip) = git.remote_branch_sha(&pr.head_ref)? else {
+            return Ok(true);
+        };
+        if tip != pr.head_sha
+            || self
+                .ports
+                .github
+                .list_open_prs(&self.ctx.repo)
+                .await?
+                .iter()
+                .any(|other| {
+                    other.number != pr.number && !other.is_fork && other.head_ref == pr.head_ref
+                })
+        {
+            return Ok(false);
+        }
+        match git.delete_remote_branch(&pr.head_ref, &pr.head_sha) {
+            Ok(()) => Ok(true),
+            Err(err) => match git.remote_branch_sha(&pr.head_ref)? {
+                None => Ok(true),
+                Some(tip) if tip != pr.head_sha => Ok(false),
+                Some(_) => Err(err.into()),
+            },
+        }
+    }
+
+    pub(crate) async fn complete_merge(
+        &self,
+        live: &DeliveryPr,
+        merged: &DeliveryMerge,
+        ctx: CompletionContext<'_>,
+    ) -> Result<Option<VerifiedCompletion>, AgentError> {
+        let pr = &live.pr;
+        let pr_number = pr.number;
+        let issue = ctx.issue;
+        if !self.unique_link(pr, issue) {
+            return self
+                .hold_completion(pr, issue, "completion_link_unverified")
+                .await;
+        }
+        let merged_at = merged.at;
+        let mut merge_corr = self.pr_corr(Some(issue), pr_number, None);
+        merge_corr.head_sha = Some(pr.head_sha.clone());
+        merge_corr.base_sha = Some(ctx.base_sha.into());
+        merge_corr.merge_commit_sha = Some(merged.sha.clone());
+        let claim_to_merge_ms = non_negative_duration_ms(ctx.first_claimed_at, Some(merged_at));
+        let pr_open_to_merge_ms = non_negative_duration_ms(ctx.pr_opened_at, Some(merged_at));
+        let branch_deleted = self.cleanup_merged_branch(pr, issue).await;
+        // Recovery can retry before publishing the replay-stable merge event.
+        if ctx.intent_at.is_some()
+            && let Err(err) = branch_deleted
+        {
+            return Err(err);
+        }
+
+        let mut merged_fields = Map::new();
+        merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));
+        merged_fields.insert(
+            "branch_deleted".to_string(),
+            json!(matches!(branch_deleted, Ok(true))),
+        );
+        merged_fields.insert("claim_to_merge_ms".to_string(), json!(claim_to_merge_ms));
+        merged_fields.insert(
+            "pr_open_to_merge_ms".to_string(),
+            json!(pr_open_to_merge_ms),
+        );
+        if let Some(approver) = ctx.approver {
+            merged_fields.insert("human_merge_approver".to_string(), json!(approver));
+        }
+        let mut event = LogRecord::new(
+            LogLevel::Info,
+            events::PR_MERGED,
+            &merge_corr,
+            merged_at,
+            merged_fields,
+        );
+        let event_id = |name| completion_event_id(&self.ctx.repo, pr_number, &merged.sha, name);
+        event.event_id = event_id(events::PR_MERGED);
+        self.ports.telemetry.emit(event);
+
+        let mut merge_metric_labels = BTreeMap::new();
+        merge_metric_labels.insert("repo".to_string(), self.ctx.repo.clone());
+        merge_metric_labels.insert("agent".to_string(), self.ctx.agent_login.clone());
+        merge_metric_labels.insert(
+            "strategy".to_string(),
+            match self.config.merge.strategy {
+                fabrica_core::config::MergeStrategy::Squash => "squash",
+                fabrica_core::config::MergeStrategy::Merge => "merge",
+                fabrica_core::config::MergeStrategy::Rebase => "rebase",
+            }
+            .to_string(),
+        );
+        let mut count =
+            MetricRecord::counter(METRIC_PR_MERGED_COUNT, 1.0, merge_metric_labels, merged_at);
+        count.event_id = event_id(METRIC_PR_MERGED_COUNT);
+        self.ports.metrics.record(count);
+        if branch_deleted.is_err() {
+            return self
+                .hold_completion(pr, issue, "branch_cleanup_unverified")
+                .await;
+        }
+
+        let mut s7_corr = merge_corr.clone();
+        s7_corr.stage = Some(Stage::Followup.into());
+        let backlog_phase = self.stage_phase(&s7_corr, "backlog_update");
+
+        let repo = &self.ctx.repo;
+        match self
+            .confirm_delivery_issue(live, issue, merged_at, ctx.intent_at)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return self
+                    .hold_completion(pr, issue, "issue_disposition_conflict")
+                    .await;
+            }
+            Err(err) if ctx.intent_at.is_some() => return Err(err.into()),
+            Err(_) => {
+                return self
+                    .hold_completion(pr, issue, "issue_disposition_unverified")
+                    .await;
+            }
+        }
+
+        // Acquire `refs/fabrica/locks/backlog`, remove completed row, unblock dependent prerequisites,
+        // verify persistence (with ADR 0004's 10s final retry + diagnostic fallback), release lock.
+        let complete_mutation = BacklogMutation::complete(issue);
+        drop(backlog_phase);
+        let mutation_result = self
+            .ports
+            .backlog
+            .apply_mutation(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                &self.config,
+                &complete_mutation,
+                &merge_corr,
+            )
+            .await;
+        let backlog_updated = match mutation_result {
+            Ok(BacklogMutationStatus::Updated { .. }) => true,
+            Ok(
+                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. },
+            ) => {
+                // BacklogCoordinator already posted the diagnostic note on the closed issue.
+                false
+            }
+            Ok(other) => {
+                let note = self.redact(&format_stage6_backlog_fallback_note(
+                    pr_number,
+                    &format!("backlog mutation status: {other:?}"),
+                ));
+                let _ = self.ports.github.comment_issue(repo, issue, &note).await;
+                false
+            }
+            Err(err) => {
+                let note = self.redact(&format_stage6_backlog_fallback_note(
+                    pr_number,
+                    &err.to_string(),
+                ));
+                let _ = self.ports.github.comment_issue(repo, issue, &note).await;
+                false
+            }
+        };
+
+        Ok(Some(VerifiedCompletion {
+            repo: repo.clone(),
+            pr: pr_number,
+            issue,
+            issue_trace_id: fabrica_core::telemetry::compute_issue_trace_id(repo, issue),
+            head_sha: pr.head_sha.clone(),
+            sha: merged.sha.clone(),
+            at: merged.at,
+            backlog_updated,
+        }))
+    }
+
+    async fn confirm_delivery_issue(
+        &self,
+        live: &DeliveryPr,
+        issue: u64,
+        merged_at: DateTime<Utc>,
+        intent_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, AgentPortError> {
+        let gh = &self.ports.github;
+        let repo = &self.ctx.repo;
+        let linked = gh.get_issue_uncached(repo, issue).await?;
+        if linked.number != issue
+            || linked.is_pull_request
+            || (!linked.is_open() && !linked.is_closed_completed())
+        {
+            return Ok(false);
+        }
+        if linked.is_open() {
+            // Branch cleanup and ancestry checks can take time. Recheck linkage immediately
+            // before reading the reopen timeline and deciding whether to close explicitly.
+            let fresh = gh
+                .delivery_pr(repo, live.pr.number, NativeFields::None)
+                .await?;
+            if !self.own_delivery(&fresh, live.pr.number)
+                || fresh.pr.node_id != live.pr.node_id
+                || fresh.pr.head_sha != live.pr.head_sha
+                || fresh.merged != live.merged
+                || !fresh.pr.state.eq_ignore_ascii_case("merged")
+                || !self.unique_link(&fresh.pr, issue)
+                || (intent_at.is_some()
+                    && self
+                        .verify_pr_trace_anchor(&fresh.pr, None)
+                        .await
+                        .is_none_or(|trace| trace.issue != issue))
+                || linked.has_any_label(&[LABEL_NEEDS_HUMAN])
+                || has_any_label_ci(&fresh.pr.labels, &[LABEL_NEEDS_HUMAN])
+            {
+                return Ok(false);
+            }
+        }
+        let reopened = |state: &DeliveryIssue| {
+            state
+                .last_reopen
+                .as_ref()
+                .is_some_and(|e| e.at >= intent_at.unwrap_or(merged_at))
+        };
+        let mut disposition = gh.delivery_issue(repo, issue).await?;
+        if disposition.state == LiveIssueState::Open && linked.is_open() && !reopened(&disposition)
+        {
+            let close = gh.close_issue(repo, issue).await;
+            disposition = gh.delivery_issue(repo, issue).await?;
+            if disposition.state == LiveIssueState::Open {
+                close?;
+            }
+        }
+        if reopened(&disposition)
+            || evaluate_live_prerequisite_state(&disposition.state)
+                != PrerequisiteStateEvaluation::Satisfied
+        {
+            return Ok(false);
+        }
+        if linked.has_any_label(&[LABEL_NEEDS_HUMAN]) && intent_at.is_none() {
+            let _ = gh.remove_issue_label(repo, issue, LABEL_NEEDS_HUMAN).await;
+        }
+        Ok(true)
+    }
+
+    fn emit_completion(
+        &self,
+        s7_corr: &CorrelationContext,
+        verified: &VerifiedCompletion,
+        timestamps: &LifecycleTimestamps,
+        completed_at: DateTime<Utc>,
+        followup: &FollowupReport,
+        mut completed_fields: Map<String, serde_json::Value>,
+    ) {
+        let durations = compute_lifecycle_durations(timestamps);
         let stage7_outcome = if followup.proposal_count.is_some() {
             "completed"
         } else {
@@ -926,9 +1177,6 @@ impl IssueAgentRunner {
         );
         completed_fields.insert("cycle_time_ms".to_string(), json!(durations.cycle_time_ms));
         completed_fields.insert("end_to_end_ms".to_string(), json!(durations.end_to_end_ms));
-        completed_fields.insert("review_rounds".to_string(), json!(s6.review_rounds));
-        completed_fields.insert("ci_fix_attempts".to_string(), json!(s6.ci_fix_attempts));
-        completed_fields.insert("sync_attempts".to_string(), json!(s6.sync_attempts));
         completed_fields.insert(
             "followup_proposals".to_string(),
             json!(followup.proposal_count),
@@ -944,10 +1192,6 @@ impl IssueAgentRunner {
         completed_fields.insert(
             "followup_issue_numbers".to_string(),
             json!(followup.filed_numbers),
-        );
-        completed_fields.insert(
-            "total_ai_credits".to_string(),
-            json!(s6.issue_budget.spent()),
         );
         completed_fields.insert(
             "issue_created_at".to_string(),
@@ -983,19 +1227,26 @@ impl IssueAgentRunner {
         );
         completed_fields.insert(
             "merged_at".to_string(),
-            json!(merged_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            json!(verified.at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         );
         completed_fields.insert(
             "completed_at".to_string(),
             json!(completed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         );
-        self.ports.telemetry.emit(LogRecord::new(
+        let mut event = LogRecord::new(
             LogLevel::Info,
             events::ISSUE_COMPLETED,
-            &s7_corr,
+            s7_corr,
             completed_at,
             completed_fields,
-        ));
+        );
+        event.event_id = completion_event_id(
+            &verified.repo,
+            verified.pr,
+            &verified.sha,
+            events::ISSUE_COMPLETED,
+        );
+        self.ports.telemetry.emit(event);
 
         if let Some(lead_ms) = durations.lead_time_ms {
             let mut labels = BTreeMap::new();
@@ -1021,16 +1272,6 @@ impl IssueAgentRunner {
                 completed_at,
             ));
         }
-
-        Ok(Stage6Outcome::Completed(
-            CycleOutcome::PrMergedAndCompleted {
-                issue_number: live_issue.number,
-                pr_number,
-                merge_commit_sha,
-                backlog_updated,
-                followup_issues_filed: followup.filed_numbers.len(),
-            },
-        ))
     }
 
     #[allow(clippy::too_many_arguments)]
