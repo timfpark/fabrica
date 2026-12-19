@@ -2,7 +2,7 @@
 title: Fabrica Observability Webapp
 description: Setup, local development proxy, scripts, and architecture guide for the Fabrica Observability Web UI
 author: Tim Park
-ms.date: 2026-12-16
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - webapp
@@ -101,6 +101,8 @@ npm run test:e2e:a11y
 * Fleet shows the server-selected escalation separately from agent health, current work and last error. **Needs attention** stays visible while outstanding. **Status unknown** does not confirm a blocker. **Resolved** shows the resolution age for 15 minutes from `resolved_at`, not from page load or reconnect. Without a valid resolution time, Fleet reports the time as unavailable and starts no countdown.
 * **View escalation on GitHub** opens the diagnostic comment. If unavailable, use the original GitHub issue or PR link and timestamp to find the discussion. Fleet never substitutes the active task. For multiple outstanding items the Issues link scopes by repository, agent and time window; PR-only items count on Fleet but have no issue timeline or Issues row.
 * On Issues, **Escalation > Outstanding** sets `?escalation=outstanding`. It defaults to all statuses, respects explicit status, repository, participant, role and time filters, and requests matching pages from the server. **Clear filters** restores the usual Merged default without changing global filters. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations).
+* **Issues > Issue Summary > Stage 7 follow-ups** distinguishes pending work, measured proposals (including zero), skipped or failed discovery and missing evidence. Compare proposals with successful filings and open the linked GitHub issues to inspect partial results. Older traces can have filings without a proposal count.
+* **Factory Metrics > Quality, Cost & CI Health > Stage 7 follow-ups** uses the server's repository, agent and completion window, not the Issues page or current labels. Proposal rates and zero shares use measured checks. Filing rates use parents with measured filings, which can include older records. Missing denominators show as unavailable. See [how to compare delivery windows](../docs/operations.md#inspecting-stage-7-follow-ups).
 * See [webapp/AGENTS.md](./AGENTS.md) for CSP/XSS invariants, CSS Modules theming (`src/styles/tokens.css`), and SVG visualization rules.
 * See [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) for SSE/polling and security headers. [ADR 0018](../docs/adrs/0018-factory-metrics-view-and-backlog-retirement.md) retired the Backlog view: [the router](./src/App.tsx) redirects `/backlog` to Factory Metrics (`/kpis`) with valid global filters.
 * See [ADR 0009](../docs/adrs/0009-webapp-implementation-architecture.md) for the frontend stack, OpenAPI client generation roadmap, and `rust-embed` hosting architecture.

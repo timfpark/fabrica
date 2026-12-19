@@ -215,6 +215,20 @@ function makeConwipCapacity(
   };
 }
 
+const followupExample: components["schemas"]["FollowupSummary"] = {
+  completions: 4,
+  measured_discoveries: 2,
+  measured_filings: 2,
+  total_proposed: 2,
+  total_filed: 1,
+  mean_proposed: 1,
+  mean_filed: 0.5,
+  zero_proposals: 1,
+  zero_proposal_fraction: 0.5,
+  skipped_or_failed: 1,
+  unknown_discoveries: 1,
+};
+
 function makeKpisSummary(
   overrides: Partial<KpisSummaryResponse> = {},
 ): KpisSummaryResponse {
@@ -562,6 +576,60 @@ describe("KpisPage (/kpis)", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("refreshes an empty Stage 7 window with the server's completion sample and rates", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", StubEventSource);
+    const kpis = makeKpisSummary({
+      followups: {
+        completions: 0,
+        measured_discoveries: 0,
+        measured_filings: 0,
+        total_proposed: 0,
+        total_filed: 0,
+        mean_proposed: null,
+        mean_filed: null,
+        zero_proposals: 0,
+        zero_proposal_fraction: null,
+        skipped_or_failed: 0,
+        unknown_discoveries: 0,
+      },
+    });
+    stubKpisFetch({ kpis });
+    render(
+      <MemoryRouter initialEntries={["/kpis?repo=timfpark/fabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const panel = screen.getByRole("region", { name: "Stage 7 follow-ups" });
+    expect(panel).toHaveTextContent("Parent completions: 0");
+    expect(within(panel).getAllByText(/Rate unavailable/)).toHaveLength(2);
+    expect(panel).toHaveTextContent("Share unavailable");
+    expect(panel).not.toHaveTextContent("%");
+
+    kpis.followups = followupExample;
+    await act(async () => {
+      StubEventSource.instances[0]!.emitNamedEvent(SSE_EVENT_TELEMETRY_EVENT, {
+        seq: 1,
+        record: { event: "issue.completed", repo: "timfpark/fabrica" },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(panel).toHaveTextContent("Parent completions: 4");
+    expect(panel).toHaveTextContent("1 skipped or failed · 1 unknown");
+    expect(
+      within(panel).getByText("Proposals").nextElementSibling,
+    ).toHaveTextContent("2 total · 1.00 per completion (2 measured)");
+    expect(
+      within(panel).getByText("Filings").nextElementSibling,
+    ).toHaveTextContent("1 total · 0.50 per completion (2 measured)");
+    expect(
+      within(panel).getByText("Zero proposals").nextElementSibling,
+    ).toHaveTextContent("1 total · 50.0% (2 measured checks)");
   });
 
   it("renders all-repository KPIs, escalations, AI spend, and omits retired Band 3 panels and endpoints", async () => {
@@ -1193,10 +1261,16 @@ describe("KpisPage (/kpis)", () => {
       }
 
       if (url.pathname === "/v1/kpis/summary") {
-        return new Response(JSON.stringify(makeKpisSummary()), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return Response.json(
+          makeKpisSummary({
+            followups: {
+              ...followupExample,
+              measured_filings: 3,
+              total_filed: 2,
+              mean_filed: 2 / 3,
+            },
+          }),
+        );
       }
       if (url.pathname === "/v1/kpis/throughput") {
         return new Response(JSON.stringify(makeThroughputSeries()), {
@@ -1228,6 +1302,12 @@ describe("KpisPage (/kpis)", () => {
     // Wait for initial All-repos scope to populate all four panels.
     expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
     expect(
+      screen.getByText("2 total · 0.67 per completion (3 measured)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("2 total · 1.00 per completion (2 measured)"),
+    ).toBeInTheDocument();
+    expect(
       await screen.findByTestId("throughput-headline-rate"),
     ).toHaveTextContent("0.5 PRs / hour");
     expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
@@ -1244,6 +1324,9 @@ describe("KpisPage (/kpis)", () => {
 
     expect(screen.getByText("Loading live floor capacity")).toBeInTheDocument();
     expect(screen.getByText("Loading engineering KPIs")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Stage 7 follow-ups" }),
+    ).toBeNull();
     expect(screen.getByText("Loading delivery throughput")).toBeInTheDocument();
     expect(
       screen.getByText("Loading review effectiveness"),
@@ -1277,6 +1360,9 @@ describe("KpisPage (/kpis)", () => {
     expect(
       await screen.findByText("Unable to load engineering KPIs"),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Stage 7 follow-ups" }),
+    ).toBeNull();
     expect(
       await screen.findByText("Unable to load delivery throughput"),
     ).toBeInTheDocument();
