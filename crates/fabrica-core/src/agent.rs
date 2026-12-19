@@ -3318,7 +3318,7 @@ mod tests {
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
             has_merge_head: false,
-            origin_main_is_ancestor: true,
+            sync_target_is_ancestor: None,
         };
         let detail = check_git_post_conditions(
             Stage::Implementation,

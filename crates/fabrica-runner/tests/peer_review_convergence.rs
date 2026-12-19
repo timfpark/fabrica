@@ -1217,7 +1217,7 @@ fn build_agent_runner_with_branch(
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier::new(default_branch)),
+            Arc::new(GitWorktreeVerifier),
         )
         .with_binaries(copilot_script.display().to_string(), "gh"),
     );
@@ -1408,6 +1408,12 @@ elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
 EOF
 elif grep -q 'stage (`conflict_resolution`)' "$PROMPT_FILE"; then
   grep -q '^<<<<<<<' "$WORKDIR/src/lib.rs"
+  # Simulate a concurrent refresh of origin/main after Stage 5c pinned the merge.
+  target=$(git -C "$WORKDIR" rev-parse MERGE_HEAD)
+  advanced=$(git -C "$WORKDIR" commit-tree "$target^{tree}" -p "$target" -m "chore: advance main")
+  git -C "$WORKDIR" update-ref refs/remotes/origin/main "$advanced" "$target"
+  grep -q "$(git -C "$WORKDIR" rev-parse HEAD)" "$PROMPT_FILE"
+  grep -q "git merge-base --is-ancestor $target HEAD" "$PROMPT_FILE"
   printf 'pub fn base() -> i32 { 1 }\npub fn other() {}\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
   git -C "$WORKDIR" add src/lib.rs
   git -C "$WORKDIR" commit -q -m "fix: keep both changes"
