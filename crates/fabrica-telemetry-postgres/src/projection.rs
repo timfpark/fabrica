@@ -1,0 +1,214 @@
+use fabrica_core::telemetry::{HostProfile, LogRecord, RunnerState};
+use fabrica_core::telemetry_api::{
+    ExecutionBaselineRecord, IssueParticipantRecord, compute_host_profile_hash,
+    derive_issue_participant, project_execution_baseline,
+};
+pub use fabrica_core::telemetry_api::{
+    RUN_TAKEOVER_GRACE_SECONDS, UNKNOWN_RUNNER_VERSION, project_fleet_event, project_fleet_events,
+    project_fleet_states, sort_fleet_events, unknown_host_profile,
+};
+
+/// Extracts an `issue_participants` projection via `fabrica-core`'s canonical classifier.
+pub fn extract_issue_participant(record: &LogRecord) -> Option<IssueParticipantRecord> {
+    derive_issue_participant(record)
+}
+
+/// Computes a stable short hash for a `HostProfile` via `fabrica-core`'s canonical helper.
+pub fn hash_host_profile(profile: &HostProfile) -> String {
+    compute_host_profile_hash(profile)
+}
+
+/// Extracts an `execution_baselines` row via `fabrica-core`'s canonical projector.
+pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    project_execution_baseline(record)
+}
+
+/// Returns the canonical database representation of [`RunnerState`].
+pub const fn runner_state_as_str(state: RunnerState) -> &'static str {
+    state.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+    use fabrica_core::config::LogLevel;
+    use fabrica_core::stage::Stage;
+    use fabrica_core::telemetry::{
+        CorrelationContext, RunnerHeartbeatFields, RunnerStopReason, RunnerStoppedFields,
+        WorkflowId, compute_issue_trace_id, events, fields_from_serialize,
+    };
+    use fabrica_core::telemetry_api::AgentIssueRole;
+    use serde_json::{Map, json};
+
+    fn dt(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn projects_heartbeat_and_stopped_fleet_states_via_core_projector() {
+        let ts = dt("2026-12-11T12:00:00Z");
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-42".to_string(),
+            stage: Some(Stage::Implementation.into()),
+            issue_number: Some(49),
+            pr_number: Some(101),
+            ..Default::default()
+        };
+        let hb_fields = RunnerHeartbeatFields {
+            state: RunnerState::Active,
+            runner_version: "0.1.0".to_string(),
+            revision: None,
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 8,
+                containerized: true,
+            },
+            stage_started_at: Some(dt("2026-12-11T11:59:00Z")),
+            model: Some("gemini-4-neon".to_string()),
+            active_issue_count: 1,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(3),
+            last_error: None,
+        };
+        let hb_record = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_HEARTBEAT,
+            &corr,
+            ts,
+            fields_from_serialize(&hb_fields),
+        );
+
+        let state = project_fleet_event(None, &hb_record).expect("heartbeat projection");
+        assert_eq!(state.repo, "octo/demo");
+        assert_eq!(state.agent, "octo-agent-alejandro[bot]");
+        assert_eq!(state.reported_state, RunnerState::Active);
+        assert_eq!(state.workflow, WorkflowId::feature_delivery());
+        assert_eq!(state.stage, Some(Stage::Implementation.into()));
+        assert_eq!(state.issue_number, Some(49));
+        assert_eq!(
+            state.issue_trace_id,
+            Some(compute_issue_trace_id("octo/demo", 49))
+        );
+        assert_eq!(state.pr_number, Some(101));
+        assert_eq!(state.stopped_at, None);
+
+        let stopped_record = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_STOPPED,
+            &corr,
+            dt("2026-12-11T12:05:00Z"),
+            fields_from_serialize(&RunnerStoppedFields {
+                reason: RunnerStopReason::Signal,
+                exit_code: 0,
+                uptime_ms: 300_000,
+            }),
+        );
+        let stopped =
+            project_fleet_event(Some(&state), &stopped_record).expect("stopped projection");
+        assert_eq!(stopped.stopped_at, Some(dt("2026-12-11T12:05:00Z")));
+        assert_eq!(stopped.active_issue_count, 0);
+        assert_eq!(stopped.stage, None);
+    }
+
+    #[test]
+    fn extracts_command_ci_check_and_ci_run_baselines() {
+        let ts = dt("2026-12-11T13:00:00Z");
+        let corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-99".to_string(),
+            stage: Some(Stage::Implementation.into()),
+            issue_number: Some(49),
+            pr_number: Some(200),
+            head_sha: Some("deadbeef".to_string()),
+            ..Default::default()
+        };
+
+        let mut cmd_fields = Map::new();
+        cmd_fields.insert("source".to_string(), json!("runner_gate"));
+        cmd_fields.insert("category".to_string(), json!("check"));
+        cmd_fields.insert("command_fingerprint".to_string(), json!("cmd:1234"));
+        cmd_fields.insert("cache_state".to_string(), json!("warm"));
+        cmd_fields.insert(
+            "host_profile".to_string(),
+            json!(HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            }),
+        );
+        cmd_fields.insert("exit_code".to_string(), json!(0));
+        cmd_fields.insert("duration_ms".to_string(), json!(1250));
+
+        let cmd_ev = LogRecord::new(
+            LogLevel::Info,
+            events::COMMAND_COMPLETED,
+            &corr,
+            ts,
+            cmd_fields,
+        );
+        let cmd_baseline = extract_execution_baseline(&cmd_ev).expect("command baseline");
+        assert_eq!(cmd_baseline.agent, "octo-agent-beatriz[bot]");
+        assert_eq!(cmd_baseline.source, "runner_gate");
+        assert_eq!(
+            cmd_baseline.command_fingerprint.as_deref(),
+            Some("cmd:1234")
+        );
+        assert_eq!(cmd_baseline.branch_context.as_deref(), Some("pr"));
+        assert!(
+            cmd_baseline
+                .host_profile_hash
+                .as_deref()
+                .is_some_and(|h| h.starts_with("host:"))
+        );
+        assert_eq!(cmd_baseline.duration_ms, 1250);
+        assert_eq!(cmd_baseline.exit_code, Some(0));
+
+        let mut check_fields = Map::new();
+        check_fields.insert("check_name".to_string(), json!("rust-test"));
+        check_fields.insert("runner_label".to_string(), json!("ubuntu-latest"));
+        check_fields.insert("branch_context".to_string(), json!("main"));
+        check_fields.insert("conclusion".to_string(), json!("success"));
+        check_fields.insert("duration_ms".to_string(), json!(42_000));
+        let check_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_CHECK_COMPLETED,
+            &corr,
+            ts,
+            check_fields,
+        );
+        let check_baseline = extract_execution_baseline(&check_ev).expect("ci check baseline");
+        assert_eq!(check_baseline.agent, "octo-agent-beatriz[bot]");
+        assert_eq!(check_baseline.source, "ci_check");
+        assert_eq!(check_baseline.check_name.as_deref(), Some("rust-test"));
+        assert_eq!(check_baseline.conclusion.as_deref(), Some("success"));
+
+        let mut run_fields = Map::new();
+        run_fields.insert("outcome".to_string(), json!("passed"));
+        run_fields.insert("wait_ms".to_string(), json!(90_000));
+        let run_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &corr,
+            ts,
+            run_fields,
+        );
+        let run_baseline = extract_execution_baseline(&run_ev).expect("ci run baseline");
+        assert_eq!(run_baseline.agent, "octo-agent-beatriz[bot]");
+        assert_eq!(run_baseline.source, "ci_run");
+        assert_eq!(run_baseline.duration_ms, 90_000);
+        assert_eq!(run_baseline.conclusion.as_deref(), Some("passed"));
+
+        // Participant extraction delegates to fabrica-core
+        let participant = extract_issue_participant(&cmd_ev).expect("participant");
+        assert_eq!(participant.role, AgentIssueRole::Author);
+    }
+}

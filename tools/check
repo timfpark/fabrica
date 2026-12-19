@@ -1,0 +1,1516 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly MARKDOWNLINT_CLI2_VERSION="0.24.2"
+readonly MARKDOWNLINT_CONFIG="tools/tests/links.markdownlint-cli2.cjs"
+readonly CONVENTIONAL_COMMIT_REGEX='^(feat|fix|refactor|perf|style|test|docs|build|ops|ci|chore|revert)(\([A-Za-z0-9._/-]+\))?(!)?: [^[:space:]].*$'
+readonly MAX_COMMIT_SUBJECT_LENGTH=100
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+
+ALLOW_DEFAULT_BRANCH="false"
+SKIP_RUST="false"
+SKIP_WEBAPP="false"
+TARGET_PATHS=()
+
+usage() {
+  cat <<'EOF'
+Usage: tools/check [options] [path...]
+
+Run deterministic validation checks across the repository.
+
+Checks:
+  1. Git branch check (ensures work is implemented on a non-default branch)
+  2. Conventional Commits format for commits ahead of the base branch
+  3. ADR 0012 crate kinds, targets, workspace dependencies, and member READMEs (cargo metadata)
+  4. Markdown YAML frontmatter structure and required fields
+  5. Markdown formatting, style and relative file/directory links (markdownlint-cli2)
+  6. Tracked AGENTS.md files below 300 lines
+  7. ADR integrity (unique NNNN prefixes, frontmatter title parity, nonempty Decision summary, Records index and subsystem parity, relative ./NNNN-*.md links)
+  8. Tool script self-tests (tools/tests/*.sh)
+  9. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+ 10. Rust checks (cargo fmt --check, standalone fabrica-core check, workspace build, clippy, and tests)
+
+Options:
+  --allow-default-branch  Allow running on the default branch or detached HEAD
+  --skip-rust             Skip Rust fmt, standalone check, build, clippy, and tests, but not ADR 0012
+  --skip-webapp           Skip webapp checks (uses --no-default-features for Rust if webapp/dist is absent)
+  -h, --help              Show this help message and exit
+
+Arguments:
+  path...                 Optional Markdown files or directories to validate (default: entire repository)
+EOF
+}
+
+log() {
+  printf '%s\n' "$*"
+}
+
+err() {
+  printf 'error: %s\n' "$*" >&2
+}
+
+is_git_repo() {
+  command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+resolve_default_branch() {
+  local remote_head=""
+  if remote_head="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
+    printf '%s\n' "${remote_head#origin/}"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+is_protected_branch() {
+  local branch="$1"
+  local default_branch="$2"
+  [[ "$branch" == "$default_branch" || "$branch" == "main" || "$branch" == "master" ]]
+}
+
+resolve_base_ref() {
+  local default_branch="$1"
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/remotes/origin/${default_branch}" >/dev/null 2>&1; then
+    printf 'refs/remotes/origin/%s\n' "$default_branch"
+    return 0
+  fi
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/${default_branch}" >/dev/null 2>&1; then
+    printf 'refs/heads/%s\n' "$default_branch"
+    return 0
+  fi
+  return 1
+}
+
+format_ref_name() {
+  local ref="$1"
+  ref="${ref#refs/remotes/}"
+  ref="${ref#refs/heads/}"
+  printf '%s\n' "$ref"
+}
+
+check_git_branch() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  if [[ "$ALLOW_DEFAULT_BRANCH" == "true" ]]; then
+    log "Skipping Git branch check (--allow-default-branch)."
+    return 0
+  fi
+
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    log "Skipping Git branch check (GITHUB_ACTIONS=true)."
+    return 0
+  fi
+
+  local branch=""
+  if ! branch="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null)"; then
+    err "Repository is in a detached HEAD state. Check out a feature branch before making changes (e.g., git checkout -b feat/short-description)."
+    return 1
+  fi
+
+  local default_branch
+  default_branch="$(resolve_default_branch)"
+  if is_protected_branch "$branch" "$default_branch"; then
+    err "Cannot implement or validate changes on protected branch '${branch}'. Create a feature branch first (e.g., git checkout -b feat/short-description)."
+    return 1
+  fi
+
+  log "Checking Git branch (${branch})..."
+  return 0
+}
+
+validate_commit_subject() {
+  local subject="$1"
+  if [[ ! "$subject" =~ $CONVENTIONAL_COMMIT_REGEX ]]; then
+    return 1
+  fi
+  if [[ ${#subject} -gt "$MAX_COMMIT_SUBJECT_LENGTH" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+check_commit_messages() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  if ! git -C "$REPO_ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local default_branch base_ref
+  default_branch="$(resolve_default_branch)"
+  if ! base_ref="$(resolve_base_ref "$default_branch")"; then
+    return 0
+  fi
+
+  local commits=()
+  local line
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      commits+=("$line")
+    fi
+  done < <(git -C "$REPO_ROOT" log --no-merges --format='%h %s' "${base_ref}..HEAD")
+
+  local base_display
+  base_display="$(format_ref_name "$base_ref")"
+
+  if [[ ${#commits[@]} -eq 0 ]]; then
+    log "Checking Conventional Commits (0 commits ahead of ${base_display})..."
+    return 0
+  fi
+
+  log "Checking Conventional Commits (${#commits[@]} commits ahead of ${base_display})..."
+
+  local status=0
+  local entry sha subject
+  for entry in "${commits[@]}"; do
+    sha="${entry%% *}"
+    subject="${entry#* }"
+    if ! validate_commit_subject "$subject"; then
+      err "Commit ${sha} does not follow Conventional Commits: ${subject}"
+      err "  Expected '<type>[(<scope>)][!]: <description>' (<= ${MAX_COMMIT_SUBJECT_LENGTH} chars)."
+      status=1
+    fi
+  done
+
+  return "$status"
+}
+
+ensure_node_in_path() {
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local nvm_dir="${NVM_DIR:-${HOME}/.nvm}"
+  local candidate_bin=""
+
+  if [[ -f "${nvm_dir}/alias/default" ]]; then
+    local default_alias
+    default_alias="$(tr -d '[:space:]' < "${nvm_dir}/alias/default")"
+    if [[ -n "$default_alias" ]]; then
+      local match
+      for match in "${nvm_dir}/versions/node/${default_alias}"* "${nvm_dir}/versions/node/v${default_alias}"*; do
+        if [[ -x "${match}/bin/npx" ]]; then
+          candidate_bin="${match}/bin"
+        fi
+      done
+    fi
+  fi
+
+  if [[ -z "$candidate_bin" && -d "${nvm_dir}/versions/node" ]]; then
+    local latest_dir
+    latest_dir="$(
+      find "${nvm_dir}/versions/node" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+        | awk -F/ '{ print $NF "\t" $0 }' \
+        | sed 's/^v//' \
+        | LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n \
+        | tail -n 1 \
+        | cut -f2- || true
+    )"
+    if [[ -n "$latest_dir" && -x "${latest_dir}/bin/npx" ]]; then
+      candidate_bin="${latest_dir}/bin"
+    fi
+  fi
+
+  if [[ -n "$candidate_bin" ]]; then
+    export PATH="${candidate_bin}:${PATH}"
+  fi
+}
+
+collect_markdown_files() {
+  local raw_files=()
+  local file
+
+  if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
+    if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      while IFS= read -r -d '' file; do
+        if [[ "$file" == *$'\n'* ]]; then
+          err "Cannot process a Markdown path containing a newline: $(printf '%q' "$file")"
+          return 1
+        fi
+        if [[ -n "$file" && -f "${REPO_ROOT}/${file}" ]]; then
+          raw_files+=("$file")
+        fi
+      done < <(git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard -- '*.md')
+    else
+      while IFS= read -r file; do
+        if [[ -n "$file" ]]; then
+          raw_files+=("${file#"${REPO_ROOT}"/}")
+        fi
+      done < <(find "$REPO_ROOT" -type f -name '*.md' -not -path '*/.git/*' -not -path '*/node_modules/*')
+    fi
+  else
+    local target abs_path rel_path
+    for target in "${TARGET_PATHS[@]}"; do
+      if [[ -d "$target" ]]; then
+        abs_path="$(cd "$target" && pwd)"
+        while IFS= read -r file; do
+          if [[ -n "$file" ]]; then
+            case "$file" in
+              "${REPO_ROOT}"/*)
+                rel_path="${file#"${REPO_ROOT}"/}"
+                ;;
+              *)
+                rel_path="$file"
+                ;;
+            esac
+            raw_files+=("$rel_path")
+          fi
+        done < <(find "$abs_path" -type f -name '*.md' -not -path '*/.git/*' -not -path '*/node_modules/*')
+      elif [[ -f "$target" ]]; then
+        local dir_part base_part
+        dir_part="$(cd "$(dirname "$target")" && pwd)"
+        base_part="$(basename "$target")"
+        abs_path="${dir_part}/${base_part}"
+        case "$abs_path" in
+          "${REPO_ROOT}"/*)
+            rel_path="${abs_path#"${REPO_ROOT}"/}"
+            ;;
+          *)
+            rel_path="$abs_path"
+            ;;
+        esac
+        raw_files+=("$rel_path")
+      else
+        err "Path not found: ${target}"
+        return 1
+      fi
+    done
+  fi
+
+  if [[ ${#raw_files[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  printf '%s\n' "${raw_files[@]}" | LC_ALL=C sort -u
+}
+
+validate_frontmatter_file() {
+  local rel_path="$1"
+  local full_path
+
+  case "$rel_path" in
+    /*)
+      full_path="$rel_path"
+      ;;
+    *)
+      full_path="${REPO_ROOT}/${rel_path}"
+      ;;
+  esac
+
+  local required_fields="title description"
+  case "$rel_path" in
+    .github/*.instructions.md | .github/*/*.instructions.md | .github/*/*/*.instructions.md)
+      required_fields="description applyTo"
+      ;;
+    .github/*.agent.md | .github/*/*.agent.md | .github/*/*/*.agent.md | \
+    .github/*.prompt.md | .github/*/*.prompt.md | .github/*/*/*.prompt.md)
+      required_fields="description"
+      ;;
+  esac
+
+  awk -v filepath="$rel_path" -v req="$required_fields" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function unquote(s) {
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+          (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    BEGIN {
+      in_fm = 0
+      closed = 0
+      errors = 0
+    }
+    {
+      sub(/\r$/, "", $0)
+    }
+    NR == 1 {
+      if ($0 != "---") {
+        printf "%s:1: missing YAML frontmatter opening delimiter (---)\n", filepath > "/dev/stderr"
+        errors++
+        exit 1
+      }
+      in_fm = 1
+      next
+    }
+    in_fm {
+      if ($0 == "---") {
+        closed = 1
+        in_fm = 0
+        exit 0
+      }
+      if ($0 ~ /^[A-Za-z0-9_.-]+:/) {
+        colon = index($0, ":")
+        key = substr($0, 1, colon - 1)
+        val = trim(substr($0, colon + 1))
+        val = unquote(val)
+        seen[key] = 1
+        values[key] = val
+        line_of[key] = NR
+      }
+    }
+    END {
+      if (errors > 0) {
+        exit 1
+      }
+      if (NR == 0) {
+        printf "%s:1: file is empty; missing YAML frontmatter\n", filepath > "/dev/stderr"
+        exit 1
+      }
+      if (!closed) {
+        printf "%s:1: missing YAML frontmatter closing delimiter (---)\n", filepath > "/dev/stderr"
+        exit 1
+      }
+      n = split(req, req_arr, " ")
+      for (i = 1; i <= n; i++) {
+        k = req_arr[i]
+        if (!(k in seen) || values[k] == "") {
+          printf "%s:1: missing or empty required frontmatter field \047%s\047\n", filepath, k > "/dev/stderr"
+          errors++
+        }
+      }
+      if ("ms.date" in seen) {
+        d = values["ms.date"]
+        if (d !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) {
+          printf "%s:%d: invalid ms.date \047%s\047 (expected YYYY-MM-DD)\n", filepath, line_of["ms.date"], d > "/dev/stderr"
+          errors++
+        } else {
+          m = substr(d, 6, 2) + 0
+          day = substr(d, 9, 2) + 0
+          if (m < 1 || m > 12 || day < 1 || day > 31) {
+            printf "%s:%d: out-of-range ms.date \047%s\047\n", filepath, line_of["ms.date"], d > "/dev/stderr"
+            errors++
+          }
+        }
+      }
+      if (errors > 0) {
+        exit 1
+      }
+    }
+  ' "$full_path"
+}
+
+run_markdownlint() {
+  local config_path="${REPO_ROOT}/${MARKDOWNLINT_CONFIG}"
+  if [[ ! -f "$config_path" ]]; then
+    err "Markdownlint configuration not found: ${config_path}"
+    return 1
+  fi
+
+  local use_global="false"
+  if command -v markdownlint-cli2 >/dev/null 2>&1; then
+    local installed_line
+    installed_line="$(markdownlint-cli2 --help 2>&1 | head -n 1 || true)"
+    if [[ "$installed_line" == *"v${MARKDOWNLINT_CLI2_VERSION}"* ]]; then
+      use_global="true"
+    fi
+  fi
+
+  if [[ "$use_global" == "true" ]]; then
+    (
+      cd "$REPO_ROOT"
+      markdownlint-cli2 --config "$config_path" "$@"
+    )
+    return $?
+  fi
+
+  ensure_node_in_path
+  if ! command -v npx >/dev/null 2>&1; then
+    err "Required command 'npx' (Node.js) not found in PATH."
+    return 1
+  fi
+
+  (
+    cd "$REPO_ROOT"
+    npx --yes --package="markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}" -- markdownlint-cli2 --config "$config_path" "$@"
+  )
+}
+
+check_markdown() {
+  local collected
+  if ! collected="$(collect_markdown_files)"; then
+    return 1
+  fi
+
+  local files=()
+  local file
+
+  if [[ -n "$collected" ]]; then
+    while IFS= read -r file; do
+      if [[ -n "$file" ]]; then
+        files+=("$file")
+      fi
+    done <<< "$collected"
+  fi
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    log "No Markdown files to check."
+    return 0
+  fi
+
+  local status=0
+
+  log "Checking Markdown frontmatter (${#files[@]} files)..."
+  for file in "${files[@]}"; do
+    if ! validate_frontmatter_file "$file"; then
+      status=1
+    fi
+  done
+
+  log "Checking Markdown lint rules (${#files[@]} files)..."
+  # Pass literal paths, not glob patterns, to markdownlint-cli2.
+  if ! run_markdownlint "${files[@]/#/:}"; then
+    status=1
+  fi
+
+  return "$status"
+}
+
+check_guide_lengths() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  log "Checking tracked AGENTS.md line counts..."
+  git -C "$REPO_ROOT" ls-files -z -- ':(glob)**/AGENTS.md' | (
+    local file lines status=0
+    while IFS= read -r -d '' file; do
+      if ! lines="$(awk 'END { print NR }' "${REPO_ROOT}/${file}")"; then
+        err "${file}: cannot read tracked guide"
+        status=1
+      elif [[ "$lines" -ge 300 ]]; then
+        err "${file}: ${lines} lines; keep AGENTS.md below 300 lines including frontmatter"
+        status=1
+      fi
+    done
+    exit "$status"
+  )
+}
+
+should_check_adr_integrity() {
+  if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  local adr_dir="${REPO_ROOT}/docs/adrs"
+  if [[ -d "$adr_dir" ]]; then
+    adr_dir="$(cd "$adr_dir" && pwd -P)"
+  fi
+
+  local target abs_path
+  for target in "${TARGET_PATHS[@]}"; do
+    if [[ -d "$target" ]]; then
+      abs_path="$(cd "$target" && pwd -P)"
+    elif [[ -f "$target" ]]; then
+      abs_path="$(cd "$(dirname "$target")" && pwd -P)/$(basename "$target")"
+    else
+      continue
+    fi
+
+    if [[ "$abs_path" == "$adr_dir" || "$abs_path" == "${adr_dir}/"* || "$adr_dir" == "${abs_path}/"* ]]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+validate_adr_frontmatter_title() {
+  local full_path="$1"
+  local display_path="$2"
+  local expected_num="$3"
+
+  awk -v filepath="$display_path" -v expected_num="$expected_num" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function unquote(s) {
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+          (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    BEGIN {
+      in_fm = 0
+      closed = 0
+      has_title = 0
+      title_val = ""
+      title_line = 1
+      errored = 0
+      expected_prefix = "ADR " expected_num ":"
+    }
+    {
+      sub(/\r$/, "", $0)
+    }
+    NR == 1 {
+      if ($0 != "---") {
+        printf "error: %s:1: missing YAML frontmatter opening delimiter (expected title starting with \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        errored = 1
+        exit 1
+      }
+      in_fm = 1
+      next
+    }
+    in_fm {
+      if ($0 == "---") {
+        closed = 1
+        in_fm = 0
+        exit 0
+      }
+      if ($0 ~ /^title:/) {
+        colon = index($0, ":")
+        val = trim(substr($0, colon + 1))
+        val = unquote(val)
+        has_title = 1
+        title_val = val
+        title_line = NR
+      }
+    }
+    END {
+      if (errored) {
+        exit 1
+      }
+      if (NR == 0) {
+        printf "error: %s:1: file is empty; missing YAML frontmatter title (expected prefix \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+      if (!closed) {
+        printf "error: %s:1: missing YAML frontmatter closing delimiter (---)\n", filepath > "/dev/stderr"
+        exit 1
+      }
+      if (!has_title || title_val == "") {
+        printf "error: %s:1: missing or empty YAML frontmatter \047title\047 (expected prefix \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+      prefix_len = length(expected_prefix)
+      if (substr(title_val, 1, prefix_len) != expected_prefix || trim(substr(title_val, prefix_len + 1)) == "") {
+        printf "error: %s:%d: frontmatter title \047%s\047 must start with \047%s\047 followed by a title\n", filepath, title_line, title_val, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$full_path"
+}
+
+validate_adr_readme_index() {
+  local readme_path="$1"
+  local display_dir="$2"
+  shift 2
+
+  local readme_display="${display_dir}/README.md"
+  if [[ ! -f "$readme_path" ]]; then
+    err "${readme_display}: missing ADR index file"
+    return 1
+  fi
+
+  local inputs=() base
+  for base in "$@"; do
+    inputs+=("${readme_path%/*}/${base}")
+  done
+  inputs+=("$readme_path")
+
+  awk -v readme_display="$readme_display" -v display_dir="$display_dir" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function update_fence(line,    s, ch, n) {
+      s = line
+      sub(/^[[:space:]]+/, "", s)
+      if (!in_fence) {
+        if (s ~ /^```+/ || s ~ /^~~~+/) {
+          ch = substr(s, 1, 1)
+          n = 0
+          while (substr(s, n + 1, 1) == ch) {
+            n++
+          }
+          in_fence = 1
+          fence_char = ch
+          fence_len = n
+          return 1
+        }
+        return 0
+      } else {
+        if (substr(s, 1, 1) == fence_char) {
+          n = 0
+          while (substr(s, n + 1, 1) == fence_char) {
+            n++
+          }
+          if (n >= fence_len && substr(s, n + 1) ~ /^[[:space:]]*$/) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        return 1
+      }
+    }
+    function strip_comments(line,    visible, pos) {
+      while (in_comment || (pos = index(line, "<!--"))) {
+        if (!in_comment) {
+          visible = visible substr(line, 1, pos - 1)
+          line = substr(line, pos + 4)
+        }
+        pos = index(line, "-->")
+        in_comment = (pos == 0)
+        if (in_comment) return visible
+        line = substr(line, pos + 3)
+      }
+      return visible line
+    }
+    function add_tag(file, tag) {
+      tag = trim(tag)
+      if (tag ~ /^".*"$/ || tag ~ /^\047.*\047$/) tag = substr(tag, 2, length(tag) - 2)
+      if (tag != "" && !((file, tag) in expected)) {
+        expected[file, tag] = 1
+        tags[file, ++tag_count[file]] = tag
+      }
+    }
+    function add_flow_tags(file, list,    item) {
+      list = trim(list)
+      while (list != "") {
+        if (!match(list, /^("[^"]*"|\047[^\047]*\047|[^,"\047]+)[[:space:]]*(,|$)/)) {
+          printf "error: %s/%s:%d: expected comma-separated subsystem tags near %s\n", display_dir, file, FNR, list > "/dev/stderr"
+          errors++
+          return
+        }
+        item = substr(list, 1, RLENGTH)
+        list = trim(substr(list, RLENGTH + 1))
+        sub(/,$/, "", item)
+        add_tag(file, item)
+      }
+    }
+    function records_cells(line, cells,    parts, n, i, count, cell) {
+      n = split(substr(line, 2), parts, /[|]/)
+      for (i = 1; i <= n; i++) {
+        cell = parts[i]
+        # An odd run of backslashes escapes the pipe, including in headers.
+        while (i < n && match(cell, /\\+$/) && RLENGTH % 2) {
+          cell = substr(cell, 1, length(cell) - 1) "|" parts[++i]
+        }
+        cells[++count] = trim(cell)
+      }
+      return count
+    }
+    function required_column(name, cells, n,    i, column) {
+      for (i = 1; i <= n; i++) {
+        if (cells[i] != name) continue
+        if (column) {
+          printf "error: %s:%d: duplicate %s column in Records table\n", readme_display, FNR, name > "/dev/stderr"
+          errors++
+          return 0
+        }
+        column = i
+      }
+      if (!column) {
+        printf "error: %s:%d: missing %s column in Records table\n", readme_display, FNR, name > "/dev/stderr"
+        errors++
+      }
+      return column
+    }
+    function compare_tags(file, cell,    items, n, i, tag) {
+      n = split(cell, items, ",")
+      for (i = 1; i <= n; i++) {
+        tag = trim(items[i])
+        gsub(/^`|`$/, "", tag)
+        if (tag == "") continue
+        indexed[file, tag] = 1
+        if (!((file, tag) in expected)) {
+          printf "error: %s:%d: Subsystems: unexpected \047%s\047 for %s/%s\n", readme_display, FNR, tag, display_dir, file > "/dev/stderr"
+          errors++
+        }
+      }
+      for (i = 1; i <= tag_count[file]; i++) {
+        tag = tags[file, i]
+        if (!((file, tag) in indexed)) {
+          printf "error: %s:%d: Subsystems: missing \047%s\047 for %s/%s\n", readme_display, FNR, tag, display_dir, file > "/dev/stderr"
+          errors++
+        }
+      }
+    }
+    BEGIN {
+      # Read numbered ADRs first, then compare their metadata with the index.
+      readme = ARGV[ARGC - 1]
+      for (i = 1; i < ARGC - 1; i++) {
+        base = ARGV[i]
+        sub(/^.*\//, "", base)
+        disk_adrs[base] = 1
+        disk_adr_order[++disk_count] = base
+      }
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+      in_records = 0
+      found_records = 0
+      found_table = 0
+      table_state = 0
+      errors = 0
+    }
+    FNR == 1 {
+      base = FILENAME
+      sub(/^.*\//, "", base)
+      in_fence = in_comment = in_subsystems = in_summary = 0
+      in_fm = ($0 ~ /^---\r?$/)
+      if (in_fm) next
+    }
+    {
+      sub(/\r$/, "", $0)
+      if (in_fm) {
+        if ($0 == "---") {
+          in_fm = 0
+        } else if ($0 ~ /^subsystems:/) {
+          in_subsystems = 1
+          sub(/^subsystems:[[:space:]]*/, "")
+          sub(/[[:space:]]+#.*/, "")
+          $0 = trim($0)
+          if ($0 ~ /^\[.*\]$/) add_flow_tags(base, substr($0, 2, length($0) - 2))
+        } else if (in_subsystems && $0 ~ /^[[:space:]]*-[[:space:]]+/) {
+          sub(/^[[:space:]]*-[[:space:]]+/, "")
+          sub(/[[:space:]]+#.*/, "")
+          add_tag(base, $0)
+        } else if ($0 ~ /^[^[:space:]#]/) {
+          in_subsystems = 0
+        }
+        next
+      }
+      if (!in_comment && update_fence($0)) {
+        next
+      }
+      if (FILENAME != readme) {
+        $0 = strip_comments($0)
+        if ($0 ~ /^##?[[:space:]]+/) {
+          in_summary = (tolower(trim($0)) == "## decision summary")
+          if (in_summary) found_summary[base] = 1
+        } else if (in_summary && trim($0) != "") {
+          has_content[base] = 1
+        }
+        next
+      }
+      if ($0 ~ /^##[[:space:]]+Records[[:space:]]*$/) {
+        in_records = 1
+        found_records = 1
+        table_state = 0
+        next
+      }
+      if (in_records && $0 ~ /^##?[[:space:]]+/) {
+        in_records = 0
+        next
+      }
+      if (!in_records) {
+        next
+      }
+      if ($0 !~ /^\|/) {
+        next
+      }
+      if (table_state == 0) {
+        n = records_cells($0, columns)
+        if (required_column("ADR", columns, n) > 1) {
+          printf "error: %s:%d: ADR must be the first column in Records table\n", readme_display, FNR > "/dev/stderr"
+          errors++
+        }
+        subsystem_column = required_column("Subsystems", columns, n)
+        required_column("Status", columns, n)
+        table_state = 1
+        next
+      }
+      if (table_state == 1) {
+        if ($0 ~ /^\|[[:space:]:|-]+\|$/) {
+          table_state = 2
+          found_table = 1
+          next
+        }
+        printf "error: %s:%d: expected Markdown table separator row under \047## Records\047\n", readme_display, FNR > "/dev/stderr"
+        errors++
+        table_state = 2
+        found_table = 1
+      }
+      n = records_cells($0, columns)
+      if (n < 2) {
+        printf "error: %s:%d: malformed Records table row\n", readme_display, FNR > "/dev/stderr"
+        errors++
+        next
+      }
+      cell = columns[1]
+      if (cell !~ /^\[[0-9][0-9][0-9][0-9]\]\(\.\/[0-9][0-9][0-9][0-9]-[^\/)[:space:]<>#"\047`]+\.md\)$/) {
+        printf "error: %s:%d: invalid ADR Records entry \047%s\047 (expected \047[NNNN](./NNNN-slug.md)\047)\n", readme_display, FNR, cell > "/dev/stderr"
+        errors++
+        next
+      }
+      label_num = substr(cell, 2, 4)
+      target_file = substr(cell, 10, length(cell) - 10)
+      target_num = substr(target_file, 1, 4)
+      if (label_num != target_num) {
+        printf "error: %s:%d: ADR Records label \047%s\047 does not match target filename \047./%s\047\n", readme_display, FNR, label_num, target_file > "/dev/stderr"
+        errors++
+      }
+      if (target_file in seen_target) {
+        printf "error: %s:%d: duplicate ADR Records entry for \047./%s\047 (first seen at line %d)\n", readme_display, FNR, target_file, seen_target[target_file] > "/dev/stderr"
+        errors++
+      } else {
+        seen_target[target_file] = FNR
+      }
+      if (label_num in seen_num && seen_num_target[label_num] != target_file) {
+        printf "error: %s:%d: duplicate ADR number %s in Records table (conflicts with \047./%s\047 at line %d)\n", readme_display, FNR, label_num, seen_num_target[label_num], seen_num[label_num] > "/dev/stderr"
+        errors++
+      } else if (!(label_num in seen_num)) {
+        seen_num[label_num] = FNR
+        seen_num_target[label_num] = target_file
+      }
+      if (!(target_file in disk_adrs)) {
+        printf "error: %s:%d: ADR Records link \047./%s\047 points to missing file \047%s/%s\047\n", readme_display, FNR, target_file, display_dir, target_file > "/dev/stderr"
+        errors++
+      } else if (subsystem_column) {
+        compare_tags(target_file, subsystem_column <= n ? columns[subsystem_column] : "")
+      }
+    }
+    END {
+      if (!found_records) {
+        printf "error: %s: missing \047## Records\047 section\n", readme_display > "/dev/stderr"
+        errors++
+      } else if (!found_table) {
+        printf "error: %s: missing Markdown table under \047## Records\047\n", readme_display > "/dev/stderr"
+        errors++
+      }
+      for (i = 1; i <= disk_count; i++) {
+        f = disk_adr_order[i]
+        if (!has_content[f]) {
+          printf "error: %s/%s: %s \047## Decision summary\047 section\n", display_dir, f, (found_summary[f] ? "empty" : "missing") > "/dev/stderr"
+          errors++
+        }
+        if (!tag_count[f]) {
+          printf "error: %s/%s: missing or empty frontmatter \047subsystems\047 list\n", display_dir, f > "/dev/stderr"
+          errors++
+        }
+        if (!(f in seen_target)) {
+          n = substr(f, 1, 4)
+          printf "error: %s: missing Records table entry for \047%s/%s\047 (expected \047[%s](./%s)\047)\n", readme_display, display_dir, f, n, f > "/dev/stderr"
+          errors++
+        }
+      }
+      if (errors > 0) {
+        exit 1
+      }
+    }
+  ' "${inputs[@]}"
+}
+
+validate_adr_relative_links() {
+  local adr_dir="$1"
+  local display_dir="$2"
+  shift 2
+
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+
+  local full_paths=()
+  local base
+  for base in "$@"; do
+    full_paths+=("${adr_dir}/${base}")
+  done
+
+  {
+    for base in "$@"; do
+      printf '%s\n' "$base"
+    done
+  } | awk -v display_dir="$display_dir" '
+    function update_fence(line,    s, ch, n) {
+      s = line
+      sub(/^[[:space:]]+/, "", s)
+      if (!in_fence) {
+        if (s ~ /^```+/ || s ~ /^~~~+/) {
+          ch = substr(s, 1, 1)
+          n = 0
+          while (substr(s, n + 1, 1) == ch) {
+            n++
+          }
+          in_fence = 1
+          fence_char = ch
+          fence_len = n
+          return 1
+        }
+        return 0
+      } else {
+        if (substr(s, 1, 1) == fence_char) {
+          n = 0
+          while (substr(s, n + 1, 1) == fence_char) {
+            n++
+          }
+          if (n >= fence_len && substr(s, n + 1) ~ /^[[:space:]]*$/) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        return 1
+      }
+    }
+    function strip_inline_code(line,    out, pos, len, c, ticks, close_pos, j, run) {
+      out = ""
+      pos = 1
+      len = length(line)
+      while (pos <= len) {
+        c = substr(line, pos, 1)
+        if (c == "`") {
+          ticks = 0
+          while (pos + ticks <= len && substr(line, pos + ticks, 1) == "`") {
+            ticks++
+          }
+          close_pos = 0
+          j = pos + ticks
+          while (j <= len) {
+            if (substr(line, j, 1) == "`") {
+              run = 0
+              while (j + run <= len && substr(line, j + run, 1) == "`") {
+                run++
+              }
+              if (run == ticks) {
+                close_pos = j
+                break
+              }
+              j += run
+            } else {
+              j++
+            }
+          }
+          if (close_pos > 0) {
+            out = out " "
+            pos = close_pos + ticks
+          } else {
+            out = out substr(line, pos, ticks)
+            pos += ticks
+          }
+        } else {
+          out = out c
+          pos++
+        }
+      }
+      return out
+    }
+    BEGIN {
+      errors = 0
+    }
+    FILENAME == "-" {
+      sub(/\r$/, "", $0)
+      if ($0 != "") {
+        existing_files[$0] = 1
+      }
+      next
+    }
+    FNR == 1 {
+      nparts = split(FILENAME, parts, "/")
+      cur_base = parts[nparts]
+      cur_display = display_dir "/" cur_base
+      in_fm = 0
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+      in_records = 0
+      table_state = 0
+    }
+    {
+      sub(/\r$/, "", $0)
+      if (FNR == 1 && $0 == "---") {
+        in_fm = 1
+        next
+      }
+      if (in_fm) {
+        if ($0 == "---") {
+          in_fm = 0
+        }
+        next
+      }
+      if (update_fence($0)) {
+        next
+      }
+      line_to_scan = $0
+      if (cur_base == "README.md") {
+        if ($0 ~ /^##[[:space:]]+Records[[:space:]]*$/) {
+          in_records = 1
+          table_state = 0
+          next
+        }
+        if (in_records && $0 ~ /^##?[[:space:]]+/) {
+          in_records = 0
+        }
+        if (in_records && $0 ~ /^\|/) {
+          if (table_state == 0) {
+            table_state = 1
+          } else if (table_state == 1) {
+            table_state = 2
+          } else {
+            # Column 1 of Records is already validated by validate_adr_readme_index;
+            # scan remaining columns so broken links in Title/Summary are still caught.
+            after_first = substr($0, 2)
+            sep = index(after_first, "|")
+            if (sep > 0) {
+              line_to_scan = substr(after_first, sep)
+            } else {
+              line_to_scan = ""
+            }
+          }
+        }
+      }
+      cleaned = strip_inline_code(line_to_scan)
+      rest = cleaned
+      while (match(rest, /\.\/[0-9][0-9][0-9][0-9]-[^)[:space:]<>#"\047`]+\.md/)) {
+        prev = (RSTART > 1) ? substr(rest, RSTART - 1, 1) : ""
+        next_ch = substr(rest, RSTART + RLENGTH, 1)
+        link = substr(rest, RSTART, RLENGTH)
+        if ((prev == "" || prev == "(" || prev == "<" || prev == " " || prev == "\t") &&
+            (next_ch == "" || next_ch == ")" || next_ch == ">" || next_ch == "#" || next_ch == "?" || next_ch == " " || next_ch == "\t")) {
+          target = substr(link, 3)
+          if (!(target in existing_files)) {
+            printf "error: %s:%d: broken relative ADR link \047%s\047 (target \047%s/%s\047 does not exist)\n", cur_display, FNR, link, display_dir, target > "/dev/stderr"
+            errors++
+          }
+        }
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+    }
+    END {
+      if (errors > 0) {
+        exit 1
+      }
+    }
+  ' - "${full_paths[@]}"
+}
+
+check_adr_integrity() {
+  local adr_dir="${1:-${REPO_ROOT}/docs/adrs}"
+  local display_dir="docs/adrs"
+
+  if [[ ! -d "$adr_dir" ]]; then
+    return 0
+  fi
+
+  local all_md_files=()
+  local adr_files=()
+  local entry base
+
+  while IFS= read -r entry; do
+    if [[ -n "$entry" ]]; then
+      base="$(basename "$entry")"
+      all_md_files+=("$base")
+      case "$base" in
+        [0-9][0-9][0-9][0-9]-*.md)
+          adr_files+=("$base")
+          ;;
+      esac
+    fi
+  done < <(find "$adr_dir" -maxdepth 1 -type f -name '*.md' | LC_ALL=C sort)
+
+  log "Checking ADR integrity (${#adr_files[@]} ADRs in ${display_dir})..."
+
+  local status=0
+
+  # 1. Unique 4-digit ADR numeric prefixes
+  if [[ ${#adr_files[@]} -gt 0 ]]; then
+    local prev_num=""
+    local first_file_for_num=""
+    local num
+    for base in "${adr_files[@]}"; do
+      num="${base%%-*}"
+      if [[ "$num" == "$prev_num" ]]; then
+        err "${display_dir}/${base}: duplicate ADR number ${num} (conflicts with ${display_dir}/${first_file_for_num})"
+        status=1
+      else
+        prev_num="$num"
+        first_file_for_num="$base"
+      fi
+    done
+
+    # 2. Filename-to-frontmatter title parity
+    for base in "${adr_files[@]}"; do
+      num="${base%%-*}"
+      if ! validate_adr_frontmatter_title "${adr_dir}/${base}" "${display_dir}/${base}" "$num"; then
+        status=1
+      fi
+    done
+  fi
+
+  # 3. 1:1 docs/adrs/README.md Records table index parity
+  if [[ ${#adr_files[@]} -gt 0 ]]; then
+    if ! validate_adr_readme_index "${adr_dir}/README.md" "$display_dir" "${adr_files[@]}"; then
+      status=1
+    fi
+  elif [[ -f "${adr_dir}/README.md" ]]; then
+    if ! validate_adr_readme_index "${adr_dir}/README.md" "$display_dir"; then
+      status=1
+    fi
+  fi
+
+  # 4. Valid relative ./NNNN-*.md links across docs/adrs/*.md
+  if [[ ${#all_md_files[@]} -gt 0 ]]; then
+    if ! validate_adr_relative_links "$adr_dir" "$display_dir" "${all_md_files[@]}"; then
+      status=1
+    fi
+  fi
+
+  return "$status"
+}
+
+check_tool_tests() {
+  if [[ "${FABRICA_SKIP_TOOL_TESTS:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  local tests_dir="${REPO_ROOT}/tools/tests"
+  if [[ ! -d "$tests_dir" ]]; then
+    return 0
+  fi
+
+  local test_scripts=()
+  local script
+  while IFS= read -r script; do
+    if [[ -n "$script" && -x "$script" ]]; then
+      test_scripts+=("$script")
+    fi
+  done < <(find "$tests_dir" -maxdepth 1 -type f -name '*.sh' | LC_ALL=C sort)
+
+  if [[ ${#test_scripts[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  log "Running tool self-tests (${#test_scripts[@]} script(s))..."
+  local status=0
+  for script in "${test_scripts[@]}"; do
+    if ! FABRICA_SKIP_TOOL_TESTS=1 "$script"; then
+      status=1
+    fi
+  done
+
+  return "$status"
+}
+
+ensure_cargo_in_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+  if [[ -x "${cargo_bin}/cargo" ]]; then
+    export PATH="${cargo_bin}:${PATH}"
+  fi
+}
+
+check_crate_architecture() {
+  if [[ ${#TARGET_PATHS[@]} -gt 0 || ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+    return 0
+  fi
+
+  ensure_cargo_in_path
+  if ! command -v cargo >/dev/null 2>&1; then
+    err "Required command 'cargo' (Rust toolchain) not found in PATH."
+    return 1
+  fi
+  ensure_node_in_path
+  if ! command -v node >/dev/null 2>&1; then
+    err "Required command 'node' (Node.js) not found in PATH."
+    return 1
+  fi
+
+  log "Checking Rust crate architecture (ADR 0012) and workspace member READMEs..."
+  local metadata
+  if ! metadata="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1)"; then
+    err "Cannot validate ADR 0012: cargo metadata failed."
+    return 1
+  fi
+
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { packages, workspace_root } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const allowed = {
+      kit: [],
+      contract: ["contract", "kit"],
+      implementation: ["contract", "kit"],
+      binary: ["contract", "kit", "implementation"],
+    };
+    const library = new Set(["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"]);
+    const auxiliary = new Set(["custom-build", "test", "bench", "example"]);
+    const members = new Map();
+
+    function fail(message) {
+      console.error(`error: ADR 0012: ${message}`);
+      process.exit(1);
+    }
+
+    // With --no-deps Cargo lists only workspace members. Match by directory,
+    // not by dependency alias or the name of a same-named registry package.
+    for (const pkg of packages) {
+      const kind = pkg.metadata?.fabrica?.kind;
+      if (typeof kind !== "string" || !Object.hasOwn(allowed, kind)) {
+        fail(`${pkg.name}: invalid package.metadata.fabrica.kind (${JSON.stringify(kind) ?? "missing"}); expected ${Object.keys(allowed).join(", ")}`);
+      }
+      const targets = pkg.targets.flatMap(t => t.kind).filter(t => !auxiliary.has(t));
+      const binary = kind === "binary";
+      if (!targets.length || !targets.every(t => binary ? t === "bin" : library.has(t))) {
+        fail(`${pkg.name} (${kind}): expected ${binary ? "binary" : "library"} only; found ${targets.join(", ") || "no library or binary target"}`);
+      }
+      const dir = path.dirname(pkg.manifest_path);
+      const readme = path.join(dir, "README.md");
+      if (!fs.statSync(readme, { throwIfNoEntry: false })?.isFile()) {
+        console.error(`error: ${path.relative(workspace_root, readme)}: missing workspace member README.md`);
+        process.exitCode = 1;
+      }
+      members.set(fs.realpathSync(dir), { pkg, kind });
+    }
+
+    for (const { pkg, kind } of members.values()) {
+      for (const dep of pkg.dependencies) {
+        if (!dep.path) continue;
+        const dest = members.get(fs.realpathSync(dep.path));
+        if (!dest || allowed[kind].includes(dest.kind)) continue;
+        const table = (dep.kind ? `${dep.kind}-` : "") + "dependencies";
+        const target = dep.target ? `target.${dep.target}.` : "";
+        fail(`forbidden dependency ${pkg.name} (${kind}) -> ${dest.pkg.name} (${dest.kind}) in [${target}${table}]`);
+      }
+    }
+  ' <<< "$metadata"
+}
+
+check_rust() {
+  if [[ "$SKIP_RUST" == "true" ]]; then
+    log "Skipping Rust fmt, standalone check, build, clippy, and tests (--skip-rust)."
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 || ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+    return 0
+  fi
+
+  local status=0
+  local headless_rust="false"
+
+  if [[ "$SKIP_WEBAPP" == "true" && ! -f "${REPO_ROOT}/webapp/dist/index.html" ]]; then
+    headless_rust="true"
+    log "webapp/dist/index.html not found with --skip-webapp; running workspace checks with --no-default-features (headless mode)."
+  fi
+
+  log "Checking Rust formatting (cargo fmt --all -- --check)..."
+  if ! (cd "$REPO_ROOT" && cargo fmt --all -- --check); then
+    status=1
+  fi
+
+  log "Checking fabrica-core standalone (cargo check --locked -p fabrica-core --all-targets)..."
+  if ! (cd "$REPO_ROOT" && cargo check --locked -p fabrica-core --all-targets); then
+    status=1
+  fi
+
+  if [[ "$headless_rust" == "true" ]]; then
+    log "Building Rust workspace (cargo build --workspace --no-default-features --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo build --workspace --no-default-features --locked); then
+      status=1
+    fi
+
+    log "Checking Rust lints (cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings)..."
+    if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings); then
+      status=1
+    fi
+
+    log "Running Rust tests (cargo test --workspace --no-default-features --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo test --workspace --no-default-features --locked); then
+      status=1
+    fi
+  else
+    log "Building Rust workspace (cargo build --workspace --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo build --workspace --locked); then
+      status=1
+    fi
+
+    log "Checking Rust lints (cargo clippy --workspace --all-targets --locked -- -D warnings)..."
+    if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings); then
+      status=1
+    fi
+
+    log "Running Rust tests (cargo test --workspace --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo test --workspace --locked); then
+      status=1
+    fi
+  fi
+
+  return "$status"
+}
+
+check_webapp() {
+  if [[ "$SKIP_WEBAPP" == "true" ]]; then
+    log "Skipping webapp checks (--skip-webapp)."
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  local webapp_dir="${REPO_ROOT}/webapp"
+  if [[ ! -f "${webapp_dir}/package.json" ]]; then
+    return 0
+  fi
+
+  ensure_node_in_path
+  if ! command -v node >/dev/null 2>&1; then
+    err "Required command 'node' (Node.js) not found in PATH."
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    err "Required command 'npm' (Node.js) not found in PATH."
+    return 1
+  fi
+
+  log "Installing webapp dependencies (npm ci --no-audit --no-fund)..."
+  if ! (cd "$webapp_dir" && npm ci --no-audit --no-fund); then
+    return 1
+  fi
+
+  local status=0
+
+  log "Checking webapp OpenAPI generated types (npm run api:check)..."
+  if ! (cd "$webapp_dir" && npm run api:check); then
+    status=1
+  fi
+
+  log "Checking webapp formatting (npm run format:check)..."
+  if ! (cd "$webapp_dir" && npm run format:check); then
+    status=1
+  fi
+
+  log "Checking webapp lints (npm run lint)..."
+  if ! (cd "$webapp_dir" && npm run lint); then
+    status=1
+  fi
+
+  log "Checking webapp types (npm run typecheck)..."
+  if ! (cd "$webapp_dir" && npm run typecheck); then
+    status=1
+  fi
+
+  log "Running webapp tests (npm run test)..."
+  if ! (cd "$webapp_dir" && npm run test); then
+    status=1
+  fi
+
+  log "Building webapp bundle (npm run build)..."
+  if ! (cd "$webapp_dir" && npm run build); then
+    status=1
+  elif [[ ! -f "${webapp_dir}/dist/index.html" ]]; then
+    err "Expected webapp build output not found: ${webapp_dir}/dist/index.html"
+    status=1
+  fi
+
+  return "$status"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --allow-default-branch)
+        ALLOW_DEFAULT_BRANCH="true"
+        shift
+        ;;
+      --skip-rust)
+        SKIP_RUST="true"
+        shift
+        ;;
+      --skip-webapp)
+        SKIP_WEBAPP="true"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          TARGET_PATHS+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        err "Unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+      *)
+        TARGET_PATHS+=("$1")
+        shift
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  local status=0
+
+  if ! check_git_branch; then
+    status=1
+  fi
+
+  if ! check_commit_messages; then
+    status=1
+  fi
+
+  check_crate_architecture || exit 1
+
+  if ! check_markdown; then
+    status=1
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
+    if ! check_guide_lengths; then
+      status=1
+    fi
+  fi
+
+  if should_check_adr_integrity; then
+    if ! check_adr_integrity; then
+      status=1
+    fi
+  fi
+
+  if ! check_tool_tests; then
+    status=1
+  fi
+
+  if ! check_webapp; then
+    status=1
+  fi
+
+  if ! check_rust; then
+    status=1
+  fi
+
+  if [[ "$status" -ne 0 ]]; then
+    err "Validation failed."
+    exit "$status"
+  fi
+
+  log "All checks passed."
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
