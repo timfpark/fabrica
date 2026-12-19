@@ -1058,7 +1058,7 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
         Ok(EffectiveConflictPolicy::Prefer { max_deferral_age }) => (
             CheckStatus::Pass,
             format!(
-                "prefer (max_deferral_age_seconds: {}); live claims still use human priority",
+                "prefer (max_deferral_age_seconds: {})",
                 max_deferral_age.num_seconds()
             ),
         ),
@@ -2002,7 +2002,7 @@ mod tests {
             .collect();
         assert_eq!(backlog.len(), 1);
         assert_eq!(backlog[0].status, CheckStatus::Pass);
-        assert!(backlog[0].detail.contains("prefer") && backlog[0].detail.contains("37"));
+        assert_eq!(backlog[0].detail, "prefer (max_deferral_age_seconds: 37)");
         assert!(
             outcome
                 .report
