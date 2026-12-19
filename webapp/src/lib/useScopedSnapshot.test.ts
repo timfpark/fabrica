@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { StreamRefreshListener } from "../shell/ShellContext";
 import { useScopedSnapshot } from "./useScopedSnapshot";
@@ -40,6 +40,42 @@ function success(data: number): SnapshotResult<number> {
 const missing = { data: null, notFound: true, errorMessage: "HTTP 404" };
 
 describe("useScopedSnapshot", () => {
+  it("retains data across parent refreshes but rejects callbacks from earlier bounds", async () => {
+    const onResult =
+      vi.fn<
+        (result: SnapshotResult<number>, kind: "initial" | "refresh") => void
+      >();
+    const load = vi
+      .fn<() => Promise<SnapshotResult<number>>>()
+      .mockResolvedValueOnce(success(1))
+      .mockRejectedValueOnce(new Error("network"));
+    const { result, rerender } = renderHook(
+      (bounds) =>
+        useScopedSnapshot({
+          scopeKey: "day",
+          refreshKey: bounds,
+          load,
+          networkErrorMessage: "Offline",
+          onResult,
+        }),
+      { initialProps: { to: 1 } },
+    );
+    await waitFor(() => expect(result.current.data).toBe(1));
+    const first = result.current;
+    await act(async () => rerender({ to: 2 }));
+    await act(async () => {
+      first.retry();
+      first.mutateData(() => 3);
+      await first.refresh();
+    });
+    expect(result.current).toMatchObject({ data: 1, errorMessage: "Offline" });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(onResult.mock.calls).toEqual([
+      [success(1), "initial"],
+      [{ data: null, notFound: false, errorMessage: "Offline" }, "refresh"],
+    ]);
+  });
+
   it("ignores redundant hydration and superseded successes, HTTP errors and rejections", async () => {
     const { result, requests, refresh } = setup();
     refresh("initial");

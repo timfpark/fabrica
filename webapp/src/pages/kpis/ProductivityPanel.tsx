@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { apiClient } from "../../api/client";
 import type { components } from "../../api/client";
 import { ScorecardTrend } from "../../charts/ScorecardTrend";
@@ -11,10 +11,11 @@ import {
   StateNotice,
 } from "../../components";
 import { formatCompactUtc, formatPercent } from "../../lib/format";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
+import { kpiSnapshot } from "./kpiHelpers";
 import { ProductivityContributors } from "./ProductivityContributors";
 import type { ContributorScope } from "./ProductivityContributors";
 import type { TrendBucket, TrendScope } from "./ThroughputPanel";
-import { useTrendRead } from "./useTrendRead";
 import styles from "./KpisPage.module.css";
 
 type Sample = components["schemas"]["ActiveThroughputSample"];
@@ -249,14 +250,21 @@ export function ProductivityPanel({
   bucket: TrendBucket;
   rolling: string | null;
 }) {
-  const read = useCallback(
-    () =>
-      apiClient.GET("/v1/kpis/active-throughput", {
+  const {
+    data,
+    errorMessage: error,
+    refresh,
+  } = useScopedSnapshot({
+    scopeKey: `${bucket}:${rolling}`,
+    refreshKey: scope,
+    networkErrorMessage: "Unable to reach telemetry",
+    load: async () => {
+      const result = await apiClient.GET("/v1/kpis/active-throughput", {
         params: { query: { ...scope, bucket, ...(rolling && { rolling }) } },
-      }),
-    [scope, bucket, rolling],
-  );
-  const { data, error, retry } = useTrendRead(read);
+      });
+      return kpiSnapshot(result);
+    },
+  });
   return (
     <Panel
       title="Autonomous productivity"
@@ -275,7 +283,7 @@ export function ProductivityPanel({
             data ? "Productivity refresh failed" : "Unable to load productivity"
           }
           description={error}
-          onRetry={retry}
+          onRetry={() => void refresh()}
           retryLabel="Retry productivity"
         />
       )}

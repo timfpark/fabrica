@@ -16,13 +16,26 @@ export type SnapshotResult<T> =
       readonly errorMessage: string;
     };
 
-interface SnapshotOptions<T> {
+type SnapshotOptions<T> = {
   readonly scopeKey: string;
   readonly load: () => Promise<SnapshotResult<T>>;
   readonly networkErrorMessage: string;
-  readonly subscribeToRefresh: ShellContextValue["subscribeToRefresh"];
-  readonly onRetry: () => void;
-}
+  readonly onRetry?: () => void;
+  readonly onResult?: (
+    result: SnapshotResult<T>,
+    kind: "initial" | "refresh",
+  ) => void;
+} & (
+  | {
+      readonly subscribeToRefresh: ShellContextValue["subscribeToRefresh"];
+      readonly refreshKey?: never;
+    }
+  | {
+      /** A parent advances several snapshots together without changing their scope. */
+      readonly refreshKey: object;
+      readonly subscribeToRefresh?: never;
+    }
+);
 
 interface SnapshotState<T> {
   readonly scope: symbol;
@@ -32,13 +45,14 @@ interface SnapshotState<T> {
 }
 
 export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
-  const { scopeKey, subscribeToRefresh } = options;
+  const { scopeKey, subscribeToRefresh, refreshKey } = options;
   // Returning to a previous key must not reactivate its snapshot or callbacks.
   const scope = useMemo(() => Symbol(scopeKey), [scopeKey]);
   const [state, setState] = useState<SnapshotState<T> | null>(null);
   const activeScope = useRef<symbol | null>(null);
   const optionsRef = useRef(options);
   const sequence = useRef(0);
+  const lastLoadedScope = useRef<symbol | null>(null);
 
   useLayoutEffect(() => {
     optionsRef.current = options;
@@ -52,11 +66,20 @@ export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
     };
   }, [scope]);
 
+  const isCurrent = useCallback(
+    () =>
+      activeScope.current === scope &&
+      optionsRef.current.refreshKey === refreshKey,
+    [scope, refreshKey],
+  );
+
   const refresh = useCallback(async () => {
-    if (activeScope.current !== scope) return;
+    if (!isCurrent()) return;
 
     const request = ++sequence.current;
-    const { load, networkErrorMessage } = optionsRef.current;
+    const kind = lastLoadedScope.current === scope ? "refresh" : "initial";
+    lastLoadedScope.current = scope;
+    const { load, networkErrorMessage, onResult } = optionsRef.current;
     let result: SnapshotResult<T>;
     try {
       result = await load();
@@ -67,7 +90,7 @@ export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
         errorMessage: networkErrorMessage,
       };
     }
-    if (activeScope.current !== scope || request !== sequence.current) return;
+    if (!isCurrent() || request !== sequence.current) return;
 
     setState((previous) => ({
       scope,
@@ -77,7 +100,8 @@ export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
       notFound: result.notFound,
       errorMessage: result.errorMessage,
     }));
-  }, [scope]);
+    onResult?.(result, kind);
+  }, [scope, isCurrent]);
 
   useEffect(() => {
     void refresh();
@@ -85,33 +109,33 @@ export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
 
   useEffect(
     () =>
-      subscribeToRefresh((reason) => {
+      subscribeToRefresh?.((reason) => {
         if (reason !== "initial" && reason !== "scope_change") void refresh();
       }),
     [subscribeToRefresh, refresh],
   );
 
   const retry = useCallback(() => {
-    if (activeScope.current !== scope) return;
+    if (!isCurrent()) return;
     setState((previous) =>
       previous?.scope === scope && previous.data !== null
         ? { ...previous, errorMessage: null }
         : null,
     );
     void refresh();
-    optionsRef.current.onRetry();
-  }, [scope, refresh]);
+    optionsRef.current.onRetry?.();
+  }, [scope, refresh, isCurrent]);
 
   const mutateData = useCallback(
     (update: (data: T) => T) => {
-      if (activeScope.current !== scope) return;
+      if (!isCurrent()) return;
       setState((previous) =>
         previous?.scope === scope && previous.data !== null
           ? { ...previous, data: update(previous.data) }
           : previous,
       );
     },
-    [scope],
+    [scope, isCurrent],
   );
 
   const current = state?.scope === scope ? state : null;
@@ -120,6 +144,7 @@ export function useScopedSnapshot<T>(options: SnapshotOptions<T>) {
     notFound: current?.notFound ?? false,
     errorMessage: current?.errorMessage ?? null,
     isLoading: current === null,
+    refresh,
     retry,
     mutateData,
   };
