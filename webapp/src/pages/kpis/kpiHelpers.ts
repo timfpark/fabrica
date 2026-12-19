@@ -1,6 +1,8 @@
 import type { components } from "../../api/client";
 import type { SparklineInputSample } from "../../charts/sparklineGeometry";
+import type { TimeBounds } from "../../lib/filters";
 import { formatDurationMs } from "../../lib/format";
+import type { SnapshotResult } from "../../lib/useScopedSnapshot";
 
 export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
 export type ConwipCapacitySummary =
@@ -40,6 +42,32 @@ export function buildKpisScopeKey(filters: KpisScopeFilters): string {
     filters.from,
     filters.to,
   ]);
+}
+
+export function buildKpisQuery(
+  { repo, agent }: KpisScopeFilters,
+  bounds: TimeBounds,
+) {
+  return {
+    ...bounds,
+    ...(repo !== null && { repo }),
+    ...(agent !== null && { agent }),
+  };
+}
+
+export function kpiSnapshot<T>(
+  { data, response }: { data?: T; response: Response },
+  label?: string,
+): SnapshotResult<T> {
+  if (data !== undefined) {
+    return { data, notFound: false, errorMessage: null };
+  }
+  const status = `HTTP ${response.status}`;
+  return {
+    data: null,
+    notFound: response.status === 404,
+    errorMessage: label ? `Unable to load ${label} (${status})` : status,
+  };
 }
 
 export interface EscalationEntry {

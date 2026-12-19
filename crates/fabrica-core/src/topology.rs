@@ -1,5 +1,11 @@
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
+use crate::telemetry::events::{
+    SECURITY_REVIEW_COMPLETED, SECURITY_REVIEW_FAILED, SECURITY_REVIEW_FILING_BLOCKED,
+    SECURITY_REVIEW_FINDING_DEDUPLICATED, SECURITY_REVIEW_FINDING_FILED,
+    SECURITY_REVIEW_FINDING_RATE_LIMITED, SECURITY_REVIEW_SCAN_COMPLETED, SECURITY_REVIEW_STARTED,
+    SECURITY_REVIEW_VERIFY_COMPLETED,
+};
 use crate::telemetry::{
     DEFAULT_WORKFLOW, LogRecord, WorkflowId, deserialize_workflow_or_default, event_fields, events,
 };
@@ -872,8 +878,7 @@ pub fn security_review_topology_descriptor() -> TopologyDescriptor {
     use TopologyNodeLane::Primary;
 
     TopologyDescriptor {
-        workflow_id: WorkflowId::new(SECURITY_REVIEW_WORKFLOW)
-            .expect("SECURITY_REVIEW_WORKFLOW is a valid WorkflowId"),
+        workflow_id: WorkflowId::security_review(),
         display_name: "Security Review".to_string(),
         description: "Periodic read-only security scan, adversarial cross-model verification, \
                       and confidential finding filing."
@@ -1006,16 +1011,6 @@ const LOOP_REVIEW_FEEDBACK: &str = "review_feedback";
 const LOOP_CI_FIX: &str = "ci_fix";
 const LOOP_CONFLICT_RESOLUTION: &str = "conflict_resolution";
 const LOOP_LOCAL_CHECK_RETRY: &str = "local_check_retry";
-
-const SECURITY_REVIEW_STARTED: &str = "security_review.started";
-const SECURITY_REVIEW_SCAN_COMPLETED: &str = "security_review.scan_completed";
-const SECURITY_REVIEW_VERIFY_COMPLETED: &str = "security_review.verify_completed";
-const SECURITY_REVIEW_FINDING_FILED: &str = "security_review.finding_filed";
-const SECURITY_REVIEW_FINDING_DEDUPLICATED: &str = "security_review.finding_deduplicated";
-const SECURITY_REVIEW_FINDING_RATE_LIMITED: &str = "security_review.finding_rate_limited";
-const SECURITY_REVIEW_FILING_BLOCKED: &str = "security_review.filing_blocked";
-const SECURITY_REVIEW_COMPLETED: &str = "security_review.completed";
-const SECURITY_REVIEW_FAILED: &str = "security_review.failed";
 
 fn non_empty_str(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

@@ -1420,6 +1420,75 @@
         ]
       }
     },
+    "/v1/kpis/conwip": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns live CONWIP capacity for one or all repositories.",
+        "description": "The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,\nindependent of agent and time filters.",
+        "operationId": "get_kpis_conwip_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live repository capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConwipCapacitySummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/kpis/summary": {
       "get": {
         "tags": [

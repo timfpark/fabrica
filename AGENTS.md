@@ -2,7 +2,7 @@
 title: Agent Guide
 description: Repository map, roles, and required checks for contributors and agents working in Fabrica
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-19
 ms.topic: reference
 ---
 
@@ -24,9 +24,12 @@ Read the guide for each area you touch:
 * [Webapp](./webapp/AGENTS.md): dashboard, API client, CSP, accessibility and UI tests.
 * [Tools](./tools/AGENTS.md): script conventions. Maintain the inventory and usage in [tools/README.md](./tools/README.md), not in agent guides.
 * [Documentation](./docs/AGENTS.md): [CLI reference](./docs/cli.md), [development](./docs/development.md), [operations](./docs/operations.md) and architecture decisions.
+* [`.fabrica/config.yml`](./.fabrica/config.yml) and [`.github/CODEOWNERS`](./.github/CODEOWNERS): [reserved paths and human merge gates](#reserved-paths-and-human-merge-gates).
 * [Quickstart](./README.md), [dev container](./.devcontainer/devcontainer.json), [deployment](./deploy/), [release packaging](./.github/workflows/release.yml) and [issue forms](./.github/ISSUE_TEMPLATE/).
 
 ## Development workflow
+
+See [Common change recipes](./docs/development.md#common-change-recipes) for cross-cutting handoffs and focused checks.
 
 1. Before changing a subsystem, read the `Decision summary` of its [applicable ADRs](./docs/adrs/README.md). For consequential decisions, follow the [ADR checklist](./.github/instructions/adr-authoring.md), write a numbered ADR, index it and link amendments both ways.
 2. Add focused regression tests for behavior changes. All Markdown must follow [.markdownlint.json](./.markdownlint.json) and have YAML `title` and `description` (`description` and `applyTo` for `.github/**/*.instructions.md`).
@@ -39,7 +42,10 @@ If no provisioning is needed, document the runtime default and how to verify it.
 
 ## Reserved paths and human merge gates
 
-Changes matching `merge.require_human_paths` in [.fabrica/config.yml](./.fabrica/config.yml) stop at Stage 6 for human sign-off (`needs-human`). Keep [.github/CODEOWNERS](./.github/CODEOWNERS) in sync. This covers `**/AGENTS.md`, `.github/instructions/**`, `.github/CODEOWNERS`, `.github/workflows/**`, `.fabrica/**`, `tools/check`, `tools/tests/**`, `crates/fabrica-core/prompts/**` and `deploy/**`. Avoid incidental edits. Keep mandatory policy in protected files, not solely in routine reference docs.
+Changes matching `merge.require_human_paths` in [.fabrica/config.yml](./.fabrica/config.yml) stop at Stage 6 for human sign-off (`needs-human`). This covers `**/AGENTS.md`, `.github/instructions/**`, `.github/CODEOWNERS`, `.github/workflows/**`, `.fabrica/**`, `tools/check`, `tools/tests/**`, `crates/fabrica-core/prompts/**` and `deploy/**`. Avoid incidental edits. Keep mandatory policy in protected files, not solely in routine reference docs.
+
+Mirror every `merge.require_human_paths` change in [.github/CODEOWNERS](./.github/CODEOWNERS) between `# fabrica:codeowners:start` and `# fabrica:codeowners:end`. `./tools/check` enforces parity via [crates/fabrica-runner/tests/codeowners.rs](./crates/fabrica-runner/tests/codeowners.rs).
+Use only human owners for reserved paths, never `[bot]` owners or catch-all `*` rules. This keeps routine PRs eligible for autonomous `[bot]` peer review ([ADR 0021](./docs/adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md)).
 
 ## GitHub interactions and backlog protocol
 

@@ -889,7 +889,7 @@ pub fn pr_body_links_issue_authoritatively(
 pub fn is_issue_eligible_for_tier1_resume(
     issue: &AgentIssue,
     agent_login: &str,
-    backlog_issue_number: u64,
+    backlog_issue_number: Option<u64>,
 ) -> bool {
     let ownership_ok = if crate::diagnostics::is_bot_login(agent_login) {
         // `[bot]` actors own issues via the central Backlog Issue Owner column (ADR 0006)
@@ -901,7 +901,7 @@ pub fn is_issue_eligible_for_tier1_resume(
 
     issue.is_open()
         && !issue.is_pull_request
-        && issue.number != backlog_issue_number
+        && Some(issue.number) != backlog_issue_number
         && ownership_ok
         && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
 }
@@ -912,7 +912,7 @@ pub fn is_issue_eligible_for_tier1_resume(
 pub fn is_issue_resumable_in_tier1(
     issue: &AgentIssue,
     agent_login: &str,
-    backlog_issue_number: u64,
+    backlog_issue_number: Option<u64>,
     open_prs: &[AgentPullRequest],
     repo: &str,
     policy: &TrustedActorPolicy,
@@ -921,8 +921,7 @@ pub fn is_issue_resumable_in_tier1(
         return false;
     }
 
-    let backlog_issue = (backlog_issue_number > 0).then_some(backlog_issue_number);
-    find_open_linked_pr(open_prs, issue.number, repo, backlog_issue, policy).is_none()
+    find_open_linked_pr(open_prs, issue.number, repo, backlog_issue_number, policy).is_none()
 }
 
 /// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
@@ -1982,6 +1981,16 @@ pub trait GitHubAgentPort: Send + Sync {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    /// Never replay an ambiguous POST. Reconcile from conversation history first.
+    fn comment_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        self.comment_issue(repo, issue_number, body)
+    }
+
     /// Post once, returning the REST comment ID when available from that write.
     /// A successful write without metadata must not be retried or looked up.
     fn comment_issue_with_id<'a>(
@@ -2035,7 +2044,7 @@ pub trait GitHubAgentPort: Send + Sync {
         &'a self,
         repo: &'a str,
         issue_number: u64,
-        backlog_issue_number: u64,
+        backlog_issue_number: Option<u64>,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>>;
 
@@ -2257,6 +2266,11 @@ pub enum ClaimCheck<'a> {
     Guarded(&'a dyn Tier3ClaimGuard),
 }
 
+/// Live Stage 6 evidence fence for an unowned handoff row.
+pub trait HandoffGuard: Sync {
+    fn revalidate(&self) -> BoxFuture<'_, Result<bool, AgentPortError>>;
+}
+
 /// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
     /// Open issues with this label on valid rows, regardless of claim eligibility.
@@ -2290,6 +2304,23 @@ pub trait BacklogPort: Send + Sync {
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
+
+    /// Recheck the held PR and issue under the lease before each outcome change.
+    fn apply_handoff_mutation<'a>(
+        &'a self,
+        _repo: &'a str,
+        _target: &'a BacklogTarget,
+        _config: &'a FabricaConfig,
+        _mutation: &'a BacklogMutation,
+        _guard: &'a dyn HandoffGuard,
+        _corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::Backlog(
+                "guarded handoffs unsupported".into(),
+            ))
+        })
+    }
 
     /// Applies a Stage 1 Tier 3 claim with the ordinary PR-only count or a
     /// mandatory recheck under the backlog lease (ADR 0035).
@@ -2775,7 +2806,7 @@ mod tests {
         assert!(is_issue_resumable_in_tier1(
             &make_issue(11, &["enhancement"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2784,7 +2815,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(10, &[], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2792,7 +2823,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(12, &[], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2801,7 +2832,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-clarification"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2809,7 +2840,7 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-human"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
             &open_prs,
             "octo/demo",
             &policy,
@@ -2818,7 +2849,15 @@ mod tests {
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(1, &["fabrica:backlog"], &["agent-alpha"]),
             "agent-alpha",
-            1,
+            Some(1),
+            &open_prs,
+            "octo/demo",
+            &policy,
+        ));
+        assert!(is_issue_resumable_in_tier1(
+            &make_issue(1, &[], &["agent-alpha"]),
+            "agent-alpha",
+            None,
             &open_prs,
             "octo/demo",
             &policy,
@@ -3762,7 +3801,7 @@ _No response_
         assert!(is_issue_resumable_in_tier1(
             &make_issue(331, &[], &[]),
             "timfpark-agent-alejandro[bot]",
-            1,
+            Some(1),
             &prs,
             "octo/demo",
             &policy,
@@ -3770,7 +3809,7 @@ _No response_
         assert!(is_issue_resumable_in_tier1(
             &make_issue(332, &[], &[]),
             "timfpark-agent-alejandro[bot]",
-            1,
+            Some(1),
             &prs,
             "octo/demo",
             &policy,

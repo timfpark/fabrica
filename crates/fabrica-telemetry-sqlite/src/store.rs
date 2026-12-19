@@ -1,9 +1,8 @@
 use crate::convert::{
-    agent_role_to_str, decode_lifecycle_cursor, encode_lifecycle_cursor, format_ts, i64_to_u32,
-    i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u32,
-    opt_i64_to_u64, opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role,
-    str_to_lifecycle_status, str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow,
-    u64_to_i64,
+    agent_role_to_str, format_ts, i64_to_u32, i64_to_u64, lifecycle_status_to_str,
+    log_level_to_str, metric_kind_to_str, opt_i64_to_u32, opt_i64_to_u64, opt_u64_to_i64,
+    parse_opt_ts, parse_ts, str_to_agent_role, str_to_lifecycle_status, str_to_log_level,
+    str_to_runner_state, str_to_stage, str_to_workflow, u64_to_i64,
 };
 use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
@@ -20,11 +19,12 @@ use fabrica_core::telemetry_api::{
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
     ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch, GitHubTimelineTarget,
     IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
-    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesCursor, IssuesListResponse, IssuesQuery,
+    LegacyIssuesCursor, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
+    derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -99,6 +99,7 @@ const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
     "backward_loop_cycles",
     "intra_phase_loop_cycles",
     "loop_summary_json",
+    "rework_unavailable",
 ];
 
 static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
@@ -591,6 +592,7 @@ pub(crate) fn decode_issue_lifecycle_row(
         human_wait_ms: get_u64("human_wait_ms")?,
         unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
         rework_ms: get_u64("rework_ms")?,
+        rework_unavailable: get_col(row, "rework_unavailable")?,
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
@@ -615,33 +617,15 @@ pub(crate) fn decode_issue_lifecycle_row(
 }
 
 fn decode_participant_row(row: &Row<'_>) -> Result<IssueParticipantRecord, TelemetryStoreError> {
-    let repo: String = row
-        .get(0)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
-    let issue_number_raw: i64 = row
-        .get(1)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
-    let issue_trace_id: String = row.get(2).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
-    })?;
-    let agent: String = row
-        .get(3)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?;
-    let role_raw: String = row
-        .get(4)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading role: {err}")))?;
-    let first_seen_raw: String = row.get(5).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading first_seen_at: {err}"))
-    })?;
-    let last_seen_raw: String = row
-        .get(6)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_seen_at: {err}")))?;
+    let role_raw: String = get_col(row, "role")?;
+    let first_seen_raw: String = get_col(row, "first_seen_at")?;
+    let last_seen_raw: String = get_col(row, "last_seen_at")?;
 
     Ok(IssueParticipantRecord {
-        repo,
-        issue_number: i64_to_u64(issue_number_raw, "issue_number")?,
-        issue_trace_id,
-        agent,
+        repo: get_col(row, "repo")?,
+        issue_number: i64_to_u64(get_col(row, "issue_number")?, "issue_number")?,
+        issue_trace_id: get_col(row, "issue_trace_id")?,
+        agent: get_col(row, "agent")?,
         role: str_to_agent_role(&role_raw)?,
         first_seen_at: parse_ts(&first_seen_raw, "first_seen_at")?,
         last_seen_at: parse_ts(&last_seen_raw, "last_seen_at")?,
@@ -649,12 +633,8 @@ fn decode_participant_row(row: &Row<'_>) -> Result<IssueParticipantRecord, Telem
 }
 
 fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, TelemetryStoreError> {
-    let duration_raw: i64 = row
-        .get(14)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading duration_ms: {err}")))?;
-    let exit_code_raw: Option<i64> = row
-        .get(15)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading exit_code: {err}")))?;
+    let duration_raw: i64 = get_col(row, "duration_ms")?;
+    let exit_code_raw: Option<i64> = get_col(row, "exit_code")?;
     let exit_code = exit_code_raw
         .map(|v| {
             i32::try_from(v).map_err(|_| {
@@ -662,59 +642,26 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
             })
         })
         .transpose()?;
-    let conclusion: Option<String> = row
-        .get(16)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading conclusion: {err}")))?;
-    let ts_raw: String = row
-        .get(17)
-        .map_err(|err| TelemetryStoreError::Query(format!("failed reading ts: {err}")))?;
+    let ts_raw: String = get_col(row, "ts")?;
 
     Ok(ExecutionBaselineRecord {
-        event_id: row
-            .get(0)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading event_id: {err}")))?,
-        repo: row
-            .get(1)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?,
-        agent: row
-            .get(2)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?,
-        source: row
-            .get(3)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading source: {err}")))?,
-        category: row
-            .get(4)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading category: {err}")))?,
-        command_fingerprint: row.get(5).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading command_fingerprint: {err}"))
-        })?,
-        check_name: row.get(6).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading check_name: {err}"))
-        })?,
-        cache_state: row.get(7).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading cache_state: {err}"))
-        })?,
-        host_profile_hash: row.get(8).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading host_profile_hash: {err}"))
-        })?,
-        runner_label: row.get(9).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading runner_label: {err}"))
-        })?,
-        branch_context: row.get(10).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading branch_context: {err}"))
-        })?,
-        base_sha: row
-            .get(11)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?,
-        head_sha: row
-            .get(12)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?,
-        merge_commit_sha: row.get(13).map_err(|err| {
-            TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
-        })?,
+        event_id: get_col(row, "event_id")?,
+        repo: get_col(row, "repo")?,
+        agent: get_col(row, "agent")?,
+        source: get_col(row, "source")?,
+        category: get_col(row, "category")?,
+        command_fingerprint: get_col(row, "command_fingerprint")?,
+        check_name: get_col(row, "check_name")?,
+        cache_state: get_col(row, "cache_state")?,
+        host_profile_hash: get_col(row, "host_profile_hash")?,
+        runner_label: get_col(row, "runner_label")?,
+        branch_context: get_col(row, "branch_context")?,
+        base_sha: get_col(row, "base_sha")?,
+        head_sha: get_col(row, "head_sha")?,
+        merge_commit_sha: get_col(row, "merge_commit_sha")?,
         duration_ms: i64_to_u64(duration_raw, "duration_ms")?,
         exit_code,
-        conclusion,
+        conclusion: get_col(row, "conclusion")?,
         ts: parse_ts(&ts_raw, "ts")?,
     })
 }
@@ -784,7 +731,7 @@ fn build_list_events_for_work_items_sql(
 /// Extracted so unit tests can inspect the exact production query via `EXPLAIN QUERY PLAN`.
 fn build_list_issue_lifecycles_sql(
     query: &IssuesQuery,
-    cursor: Option<&(String, String, i64)>,
+    cursor: Option<&IssuesCursor>,
     fetch_limit: i64,
     keys_json: Option<String>,
 ) -> (String, Vec<SqlValue>) {
@@ -884,12 +831,12 @@ fn build_list_issue_lifecycles_sql(
             }
         }
     }
-    if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
-        values.push(SqlValue::Text(cur_ts.clone()));
+    if let Some(cursor) = cursor {
+        values.push(SqlValue::Text(format_ts(cursor.updated_at)));
         let ts_idx = values.len();
-        values.push(SqlValue::Text(cur_repo.clone()));
+        values.push(SqlValue::Text(cursor.repo.clone()));
         let repo_idx = values.len();
-        values.push(SqlValue::Integer(*cur_issue));
+        values.push(SqlValue::Integer(cursor.issue_number));
         let issue_idx = values.len();
         let _ = write!(
             sql,
@@ -1081,7 +1028,7 @@ pub(crate) fn upsert_lifecycle(
             escalation_count, total_ai_credits, total_input_tokens,
             total_output_tokens, updated_at, workflow, has_runner_telemetry,
             pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
-            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json, rework_unavailable
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
@@ -1092,7 +1039,7 @@ pub(crate) fn upsert_lifecycle(
             ?21, ?22, ?23,
             ?24, ?25, ?26, ?27,
             ?28, ?29, ?30,
-            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43
+            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44
         )
         ON CONFLICT(repo, issue_number) DO UPDATE SET
             issue_trace_id = excluded.issue_trace_id,
@@ -1135,7 +1082,8 @@ pub(crate) fn upsert_lifecycle(
             intra_phase_loop_ms = excluded.intra_phase_loop_ms,
             backward_loop_cycles = excluded.backward_loop_cycles,
             intra_phase_loop_cycles = excluded.intra_phase_loop_cycles,
-            loop_summary_json = excluded.loop_summary_json",
+            loop_summary_json = excluded.loop_summary_json,
+            rework_unavailable = excluded.rework_unavailable",
         params![
             s.repo,
             issue_i64,
@@ -1188,6 +1136,7 @@ pub(crate) fn upsert_lifecycle(
             serde_json::to_string(&s.loop_breakdown).map_err(|e| {
                 TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}"))
             })?,
+            s.rework_unavailable,
         ],
     )
     .map_err(|err| {
@@ -2322,14 +2271,10 @@ impl TelemetryStore for SqliteTelemetryStore {
         let query = query.clone();
         let pagination = pagination.clone();
         Box::pin(async move {
+            let cursor = query.decode_cursor(&pagination, LegacyIssuesCursor::Delimited)?;
             if pagination.limit == Some(0) {
                 return Ok(IssuesListResponse::default());
             }
-            let cursor = pagination
-                .cursor
-                .as_deref()
-                .map(decode_lifecycle_cursor)
-                .transpose()?;
             let limit = effective_page_limit(pagination.limit);
             let keys_json = keys
                 .map(serde_json::to_string)
@@ -2365,25 +2310,21 @@ impl TelemetryStore for SqliteTelemetryStore {
                     issues.push(decode_issue_lifecycle_row(row)?);
                 }
 
-                let has_more = issues.len() > limit;
-                if has_more {
-                    issues.truncate(limit);
-                }
-                let next_cursor = if has_more {
-                    issues.last().map(|i| {
-                        encode_lifecycle_cursor(i.effective_recency_at(), &i.repo, i.issue_number)
-                    })
-                } else {
-                    None
-                };
-
-                Ok(IssuesListResponse {
-                    issues,
-                    next_cursor,
-                })
+                query.finish_page(issues, limit)
             })
             .await
         })
+    }
+
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a fabrica_core::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+    > {
+        let query = query.clone();
+        Box::pin(self.with_conn(move |conn| crate::activity_spend::read(conn, query)))
     }
 
     fn delivery_costs<'a>(
@@ -2650,7 +2591,7 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
-                    "SELECT COALESCE(event_id, ''), repo, agent, source, category, command_fingerprint,
+                    "SELECT COALESCE(event_id, '') AS event_id, repo, agent, source, category, command_fingerprint,
                             check_name, cache_state, host_profile_hash, runner_label, branch_context,
                             base_sha, head_sha, merge_commit_sha, duration_ms, exit_code,
                             conclusion, ts
@@ -3044,6 +2985,140 @@ mod tests {
     use fabrica_core::stage::{Stage, StageId};
     use fabrica_core::telemetry::{RunnerState, WorkflowId};
     use fabrica_core::telemetry_api::IssueLifecycleStatus;
+
+    fn decode_test_row<T>(
+        sql: &str,
+        decode: fn(&Row<'_>) -> Result<T, TelemetryStoreError>,
+    ) -> Result<T, TelemetryStoreError> {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        let mut stmt = conn.prepare(sql).expect("prepare projection");
+        let mut rows = stmt.query([]).expect("query");
+        decode(rows.next().expect("next").expect("row"))
+    }
+
+    #[test]
+    fn decode_baseline_row_reads_reversed_projection() {
+        let decoded = decode_test_row(
+            "SELECT '2026-12-12T10:15:30Z' AS ts, 'failure' AS conclusion, 2 AS exit_code,
+                    1234 AS duration_ms, 'merge333' AS merge_commit_sha, 'head222' AS head_sha,
+                    'base111' AS base_sha, 'feature' AS branch_context, 'linux' AS runner_label,
+                    'host-7' AS host_profile_hash, 'warm' AS cache_state, 'build' AS check_name,
+                    'cmd-42' AS command_fingerprint, 'compile' AS category, 'ci' AS source,
+                    'agent-a' AS agent, 'octo/demo' AS repo, COALESCE(NULL, '') AS event_id",
+            decode_baseline_row,
+        )
+        .expect("decode by name");
+
+        assert_eq!(decoded.event_id, "");
+        assert_eq!(decoded.repo, "octo/demo");
+        assert_eq!(decoded.agent, "agent-a");
+        assert_eq!(decoded.source, "ci");
+        assert_eq!(decoded.category.as_deref(), Some("compile"));
+        assert_eq!(decoded.command_fingerprint.as_deref(), Some("cmd-42"));
+        assert_eq!(decoded.check_name.as_deref(), Some("build"));
+        assert_eq!(decoded.cache_state.as_deref(), Some("warm"));
+        assert_eq!(decoded.host_profile_hash.as_deref(), Some("host-7"));
+        assert_eq!(decoded.runner_label.as_deref(), Some("linux"));
+        assert_eq!(decoded.branch_context.as_deref(), Some("feature"));
+        assert_eq!(decoded.base_sha.as_deref(), Some("base111"));
+        assert_eq!(decoded.head_sha.as_deref(), Some("head222"));
+        assert_eq!(decoded.merge_commit_sha.as_deref(), Some("merge333"));
+        assert_eq!(decoded.duration_ms, 1234);
+        assert_eq!(decoded.exit_code, Some(2));
+        assert_eq!(decoded.conclusion.as_deref(), Some("failure"));
+        assert_eq!(
+            decoded.ts,
+            "2026-12-12T10:15:30Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_baseline_row_reports_missing_event_id_alias() {
+        let err = decode_test_row(
+            "SELECT COALESCE(NULL, ''), 1234 AS duration_ms, NULL AS exit_code,
+                    NULL AS conclusion, '2026-12-12T10:15:30Z' AS ts",
+            decode_baseline_row,
+        )
+        .expect_err("missing event_id alias should fail");
+        assert!(err.to_string().contains("failed reading event_id"), "{err}");
+    }
+
+    #[test]
+    fn decode_github_timeline_row_reads_reversed_projection() {
+        let decoded = decode_test_row(
+            "SELECT '2026-12-12T10:15:30Z' AS occurred_at, 'completed' AS state_reason,
+                    'merge333' AS merge_commit_sha, 201 AS pr_number, 'ready' AS label_name,
+                    'agent-b' AS actor, 'closed' AS event_type, 'gh-42' AS github_event_id,
+                    140 AS entity_number, 'issue' AS entity_type, 'octo/demo' AS repo",
+            decode_github_timeline_row,
+        )
+        .expect("decode by name");
+
+        assert_eq!(decoded.repo, "octo/demo");
+        assert_eq!(decoded.entity_type, "issue");
+        assert_eq!(decoded.entity_number, 140);
+        assert_eq!(decoded.github_event_id, "gh-42");
+        assert_eq!(decoded.event_type, "closed");
+        assert_eq!(decoded.actor.as_deref(), Some("agent-b"));
+        assert_eq!(decoded.label_name.as_deref(), Some("ready"));
+        assert_eq!(decoded.pr_number, Some(201));
+        assert_eq!(decoded.merge_commit_sha.as_deref(), Some("merge333"));
+        assert_eq!(decoded.state_reason.as_deref(), Some("completed"));
+        assert_eq!(
+            decoded.occurred_at,
+            "2026-12-12T10:15:30Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_github_timeline_row_reports_missing_occurred_at() {
+        let err = decode_test_row("SELECT 'octo/demo' AS repo", decode_github_timeline_row)
+            .expect_err("missing occurred_at should fail");
+        assert!(
+            err.to_string().contains("failed reading occurred_at"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn decode_participant_row_reads_reversed_projection() {
+        let decoded = decode_test_row(
+            "SELECT '2026-12-12T10:15:30Z' AS last_seen_at, '2026-12-12T10:00:00Z' AS first_seen_at,
+                    'reviewer' AS role, 'agent-c' AS agent, 'trace-140' AS issue_trace_id,
+                    140 AS issue_number, 'octo/demo' AS repo",
+            decode_participant_row,
+        )
+        .expect("decode by name");
+
+        assert_eq!(decoded.repo, "octo/demo");
+        assert_eq!(decoded.issue_number, 140);
+        assert_eq!(decoded.issue_trace_id, "trace-140");
+        assert_eq!(decoded.agent, "agent-c");
+        assert_eq!(decoded.role, AgentIssueRole::Reviewer);
+        assert_eq!(
+            decoded.first_seen_at,
+            "2026-12-12T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            decoded.last_seen_at,
+            "2026-12-12T10:15:30Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_participant_row_reports_missing_issue_number() {
+        let err = decode_test_row(
+            "SELECT 'octo/demo' AS repo, 140 AS other_number, 'trace-140' AS issue_trace_id,
+                    'agent-c' AS agent, 'reviewer' AS role, '2026-12-12T10:00:00Z' AS first_seen_at,
+                    '2026-12-12T10:15:30Z' AS last_seen_at",
+            decode_participant_row,
+        )
+        .expect_err("missing issue_number should fail");
+        assert!(
+            err.to_string().contains("failed reading issue_number"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn decode_stored_event_reads_columns_by_name_regardless_of_projection_order() {
@@ -3504,7 +3579,7 @@ mod tests {
         struct PlanCase<'a> {
             label: &'a str,
             query: IssuesQuery,
-            cursor: Option<&'a (String, String, i64)>,
+            cursor: Option<&'a IssuesCursor>,
             expected_indexes: &'a [&'a str],
             allow_temp_sort: bool,
         }
@@ -3519,15 +3594,13 @@ mod tests {
         let to = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
             .expect("to")
             .to_utc();
-        let cursor = (
-            format_ts(
-                DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
-                    .expect("cursor")
-                    .to_utc(),
-            ),
-            "octo/alpha".to_string(),
-            20i64,
-        );
+        let cursor = IssuesCursor {
+            updated_at: DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
+                .expect("cursor")
+                .to_utc(),
+            repo: "octo/alpha".to_string(),
+            issue_number: 20,
+        };
 
         let cases = vec![
             PlanCase {

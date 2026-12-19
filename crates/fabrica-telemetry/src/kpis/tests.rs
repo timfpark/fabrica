@@ -20,11 +20,28 @@ use std::sync::{Arc, Mutex};
 struct LifecycleSpy {
     inner: Arc<InMemoryTelemetryStore>,
     requests: Mutex<Vec<(IssuesQuery, bool)>>,
+    fleet_requests: Mutex<Vec<Option<String>>>,
+    capacity_only: bool,
     fail_capacity_page: bool,
 }
 
 impl TelemetryStore for LifecycleSpy {
-    fabrica_core::delegate_telemetry_store!(self => self.inner, except: [list_issue_lifecycles]);
+    fabrica_core::delegate_telemetry_store!(self => self.other_queries(), except: [
+        list_issue_lifecycles, list_fleet_agents
+    ]);
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        assert_eq!(agent, None);
+        self.fleet_requests
+            .lock()
+            .unwrap()
+            .push(repo.map(str::to_owned));
+        self.inner.list_fleet_agents(repo, agent)
+    }
 
     fn list_issue_lifecycles<'a>(
         &'a self,
@@ -57,6 +74,14 @@ impl TelemetryStore for LifecycleSpy {
 }
 
 impl LifecycleSpy {
+    fn other_queries(&self) -> &InMemoryTelemetryStore {
+        assert!(
+            !self.capacity_only,
+            "CONWIP must only read live rows and fleet state"
+        );
+        &self.inner
+    }
+
     fn assert_scopes(
         &self,
         range: &TimeRangeQuery,
@@ -69,6 +94,7 @@ impl LifecycleSpy {
             range: range.clone(),
             statuses: vec![IssueLifecycleStatus::Merged],
             role,
+            ..Default::default()
         };
         let live = IssuesQuery {
             range: TimeRangeQuery {
@@ -83,6 +109,7 @@ impl LifecycleSpy {
                 IssueLifecycleStatus::Escalated,
             ],
             role,
+            ..Default::default()
         };
         let mut capacity = live.clone();
         capacity.range.agent = None;
@@ -190,6 +217,7 @@ fn make_merged_lifecycle(
         human_wait_ms: human,
         unattributed_gap_ms: unattributed,
         rework_ms,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: rework_ms.min(active),
         rework_remote_ci_wait_ms: rework_ms.saturating_sub(active).min(ci),
         rework_peer_review_queue_wait_ms: rework_ms
@@ -336,6 +364,55 @@ async fn summary_pages_windowed_merges_and_live_work_with_distinct_author_and_ca
         [all.conwip_capacity.repos[0].clone()]
     );
     store.assert_scopes(&slice, 2, 2, 3);
+}
+
+#[tokio::test]
+async fn conwip_reads_only_live_pages_and_repository_fleet_even_with_inactive_history() {
+    let store = Arc::new(LifecycleSpy {
+        capacity_only: true,
+        ..Default::default()
+    });
+    let service = KpisQueryService::new(store.clone());
+    let now = dt("2026-12-12T12:00:00Z");
+    let repo = "octo/alpha";
+    let inactive = "octo/history";
+    for row in [
+        make_active_lifecycle(repo, 1, "a", IssueLifecycleStatus::InProgress, now),
+        make_active_lifecycle(repo, 2, "b", IssueLifecycleStatus::AwaitingReview, now),
+        make_active_lifecycle(
+            "octo/beta",
+            3,
+            "a",
+            IssueLifecycleStatus::AwaitingHumanMerge,
+            now,
+        ),
+        make_active_lifecycle("octo/beta", 4, "b", IssueLifecycleStatus::Escalated, now),
+        make_active_lifecycle(inactive, 5, "a", IssueLifecycleStatus::Open, now),
+        make_active_lifecycle(inactive, 6, "a", IssueLifecycleStatus::Closed, now),
+        make_merged_lifecycle(inactive, 7, "a", now, None, 100, 80, 0),
+    ] {
+        store.inner.upsert_issue_lifecycle(&row).await.unwrap();
+    }
+
+    for (filter, pages, active, repos) in [
+        (None, 4, 3, 2),
+        (Some(" octo/alpha "), 2, 2, 1),
+        (Some(inactive), 1, 0, 0),
+    ] {
+        let capacity = service.get_kpis_conwip(filter, now).await.unwrap();
+        assert_eq!(capacity.active_conwip, active);
+        assert_eq!(capacity.repos_total, repos);
+        assert_eq!(capacity.max_active_backlog_items, None);
+        let range = TimeRangeQuery {
+            repo: filter.map(|s| s.trim().to_owned()),
+            ..Default::default()
+        };
+        store.assert_scopes(&range, 0, 0, pages);
+        assert_eq!(
+            std::mem::take(&mut *store.fleet_requests.lock().unwrap()),
+            [range.repo]
+        );
+    }
 }
 
 #[tokio::test]
@@ -694,6 +771,7 @@ async fn decomposes_unmaterialized_lifecycle_and_falls_back_to_fleet_conwip() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_unavailable: false,
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
@@ -830,6 +908,7 @@ fn make_untracked_merged_lifecycle(
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -1029,6 +1108,7 @@ async fn excludes_unclaimed_github_only_merges_with_human_wait_labels_from_phase
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -2265,6 +2345,7 @@ async fn option_a_phase_breakdown_persisted_and_premigration_fallback_preserve_i
         human_wait_ms: 50_000,
         unattributed_gap_ms: 100_000,
         rework_ms: 330_000,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 200_000,
         rework_remote_ci_wait_ms: 80_000,
         rework_peer_review_queue_wait_ms: 50_000,
@@ -2320,6 +2401,7 @@ async fn option_a_phase_breakdown_persisted_and_premigration_fallback_preserve_i
         human_wait_ms: 420_000,
         unattributed_gap_ms: 300_000,
         rework_ms: 420_000,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -2719,6 +2801,7 @@ async fn premigration_mixed_cohort_with_missing_timestamps_and_pruned_events_pre
         human_wait_ms: 0,
         unattributed_gap_ms: 540_000,
         rework_ms: 360_000,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,

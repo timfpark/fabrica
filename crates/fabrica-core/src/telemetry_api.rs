@@ -31,6 +31,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 
+mod issues_cursor;
+pub use issues_cursor::{IssuesCursor, LegacyIssuesCursor};
+
 /// Type alias for boxed async port futures in `fabrica-core` (keeps the contract crate
 /// free of Tokio runtime dependencies).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -602,6 +605,8 @@ pub enum IssueEscalationFilter {
 pub struct IssuesQuery {
     #[serde(flatten)]
     pub range: TimeRangeQuery,
+    #[serde(default)]
+    pub sort: IssuesSortMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statuses: Vec<IssueLifecycleStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1638,6 +1643,9 @@ pub struct IssueLifecycleSummary {
     pub human_wait_ms: u64,
     pub unattributed_gap_ms: u64,
     pub rework_ms: u64,
+    /// Local replay could not recover a split. Keep the historical total for issue reads.
+    #[serde(skip)]
+    pub rework_unavailable: bool,
     #[serde(default)]
     pub rework_active_agent_execution_ms: u64,
     #[serde(default)]
@@ -1668,6 +1676,15 @@ pub struct IssueLifecycleSummary {
 }
 
 impl IssueLifecycleSummary {
+    #[must_use]
+    pub fn needs_rework_backfill(&self) -> bool {
+        !self.rework_unavailable
+            && self.rework_ms > 0
+            && self.rework_active_agent_execution_ms == 0
+            && self.rework_remote_ci_wait_ms == 0
+            && self.rework_peer_review_queue_wait_ms == 0
+    }
+
     /// Returns the effective recency timestamp (`merged_at`, else `closed_at`, else `updated_at`)
     /// used for `/v1/issues` time-window filtering, ordering, and keyset cursor pagination.
     #[must_use]
@@ -3404,6 +3421,8 @@ pub struct TopologyBackfillUnit {
     /// Issue trace ID for issue units, workflow run ID otherwise.
     pub unit_key: String,
     pub issue_number: Option<u64>,
+    /// Only the legacy rework split is pending. Do not replace completed topology.
+    pub rework_only: bool,
 }
 
 /// Historical writers must still own a pending unit and the lifecycle snapshot
@@ -3412,6 +3431,8 @@ pub struct TopologyBackfillUnit {
 pub enum TopologyWrite {
     Live,
     Backfill(Option<Box<IssueLifecycleSummary>>),
+    /// Update the lifecycle only if it still matches the snapshot used for replay.
+    ReworkOnly(Box<IssueLifecycleSummary>),
 }
 
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
@@ -3690,7 +3711,7 @@ pub trait TelemetryStore: Send + Sync {
         unit_limit: usize,
     ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>>;
 
-    /// Return a deterministic batch of issue traces and workflow runs not yet projected.
+    /// Return pending projections and legacy rework repairs in a single deterministic batch.
     fn list_topology_backfill_units<'a>(
         &'a self,
         repo: Option<&'a str>,
@@ -3770,6 +3791,12 @@ pub trait TelemetryStore: Send + Sync {
         pagination: &'a PaginationQuery,
         keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
+
+    /// ADR 0032 activity-clock charges, classified by the latest known disposition.
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a crate::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<'a, Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>>;
 
     /// ADR 0032 merge-clock costs from a single bounded lifecycle, visit and usage snapshot.
     fn delivery_costs<'a>(
@@ -4583,6 +4610,20 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded activity_spend [$($except)*] {
+            fn activity_spend<'a>(
+                &'a $self,
+                query: &'a $crate::activity_spend::ActivitySpendQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::activity_spend::ActivitySpendSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.activity_spend(query)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded delivery_costs [$($except)*] {
             fn delivery_costs<'a>(
                 &'a $self,
@@ -4895,6 +4936,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_lifecycles_scoped $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except activity_spend $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except delivery_costs $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4974,6 +5018,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles_scoped [list_issue_lifecycles_scoped $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded activity_spend [activity_spend $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded delivery_costs [delivery_costs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded requirement_costs [requirement_costs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
@@ -9614,6 +9659,16 @@ mod tests {
                     issues: Vec::new(),
                     next_cursor: None,
                 })))
+            }
+
+            fn activity_spend<'a>(
+                &'a self,
+                _query: &'a crate::activity_spend::ActivitySpendQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
             }
 
             fn delivery_costs<'a>(

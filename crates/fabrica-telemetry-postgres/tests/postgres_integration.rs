@@ -390,6 +390,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         human_wait_ms: 0,
         unattributed_gap_ms: 15_000,
         rework_ms: 45_000,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 25_000,
         rework_remote_ci_wait_ms: 15_000,
         rework_peer_review_queue_wait_ms: 5_000,
@@ -428,8 +429,8 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     agent: Some("octo-agent-beatriz[bot]".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
+                ..Default::default()
             },
             &PaginationQuery {
                 limit: Some(1),
@@ -448,8 +449,8 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     agent: Some("octo-agent-beatriz[bot]".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
+                ..Default::default()
             },
             &PaginationQuery {
                 limit: Some(1),
@@ -470,6 +471,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                 },
                 statuses: vec![IssueLifecycleStatus::Merged],
                 role: Some(AgentRoleFilter::Reviewer),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -491,6 +493,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     IssueLifecycleStatus::Merged,
                 ],
                 role: Some(AgentRoleFilter::Any),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )

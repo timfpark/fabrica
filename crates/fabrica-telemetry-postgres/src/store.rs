@@ -4,14 +4,14 @@ use crate::projection::{
     runner_state_as_str,
 };
 use crate::query::{
-    EventsCursor, ISSUE_LIFECYCLE_SELECT, IssuesCursor, build_get_issue_lifecycles_batch_query,
-    build_list_agent_events_query, build_list_events_after_seq_query,
-    build_list_events_by_names_query, build_list_events_for_work_items_query,
-    build_list_fleet_agents_query, build_list_issue_lifecycles_query,
-    build_list_issue_participants_query, build_list_merged_issue_throughput_records_query,
-    build_query_execution_baselines_query, decode_events_cursor, decode_issues_cursor,
-    issue_role_as_str, issue_status_as_str, log_level_as_str, metric_kind_as_str,
-    normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
+    AGENT_FLEET_STATE_SELECT, EventsCursor, ISSUE_LIFECYCLE_SELECT,
+    build_get_issue_lifecycles_batch_query, build_list_agent_events_query,
+    build_list_events_after_seq_query, build_list_events_by_names_query,
+    build_list_events_for_work_items_query, build_list_fleet_agents_query,
+    build_list_issue_lifecycles_query, build_list_issue_participants_query,
+    build_list_merged_issue_throughput_records_query, build_query_execution_baselines_query,
+    decode_events_cursor, issue_role_as_str, issue_status_as_str, log_level_as_str,
+    metric_kind_as_str, normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
     row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
     row_to_merged_issue_throughput_record, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
@@ -28,10 +28,11 @@ use fabrica_core::telemetry_api::{
     EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch,
     GitHubTimelineTarget, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
     IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
-    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
+    IssuesQuery, LegacyIssuesCursor, MergedIssueThroughputRecord, ObservedWorkflow,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit,
+    TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
+    UnitTopologyProjection,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -50,12 +51,6 @@ const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
 const SCHEDULE_REPAIR: &str =
     "INSERT INTO github_timeline_repairs (repo, entity_type, entity_number)
     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
-
-const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
-    host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
-    issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
-    heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
-    FROM agent_fleet_state";
 
 /// Configuration for [`PostgresTelemetryStore`].
 #[derive(Clone)]
@@ -441,7 +436,7 @@ pub(crate) async fn upsert_lifecycle(
             escalation_count, total_ai_credits, total_input_tokens,
             total_output_tokens, updated_at, workflow, has_runner_telemetry,
             pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
-            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json, rework_unavailable
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10,
@@ -452,7 +447,7 @@ pub(crate) async fn upsert_lifecycle(
             $21, $22, $23,
             $24, $25, $26, $27,
             $28, $29, $30,
-            $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43
+            $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44
          )
          ON CONFLICT (repo, issue_number) DO UPDATE SET
             issue_trace_id = EXCLUDED.issue_trace_id,
@@ -495,7 +490,8 @@ pub(crate) async fn upsert_lifecycle(
             intra_phase_loop_ms = EXCLUDED.intra_phase_loop_ms,
             backward_loop_cycles = EXCLUDED.backward_loop_cycles,
             intra_phase_loop_cycles = EXCLUDED.intra_phase_loop_cycles,
-            loop_summary_json = EXCLUDED.loop_summary_json",
+            loop_summary_json = EXCLUDED.loop_summary_json,
+            rework_unavailable = EXCLUDED.rework_unavailable",
     )
     .bind(&summary.repo)
     .bind(issue_number)
@@ -585,6 +581,7 @@ pub(crate) async fn upsert_lifecycle(
         serde_json::to_string(&summary.loop_breakdown)
             .map_err(|e| TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}")))?,
     )
+    .bind(summary.rework_unavailable)
     .execute(&mut **tx)
     .await
     .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}")))?;
@@ -1673,7 +1670,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(async move {
             let limit = normalize_page_limit(pagination.limit);
             let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-            let cursor = decode_issues_cursor(pagination)?;
+            let cursor = query.decode_cursor(pagination, LegacyIssuesCursor::Base64Json)?;
 
             let key_columns = keys.map(issue_key_columns).transpose()?;
             let mut qb =
@@ -1682,35 +1679,22 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to list_issue_lifecycles: {e}"))
             })?;
 
-            let mut issues: Vec<IssueLifecycleSummary> = rows
+            let issues: Vec<IssueLifecycleSummary> = rows
                 .iter()
                 .map(row_to_issue_lifecycle)
                 .collect::<Result<_, _>>()?;
-            let has_more = issues.len() > limit;
-            if has_more {
-                issues.truncate(limit);
-            }
-            let next_cursor = if has_more {
-                issues
-                    .last()
-                    .map(|last| -> Result<String, TelemetryStoreError> {
-                        Ok(IssuesCursor {
-                            updated_at: last.effective_recency_at(),
-                            repo: last.repo.clone(),
-                            issue_number: u64_to_i64(last.issue_number, "issue_number")?,
-                        }
-                        .encode())
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-
-            Ok(IssuesListResponse {
-                issues,
-                next_cursor,
-            })
+            query.finish_page(issues, limit)
         })
+    }
+
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a fabrica_core::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+    > {
+        Box::pin(crate::activity_spend::read(&self.pool, query))
     }
 
     fn delivery_costs<'a>(
@@ -1955,7 +1939,10 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         Box::pin(async move {
             let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
-            let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = $1 AND issue_number = $2");
+            let sql = format!(
+                "{} WHERE repo = $1 AND issue_number = $2",
+                ISSUE_LIFECYCLE_SELECT.as_str()
+            );
             let row = sqlx_core::query::query(&sql)
                 .bind(repo)
                 .bind(issue_num_i64)

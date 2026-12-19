@@ -1,4 +1,5 @@
 pub mod active_throughput;
+pub mod activity_spend;
 pub mod agent;
 pub mod attempt;
 pub mod backlog;
@@ -26,6 +27,7 @@ pub mod requirement_cost;
 pub mod routing;
 pub mod runner_lease;
 pub mod secret;
+pub mod security_review;
 pub mod stage;
 pub mod telemetry;
 pub mod telemetry_api;

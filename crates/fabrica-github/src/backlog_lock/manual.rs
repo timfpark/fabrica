@@ -167,7 +167,7 @@ impl ManualLock<'_> {
             }
             // Never trust timestamps, TTL or holder from local state.
             let commit = client.gh.get_git_commit(&profile.repo, &sha).await?;
-            let meta = LockCommitMetadata::parse_message(&commit.message)?;
+            let meta = LockCommitMetadata::parse_for_ref(&commit.message, BACKLOG_LOCK_REF)?;
             if commit.sha != sha || !meta.holder.eq_ignore_ascii_case(&client.holder) {
                 return Err("lock commit does not belong to the selected identity".into());
             }
@@ -187,7 +187,9 @@ impl ManualLock<'_> {
                 .0,
                 attempt: 0,
                 wait_ms: 0,
+                acquired_utc: meta.acquired_at,
                 acquired_at: Instant::now(),
+                lost: false,
                 released: false,
             };
             report["sha"] = json!(sha);
@@ -276,7 +278,7 @@ async fn inspect(client: &Client<'_>) -> Result<Value> {
     if let Some(sha) = lookup.sha {
         let now = client.server_now(lookup.server_date)?;
         let commit = client.gh.get_git_commit(&client.repo, &sha).await?;
-        let meta = LockCommitMetadata::parse_message(&commit.message)?;
+        let meta = LockCommitMetadata::parse_for_ref(&commit.message, BACKLOG_LOCK_REF)?;
         let (ttl, _) = clamp_ttl_seconds(Some(meta.ttl_seconds), client.locks.backlog_ttl_seconds);
         let expiry = evaluate_lock_expiry(
             now,

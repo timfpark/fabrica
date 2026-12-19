@@ -120,11 +120,10 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             || lc.human_wait_ms > 0;
 
         // Rows from before migration 0004 can have rework without its three subtotals.
-        let needs_rework_subtotals_fallback = lc.rework_ms > 0
-            && lc.rework_active_agent_execution_ms == 0
-            && lc.rework_remote_ci_wait_ms == 0
-            && lc.rework_peer_review_queue_wait_ms == 0;
-        if has_materialized_phases && !needs_rework_subtotals_fallback {
+        if has_materialized_phases && !lc.needs_rework_backfill() {
+            if lc.rework_unavailable {
+                materialized.rework_ms = 0;
+            }
             return Ok(materialized);
         }
 

@@ -367,13 +367,26 @@ pub fn validate_agent_app_permissions(
     }
 }
 
+fn missing_backlog_guidance(label: &str) -> &'static str {
+    if label == crate::init::BACKLOG_ISSUE_LABEL {
+        "for an existing backlog, set backlog.issue or correct backlog.label in .fabrica/config.yml; \
+         only if no backlog exists, run 'fabrica onboard' or preview with 'fabrica init --dry-run'"
+    } else {
+        "check the existing Backlog Issue is open and has this label, or correct backlog.label \
+         or set backlog.issue in .fabrica/config.yml"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BacklogDiscoveryError {
-    #[error("configured backlog.issue must be >= 1")]
+    #[error(
+        "configured backlog.issue must be >= 1; set it to the existing Backlog Issue number in .fabrica/config.yml"
+    )]
     InvalidConfiguredIssue,
 
     #[error(
-        "fatal configuration error: found 0 open issues with label '{label}' and backlog.issue is unset; run './tools/setup' or set backlog.issue in .fabrica/config.yml"
+        "fatal configuration error: found 0 open issues with label '{label}' and backlog.issue is unset; {}",
+        missing_backlog_guidance(.label)
     )]
     NotFound { label: String },
 
@@ -610,6 +623,33 @@ mod tests {
         assert!(is_bot_login("fabrica-alejandro[bot]"));
         assert!(is_bot_login("Fabrica-Beatriz[BOT]"));
         assert!(!is_bot_login("alejandro"));
+    }
+
+    #[test]
+    fn missing_default_backlog_distinguishes_existing_issues_from_first_setup() {
+        let message = resolve_backlog_issue_number(None, &[], "fabrica:backlog")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("fabrica:backlog"));
+        assert!(message.contains("backlog.issue") && message.contains("only if no backlog exists"));
+        assert!(message.contains("fabrica onboard"));
+        assert!(message.contains("fabrica init --dry-run"));
+        assert!(!message.contains("tools/"));
+    }
+
+    #[test]
+    fn invalid_backlog_targets_direct_operators_to_configuration_not_setup() {
+        let custom = resolve_backlog_issue_number(None, &[], "team:queue")
+            .unwrap_err()
+            .to_string();
+        assert!(custom.contains("team:queue") && custom.contains("backlog.label"));
+        let explicit = resolve_backlog_issue_number(Some(0), &[], "fabrica:backlog")
+            .unwrap_err()
+            .to_string();
+        for message in [custom, explicit] {
+            assert!(message.contains("backlog.issue") && message.contains(".fabrica/config.yml"));
+            assert!(!message.contains("fabrica onboard") && !message.contains("fabrica init"));
+        }
     }
 
     #[test]

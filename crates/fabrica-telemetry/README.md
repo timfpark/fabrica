@@ -90,6 +90,7 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 | `/fleet/escalations`                                           | [Agents](./src/http/agents.rs)                               | [Outstanding Fleet handoffs](#work-level-escalations)                                      |
 | `/issues`, `/issues/{issue_number}/timeline`                   | [Issues](./src/http/issues.rs)                               | [Issue queries](./src/issues.rs)                                                           |
 | `/kpis/summary`, `/kpis/throughput`, `/kpis/active-throughput` | [KPIs](./src/http/kpis.rs)                                   | [KPI queries](./src/kpis.rs), [active throughput and its query type](./src/kpis/active.rs) |
+| `/kpis/conwip`                                                 | [KPIs](./src/http/kpis.rs)                                   | [Live capacity](./src/kpis/capacity.rs)                                                    |
 | `/reviews/effectiveness`                                       | [Reviews](./src/http/reviews.rs)                             | [Review effectiveness](./src/reviews.rs)                                                   |
 | `/baselines/commands`, `/baselines/ci`                         | [Baselines](./src/http/baselines.rs)                         | [Baseline queries](./src/baselines.rs)                                                     |
 | `/stream/events`                                               | [SSE](./src/http/stream.rs)                                  | [Stream engine](./src/stream.rs)                                                           |
@@ -97,6 +98,12 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 [Shared query helpers](./src/query.rs) trim optional filters, normalize cursors and check inclusive bounds without depending on Axum.
 Services retain their own scope and validation rules. For example, inverted issue recency bounds produce `validation_error`, while the roster rejects them as `invalid_query`.
 Active throughput uses a half-open interval and rejects blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
+
+### Issue pagination
+
+`GET /v1/issues` orders by effective recency (`merged_at`, otherwise `closed_at`, otherwise `updated_at`) newest first, then repository ascending and issue number **descending**. The same timestamp determines the inclusive `from` and `to` bounds. There is no HTTP sort selector.
+
+Pass the opaque `next_cursor` unchanged as `cursor` with the same filters until it is absent. Invalid cursors return `400`. All stores emit the same versioned base64url format. For the default `updated_desc` order, SQLite and memory still accept their earlier `timestamp|repo|issue_number` cursors, and PostgreSQL accepts its earlier unversioned base64url JSON. The next page uses the new format without a migration.
 
 ## Ingest rejection diagnostics
 
@@ -146,7 +153,10 @@ GitHub-only issues retain pre-claim waits but do not enter topology distribution
 
 [Backfill](./src/reconciler/backfill.rs) replays stored traces and timelines or indexed runs without GitHub requests or a startup scan.
 Each active tick processes up to `ReconcilerConfig.topology_backfill_limit` units (default 100, zero disables) within the allowlist or across all repositories.
-It preserves unrelated lifecycle fields including rework. Empty projections count as processed. The cursor skips failures and wraps for retry; restart resumes at the first pending key.
+The same page includes legacy issues with a positive rework total and three zero subtotals, even after topology is complete.
+Each trace is replayed once for both tasks. A repair alone leaves completed topology and the original phase totals untouched.
+If history is missing or the split no longer fits those totals, a durable marker suppresses retries and KPI fallback reads without discarding the historical total.
+Empty projections count as processed. The cursor skips failures and wraps for retry; restart resumes at the first pending key.
 
 ### Webhook delivery and repair
 
@@ -232,6 +242,25 @@ The read includes calls through merge, even before `from`. A PR number must matc
 * `groups` partitions measured credits by invocation. The stored stage visit owns the charge: a local retry inside a backward cycle counts once as rework, while an initial retry is separate. An unmatched visit leaves cost unattributed. `rework_share` uses only fully attributed deliveries for both numerator and denominator and is undefined for zero attributed credits.
 * Each snapshot includes the scope and runner event sequence watermark. Reads reject windows longer than 90 days. Above 10,000 lifecycle rows or 100,000 combined invocation and visit rows, the snapshot reports the rows read including the overflow probe and withholds `totals`. Narrow the scope rather than extrapolating. Rerun after reconciliation or late usage to refresh an earlier merge cohort.
 
+### Activity spend
+
+`TelemetryStore::activity_spend` answers a different [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md) question: where did the credits spent during this period go? It selects `feature_delivery` calls by `copilot.completed` time in UTC `[from, to)`, optionally filtering by repository, executing agent and recorded model. A start without a completion has no activity charge time. Repeating the read after reconciliation can change a call's class, not its original period. **Do not add these credits to merge-cohort costs.**
+
+Each invocation belongs to one class:
+
+* `PostMerge`: linked work strictly after merge, including follow-up. A call at the merge instant belongs to `Delivered`.
+* `Abandoned`: a confirmed `not_planned` issue close matching the closed lifecycle, or a closed, unmerged PR without a reopening or ongoing lifecycle. A materialized replacement parent is not a cancellation.
+* `Unsuccessful`: a terminal Copilot failure or cancellation not recovered into delivery. Failed checks alone do not qualify.
+* `Delivered`: linked calls through merge, including failed attempts that contributed to the later delivery.
+* `Pending`: open work, including escalations and human handoffs. Inactivity never implies abandonment.
+* `Unknown`: missing, ambiguous or contradictory links or outcomes, including a close alone without a known disposition.
+
+`classes` and `groups` (class, stage, model and agent) each partition `period`. Each reports invocations, missing usage and measured credits. Explicit zero is measured. A class's share uses measured period credits and is undefined when that denominator is zero. Unknown stage and model stay in the breakdown.
+
+Compare `recorded` with the operational KPI only for the same scope and completion times. The KPI uses an inclusive end, can include other workflows and can fall back to lifecycle totals. This read never uses that fallback. `recorded` counts stored completion events before session deduplication. `period` counts one call per repository, agent, run and session (event ID for legacy calls), with conflicting replays counted once as unpriced. Neither missing nor invalid usage is estimated.
+
+The snapshot includes the query and event watermark. Narrow the query if `totals` is absent: reads allow at most 90 days, 10,000 lookup keys or lifecycle rows and 100,000 combined evidence rows, including the calls examined before model filtering. Counts include the overflow probe.
+
 ## Original requirement costs
 
 `TelemetryStore::requirement_costs` measures one original issue per repository, not one PR per child. This internal read uses the [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md) requirement clock. It does not change the delivery or period-spend KPIs. Use one repository or all authorized repositories and a UTC `[from, to)` window of at most 90 days. An author filter is an error: the last child's author does not own the family.
@@ -277,7 +306,8 @@ Selected traces retain their full history for merge attribution and phase recons
 * [Attribution](./src/kpis/attribution.rs) treats handoffs as human merges. Otherwise a non-bot merger distinct from the owner counts as human unless a runner emitted `pr.merged` for the issue, PR or trace, even outside the author or time slice. This extra evidence never adds merges. Reconciled events supply separate human evidence for the summary.
 * [Active throughput](./src/kpis/active.rs) uses a [separate activity clock](../../docs/operations.md#active-throughput). One bounded read supplies clipped UTC buckets, trailing ratios and revision-bound contributor pages.
 * [Live capacity](./src/kpis/capacity.rs) selects `in_progress`, `awaiting_review`, `awaiting_human_merge` and `escalated` without a time cutoff. `active_work` and `active_conwip` respect the author filter. Repository capacity ignores it, uses liveness-aware Fleet caps and reuses the same live rows when no author is selected.
-* [Phase samples](./src/kpis/phases.rs) measure lead and cycle time independently. The seven wall-clock distributions require post-claim telemetry. Split first-pass and rework time per merge. For legacy rows missing subtotals, recompute from the timeline or preserve raw phases and zero unattributable rework to avoid double-counting.
+  * `GET /v1/kpis/conwip` returns the summary's `conwip_capacity` object directly for one `?repo=owner/name` or all repositories when omitted. It reads only live lifecycles and Fleet state, skipping event history and phase calculations.
+* [Phase samples](./src/kpis/phases.rs) measure lead and cycle time independently. The seven wall-clock distributions require post-claim telemetry. Split first-pass and rework time per merge. Recompute legacy subtotals only while backfill is pending. For unrecoverable splits, preserve raw phases and report zero attributable rework to avoid double-counting.
 
 `phase_breakdown.copilot_llm_ms` and `local_checks_ms` are non-additive diagnostics.
 Each sums measured completions across all passes per tracked merge, including rework and execution before the reporting window.

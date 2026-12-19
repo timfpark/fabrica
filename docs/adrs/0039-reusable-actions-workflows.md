@@ -1,5 +1,5 @@
 ---
-title: "ADR 0037: Reusable GitHub Actions Workflows and One-Cycle Agents"
+title: "ADR 0039: Reusable GitHub Actions Workflows and One-Cycle Agents"
 description: Define read-only validation and event-driven Fabrica runs on GitHub-hosted runners, including caller trust, credential isolation and per-agent serialization.
 ms.date: 2026-12-19
 ms.topic: concept

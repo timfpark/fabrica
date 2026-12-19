@@ -1,3 +1,4 @@
+use crate::telemetry::WorkflowId;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,6 +7,7 @@ use std::str::FromStr;
 
 pub const BACKLOG_LOCK_REF: &str = "refs/fabrica/locks/backlog";
 pub const BACKLOG_LOCK_REF_PATH: &str = "fabrica/locks/backlog";
+pub const SECURITY_REVIEW_LOCK_REF: &str = "refs/fabrica/locks/security_review";
 pub const LOCK_SCHEMA_VERSION: u32 = 1;
 pub const LOCK_SUBJECT_LINE: &str = "fabrica:lock refs/fabrica/locks/backlog";
 pub const MIN_EFFECTIVE_TTL_SECONDS: u64 = 10;
@@ -13,7 +15,7 @@ pub const MIN_MAX_EFFECTIVE_TTL_SECONDS: u64 = 300;
 pub const STALE_DELETE_JITTER_MIN_MS: u64 = 100;
 pub const STALE_DELETE_JITTER_MAX_MS: u64 = 500;
 
-/// Purpose recorded in the canonical `refs/fabrica/locks/backlog` commit message (ADR 0004 Section 4).
+/// Purpose recorded in the canonical lock commit (ADRs 0004 and 0015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LockPurpose {
@@ -23,9 +25,18 @@ pub enum LockPurpose {
     Complete,
     Decompose,
     Groom,
+    SecurityReview,
 }
 
 impl LockPurpose {
+    pub fn matches_ref(self, lock_ref: &str) -> bool {
+        match lock_ref {
+            BACKLOG_LOCK_REF => self != Self::SecurityReview,
+            SECURITY_REVIEW_LOCK_REF => self == Self::SecurityReview,
+            _ => true,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claim => "claim",
@@ -34,6 +45,7 @@ impl LockPurpose {
             Self::Complete => "complete",
             Self::Decompose => "decompose",
             Self::Groom => "groom",
+            Self::SecurityReview => "security_review",
         }
     }
 }
@@ -55,6 +67,7 @@ impl FromStr for LockPurpose {
             "complete" => Ok(Self::Complete),
             "decompose" => Ok(Self::Decompose),
             "groom" => Ok(Self::Groom),
+            "security_review" => Ok(Self::SecurityReview),
             other => Err(LockMetadataParseError::InvalidField {
                 field: "purpose",
                 value: other.to_string(),
@@ -65,7 +78,7 @@ impl FromStr for LockPurpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LockMetadataParseError {
-    #[error("lock commit message missing canonical subject line '{LOCK_SUBJECT_LINE}'")]
+    #[error("lock commit message missing canonical 'fabrica:lock <ref>' subject")]
     InvalidSubject,
 
     #[error("lock commit message missing blank separator line after subject")]
@@ -84,7 +97,7 @@ pub enum LockMetadataParseError {
     InvalidField { field: &'static str, value: String },
 }
 
-/// Canonical `key: value` metadata embedded in an orphan lock commit message per ADR 0004 Section 4.
+/// Canonical `key: value` metadata embedded in acquisition and renewal commits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockCommitMetadata {
     pub schema_version: u32,
@@ -95,6 +108,8 @@ pub struct LockCommitMetadata {
     pub purpose: LockPurpose,
     pub issue_number: Option<u64>,
     pub acquired_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewed_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub ttl_seconds: u64,
 }
@@ -110,26 +125,36 @@ impl LockCommitMetadata {
         ttl_seconds: u64,
     ) -> Self {
         let clamped_acquired = truncate_to_seconds(acquired_at);
-        let ttl_i64 = i64::try_from(ttl_seconds).unwrap_or(i64::MAX / 2);
-        let expires_at = clamped_acquired + Duration::seconds(ttl_i64);
+        let expires_at = lock_deadline(clamped_acquired, ttl_seconds);
         Self {
             schema_version: LOCK_SCHEMA_VERSION,
-            lock_ref: BACKLOG_LOCK_REF.to_string(),
+            lock_ref: match purpose {
+                LockPurpose::SecurityReview => SECURITY_REVIEW_LOCK_REF,
+                _ => BACKLOG_LOCK_REF,
+            }
+            .to_string(),
             lock_id: lock_id.into(),
             holder: holder.into(),
             run_id: run_id.into(),
             purpose,
             issue_number,
             acquired_at: clamped_acquired,
+            renewed_at: None,
             expires_at,
             ttl_seconds,
         }
     }
 
+    pub fn stamp_renewal(&mut self, now: DateTime<Utc>) {
+        let renewed = truncate_to_seconds(now);
+        self.renewed_at = Some(renewed);
+        self.expires_at = lock_deadline(renewed, self.ttl_seconds);
+    }
+
     /// Formats the canonical UTF-8 LF commit message per ADR 0004 Section 4.
     pub fn format_message(&self) -> String {
         let mut lines = vec![
-            LOCK_SUBJECT_LINE.to_string(),
+            format!("fabrica:lock {}", self.lock_ref),
             String::new(),
             format!("schema_version: {}", self.schema_version),
             format!("lock_ref: {}", self.lock_ref),
@@ -145,6 +170,12 @@ impl LockCommitMetadata {
             "acquired_at: {}",
             self.acquired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
         ));
+        if let Some(renewed) = self.renewed_at {
+            lines.push(format!(
+                "renewed_at: {}",
+                renewed.to_rfc3339_opts(SecondsFormat::Secs, true)
+            ));
+        }
         lines.push(format!(
             "expires_at: {}",
             self.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -153,15 +184,31 @@ impl LockCommitMetadata {
         lines.join("\n")
     }
 
+    /// Bind the metadata to the ref actually read, not just the commit subject.
+    pub fn parse_for_ref(raw: &str, expected: &str) -> Result<Self, LockMetadataParseError> {
+        let metadata = Self::parse_message(raw)?;
+        if metadata.lock_ref != expected {
+            return Err(LockMetadataParseError::InvalidField {
+                field: "lock_ref",
+                value: metadata.lock_ref,
+            });
+        }
+        Ok(metadata)
+    }
+
     /// Parses a canonical `key: value` lock commit message.
     pub fn parse_message(raw: &str) -> Result<Self, LockMetadataParseError> {
         let normalized = raw.replace("\r\n", "\n");
         let mut lines = normalized.lines();
 
-        let subject = lines.next().unwrap_or_default();
-        if subject != LOCK_SUBJECT_LINE {
-            return Err(LockMetadataParseError::InvalidSubject);
-        }
+        let subject_ref = lines
+            .next()
+            .and_then(|line| line.strip_prefix("fabrica:lock "))
+            .filter(|name| {
+                name.strip_prefix("refs/fabrica/locks/")
+                    .is_some_and(|suffix| suffix != "runner" && WorkflowId::is_valid(suffix))
+            })
+            .ok_or(LockMetadataParseError::InvalidSubject)?;
 
         let sep = lines
             .next()
@@ -214,7 +261,7 @@ impl LockCommitMetadata {
         }
 
         let lock_ref = require("lock_ref")?.to_string();
-        if lock_ref != BACKLOG_LOCK_REF {
+        if lock_ref != subject_ref {
             return Err(LockMetadataParseError::InvalidField {
                 field: "lock_ref",
                 value: lock_ref,
@@ -225,6 +272,12 @@ impl LockCommitMetadata {
         let holder = require("holder")?.to_string();
         let run_id = require("run_id")?.to_string();
         let purpose = require("purpose")?.parse::<LockPurpose>()?;
+        if !purpose.matches_ref(&lock_ref) {
+            return Err(LockMetadataParseError::InvalidField {
+                field: "purpose",
+                value: purpose.to_string(),
+            });
+        }
 
         let issue_number = match map.get("issue_number") {
             Some(raw_num) if !raw_num.is_empty() => {
@@ -241,21 +294,21 @@ impl LockCommitMetadata {
             _ => None,
         };
 
-        let acquired_raw = require("acquired_at")?;
-        let acquired_at = DateTime::parse_from_rfc3339(acquired_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .map_err(|_| LockMetadataParseError::InvalidField {
-                field: "acquired_at",
-                value: acquired_raw.to_string(),
-            })?;
-
-        let expires_raw = require("expires_at")?;
-        let expires_at = DateTime::parse_from_rfc3339(expires_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .map_err(|_| LockMetadataParseError::InvalidField {
-                field: "expires_at",
-                value: expires_raw.to_string(),
-            })?;
+        let timestamp = |field| {
+            let value = require(field)?;
+            DateTime::parse_from_rfc3339(value)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|_| LockMetadataParseError::InvalidField {
+                    field,
+                    value: value.to_string(),
+                })
+        };
+        let acquired_at = timestamp("acquired_at")?;
+        let renewed_at = map
+            .get("renewed_at")
+            .map(|_| timestamp("renewed_at"))
+            .transpose()?;
+        let expires_at = timestamp("expires_at")?;
 
         let ttl_raw = require("ttl_seconds")?;
         let ttl_seconds = ttl_raw
@@ -276,6 +329,7 @@ impl LockCommitMetadata {
             purpose,
             issue_number,
             acquired_at,
+            renewed_at,
             expires_at,
             ttl_seconds,
         })
@@ -377,13 +431,12 @@ pub fn evaluate_pre_write_fencing(
         };
     }
 
-    let ttl_i64 = i64::try_from(ttl_seconds).unwrap_or(i64::MAX / 2);
-    let min_rem_i64 = i64::try_from(min_remaining_ttl_seconds).unwrap_or(i64::MAX / 2);
-    let lease_end = committer_date + Duration::seconds(ttl_i64);
-    let fencing_deadline = lease_end - Duration::seconds(min_rem_i64);
+    let lease_end = lock_deadline(committer_date, ttl_seconds);
     let remaining_ttl_seconds = lease_end.signed_duration_since(server_now).num_seconds();
 
-    if server_now <= fencing_deadline {
+    if server_now <= lease_end
+        && remaining_ttl_seconds >= i64::try_from(min_remaining_ttl_seconds).unwrap_or(i64::MAX)
+    {
         FencingCheckResult::Valid {
             remaining_ttl_seconds,
         }
@@ -498,6 +551,45 @@ ttl_seconds: 60"
             LockCommitMetadata::parse_message(&msg2).unwrap(),
             without_issue
         );
+    }
+
+    #[test]
+    fn workflow_metadata_binds_subject_to_ref_and_preserves_acquisition_on_renewal() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+        let mut meta = LockCommitMetadata::new(
+            "lock",
+            "worker",
+            "run",
+            LockPurpose::SecurityReview,
+            None,
+            start,
+            900,
+        );
+        let original = meta.format_message();
+        assert!(original.starts_with("fabrica:lock refs/fabrica/locks/security_review\n\n"));
+        assert!(original.contains("\npurpose: security_review\n"));
+        assert!(!original.contains("renewed_at:"));
+        assert!(LockCommitMetadata::parse_for_ref(&original, BACKLOG_LOCK_REF).is_err());
+        assert!(
+            LockCommitMetadata::parse_message(&original.replacen("security_review", "other", 1))
+                .is_err()
+        );
+        meta.stamp_renewal(start + Duration::seconds(300));
+        let renewed = meta.format_message();
+        assert_eq!(LockCommitMetadata::parse_message(&renewed).unwrap(), meta);
+        assert_eq!(meta.acquired_at, start);
+        assert_eq!(meta.expires_at, start + Duration::seconds(1200));
+        assert!(renewed.contains("\nrenewed_at: 2026-12-10T18:35:00Z\n"));
+        assert!(LockCommitMetadata::parse_message(&renewed.replace("18:35:00Z", "bad")).is_err());
+        for name in ["runner", "runner/worker", "../other", ""] {
+            assert!(
+                LockCommitMetadata::parse_message(
+                    &renewed.replace("locks/security_review", &format!("locks/{name}"))
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(clamp_ttl_seconds(Some(9999), 900), (1800, false));
     }
 
     #[test]

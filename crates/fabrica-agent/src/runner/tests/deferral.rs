@@ -40,9 +40,10 @@ fn preference_runner(
     github: Arc<FakeGitHub>,
     backlog: Arc<SharedAtomicBacklog>,
     yaml: &str,
-) -> IssueAgentRunner {
+) -> (IssueAgentRunner, Arc<RecordingTelemetry>) {
     let git = FakeGitWorkspace::new();
     *git.refreshed_config_yaml.lock().unwrap() = Some(yaml.into());
+    let telemetry = RecordingTelemetry::new();
     let mut runner = make_runner(
         FabricaConfig::default(),
         github,
@@ -50,12 +51,30 @@ fn preference_runner(
         git,
         ready_and_impl_stage_runner(),
         FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
-        FakeRuntime::new(),
-        RecordingTelemetry::new(),
+        FakeRuntime::ticking(),
+        telemetry.clone(),
     );
     runner.ctx.agent_login = login.into();
     runner.ports.backlog = backlog;
-    runner
+    (runner, telemetry)
+}
+
+fn assert_claim(telemetry: &RecordingTelemetry, number: u64, policy: &str, reordered: bool) {
+    let events = telemetry.events();
+    let mut claims = events.iter().filter(|e| e.event == events::WORK_CLAIMED);
+    let claim = claims.next().unwrap();
+    assert!(claims.next().is_none());
+    assert_eq!(claim.fields["tier"], 3);
+    assert_eq!(claim.fields["target_number"], number);
+    assert_eq!(claim.fields["conflict_policy"], policy);
+    assert_eq!(claim.fields["reordered"], reordered);
+    assert!(!claim.fields.contains_key("triaged_at"));
+    let created: DateTime<Utc> =
+        serde_json::from_value(claim.fields["issue_created_at"].clone()).unwrap();
+    assert_eq!(
+        claim.fields["queue_wait_ms"],
+        (claim.ts - created).num_milliseconds()
+    );
 }
 
 #[tokio::test]
@@ -89,7 +108,8 @@ async fn tier3_prefers_only_among_five_live_candidates_for_users_and_apps() {
             .insert(23, base_issue(23, &[], &[LABEL_NEEDS_HUMAN]));
         let github = FakeGitHub::new(state);
         let backlog = SharedAtomicBacklog::new(&queue, github.clone(), None, Arc::default());
-        let mut runner = preference_runner(login, github.clone(), backlog.clone(), PREFER);
+        let (mut runner, telemetry) =
+            preference_runner(login, github.clone(), backlog.clone(), PREFER);
         assert!(matches!(
             runner.run_once().await.unwrap(),
             CycleOutcome::PrOpened {
@@ -97,6 +117,7 @@ async fn tier3_prefers_only_among_five_live_candidates_for_users_and_apps() {
                 ..
             }
         ));
+        assert_claim(&telemetry, 29, "prefer", true);
         let state = github.0.lock().unwrap();
         assert_eq!(state.triage_reads, [21, 26, 27, 28]);
         assert!(state.timelines.keys().all(|&n| n == 29));
@@ -127,7 +148,8 @@ async fn tier3_off_and_unknown_or_expired_age_keep_human_priority() {
             github.0.lock().unwrap().issues.remove(&22);
         }
         let backlog = SharedAtomicBacklog::new(QUEUE, github.clone(), None, Arc::default());
-        let mut runner = preference_runner("alpha[bot]", github.clone(), backlog, yaml);
+        let (mut runner, telemetry) =
+            preference_runner("alpha[bot]", github.clone(), backlog, yaml);
         assert!(matches!(
             runner.run_once().await.unwrap(),
             CycleOutcome::PrOpened {
@@ -135,6 +157,12 @@ async fn tier3_off_and_unknown_or_expired_age_keep_human_priority() {
                 ..
             }
         ));
+        assert_claim(
+            &telemetry,
+            21,
+            if yaml == PREFER { "prefer" } else { "off" },
+            false,
+        );
         let state = github.0.lock().unwrap();
         assert_eq!(state.triage_reads.len(), usize::from(yaml == PREFER));
     }
@@ -158,8 +186,8 @@ fn racing_hosts() -> (Arc<FakeGitHub>, Arc<SharedAtomicBacklog>) {
 #[tokio::test(start_paused = true)]
 async fn tier3_two_hosts_choose_the_same_target_but_only_the_winner_dispatches() {
     let (github, backlog) = racing_hosts();
-    let mut a = preference_runner("alpha[bot]", github.clone(), backlog.clone(), PREFER);
-    let mut b = preference_runner("beta[bot]", github.clone(), backlog.clone(), PREFER);
+    let (mut a, winner) = preference_runner("alpha[bot]", github.clone(), backlog.clone(), PREFER);
+    let (mut b, loser) = preference_runner("beta[bot]", github.clone(), backlog.clone(), PREFER);
     let (first, second) = tokio::join!(biased; a.run_once(), b.run_once());
     assert!(matches!(
         first.unwrap(),
@@ -169,6 +197,13 @@ async fn tier3_two_hosts_choose_the_same_target_but_only_the_winner_dispatches()
         }
     ));
     assert_eq!(second.unwrap(), CycleOutcome::Idle);
+    assert_claim(&winner, 22, "prefer", true);
+    assert!(
+        !loser
+            .events()
+            .iter()
+            .any(|e| e.event == events::WORK_CLAIMED)
+    );
     assert_eq!(github.0.lock().unwrap().triage_reads, [21, 21]);
     assert!(backlog.body().contains("`@alpha[bot]`"));
     assert!(!backlog.body().contains("`@beta[bot]`"));
@@ -196,7 +231,8 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
         if change == "agent cap" {
             *backlog.body.lock().unwrap() = QUEUE.replace("@other", "@agent-alpha");
         }
-        let mut runner = preference_runner("agent-alpha", github.clone(), backlog.clone(), PREFER);
+        let (mut runner, telemetry) =
+            preference_runner("agent-alpha", github.clone(), backlog.clone(), PREFER);
         let git = FakeGitWorkspace::new();
         *git.refreshed_config_yaml.lock().unwrap() = Some(PREFER.into());
         *git.remote.lock().unwrap() = Some(github.clone());
@@ -257,6 +293,14 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
                     ..
                 }
             ));
+            let events = telemetry.events();
+            let resume = events
+                .iter()
+                .find(|e| e.event == events::WORK_CLAIMED)
+                .unwrap();
+            assert_eq!(resume.fields["tier"], 1);
+            assert!(!resume.fields.contains_key("conflict_policy"));
+            assert!(!resume.fields.contains_key("reordered"));
         } else {
             assert_eq!(result.unwrap(), CycleOutcome::Idle, "{change}");
             assert_eq!(backlog.body(), edited, "{change}");
@@ -281,7 +325,7 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
 #[tokio::test]
 async fn tier3_uncertain_write_needs_both_semantic_and_live_ownership() {
     let (github, backlog) = racing_hosts();
-    let runner = preference_runner("agent-alpha", github.clone(), backlog, PREFER);
+    let (runner, _) = preference_runner("agent-alpha", github.clone(), backlog, PREFER);
     let claim = BacklogMutation::claim(22, "agent-alpha");
     let error = AgentPortError::Backlog("response lost".into());
     for (body, assigned, expected) in [

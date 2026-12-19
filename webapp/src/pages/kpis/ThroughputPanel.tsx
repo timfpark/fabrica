@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { apiClient } from "../../api/client";
 import type { components } from "../../api/client";
@@ -15,10 +15,10 @@ import type { ThroughputBucketUnit } from "../../charts/throughputGeometry";
 import { Panel, StateNotice } from "../../components";
 import { cx } from "../../lib/cx";
 import type { FilterState, TimeBounds } from "../../lib/filters";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
-import { buildKpisScopeKey } from "./kpiHelpers";
+import { buildKpisQuery, buildKpisScopeKey, kpiSnapshot } from "./kpiHelpers";
 import { ProductivityPanel } from "./ProductivityPanel";
-import { useTrendRead } from "./useTrendRead";
 import styles from "./KpisPage.module.css";
 
 const DAY = 86_400_000;
@@ -192,37 +192,23 @@ function TrendPanels({
   available,
   disabled,
 }: ReturnType<typeof trendSettings> & { initialBounds: TimeBounds }) {
-  const {
-    filters: { repo, agent },
-    getTimeBounds,
-    subscribeToRefresh,
-  } = useShell();
-  const [bounds, setBounds] = useState(initialBounds);
+  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
+  // Pin both trends to the same window until the next shell refresh.
+  const [scope, setScope] = useState(() =>
+    buildKpisQuery(filters, initialBounds),
+  );
   useEffect(
     () =>
       subscribeToRefresh((reason) => {
         if (reason !== "initial" && reason !== "scope_change")
-          setBounds(getTimeBounds());
+          setScope(buildKpisQuery(filters, getTimeBounds()));
       }),
-    [getTimeBounds, subscribeToRefresh],
-  );
-  const scope = useMemo(
-    () => ({
-      ...bounds,
-      ...(repo && { repo }),
-      ...(agent && { agent }),
-    }),
-    [bounds, repo, agent],
+    [filters, getTimeBounds, subscribeToRefresh],
   );
   return (
     <>
       {available ? (
-        <ProductivityPanel
-          key={`${bucket}:${rolling}`}
-          scope={scope}
-          bucket={bucket}
-          rolling={rolling}
-        />
+        <ProductivityPanel scope={scope} bucket={bucket} rolling={rolling} />
       ) : (
         <StateNotice
           kind="empty"
@@ -237,7 +223,7 @@ function TrendPanels({
           description="Narrow the range to at most 366 UTC weeks."
         />
       ) : (
-        <RawThroughput key={rawBucket} scope={scope} bucket={rawBucket} />
+        <RawThroughput scope={scope} bucket={rawBucket} />
       )}
     </>
   );
@@ -250,14 +236,21 @@ function RawThroughput({
   scope: TrendScope;
   bucket: ThroughputBucketUnit;
 }) {
-  const read = useCallback(
-    () =>
-      apiClient.GET("/v1/kpis/throughput", {
+  const {
+    data,
+    errorMessage: error,
+    refresh,
+  } = useScopedSnapshot({
+    scopeKey: bucket,
+    refreshKey: scope,
+    networkErrorMessage: "Unable to reach telemetry",
+    load: async () => {
+      const result = await apiClient.GET("/v1/kpis/throughput", {
         params: { query: { ...scope, bucket } },
-      }),
-    [scope, bucket],
-  );
-  const { data, error, retry } = useTrendRead(read);
+      });
+      return kpiSnapshot(result);
+    },
+  });
   return (
     <Panel
       title="Delivery Throughput"
@@ -273,7 +266,7 @@ function RawThroughput({
                 : "Unable to load delivery throughput"
             }
             description={error}
-            onRetry={retry}
+            onRetry={() => void refresh()}
           />
         )}
         {data ? (
