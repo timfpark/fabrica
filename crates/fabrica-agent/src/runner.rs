@@ -4566,8 +4566,8 @@ mod tests {
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals, StageOutcome};
     use fabrica_core::delivery::{
-        DeliveryCursor, DeliveryPage, DeliveryPr, DeliveryScan, NativeFields, RequestState,
-        Withdrawal,
+        DeliveryBranch, DeliveryCursor, DeliveryPage, DeliveryPr, DeliveryScan, NativeFields,
+        RequestState, Withdrawal,
     };
     use fabrica_core::output::{
         CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
@@ -4817,6 +4817,8 @@ mod tests {
         list_pr_delay: Option<Duration>,
         open_prs: Vec<AgentPullRequest>,
         native: HashMap<u64, DeliveryPr>,
+        delivery_tips: HashMap<String, String>,
+        delivery_ancestry: HashSet<(String, String)>,
         pending_pages: VecDeque<DeliveryPage>,
         page_reads: Vec<Option<String>>,
         withdrawals: Vec<Withdrawal>,
@@ -5005,13 +5007,40 @@ mod tests {
             })
         }
 
+        fn delivery_branch<'a>(
+            &'a self,
+            _: &'a str,
+            branch: &'a str,
+            commit: &'a str,
+        ) -> BoxFuture<'a, Result<DeliveryBranch, AgentPortError>> {
+            Box::pin(async move {
+                let state = self.0.lock().unwrap();
+                assert!(
+                    state
+                        .native
+                        .values()
+                        .any(|live| live.merged.as_ref().is_some_and(|m| m.sha == commit))
+                );
+                Ok(DeliveryBranch {
+                    tip: state.delivery_tips.get(branch).cloned(),
+                    parents: vec![],
+                })
+            })
+        }
+
         fn delivery_is_ancestor<'a>(
             &'a self,
             _: &'a str,
-            _: &'a str,
-            _: &'a str,
+            ancestor: &'a str,
+            descendant: &'a str,
         ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
-            Box::pin(async { Ok(true) })
+            Box::pin(async move {
+                let state = self.0.lock().unwrap();
+                Ok(ancestor == descendant
+                    || state
+                        .delivery_ancestry
+                        .contains(&(ancestor.into(), descendant.into())))
+            })
         }
 
         fn withdraw_delivery<'a>(
@@ -5023,18 +5052,17 @@ mod tests {
                 let mut state = self.0.lock().unwrap();
                 state.withdrawals.push(action);
                 if let Some(change) = state.after_withdraw {
-                    let live = state
-                        .native
-                        .values_mut()
-                        .find(|p| p.pr.node_id.as_deref() == Some(node))
-                        .unwrap();
-                    change(live);
-                    let pr = live.pr.clone();
-                    *state
-                        .open_prs
+                    let FakeGitHubState {
+                        open_prs, native, ..
+                    } = &mut *state;
+                    let pr = open_prs
                         .iter_mut()
-                        .find(|p| p.number == pr.number)
-                        .unwrap() = pr.clone();
+                        .find(|p| p.node_id.as_deref() == Some(node))
+                        .unwrap();
+                    let live = native.get_mut(&pr.number).unwrap();
+                    live.pr.clone_from(pr);
+                    change(live);
+                    pr.clone_from(&live.pr);
                 }
                 Err(AgentPortError::GitHub("response lost".into()))
             })

@@ -129,7 +129,7 @@ fn removal(
             },
         ) if a == b => {
             if end.actor.as_ref().is_some_and(|actor| {
-                actor.is_bot() && actor.login.eq_ignore_ascii_case("github[bot]")
+                actor.is_bot() && actor.login.eq_ignore_ascii_case("github-merge-queue[bot]")
             }) {
                 return Continuation::Ejected(end.clone());
             }
@@ -180,7 +180,16 @@ impl IssueAgentRunner {
             && merge.at >= record.intent_at
             && is_valid_sha40(&merge.sha)
             && self.includes_commit(&merge.sha, &t.target_sha).await?
-            && self.includes_commit(&live.base_sha, &merge.sha).await?
+            && (live.base_sha == t.target_sha
+                || self.includes_commit(&merge.sha, &live.base_sha).await?)
+            // The PR retains its pre-merge base, not the current default branch tip.
+            && let Some(tip) = self
+                .ports
+                .github
+                .delivery_branch(&self.ctx.repo, &self.ctx.default_branch, &merge.sha)
+                .await?
+                .tip
+            && self.includes_commit(&tip, &merge.sha).await?
         {
             return Ok(Continuation::Completion(merge.clone()));
         }
@@ -244,20 +253,33 @@ impl IssueAgentRunner {
         if live.merged.is_some() || pr.state.eq_ignore_ascii_case("merged") {
             return self.confirmed_merge(&live, &record).await.map(Some);
         }
-        let same_head = pr.head_sha == target.head_sha;
-        if record.checkpoint.phase == DeliveryPhase::Followup
-            || !self
-                .includes_commit(&live.base_sha, &target.target_sha)
-                .await?
-            || !self.includes_commit(&pr.head_sha, &target.head_sha).await?
-        {
+        if record.checkpoint.phase == DeliveryPhase::Followup {
             return Ok(Some(Continuation::Human("lineage_unverified")));
         }
         let active = active_request(&live, &record, &self.ctx.agent_login);
+        let open = pr.state.eq_ignore_ascii_case("open");
+        let same_revision =
+            pr.head_sha == target.head_sha && pr.base_ref == self.ctx.default_branch;
+        let current = if open && active.is_some() {
+            // A rewrite invalidates eligibility, not the author's verified withdrawal authority.
+            same_revision
+                && self
+                    .includes_commit(&live.base_sha, &target.target_sha)
+                    .await?
+        } else {
+            if !self
+                .includes_commit(&live.base_sha, &target.target_sha)
+                .await?
+                || !self.includes_commit(&pr.head_sha, &target.head_sha).await?
+            {
+                return Ok(Some(Continuation::Human("lineage_unverified")));
+            }
+            same_revision
+        };
         if !inactive(&live) && active.is_none() {
             return Ok(Some(Continuation::Human("request_unverified")));
         }
-        if !indexed && same_head && pr.base_ref == self.ctx.default_branch {
+        if !indexed && current {
             self.reconcile_delivery_index(target).await?;
         }
         if pr.state.eq_ignore_ascii_case("closed")
@@ -267,10 +289,12 @@ impl IssueAgentRunner {
             self.retire_closed(&live, target).await?;
             return Ok(Some(Continuation::Closed));
         }
-        if !pr.state.eq_ignore_ascii_case("open") {
+        if !open {
             return Ok(Some(Continuation::Human("unexpected_state")));
         }
-        self.recover_open(&live, &record, &comments).await.map(Some)
+        self.recover_open(&live, &record, &comments, active, current)
+            .await
+            .map(Some)
     }
 
     async fn recover_open(
@@ -278,10 +302,11 @@ impl IssueAgentRunner {
         live: &DeliveryPr,
         record: &DeliveryRecord,
         comments: &[PrConversationComment],
+        active: Option<Withdrawal>,
+        current: bool,
     ) -> Result<Continuation, AgentError> {
         let target = &record.checkpoint.target;
         let pr = &live.pr;
-        let same_head = pr.head_sha == target.head_sha;
         let expired = self.ci_expired(record.intent_at, self.ports.runtime.now_utc());
         if target.operation == DeliveryOperation::Update {
             return Ok(if expired || pr.base_ref != self.ctx.default_branch {
@@ -291,7 +316,7 @@ impl IssueAgentRunner {
             });
         }
         let (receipt, attempted) = self.withdrawal_receipt(target, comments)?;
-        let Some(action) = active_request(live, record, &self.ctx.agent_login) else {
+        let Some(action) = active else {
             let next = removal(live, record, &self.ctx.agent_login, attempted.is_some());
             return self.after_removal(live, record, next, expired).await;
         };
@@ -306,9 +331,8 @@ impl IssueAgentRunner {
             Withdrawal::Dequeue => self.config.merge.mode == MergeMode::MergeQueue,
         };
         if !expired
-            && same_head
+            && current
             && policy_matches
-            && pr.base_ref == self.ctx.default_branch
             && self.pending_merge_eligible(pr, target.issue).await?
         {
             let evidence = self.read_delivery_evidence().await?;

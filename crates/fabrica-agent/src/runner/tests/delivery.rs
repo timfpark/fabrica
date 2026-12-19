@@ -156,7 +156,13 @@ async fn pending_disabled_policy_records_once_and_observes_cancellation_races_ac
                 let mut state = gh.0.lock().unwrap();
                 state.open_prs[0].labels.clear();
                 match case {
-                    "merge" => state.after_withdraw = Some(merge),
+                    "merge" => {
+                        state.after_withdraw = Some(merge);
+                        state.delivery_tips.insert("main".into(), "c".repeat(40));
+                        state
+                            .delivery_ancestry
+                            .insert((target().target_sha, "c".repeat(40)));
+                    }
                     "removed" => state.after_withdraw = Some(|p| remove(p, "agent-alpha")),
                     "failed_record" => {
                         state.missing_comment_ids.insert(23);
@@ -194,9 +200,62 @@ async fn pending_disabled_policy_records_once_and_observes_cancellation_races_ac
 }
 
 #[tokio::test]
+async fn pending_merge_requires_both_bases_and_landing_on_the_live_default_branch() {
+    for case in [
+        "landed",
+        "unlanded",
+        "missing",
+        "wrong_base",
+        "wrong_target",
+    ] {
+        let gh = pending(DeliveryOperation::MergeQueue).await;
+        let merged = "c".repeat(40);
+        let base = "e".repeat(40);
+        let tip = "d".repeat(40);
+        {
+            let mut state = gh.0.lock().unwrap();
+            let live = state.native.get_mut(&23).unwrap();
+            merge(live);
+            live.base_sha.clone_from(&base);
+            state.open_prs[0].state = "MERGED".into();
+            if case != "wrong_target" {
+                state
+                    .delivery_ancestry
+                    .insert((target().target_sha, merged.clone()));
+            }
+            if case != "wrong_base" {
+                state.delivery_ancestry.insert((base, merged.clone()));
+            }
+            if case != "unlanded" {
+                state
+                    .delivery_ancestry
+                    .insert((merged.clone(), tip.clone()));
+            }
+            if case != "missing" {
+                state.delivery_tips.insert("main".into(), tip);
+            }
+        }
+        let mut resumed = runner(&gh, RecordingTelemetry::new());
+        resumed.reconcile_pending(&[]).await.unwrap();
+        let outcome = resumed.pending_continuation(23).unwrap();
+        if case == "landed" {
+            assert!(matches!(outcome, Continuation::Completion(m) if m.sha == merged));
+        } else {
+            assert_eq!(*outcome, Continuation::Human("merge_unverified"), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_foreign_request_human_removal_and_proven_queue_ejection_never_dispatch() {
     for case in [
-        "foreign", "human", "ejected", "unknown", "trace", "mismatch",
+        "foreign",
+        "human",
+        "ejected",
+        "other_bot",
+        "unknown",
+        "trace",
+        "mismatch",
     ] {
         let gh = pending(DeliveryOperation::MergeQueue).await;
         {
@@ -210,7 +269,8 @@ async fn pending_foreign_request_human_removal_and_proven_queue_ejection_never_d
                     state.open_prs[0].state = "MERGED".into();
                     state.open_prs[0].head_sha = "d".repeat(40);
                 }
-                "ejected" => remove(live, "github[bot]"),
+                "ejected" => remove(live, "github-merge-queue[bot]"),
+                "other_bot" => remove(live, "github[bot]"),
                 "human" => remove(live, "operator"),
                 _ => {
                     remove(live, "github[bot]");
@@ -223,6 +283,8 @@ async fn pending_foreign_request_human_removal_and_proven_queue_ejection_never_d
         let next = resumed.pending_continuation(23).unwrap();
         if case == "ejected" {
             assert!(matches!(next, Continuation::Ejected(event) if event.id == "removed"));
+        } else if matches!(case, "other_bot" | "human" | "unknown") {
+            assert_eq!(*next, Continuation::Human("external_removal"));
         } else {
             assert!(matches!(next, Continuation::Human(_)));
         }
@@ -233,8 +295,83 @@ async fn pending_foreign_request_human_removal_and_proven_queue_ejection_never_d
 }
 
 #[tokio::test]
+async fn pending_diverged_lineage_only_allows_verified_author_withdrawal() {
+    for case in [
+        "force_push",
+        "retarget",
+        "foreign",
+        "inactive",
+        "closed",
+        "update",
+        "followup",
+    ] {
+        let op = if case == "update" {
+            DeliveryOperation::Update
+        } else {
+            DeliveryOperation::MergeQueue
+        };
+        let gh = pending(op).await;
+        if matches!(case, "followup" | "retarget") {
+            record(
+                &mut runner(&gh, RecordingTelemetry::new()),
+                &target(),
+                if case == "followup" {
+                    DeliveryPhase::Followup
+                } else {
+                    DeliveryPhase::Accepted
+                },
+            )
+            .await;
+        }
+        let open = {
+            let mut state = gh.0.lock().unwrap();
+            if case == "retarget" {
+                state.open_prs[0].base_ref = "release".into();
+                state.native.get_mut(&23).unwrap().base_sha = "e".repeat(40);
+            } else {
+                state.open_prs[0].head_sha = "d".repeat(40);
+            }
+            match case {
+                "foreign" => {
+                    state.native.get_mut(&23).unwrap().events[0].actor =
+                        Some(MarkerActor::new("other"));
+                }
+                "inactive" => remove(state.native.get_mut(&23).unwrap(), "operator"),
+                "closed" => state.open_prs[0].state = "CLOSED".into(),
+                _ => {}
+            }
+            state.after_withdraw = Some(|p| remove(p, "agent-alpha"));
+            state.open_prs.clone()
+        };
+        let mut resumed = runner(&gh, RecordingTelemetry::new());
+        resumed.reconcile_pending(&open).await.unwrap();
+        let outcome = resumed.pending_continuation(23).unwrap();
+        let state = gh.0.lock().unwrap();
+        if matches!(case, "force_push" | "retarget") {
+            assert_eq!(*outcome, Continuation::Withdrawn, "{case}");
+            assert_eq!(state.withdrawals, [Withdrawal::Dequeue]);
+        } else {
+            assert_eq!(
+                *outcome,
+                Continuation::Human("lineage_unverified"),
+                "{case}"
+            );
+            assert_eq!(state.withdrawals, []);
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_checks_current_approval_hold_head_and_original_intent_deadline() {
-    for case in ["valid", "hold", "approval", "ci", "head", "expired"] {
+    for case in [
+        "valid",
+        "hold",
+        "approval",
+        "ci",
+        "head",
+        "rewritten_base",
+        "expired",
+    ] {
         let gh = pending(DeliveryOperation::AutoMerge).await;
         let t = target();
         let open = {
@@ -257,6 +394,9 @@ async fn pending_checks_current_approval_hold_head_and_original_intent_deadline(
             }
             if case == "head" {
                 state.open_prs[0].head_sha = "d".repeat(40);
+            }
+            if case == "rewritten_base" {
+                state.native.get_mut(&23).unwrap().base_sha = "e".repeat(40);
             }
             if case == "hold" {
                 state
