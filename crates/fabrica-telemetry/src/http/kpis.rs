@@ -5,7 +5,8 @@ use axum::extract::State;
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::WorkflowId;
 use fabrica_core::telemetry_api::{
-    KpisSummaryResponse, ThroughputBucketUnit, ThroughputQuery, ThroughputSeriesResponse,
+    ConwipCapacitySummary, KpisSummaryResponse, ThroughputBucketUnit, ThroughputQuery,
+    ThroughputSeriesResponse,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -58,6 +59,44 @@ pub(super) async fn get_kpis_summary_handler(
         query.to,
     )?;
     state.json(state.kpis.get_kpis_summary(&range, Utc::now()).await)
+}
+
+/// Query parameters for `GET /v1/kpis/conwip`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct KpisConwipQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+}
+
+/// Returns live CONWIP capacity for one or all repositories.
+///
+/// The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,
+/// independent of agent and time filters.
+#[utoipa::path(
+    get,
+    path = "/v1/kpis/conwip",
+    tag = "kpis",
+    security(("bearer_auth" = [])),
+    params(KpisConwipQuery),
+    responses(
+        (status = 200, description = "Live repository capacity", body = ConwipCapacitySummary),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(super) async fn get_kpis_conwip_handler(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<KpisConwipQuery>,
+) -> ApiResult<ConwipCapacitySummary> {
+    state.json(
+        state
+            .kpis
+            .get_kpis_conwip(query.repo.as_deref(), Utc::now())
+            .await,
+    )
 }
 
 /// Query parameters for `GET /v1/kpis/throughput`.

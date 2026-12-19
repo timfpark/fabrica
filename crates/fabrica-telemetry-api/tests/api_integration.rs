@@ -4626,6 +4626,23 @@ async fn kpis_summary_and_fleet_http_expose_conwip_capacity_across_single_multi_
     assert_eq!(scoped.conwip_capacity.max_active_backlog_items, Some(2));
     assert!(scoped.conwip_capacity.over_capacity);
 
+    for (query, expected) in [
+        ("", &all_kpis.conwip_capacity),
+        ("?repo=octo%2Falpha", &scoped.conwip_capacity),
+    ] {
+        let capacity: serde_json::Value = client
+            .get(format!("http://{addr}/v1/kpis/conwip{query}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(capacity, json!(expected));
+    }
+
     // 4. Existing endpoints remain intact
     let _: LocksHealthResponse = client
         .get(format!("http://{addr}/v1/locks/health"))

@@ -87,6 +87,7 @@ impl Modify for SecurityAddon {
         issues::list_issues_handler,
         issues::get_issue_timeline_handler,
         kpis::get_kpis_summary_handler,
+        kpis::get_kpis_conwip_handler,
         kpis::get_kpis_throughput_handler,
         kpis::get_active_throughput_handler,
         health::get_locks_health_handler,
@@ -265,6 +266,14 @@ mod tests {
                 .is_none()
         );
         assert!(parsed["paths"]["/v1/kpis/summary"]["get"].is_object());
+        let conwip = &parsed["paths"]["/v1/kpis/conwip"]["get"];
+        assert_eq!(conwip["parameters"].as_array().unwrap().len(), 1);
+        assert_eq!(conwip["parameters"][0]["name"], "repo");
+        assert_eq!(conwip["parameters"][0]["required"], false);
+        assert_eq!(
+            conwip["responses"]["200"]["content"]["application/json"]["schema"],
+            schemas["KpisSummaryResponse"]["properties"]["conwip_capacity"]
+        );
         assert!(parsed["paths"]["/v1/kpis/throughput"]["get"].is_object());
         assert!(parsed["paths"]["/v1/locks/health"]["get"].is_object());
         assert!(parsed["paths"]["/v1/reviews/effectiveness"]["get"].is_object());

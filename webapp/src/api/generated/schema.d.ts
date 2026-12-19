@@ -243,6 +243,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/kpis/conwip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns live CONWIP capacity for one or all repositories.
+         * @description The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,
+         *     independent of agent and time filters.
+         */
+        get: operations["get_kpis_conwip_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/kpis/summary": {
         parameters: {
             query?: never;
@@ -2282,6 +2303,59 @@ export interface operations {
                 };
             };
             /** @description Invalid scope, stale cursor, or more than 90 days / 366 buckets */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_kpis_conwip_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live repository capacity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConwipCapacitySummary"];
+                };
+            };
+            /** @description Invalid query parameters */
             400: {
                 headers: {
                     [name: string]: unknown;

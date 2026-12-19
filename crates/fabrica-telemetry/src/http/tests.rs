@@ -698,7 +698,7 @@ async fn kpis_and_locks_routes_enforce_auth_and_validation() {
     );
 
     // Unauthorized without token or with ingest token
-    for uri in ["/v1/kpis/summary", "/v1/locks/health"] {
+    for uri in ["/v1/kpis/summary", "/v1/kpis/conwip", "/v1/locks/health"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -759,6 +759,24 @@ async fn kpis_and_locks_routes_enforce_auth_and_validation() {
     let kpis: KpisSummaryResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(kpis.merged_prs, 0);
     assert_eq!(kpis.credits_per_merge, None);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/kpis/conwip?repo=octo/demo")
+                .header("authorization", "Bearer read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!(kpis.conwip_capacity)
+    );
 
     let resp = app
         .oneshot(
@@ -892,6 +910,7 @@ async fn fleet_stream_and_ingest_routes_return_json_error_on_extractor_rejection
         ),
         ("/v1/issues/7/timeline?repo=a&repo=b", "invalid_query"),
         ("/v1/kpis/summary?repo=a&repo=b", "invalid_query"),
+        ("/v1/kpis/conwip?repo=a&repo=b", "invalid_query"),
     ];
 
     for (uri, expected_error) in query_and_path_cases {
