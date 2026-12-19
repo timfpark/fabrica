@@ -172,24 +172,21 @@ export function TrendSparkline({
       : tone === "neutral"
         ? styles["pointNeutral"]
         : styles["pointPr"];
-  const controlAriaLabel =
-    layout.points.length > 1
-      ? clampedFocusedIndex !== null
-        ? `Inspect ${label} samples (${clampedFocusedIndex + 1}/${layout.points.length}, use Left and Right arrow keys)`
-        : `Inspect ${label} samples (use Left and Right arrow keys)`
-      : clampedFocusedIndex !== null
-        ? `Inspect ${label} sample (1/1)`
-        : `Inspect ${label} sample`;
-  const controlKeyShortcuts =
-    layout.points.length > 1
-      ? "ArrowLeft ArrowRight Home End Escape"
-      : "Escape";
   const controlText =
     clampedFocusedIndex !== null
       ? layout.points.length > 1
         ? `‹ ${clampedFocusedIndex + 1}/${layout.points.length} ›`
         : "1/1"
       : "Inspect";
+  const position = clampedFocusedIndex !== null ? ` ${controlText}` : "";
+  const controlAriaLabel =
+    layout.points.length > 1
+      ? `Inspect ${label} samples${position} (use Left and Right arrow keys)`
+      : `Inspect ${label} sample${position}`;
+  const controlKeyShortcuts =
+    layout.points.length > 1
+      ? "ArrowLeft ArrowRight Home End Escape"
+      : "Escape";
 
   return (
     <div className={styles["container"]}>
