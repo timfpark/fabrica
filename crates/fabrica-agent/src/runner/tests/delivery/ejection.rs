@@ -174,6 +174,60 @@ async fn ejection_compares_pinned_jobs_before_budgeting_the_logs() {
 }
 
 #[tokio::test]
+async fn ejection_compares_the_base_job_not_its_workflow_result() {
+    for (base_job, sibling, class) in [
+        ("success", "failure", CiFailureClass::PrRegression),
+        ("failure", "cancelled", CiFailureClass::InheritedFromMain),
+    ] {
+        let (gh, runner, prior) = fixture();
+        {
+            let mut s = gh.0.lock().unwrap();
+            s.delivery_checks.get_mut(&target().target_sha).unwrap()[0]
+                .check
+                .conclusion = Some(base_job.into());
+            let run = s.delivery_runs.get_mut(&11).unwrap();
+            run.conclusion = sibling.into();
+            run.jobs[0].conclusion = base_job.into();
+            run.jobs.push(DeliveryJob {
+                id: 33,
+                check_id: 3,
+                name: "lint".into(),
+                conclusion: sibling.into(),
+            });
+        }
+        let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
+        assert_eq!(result.cause, QueueCause::Ci(class));
+        assert_eq!(result.failures[0].base_job_id, 31);
+        assert_eq!(result.failures[0].base_conclusion, base_job);
+    }
+}
+
+#[tokio::test]
+async fn ejection_requires_a_matching_job_for_startup_failure() {
+    let (gh, runner, prior) = fixture();
+    {
+        let mut s = gh.0.lock().unwrap();
+        s.delivery_checks.get_mut(&group()).unwrap()[0]
+            .check
+            .conclusion = Some("startup_failure".into());
+        let run = s.delivery_runs.get_mut(&12).unwrap();
+        run.conclusion = "startup_failure".into();
+        run.jobs[0].conclusion = "startup_failure".into();
+    }
+    let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
+    assert_eq!(result.cause, QueueCause::Ci(CiFailureClass::InfraFlake));
+    gh.0.lock()
+        .unwrap()
+        .delivery_runs
+        .get_mut(&12)
+        .unwrap()
+        .jobs
+        .clear();
+    let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
+    assert!(matches!(result.cause, QueueCause::Unknown(_)));
+}
+
+#[tokio::test]
 async fn ejection_uses_only_the_group_in_the_verified_submission_window() {
     let (gh, runner, mut prior) = fixture();
     {
@@ -279,12 +333,74 @@ async fn ejection_never_substitutes_a_nearby_group_or_another_attempt() {
             matches!(result.cause,QueueCause::Unknown(reason) if !reason.is_empty()),
             "{case}: {result:?}"
         );
+        assert!(
+            result.failures.is_empty() && result.logs.is_empty(),
+            "{case}"
+        );
         if matches!(case, "missing" | "multi" | "attempt" | "event" | "workflow") {
             assert!(
                 result.links.iter().any(|url| url.ends_with("/12")),
                 "{case}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn ejection_withholds_partial_evidence_for_unmatched_or_mixed_failures() {
+    for mixed in [false, true] {
+        let (gh, runner, prior) = fixture();
+        {
+            let mut s = gh.0.lock().unwrap();
+            for (sha, run_id, id) in [(group(), 12, 3), (target().target_sha, 11, 4)] {
+                s.delivery_runs
+                    .get_mut(&run_id)
+                    .unwrap()
+                    .jobs
+                    .push(DeliveryJob {
+                        id: id + 30,
+                        check_id: id,
+                        name: "lint".into(),
+                        conclusion: "failure".into(),
+                    });
+                if !mixed {
+                    break;
+                }
+                let checks = s.delivery_checks.get_mut(&sha).unwrap();
+                let mut lint = checks[0].clone();
+                lint.check.id = id;
+                lint.check.name = "lint".into();
+                lint.check.conclusion = Some("failure".into());
+                checks.push(lint);
+            }
+            if mixed {
+                s.delivery_runs.get_mut(&11).unwrap().conclusion = "failure".into();
+                s.failed_run_logs.insert(33, "lint failed".into());
+            }
+        }
+        let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
+        let reason = if mixed {
+            "mixed or inconclusive group failures"
+        } else {
+            "unmatched failed job on the group attempt"
+        };
+        assert_eq!(result.cause, QueueCause::Unknown(reason));
+        assert!(result.failures.is_empty() && result.logs.is_empty());
+        assert_eq!(result.removal_id.as_deref(), Some("removed"));
+        assert!(result.links.iter().any(|url| url.ends_with("/12")));
+    }
+}
+
+#[tokio::test]
+async fn ejection_does_not_treat_machine_users_as_human_operators() {
+    let (gh, mut runner, prior) = fixture();
+    runner.config.agents.trusted_logins = vec!["agent-beta".into()];
+    for login in ["agent-alpha", "Agent-Beta"] {
+        gh.0.lock().unwrap().delivery_pr.as_mut().unwrap().events[1].actor =
+            Some(MarkerActor::new(login).with_user_type(ActorUserType::User));
+        let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
+        assert!(matches!(result.cause, QueueCause::Unknown(_)), "{login}");
+        assert_eq!(result.removal_id.as_deref(), Some("removed"));
     }
 }
 
@@ -302,6 +418,13 @@ async fn ejection_human_stop_and_confirmed_base_conditions_need_no_run() {
             true,
             "behind",
             QueueCause::RequiredUpdate,
+        ),
+        ("BEHIND", true, "behind", QueueCause::RequiredUpdate),
+        (
+            "BEHIND",
+            true,
+            "clean",
+            QueueCause::Unknown("removal hint not confirmed by live mergeability"),
         ),
         ("CI_FAILURE", true, "clean", QueueCause::HumanDequeue),
     ] {
@@ -323,5 +446,7 @@ async fn ejection_human_stop_and_confirmed_base_conditions_need_no_run() {
         let result = runner.trace_queue_ejection(&target(), Some(&prior)).await;
         assert_eq!(result.cause, cause);
         assert_eq!(result.removal_id.as_deref(), Some("removed"));
+        let confirmed = matches!(cause, QueueCause::BaseConflict | QueueCause::RequiredUpdate);
+        assert_eq!(result.base_sha, confirmed.then(|| prior.base_sha.clone()));
     }
 }

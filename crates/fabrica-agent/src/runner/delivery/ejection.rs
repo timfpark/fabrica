@@ -7,8 +7,8 @@ use fabrica_core::convergence::{
     is_check_passing_conclusion, is_fabrica_managed_check,
 };
 use fabrica_core::delivery::{
-    DeliveryCheck, DeliveryEvent, DeliveryEventKind, DeliveryPr, DeliveryRun, NativeFields,
-    RequestState,
+    DeliveryCheck, DeliveryEvent, DeliveryEventKind, DeliveryJob, DeliveryPr, DeliveryRun,
+    NativeFields, RequestState,
 };
 use fabrica_core::marker::ActorUserType;
 use fabrica_core::marker::delivery::{
@@ -122,7 +122,12 @@ impl IssueAgentRunner {
         let (added, removed) = submission(&live, &record, self.config.polling.ci_timeout_seconds)?;
         trace.removal_id = Some(removed.id.clone());
         let actor = removed.actor.as_ref().ok_or("unidentified removal actor")?;
-        if actor.is_explicit_non_bot_user() {
+        if actor.is_explicit_non_bot_user()
+            && !self
+                .config
+                .trusted_actor_policy(&self.ctx.agent_login)
+                .is_in_trusted_pool(&actor.login)
+        {
             return Ok(QueueCause::HumanDequeue);
         }
         if actor.user_type != Some(ActorUserType::Bot)
@@ -211,14 +216,15 @@ impl IssueAgentRunner {
             {
                 return Err("queue or base changed during mergeability check");
             }
-            trace.base_sha = Some(live.base_sha);
-            return match (hint.as_str(), detail.mergeable, state.as_str()) {
+            let cause = match (hint.as_str(), detail.mergeable, state.as_str()) {
                 ("MERGE_CONFLICT" | "CONFLICT", Some(false), "dirty" | "conflicting") => {
-                    Ok(QueueCause::BaseConflict)
+                    QueueCause::BaseConflict
                 }
-                ("UPDATE_REQUIRED", Some(true), "behind") => Ok(QueueCause::RequiredUpdate),
-                _ => Err("removal hint not confirmed by live mergeability"),
+                ("UPDATE_REQUIRED" | "BEHIND", Some(true), "behind") => QueueCause::RequiredUpdate,
+                _ => return Err("removal hint not confirmed by live mergeability"),
             };
+            trace.base_sha = Some(live.base_sha);
+            return Ok(cause);
         }
         if !matches!(
             hint.as_str(),
@@ -290,6 +296,7 @@ impl IssueAgentRunner {
     ) -> Evidence<QueueCause> {
         let github = &self.ports.github;
         let repo = &self.ctx.repo;
+        let mut failures = Vec::new();
         let mut logs = Vec::new();
         let mut runs = BTreeMap::new();
         let mut classification = None;
@@ -352,7 +359,9 @@ impl IssueAgentRunner {
             let reference = &runs[&base_run_id];
             let branch = &self.ctx.default_branch;
             if run.event != "merge_group"
-                || run.conclusion != "failure"
+                || !(run.conclusion == "failure"
+                    || (run.conclusion == "startup_failure"
+                        && check.conclusion.as_deref() == Some("startup_failure")))
                 || run
                     .branch
                     .rsplit_once('/')
@@ -360,12 +369,11 @@ impl IssueAgentRunner {
                 || reference.event != "push"
                 || reference.branch != *branch
                 || run.workflow_id != reference.workflow_id
-                || reference.conclusion != main.check.conclusion.as_deref().unwrap_or_default()
             {
                 return Err("run trigger, target, workflow or result differs from check evidence");
             }
-            let job_id = verified_job(run, failed)?;
-            let base_job_id = verified_job(reference, main)?;
+            let job_id = verified_job(run, failed)?.id;
+            let base_job = verified_job(reference, main)?;
             let log = github
                 .delivery_job_log(repo, job_id)
                 .await
@@ -385,7 +393,7 @@ impl IssueAgentRunner {
                 job_name: name.clone(),
                 log,
             });
-            trace.failures.push(QueueFailure {
+            failures.push(QueueFailure {
                 check_id: check.id,
                 run_id,
                 attempt: run.attempt,
@@ -394,19 +402,17 @@ impl IssueAgentRunner {
                 base_check_id: main.check.id,
                 base_run_id,
                 base_attempt: reference.attempt,
-                base_job_id,
-                base_conclusion: reference.conclusion.clone(),
+                base_job_id: base_job.id,
+                base_conclusion: base_job.conclusion.clone(),
                 name,
             });
         }
         let class = classification.ok_or("no failed group checks")?;
-        trace.logs = format_ci_logs_with_budget(&logs, self.config.prompts.budgets.ci_logs_bytes).0;
         for (id, run) in runs {
             if run.event == "merge_group"
                 && run.jobs.iter().any(|job| {
                     !is_check_passing_conclusion(Some(&job.conclusion))
-                        && !trace
-                            .failures
+                        && !failures
                             .iter()
                             .any(|f| f.run_id == id && f.job_id == job.id)
                 })
@@ -417,11 +423,13 @@ impl IssueAgentRunner {
                 return Err("Actions attempt changed or could not be reverified");
             }
         }
+        trace.failures = failures;
+        trace.logs = format_ci_logs_with_budget(&logs, self.config.prompts.budgets.ci_logs_bytes).0;
         Ok(QueueCause::Ci(class))
     }
 }
 
-fn verified_job(run: &DeliveryRun, check: &DeliveryCheck) -> Evidence<u64> {
+fn verified_job<'a>(run: &'a DeliveryRun, check: &DeliveryCheck) -> Evidence<&'a DeliveryJob> {
     if check.suite_id != Some(run.suite_id)
         || check.check.app_slug.as_deref() != Some("github-actions")
     {
@@ -434,7 +442,6 @@ fn verified_job(run: &DeliveryRun, check: &DeliveryCheck) -> Evidence<u64> {
                 && job.name == check.check.name
                 && Some(&job.conclusion) == check.check.conclusion.as_ref()
         })
-        .map(|job| job.id)
         .ok_or("check has no matching job in the current attempt")
 }
 

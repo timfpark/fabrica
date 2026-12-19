@@ -83,6 +83,20 @@ async fn ejection_pages_actual_attempt_jobs_and_redacts_job_logs() {
 }
 
 #[tokio::test]
+async fn ejection_matches_canonical_job_urls_for_mixed_case_repository_input() {
+    let sha = "d".repeat(40);
+    let adapter = GitHubAgentAdapter::new(Arc::new(check_client(vec![
+        response(&run(&sha)),
+        response(&json!({"total_count":1,"jobs":[job(&sha,22,3)]})),
+    ])));
+    let evidence = adapter
+        .delivery_run("Example/Demo", &sha, 41)
+        .await
+        .unwrap();
+    assert_eq!(evidence.jobs[0].check_id, 12);
+}
+
+#[tokio::test]
 async fn ejection_rejects_other_runs_stale_jobs_and_partial_attempts() {
     let sha = "d".repeat(40);
     let adapter = GitHubAgentAdapter::new(Arc::new(check_client(vec![

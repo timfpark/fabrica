@@ -184,8 +184,9 @@ impl<E: GhExecutor> GhClient<E> {
             .delivery_pages(&path, |p: Jobs| (p.total_count, p.jobs))
             .await?;
         let prefix = format!(
-            "{}/repos/{repo}/check-runs/",
-            self.api_base_url.trim_end_matches('/')
+            "{}/repos/{}/check-runs/",
+            self.api_base_url.trim_end_matches('/'),
+            run.repository.full_name
         );
         let mut ids = HashSet::new();
         let mut checks = HashSet::new();
