@@ -19,6 +19,7 @@ use sqlx_core::{query_builder::QueryBuilder, row::Row};
 use sqlx_postgres::{PgRow, Postgres};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
 pub const MAX_PAGE_LIMIT: usize = 500;
@@ -156,29 +157,90 @@ pub(crate) const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, \
     head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
 
-pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
-    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
-    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
-    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
-    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
-    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms, \
-    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
-    total_ai_credits, total_input_tokens, total_output_tokens, updated_at, workflow, \
-    has_runner_telemetry, pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, \
-    intra_phase_loop_ms, backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json FROM issue_lifecycles";
+pub(crate) const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, revision_json, \
+    host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
+    issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
+    heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
+    FROM agent_fleet_state";
+
+const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
+    "repo",
+    "issue_number",
+    "issue_trace_id",
+    "status",
+    "owner_agent",
+    "pr_number",
+    "issue_created_at",
+    "triage_completed_at",
+    "first_claimed_at",
+    "pr_opened_at",
+    "handoff_at",
+    "merged_at",
+    "closed_at",
+    "merged_by",
+    "lead_time_ms",
+    "cycle_time_ms",
+    "pre_claim_triage_wait_ms",
+    "pre_claim_backlog_wait_ms",
+    "active_agent_execution_ms",
+    "remote_ci_wait_ms",
+    "peer_review_queue_wait_ms",
+    "human_wait_ms",
+    "unattributed_gap_ms",
+    "rework_ms",
+    "rework_active_agent_execution_ms",
+    "rework_remote_ci_wait_ms",
+    "rework_peer_review_queue_wait_ms",
+    "rework_rounds",
+    "review_rounds",
+    "escalation_count",
+    "total_ai_credits",
+    "total_input_tokens",
+    "total_output_tokens",
+    "updated_at",
+    "workflow",
+    "has_runner_telemetry",
+    "pre_claim_human_wait_ms",
+    "first_pass_ms",
+    "backward_loop_ms",
+    "intra_phase_loop_ms",
+    "backward_loop_cycles",
+    "intra_phase_loop_cycles",
+    "loop_summary_json",
+];
+
+pub static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
+    LazyLock::new(|| issue_lifecycle_select_sql(None));
+static LIST_ISSUE_LIFECYCLES_SELECT: LazyLock<String> =
+    LazyLock::new(|| issue_lifecycle_select_sql(Some("l")));
+
+fn issue_lifecycle_select_sql(alias: Option<&str>) -> String {
+    let mut sql = String::from("SELECT ");
+    for (idx, col) in ISSUE_LIFECYCLE_COLUMNS.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        if let Some(table_alias) = alias {
+            sql.push_str(table_alias);
+            sql.push('.');
+        }
+        sql.push_str(col);
+    }
+    sql.push_str(" FROM issue_lifecycles");
+    if let Some(table_alias) = alias {
+        sql.push(' ');
+        sql.push_str(table_alias);
+    }
+    sql
+}
 
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
     repo: Option<&'a str>,
     agent: Option<&'a str>,
 ) -> QueryBuilder<'a, Postgres> {
-    let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, workflow, \
-         stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
-         polling_interval_seconds, heartbeat_interval_seconds, max_active_backlog_items, \
-         last_error, last_seen_at, stopped_at, revision_json \
-         FROM agent_fleet_state WHERE TRUE",
-    );
+    let mut qb = QueryBuilder::<Postgres>::new(AGENT_FLEET_STATE_SELECT);
+    qb.push(" WHERE TRUE");
     if let Some(r) = repo {
         qb.push(" AND repo = ").push_bind(r);
     }
@@ -396,7 +458,7 @@ pub fn build_get_issue_lifecycles_batch_query<'a>(
         by_repo.entry(repo.as_str()).or_default().insert(issue_i64);
     }
 
-    let mut qb = QueryBuilder::<Postgres>::new(ISSUE_LIFECYCLE_SELECT);
+    let mut qb = QueryBuilder::<Postgres>::new(ISSUE_LIFECYCLE_SELECT.as_str());
     qb.push(" WHERE ");
     for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
         if repo_idx > 0 {
@@ -423,19 +485,8 @@ pub fn push_list_issue_lifecycles_query<'a>(
     fetch_limit: i64,
     key_columns: Option<(Vec<String>, Vec<i64>)>,
 ) {
-    qb.push(
-        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent, l.pr_number, \
-         l.issue_created_at, l.triage_completed_at, l.first_claimed_at, l.pr_opened_at, \
-         l.handoff_at, l.merged_at, l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms, \
-         l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms, l.active_agent_execution_ms, \
-         l.remote_ci_wait_ms, l.peer_review_queue_wait_ms, l.human_wait_ms, \
-         l.unattributed_gap_ms, l.rework_ms, l.rework_active_agent_execution_ms, \
-         l.rework_remote_ci_wait_ms, l.rework_peer_review_queue_wait_ms, l.rework_rounds, \
-         l.review_rounds, l.escalation_count, l.total_ai_credits, l.total_input_tokens, \
-         l.total_output_tokens, l.updated_at, l.workflow, l.has_runner_telemetry, \
-         l.pre_claim_human_wait_ms, l.first_pass_ms, l.backward_loop_ms, l.intra_phase_loop_ms, \
-         l.backward_loop_cycles, l.intra_phase_loop_cycles, l.loop_summary_json FROM issue_lifecycles l WHERE TRUE",
-    );
+    qb.push(LIST_ISSUE_LIFECYCLES_SELECT.as_str())
+        .push(" WHERE TRUE");
     if let Some((repos, numbers)) = key_columns {
         qb.push(" AND (l.repo, l.issue_number) IN (SELECT * FROM UNNEST(")
             .push_bind(repos)
@@ -1162,6 +1213,79 @@ pub fn decode_events_cursor(
 mod tests {
     use super::*;
 
+    fn assert_migrated_columns(table: &str, columns: &[&str]) {
+        use crate::migrations::{MIGRATIONS, split_sql_statements};
+
+        let selected: BTreeSet<_> = columns.iter().copied().collect();
+        assert_eq!(selected.len(), columns.len(), "duplicate {table} column");
+
+        // The initial DDL has one column per line; CHECK continuations are indented further.
+        let (_, definition) = MIGRATIONS[0]
+            .sql
+            .split_once(&format!("CREATE TABLE IF NOT EXISTS {table} ("))
+            .expect("initial table definition");
+        let mut migrated: BTreeSet<_> = definition
+            .split_once(");")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
+            .map(|line| line.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        for migration in &MIGRATIONS[1..] {
+            for statement in split_sql_statements(migration.sql) {
+                let words = statement.split_whitespace().collect::<Vec<_>>();
+                if let ["ALTER", "TABLE", name, "ADD", "COLUMN", rest @ ..] = words.as_slice()
+                    && *name == table
+                {
+                    let rest = rest.strip_prefix(&["IF", "NOT", "EXISTS"]).unwrap_or(rest);
+                    migrated.insert(rest[0].to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            selected,
+            migrated.iter().map(String::as_str).collect(),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_selects_cover_migrated_columns_once_with_matching_aliases() {
+        assert_migrated_columns("issue_lifecycles", ISSUE_LIFECYCLE_COLUMNS);
+        let columns = ISSUE_LIFECYCLE_COLUMNS.join(", ");
+        assert_eq!(
+            ISSUE_LIFECYCLE_SELECT.as_str(),
+            format!("SELECT {columns} FROM issue_lifecycles")
+        );
+
+        let query = IssuesQuery::default();
+        let mut qb = QueryBuilder::<Postgres>::new("EXPLAIN ");
+        push_list_issue_lifecycles_query(&mut qb, &query, None, 25, None);
+        let aliased = ISSUE_LIFECYCLE_COLUMNS.join(", l.");
+        assert!(qb.sql().starts_with(&format!(
+            "EXPLAIN SELECT l.{aliased} FROM issue_lifecycles l WHERE TRUE "
+        )));
+    }
+
+    #[test]
+    fn fleet_selects_share_all_migrated_columns_once() {
+        let columns = AGENT_FLEET_STATE_SELECT
+            .strip_prefix("SELECT ")
+            .unwrap()
+            .strip_suffix(" FROM agent_fleet_state")
+            .unwrap()
+            .split(", ")
+            .collect::<Vec<_>>();
+        assert_migrated_columns("agent_fleet_state", &columns);
+        let qb = build_list_fleet_agents_query(None, None);
+        assert!(
+            qb.sql()
+                .starts_with(&format!("{AGENT_FLEET_STATE_SELECT} WHERE TRUE "))
+        );
+    }
+
     fn dt(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339)
             .unwrap()
@@ -1462,6 +1586,7 @@ mod tests {
         let qb = build_get_issue_lifecycles_batch_query(&keys).expect("query builds");
         let sql = qb.sql();
 
+        assert!(sql.starts_with(ISSUE_LIFECYCLE_SELECT.as_str()));
         assert!(sql.contains("FROM issue_lifecycles WHERE "));
         assert!(sql.contains(
             "WHERE (repo = $1 AND issue_number IN ($2, $3)) OR (repo = $4 AND issue_number IN ($5))"
