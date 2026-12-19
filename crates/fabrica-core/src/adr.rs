@@ -113,7 +113,10 @@ impl Repair {
             if text.contains(filename)
                 || Parser::new(text).any(|event| match event {
                     Event::Start(Tag::Link { dest_url, .. }) => {
-                        historical_link = dest_url.rsplit('/').next().is_some_and(|name| {
+                        let path = dest_url
+                            .split_once(['?', '#'])
+                            .map_or(dest_url.as_ref(), |(path, _)| path);
+                        historical_link = path.rsplit('/').next().is_some_and(|name| {
                             number(&format!("docs/adrs/{name}")) == Some(self.old)
                         });
                         false
@@ -173,6 +176,25 @@ mod tests {
         assert_eq!(plan.iter().map(|r| r.new).collect::<Vec<_>>(), [4, 5]);
         live.merged.insert(9999);
         assert!(live.repairs(&local, None).is_err());
+    }
+
+    #[test]
+    fn repair_checks_the_link_path_before_queries_and_fragments() {
+        let repair = Repair {
+            path: "docs/adrs/0037-workflows.md".into(),
+            old: 37,
+            new: 39,
+            reason: "default branch".into(),
+        };
+        let paths = ["docs/adrs/0039-workflows.md".to_owned()];
+        for suffix in ["#decision-summary", "?ref=docs/main#decision-summary"] {
+            let history = format!("[ADR 0037](./0037-provisioning.md{suffix})");
+            let stale = format!("+[ADR 0037](./0037-workflows.md{suffix})");
+            assert!(repair.verify(&paths, "ADR 0039", &history, "").is_ok());
+            assert!(repair.verify(&paths, "ADR 0039", "", &stale).is_err());
+        }
+        let ambiguous = "[ADR 0037](./README.md?ref=./0037-provisioning.md)";
+        assert!(repair.verify(&paths, "ADR 0039", ambiguous, "").is_err());
     }
 
     #[test]
