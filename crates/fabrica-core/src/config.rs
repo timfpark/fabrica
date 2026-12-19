@@ -3403,7 +3403,33 @@ mod tests {
         assert_eq!(cfg.checks.local_timeout_seconds, 600);
         assert!(cfg.checks.include_commit_statuses);
         assert!(cfg.review.wait_for_ci);
+        assert!(cfg.review.draft_pr_lifecycle);
         assert_eq!(cfg.review.required_approvals, 1);
+
+        let workflow: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(include_str!("../../../.github/workflows/ci.yml")).unwrap();
+        let jobs = workflow["jobs"].as_mapping().unwrap();
+        let checks: BTreeSet<_> = jobs
+            .values()
+            .map(|job| CiContext {
+                kind: CiCheckKind::CheckRun,
+                name: job["name"].as_str().unwrap().to_ascii_lowercase(),
+            })
+            .collect();
+        assert!(
+            cfg.reconciliation.satisfied_by(&checks),
+            "the CI workflow must provide every configured promotion check"
+        );
+        for job in &checks {
+            let mut partial = checks.clone();
+            partial.remove(job);
+            assert!(
+                !cfg.reconciliation.satisfied_by(&partial),
+                "promotion must wait for {}",
+                job.name
+            );
+        }
+
         assert_eq!(cfg.limits.max_active_issues_per_agent, 2);
         assert_eq!(cfg.limits.max_active_backlog_items, 6);
         assert_eq!(cfg.limits.max_review_failures, 3);

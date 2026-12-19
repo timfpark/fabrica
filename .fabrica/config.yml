@@ -56,6 +56,17 @@ checks:
   local_command: ./tools/check # Deterministic pre-push local verification gate (null to disable)
   local_timeout_seconds: 600   # Allow headroom for cold Cargo workspace builds in fresh worktrees
 
+reconciliation:
+  mode: enabled # Let authors mark eligible drafts ready while working on other issues
+  ci:
+    - { kind: check_run, name: "Repository checks" }
+    - { kind: check_run, name: "Webapp validation" }
+    - { kind: check_run, name: "Rust formatting" }
+    - { kind: check_run, name: "Rust clippy" }
+    - { kind: check_run, name: "Rust build & test" }
+    - { kind: check_run, name: "Rust embedded UI verification" }
+    - { kind: check_run, name: "Webapp browser E2E" }
+
 review:
   wait_for_ci: true            # Require PR CI checks to pass on headRefOid before Stage 4 claims the PR
   required_approvals: 1        # Distinct non-author peer approvals required before merge (1 or 2)

@@ -175,6 +175,11 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 Roll out [background reconciliation](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
 in four steps. No additional daemon, database, webhook, permission or credential is needed.
 
+The [timfpark/fabrica configuration](../.fabrica/config.yml) requires all seven
+[CI jobs](../.github/workflows/ci.yml) for promotion and foreground review. Keep
+`reconciliation.ci` in sync when adding, removing or renaming jobs. Switching only
+`mode` to `observe` or `off` stops background promotion without relaxing the CI check.
+
 #### 1. Establish an off baseline
 
 For a fresh installation, [onboard the repository](#1-repository-onboarding-fabrica-init).
