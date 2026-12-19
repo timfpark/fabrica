@@ -1105,9 +1105,31 @@ pub struct ConwipCapacitySummary {
     pub repos: Vec<RepoConwipCapacity>,
 }
 
+/// Stage 7 coverage and rates per distinct parent in the inclusive completion window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FollowupSummary {
+    pub completions: u64,
+    /// Parents with a validated proposal count, including zero.
+    pub measured_discoveries: u64,
+    /// Parents with known successful create counts, including legacy evidence but not skips.
+    pub measured_filings: u64,
+    pub total_proposed: u64,
+    pub total_filed: u64,
+    pub mean_proposed: Option<f64>,
+    pub mean_filed: Option<f64>,
+    pub zero_proposals: u64,
+    /// Share of measured discoveries proposing nothing, or null without samples.
+    pub zero_proposal_fraction: Option<f64>,
+    pub skipped_or_failed: u64,
+    pub unknown_discoveries: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KpisSummaryResponse {
+    #[serde(default)]
+    pub followups: FollowupSummary,
     pub merged_prs: u64,
     pub human_merged_prs: u64,
     pub lead_time_ms: DurationDistribution,
@@ -1743,10 +1765,45 @@ pub struct StageBreakdownItem {
     pub measured_output_tokens: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupDiscoveryOutcome {
+    Measured,
+    /// The runner reports skipped and unavailable discovery together.
+    SkippedOrFailed,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupFilingOutcome {
+    NotAttempted,
+    NotNeeded,
+    Filed,
+    Partial,
+    Failed,
+}
+
+/// Stage 7 evidence from the parent completion. Null means unreported, not zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct IssueFollowups {
+    pub discovery_outcome: FollowupDiscoveryOutcome,
+    pub proposed: Option<u64>,
+    pub filing_outcome: Option<FollowupFilingOutcome>,
+    pub filed: Option<u64>,
+    pub issue_numbers: Option<Vec<u64>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IssueTimelineResponse {
     pub summary: IssueLifecycleSummary,
+    #[serde(default)]
+    pub followups: IssueFollowups,
     pub entries: Vec<TimelineEntry>,
     pub phase_spans: Vec<PhaseSpan>,
     /// Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim
@@ -3367,6 +3424,23 @@ pub trait TelemetryStore: Send + Sync {
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>>;
 
+    /// At most `MERGE_CI_BATCH` due deliveries, across all repos if the allowlist is empty.
+    fn due_merge_ci<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::MergeKey>, TelemetryStoreError>>;
+
+    fn record_merge_ci(
+        &self,
+        update: crate::merge_ci::MergeCiUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>>;
+
+    fn merge_ci<'a>(
+        &'a self,
+        key: &'a crate::merge_ci::MergeKey,
+    ) -> BoxFuture<'a, Result<Option<crate::merge_ci::MergeCi>, TelemetryStoreError>>;
+
     /// Persists validated [`LogRecord`] events idempotently by `event_id`
     /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
     ///
@@ -3854,6 +3928,24 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded due_merge_ci [$($except)*] {
+            fn due_merge_ci<'a>(&'a $self, repos: &'a [String], now: $crate::telemetry_api::__DelegateUtcDateTime)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Vec<$crate::merge_ci::MergeKey>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.due_merge_ci(repos, now)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded record_merge_ci [$($except)*] {
+            fn record_merge_ci(&$self, update: $crate::merge_ci::MergeCiUpdate)
+                -> $crate::telemetry_api::BoxFuture<'_, Result<(), $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.record_merge_ci(update)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded merge_ci [$($except)*] {
+            fn merge_ci<'a>(&'a $self, key: &'a $crate::merge_ci::MergeKey)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Option<$crate::merge_ci::MergeCi>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.merge_ci(key)
+            }
+        });
         $crate::delegate_telemetry_store!(@if_not_excluded ingest_events [$($except)*] {
             fn ingest_events<'a>(
                 &'a $self,
@@ -4605,6 +4697,15 @@ macro_rules! delegate_telemetry_store {
     (@validate_except ingest_metrics $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except due_merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except record_merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except merge_ci $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except checkpoint_github_sweep $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4747,6 +4848,9 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded checkpoint_github_sweep [checkpoint_github_sweep $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded due_merge_ci [due_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded record_merge_ci [record_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded merge_ci [merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded pending_webhooks [pending_webhooks $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded oldest_pending_webhook [oldest_pending_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded record_webhook_attempt [record_webhook_attempt $($rest:ident)*] { $($item:tt)* }) => {};
@@ -4851,6 +4955,29 @@ pub struct GitHubPrSnapshot {
 /// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
 /// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
 pub trait GitHubTimelineClient: Send + Sync {
+    fn verify_merge<'a>(
+        &'a self,
+        _key: &'a crate::merge_ci::MergeKey,
+    ) -> BoxFuture<'a, Result<Option<crate::merge_ci::VerifiedMerge>, GitHubTimelineClientError>>
+    {
+        Box::pin(async {
+            Err(GitHubTimelineClientError::Request(
+                "merge verification not supported".into(),
+            ))
+        })
+    }
+
+    fn fetch_merge_ci<'a>(
+        &'a self,
+        _merge: &'a crate::merge_ci::VerifiedMerge,
+    ) -> BoxFuture<'a, Result<crate::merge_ci::MergeCi, GitHubTimelineClientError>> {
+        Box::pin(async {
+            Err(GitHubTimelineClientError::Request(
+                "merge CI not supported".into(),
+            ))
+        })
+    }
+
     /// Pass `None` for an unconditional refresh of a specific thread, including
     /// a closed PR. Even a modified result need not supply replacement coverage.
     fn fetch_timeline<'a>(
@@ -9068,6 +9195,28 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn due_merge_ci<'a>(
+                &'a self,
+                _: &'a [String],
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'a, Result<Vec<crate::merge_ci::MergeKey>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+            fn record_merge_ci(
+                &self,
+                _: crate::merge_ci::MergeCiUpdate,
+            ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+            fn merge_ci<'a>(
+                &'a self,
+                _: &'a crate::merge_ci::MergeKey,
+            ) -> BoxFuture<'a, Result<Option<crate::merge_ci::MergeCi>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(None)))
+            }
+
             fn checkpoint_github_sweep<'a>(
                 &'a self,
                 _: &'a str,

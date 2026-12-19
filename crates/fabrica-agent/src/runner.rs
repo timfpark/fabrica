@@ -2145,6 +2145,75 @@ impl IssueAgentRunner {
         Ok(find_timed_out_pr_assignees(&pr.assignees, &timeline, now, timeout).is_none())
     }
 
+    async fn blocking_reviewer_wait(
+        &self,
+        issue: u64,
+        pr: &AgentPullRequest,
+        author: &str,
+        blockers: &[&PrReview],
+        comments: &[PrConversationComment],
+        checks: &[CheckRunInfo],
+    ) -> Option<(DateTime<Utc>, PrAttemptCounts)> {
+        let mut corr = self.pr_corr(Some(issue), pr.number, None);
+        corr.head_sha = Some(self.redact(&pr.head_sha));
+        let defer = |reason: &str| {
+            let mut fields = Map::new();
+            fields.insert("reason".into(), json!(self.redact(reason)));
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                "review.blocking_timeout_deferred",
+                &corr,
+                self.ports.runtime.now_utc(),
+                fields,
+            ));
+            None
+        };
+        let history = match self
+            .ports
+            .github
+            .review_wait_history(&self.ctx.repo, pr.number, issue)
+            .await
+        {
+            Ok(history) => history,
+            Err(err) => return defer(&err.to_string()),
+        };
+        let (counts, policy) = self
+            .evaluate_pr_attempt_counts_with_policy(
+                pr.number,
+                author,
+                &pr.head_sha,
+                comments,
+                &history.pr_unlabels,
+                &corr,
+            )
+            .await;
+        let mut ci_ready_at = None;
+        if self.config.review.wait_for_ci {
+            for check in latest_check_runs_by_name(checks) {
+                if check.completed_at.is_none() {
+                    return defer("missing external CI completion time");
+                }
+                ci_ready_at = ci_ready_at.max(check.completed_at);
+            }
+        }
+        let mut eligible_since = history.pr_eligible_since;
+        if let Some(release) = history.issue_eligible_since {
+            eligible_since = eligible_since.max(release);
+        }
+        let Some(since) = offline_blocking_bot_review_wait_since(
+            author,
+            blockers,
+            comments,
+            counts.reset_at,
+            ci_ready_at,
+            eligible_since,
+            &policy,
+        ) else {
+            return defer("missing blocking review submission time");
+        };
+        Some((since, counts))
+    }
+
     /// Bounded safety net in Stage 1 Tier 1c for authored PRs carrying `needs-review` while an
     /// automated `CHANGES_REQUESTED` reviewer is offline or removed from the pool.
     ///
@@ -2160,7 +2229,8 @@ impl IssueAgentRunner {
         ci_summary: &CiChecksSummary,
         claim_timeout: Duration,
     ) -> Result<Option<CycleOutcome>, CycleError> {
-        if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
+        if linked_pr.is_draft
+            || has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
             || !review_ci_ready(ci_summary, self.config.review.wait_for_ci)
         {
             return Ok(None);
@@ -2197,43 +2267,17 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let unlabel_events = self
-            .ports
-            .github
-            .get_needs_human_unlabel_events(&self.ctx.repo, linked_pr.number)
-            .await
-            .map_err(CycleError::read)?;
-        let mut check_corr = self.pr_corr(Some(issue_number), linked_pr.number, None);
-        check_corr.head_sha = Some(self.redact(&linked_pr.head_sha));
-        let (counts, comment_policy) = self
-            .evaluate_pr_attempt_counts_with_policy(
-                linked_pr.number,
+        let Some((wait_since, _)) = self
+            .blocking_reviewer_wait(
+                issue_number,
+                linked_pr,
                 pr_author,
-                &linked_pr.head_sha,
+                &active_bot_cr,
                 &comments,
-                &unlabel_events,
-                &check_corr,
+                checks,
             )
-            .await;
-        let ci_ready_at = self
-            .config
-            .review
-            .wait_for_ci
-            .then(|| {
-                filter_external_ci_checks(checks)
-                    .into_iter()
-                    .filter_map(|c| c.completed_at)
-                    .max()
-            })
-            .flatten();
-        let Some(wait_since) = offline_blocking_bot_review_wait_since(
-            pr_author,
-            &active_bot_cr,
-            &comments,
-            counts.reset_at,
-            ci_ready_at,
-            &comment_policy,
-        ) else {
+            .await
+        else {
             return Ok(None);
         };
         let blocking_timeout =
@@ -2252,6 +2296,7 @@ impl IssueAgentRunner {
             .await
             .map_err(CycleError::read)?;
         if !self.can_advance_owned_pr(&live_detail.pr)
+            || live_detail.pr.is_draft
             || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
             || !live_detail
                 .pr
@@ -2265,7 +2310,7 @@ impl IssueAgentRunner {
         }
 
         let live_checks = self
-            .get_ci_checks(&live_detail.pr.head_sha)
+            .read_ci_checks(&live_detail.pr.head_sha, CiReadMode::Uncached)
             .await
             .map_err(CycleError::read)?;
         let live_ci_summary = self.head_ci(&live_detail.pr.head_sha, &live_checks);
@@ -2306,38 +2351,17 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let live_unlabels = self
-            .ports
-            .github
-            .get_needs_human_unlabel_events(&self.ctx.repo, live_detail.pr.number)
-            .await
-            .map_err(CycleError::read)?;
-        let mut live_corr = self.pr_corr(Some(issue_number), live_detail.pr.number, None);
-        live_corr.head_sha = Some(self.redact(&live_detail.pr.head_sha));
-        let (live_counts, live_comment_policy) = self
-            .evaluate_pr_attempt_counts_with_policy(
-                live_detail.pr.number,
+        let Some((live_wait_since, live_counts)) = self
+            .blocking_reviewer_wait(
+                issue_number,
+                &live_detail.pr,
                 live_author,
-                &live_detail.pr.head_sha,
+                &live_active_bot_cr,
                 &live_comments,
-                &live_unlabels,
-                &live_corr,
+                &live_checks,
             )
-            .await;
-        let live_ci_ready_at = self
-            .config
-            .review
-            .wait_for_ci
-            .then(|| live_checks.iter().filter_map(|c| c.completed_at).max())
-            .flatten();
-        let Some(live_wait_since) = offline_blocking_bot_review_wait_since(
-            live_author,
-            &live_active_bot_cr,
-            &live_comments,
-            live_counts.reset_at,
-            live_ci_ready_at,
-            &live_comment_policy,
-        ) else {
+            .await
+        else {
             return Ok(None);
         };
         if live_now.signed_duration_since(live_wait_since) < timeout_chrono {
@@ -2350,6 +2374,9 @@ impl IssueAgentRunner {
             .get_issue_uncached(&self.ctx.repo, issue_number)
             .await
             .map_err(CycleError::read)?;
+        if !Self::can_advance_linked_issue(&live_issue, issue_number) {
+            return Ok(None);
+        }
         let issue_budget = IssueCreditBudget::new(
             self.config.limits.max_credits_per_issue,
             live_counts.cumulative_credits,
@@ -2364,7 +2391,7 @@ impl IssueAgentRunner {
             .num_seconds()
             .max(0);
         let detail = format!(
-            "PR #{} (`{}`) waited {}s (exceeding polling.blocking_reviewer_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED automated reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
+            "PR #{} (`{}`) waited {}s (polling.blocking_reviewer_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED automated reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
             live_detail.pr.number,
             live_detail.pr.head_sha,
             elapsed_secs,
@@ -3946,7 +3973,7 @@ impl IssueAgentRunner {
             .map_err(|e| AgentError::Prompt(e.to_string()))
     }
 
-    fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
+    pub(crate) fn prompt_overrides(&self, stage: ReasoningStage) -> PromptOverrides {
         self.ports
             .git
             .load_prompt_overrides(&self.config.prompts.dir, stage)
@@ -4496,7 +4523,7 @@ mod tests {
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
         IssueAssignmentEvent, IssueLinkMutation, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
         LabelApplication, LabeledBacklogItem, MergePullRequestResult, ReviewRequestOutcome,
-        StageRunError, StageRunResult, WorktreeLease,
+        ReviewWaitHistory, StageRunError, StageRunResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
@@ -4529,6 +4556,7 @@ mod tests {
     mod ci_run_intervals;
     mod closing_linkage;
     mod decomposition;
+    mod delivery;
     mod escalation_telemetry;
     mod feature_delivery;
     mod human_owner;
@@ -4542,6 +4570,7 @@ mod tests {
     mod stage5_flake_ci;
     mod stage5_inherited_ci;
     mod stage6_check_runs;
+    mod stage7_open_work;
     mod tier1_reclaim;
     mod wakeup;
 
@@ -4725,6 +4754,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
         links: Vec<IssueLinkMutation>,
@@ -4763,6 +4793,9 @@ mod tests {
         comment_clock: Option<Arc<dyn AgentRuntimePort>>,
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
         hold_history: HashMap<u64, Vec<NeedsHumanEvent>>,
+        review_queue_since: HashMap<u64, DateTime<Utc>>,
+        requeued_during_revalidation: Option<DateTime<Utc>>,
+        issue_released_at: HashMap<u64, DateTime<Utc>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
         check_runs_sequence: HashMap<String, VecDeque<Vec<CheckRunInfo>>>,
         check_runs_results: HashMap<String, VecDeque<Result<Vec<CheckRunInfo>, String>>>,
@@ -4947,6 +4980,20 @@ mod tests {
                     return Err(AgentPortError::GitHub(error));
                 }
                 Ok(state.open_prs.clone())
+            })
+        }
+
+        fn followup_open_work<'a>(
+            &'a self,
+            _repo: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .followup_work
+                    .take()
+                    .unwrap_or_else(|| Ok(vec![]))
             })
         }
 
@@ -5614,6 +5661,29 @@ mod tests {
             })
         }
 
+        fn review_wait_history<'a>(
+            &'a self,
+            repo: &'a str,
+            pr: u64,
+            issue: u64,
+        ) -> BoxFuture<'a, Result<ReviewWaitHistory, AgentPortError>> {
+            Box::pin(async move {
+                let pr_unlabels = self.get_needs_human_unlabel_events(repo, pr).await?;
+                let mut state = self.0.lock().unwrap();
+                let pr_eligible_since = *state.review_queue_since.get(&pr).ok_or_else(|| {
+                    AgentPortError::GitHub("missing needs-review application".into())
+                })?;
+                if let Some(at) = state.requeued_during_revalidation.take() {
+                    state.review_queue_since.insert(pr, at);
+                }
+                Ok(ReviewWaitHistory {
+                    pr_eligible_since,
+                    issue_eligible_since: state.issue_released_at.get(&issue).copied(),
+                    pr_unlabels,
+                })
+            })
+        }
+
         fn needs_human_history<'a>(
             &'a self,
             _repo: &'a str,
@@ -6218,6 +6288,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        origin_files: HashMap<String, String>,
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
@@ -6247,6 +6318,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                origin_files: HashMap::new(),
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
@@ -6319,6 +6391,9 @@ mod tests {
         }
 
         fn read_origin_main_file(&self, relative_path: &str) -> Option<String> {
+            if let Some(file) = self.origin_files.get(relative_path) {
+                return Some(file.clone());
+            }
             match relative_path {
                 "AGENTS.md" => Some("Synthetic AGENTS guide".to_string()),
                 "docs/adrs/README.md" => Some(
@@ -8118,6 +8193,12 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
             self.inner.list_open_prs(r)
         }
+        fn followup_open_work<'a>(
+            &'a self,
+            r: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
+            self.inner.followup_open_work(r)
+        }
         fn get_issue_uncached<'a>(
             &'a self,
             r: &'a str,
@@ -8309,6 +8390,14 @@ mod tests {
             n: u64,
         ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
             self.inner.get_needs_human_unlabel_events(r, n)
+        }
+        fn review_wait_history<'a>(
+            &'a self,
+            repo: &'a str,
+            pr: u64,
+            issue: u64,
+        ) -> BoxFuture<'a, Result<ReviewWaitHistory, AgentPortError>> {
+            self.inner.review_wait_history(repo, pr, issue)
         }
         fn needs_human_history<'a>(
             &'a self,
@@ -12292,69 +12381,48 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tier1c_escalates_offline_blocking_bot_reviewer_after_timeout_with_fallback_and_guards()
-    {
+    fn offline_reviewer_state(include_feedback: bool) -> FakeGitHubState {
         let sha_1 = "a".repeat(40);
         let sha_2 = "b".repeat(40);
-        // Default FakeRuntime::now_utc() is 2026-12-10 15:00:00Z;
-        // review_claim_timeout_seconds = 2100s (35m), blocking_reviewer_timeout_seconds = 3600s (60m).
         let t_old_rev = Utc.with_ymd_and_hms(2026, 12, 10, 13, 30, 0).unwrap();
         let t_old_fb = Utc.with_ymd_and_hms(2026, 12, 10, 13, 45, 0).unwrap();
         let t_old_ci = Utc.with_ymd_and_hms(2026, 12, 10, 13, 47, 0).unwrap();
-        let t_busy_reviewer = Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap();
-        let t_recent = Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap();
 
-        let make_old_ci_check = || CheckRunInfo {
-            id: 501,
-            name: "CI".to_string(),
-            kind: CiCheckKind::CheckRun,
-            workflow_name: Some("CI".to_string()),
-            status: "completed".to_string(),
-            conclusion: Some("success".to_string()),
-            started_at: Some(t_old_fb),
-            completed_at: Some(t_old_ci),
-            run_id: Some(45),
-            run_attempt: 1,
-            runner_label: None,
-            details_url: None,
-            description: None,
-            app_slug: None,
+        let mut check = make_check(501, "CI", "completed", Some("success"), Some(45));
+        check.started_at = Some(t_old_fb);
+        check.completed_at = Some(t_old_ci);
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("agent-beatriz[bot]".to_string()),
+            ..Default::default()
         };
-
-        let make_base_state = |include_feedback: bool| {
-            let mut gh_state = FakeGitHubState {
-                comment_author: Some("agent-beatriz[bot]".to_string()),
-                ..Default::default()
-            };
-            gh_state
-                .issues
-                .insert(45, base_issue(45, &["agent-beatriz[bot]"], &[]));
-            gh_state.open_prs = vec![make_pr(
-                85,
-                45,
-                "agent-beatriz[bot]",
-                &sha_2,
-                &[LABEL_NEEDS_REVIEW],
-                &[],
-            )];
-            gh_state
-                .check_runs
-                .insert(sha_2.clone(), vec![make_old_ci_check()]);
-            gh_state.pr_reviews.insert(
-                85,
-                vec![PrReview {
-                    id: 8501,
-                    author: "agent-alejandro[bot]".to_string(),
-                    author_association: AuthorAssociation::Contributor,
-                    state: "CHANGES_REQUESTED".to_string(),
-                    commit_id: Some(sha_1.clone()),
-                    body: "Please handle timeout.".to_string(),
-                    submitted_at: Some(t_old_rev),
-                }],
-            );
-            if include_feedback {
-                gh_state.pr_conversation_comments.insert(
+        gh_state
+            .issues
+            .insert(45, base_issue(45, &["agent-beatriz[bot]"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            85,
+            45,
+            "agent-beatriz[bot]",
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(sha_2.clone(), vec![check]);
+        gh_state.review_queue_since.insert(85, t_old_ci);
+        gh_state.pr_reviews.insert(
+            85,
+            vec![PrReview {
+                id: 8501,
+                author: "agent-alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Please handle timeout.".to_string(),
+                submitted_at: Some(t_old_rev),
+            }],
+        );
+        if include_feedback {
+            gh_state.pr_conversation_comments.insert(
                     85,
                     vec![PrConversationComment {
                         id: "fb-offline-1".to_string(),
@@ -12367,13 +12435,120 @@ mod tests {
                         ),
                     }],
                 );
+        }
+        gh_state
+    }
+
+    #[tokio::test]
+    async fn tier1c_times_offline_blocking_bot_from_continuous_eligibility() {
+        // Same head: the PR reset predates both requeue and the linked issue release.
+        let reset = Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 27).unwrap();
+        let queued = Utc.with_ymd_and_hms(2026, 12, 10, 16, 47, 19).unwrap();
+        let released = queued + chrono::Duration::seconds(3);
+        for (initial, live, release) in [
+            (Some(queued), None, Some(released)),
+            (Some(queued), None, None),
+            (Some(reset), None, Some(released)),
+            (Some(reset), Some(queued), None),
+            (None, None, None),
+        ] {
+            let mut state = offline_reviewer_state(true);
+            state.needs_human_unlabels.insert(
+                85,
+                vec![NeedsHumanUnlabelEvent {
+                    actor_login: "human-owner".into(),
+                    actor_has_write_permission: true,
+                    label: LABEL_NEEDS_HUMAN.into(),
+                    created_at: reset,
+                }],
+            );
+            state.review_queue_since = initial.map(|at| (85, at)).into_iter().collect();
+            state.issue_released_at = release.map(|at| (45, at)).into_iter().collect();
+            state.requeued_during_revalidation = live;
+            let github = FakeGitHub::new(state);
+            let runtime = FakeRuntime::new();
+            let telemetry = RecordingTelemetry::new();
+            let backlog = FakeBacklog::new(
+                BacklogScanSnapshot::default(),
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            );
+            let restart = || {
+                let mut runner = make_runner(
+                    FabricaConfig::default(),
+                    github.clone(),
+                    backlog.clone(),
+                    FakeGitWorkspace::new(),
+                    FakeStageRunner::new(vec![]),
+                    FakeLocalChecks::new(vec![]),
+                    runtime.clone(),
+                    telemetry.clone(),
+                );
+                runner.ctx.agent_login = "agent-beatriz[bot]".into();
+                runner
+            };
+            *runtime.now.lock().unwrap() = queued + chrono::Duration::seconds(75);
+            let mut runner = restart();
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            {
+                let state = github.0.lock().unwrap();
+                assert!(state.added_labels.is_empty() && state.removed_labels.is_empty());
+                assert!(state.posted_comments.is_empty() && state.review_requests.is_empty());
+                assert_eq!(state.open_prs[0].assignees, Vec::<String>::new());
+                assert_eq!(state.issues[&45].assignees, ["agent-beatriz[bot]"]);
+                assert_eq!(
+                    state.check_runs_calls.len(),
+                    if live.is_some() { 2 } else { 1 }
+                );
             }
-            gh_state
-        };
+            assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+            if initial.is_none() {
+                assert!(telemetry.events().iter().any(|event| {
+                    event.event == "review.blocking_timeout_deferred"
+                        && event.fields["reason"]
+                            .as_str()
+                            .unwrap()
+                            .contains("needs-review")
+                }));
+                continue;
+            }
+            let deadline = release.unwrap_or(queued) + chrono::Duration::hours(1);
+            *runtime.now.lock().unwrap() = deadline - chrono::Duration::seconds(1);
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            *runtime.now.lock().unwrap() = deadline;
+            assert_eq!(
+                restart().run_once().await.unwrap(),
+                CycleOutcome::Escalated {
+                    issue_number: 45,
+                    reason_code: "changes_requested_awaiting_reviewer".into(),
+                }
+            );
+            assert!(
+                github
+                    .0
+                    .lock()
+                    .unwrap()
+                    .posted_comments
+                    .iter()
+                    .any(|(n, body)| *n == 85 && body.contains("waited 3600s"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tier1c_escalates_offline_blocking_bot_reviewer_after_timeout_with_fallback_and_guards()
+    {
+        let sha_2 = "b".repeat(40);
+        // Default FakeRuntime::now_utc() is 2026-12-10 15:00:00Z;
+        // review_claim_timeout_seconds = 2100s (35m), blocking_reviewer_timeout_seconds = 3600s (60m).
+        let t_busy_reviewer = Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap();
+        let t_recent = Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap();
 
         // Case A: Active review claim guard prevents premature escalation.
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
             gh_state
                 .pr_conversation_comments
                 .get_mut(&85)
@@ -12416,7 +12591,7 @@ mod tests {
 
         // Case B: Pending CI guard prevents premature escalation while wait_for_ci is enabled.
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
             gh_state.check_runs.insert(
                 sha_2.clone(),
                 vec![make_check(502, "CI", "in_progress", None, Some(45))],
@@ -12447,7 +12622,7 @@ mod tests {
 
         // Case C: Authorized human `needs-human` unlabel reset guard gives a fresh grace window.
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
             gh_state.needs_human_unlabels.insert(
                 85,
                 vec![NeedsHumanUnlabelEvent {
@@ -12483,7 +12658,7 @@ mod tests {
 
         // Case D: Fallback timestamp (no author type=feedback marker yet) escalates after timeout.
         for reviewer in ["agent-alejandro[bot]", "Agent-Beta"] {
-            let mut gh_state = make_base_state(false);
+            let mut gh_state = offline_reviewer_state(false);
             gh_state.pr_reviews.get_mut(&85).unwrap()[0].author = reviewer.to_string();
             let mut config = FabricaConfig::default();
             config.agents.trusted_logins = vec!["agent-beta".to_string()];
@@ -12549,7 +12724,7 @@ mod tests {
         // Case D2: Elapsed wait above review_claim_timeout_seconds (2100s) but below
         // blocking_reviewer_timeout_seconds (3600s) must NOT escalate (reviewer busy on Tier 1).
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
             gh_state.pr_conversation_comments.get_mut(&85).unwrap()[0].created_at = t_busy_reviewer;
             gh_state.check_runs.get_mut(&sha_2).unwrap()[0].completed_at = Some(t_busy_reviewer);
             let github = FakeGitHub::new(gh_state);
@@ -12578,7 +12753,7 @@ mod tests {
 
         // Case E: An expired feedback wait can escalate only while targeting the default branch.
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
             gh_state.on_first_check = Some(|state| state.open_prs[0].base_ref = "release".into());
             let github = FakeGitHub::new(gh_state);
             let mut beatriz = make_runner(
@@ -12618,7 +12793,8 @@ mod tests {
         // Case F: Recent fabrica/* Check Runs must not advance ci_ready_at or live_ci_ready_at
         // and delay offline blocking [bot] reviewer escalation.
         {
-            let mut gh_state = make_base_state(true);
+            let mut gh_state = offline_reviewer_state(true);
+            let old_ci = gh_state.check_runs[&sha_2][0].clone();
             let mut initial_managed = make_check(
                 502,
                 "fabrica/human-merge-gate",
@@ -12638,8 +12814,8 @@ mod tests {
             gh_state.check_runs_sequence.insert(
                 sha_2.clone(),
                 VecDeque::from([
-                    vec![make_old_ci_check(), initial_managed],
-                    vec![make_old_ci_check(), live_managed],
+                    vec![old_ci.clone(), initial_managed],
+                    vec![old_ci, live_managed],
                 ]),
             );
             let github = FakeGitHub::new(gh_state);
@@ -20383,6 +20559,7 @@ mod tests {
     #[tokio::test]
     async fn stage6_and_stage7_merge_close_issue_complete_backlog_and_file_triage_followups() {
         let stranded = FollowupProposal {
+            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
             category: FollowupCategory::Bug,
             title: "Resume approved PRs after CI finishes".into(),
             rationale: "Approval during pending CI leaves the PR off both queues after CI passes."
@@ -20393,6 +20570,7 @@ mod tests {
             source_refs: vec!["PR #101 review:1, queue selection".into()],
         };
         let lock_rule = FollowupProposal {
+            open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
             category: FollowupCategory::Conventions,
             title: "Require a lease recheck in the backlog editing guide".into(),
             rationale: "Two edits following the guide overwrote newer rows after lease expiry."

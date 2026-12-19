@@ -27,8 +27,8 @@ use fabrica_core::convergence::{
     is_check_passing_conclusion, latest_check_runs_by_name, needs_pre_review_sync,
 };
 use fabrica_core::copilot::IssueCreditBudget;
-use fabrica_core::output::{OutputValidationContext, StageOutput};
-use fabrica_core::prompt::{CommentEntry, PromptContext};
+use fabrica_core::output::{OpenWorkCheck, OutputValidationContext, StageOutput};
+use fabrica_core::prompt::{CommentEntry, PromptContext, PromptError};
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_ISSUE_CYCLE_TIME_MS, METRIC_ISSUE_LEAD_TIME_MS,
@@ -964,6 +964,38 @@ impl IssueAgentRunner {
         }
 
         let setup = self.stage_phase(s7_corr, "setup");
+        let lookup = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.ports.github.followup_open_work(&self.ctx.repo),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AgentPortError::GitHub(
+                "open work lookup timed out after 15s".into(),
+            ))
+        });
+        let mut open_work = match lookup {
+            Ok(work) => work,
+            Err(err) => {
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    "open_work_unavailable",
+                    &format!("Skipped filing: {err}. Check GitHub access and rate limits; compare open issues and PRs manually."),
+                    false,
+                )
+                .await;
+                return FollowupReport::SKIPPED;
+            }
+        };
+        open_work.retain(|item| {
+            Some(item.number) != self.ctx.backlog_target.issue_number()
+                && item.number != issue.number
+                && item.number != pr_number
+        });
+        let prs = open_work.iter().filter(|item| item.is_pull_request).count();
+        let issues = open_work.len() - prs;
         let followup_wt = match self
             .ports
             .git
@@ -1006,27 +1038,40 @@ impl IssueAgentRunner {
             changed_files: changed_files.to_vec(),
             base_branch: Some(self.ctx.default_branch.clone()),
             merge_commit_sha: Some(merge_commit_sha.to_string()),
+            open_work: Some(open_work),
             review_threads: review_entries,
             ..Default::default()
         };
 
-        let rendered =
-            match self.render_prompt_with_telemetry(Stage::Followup, &prompt_ctx, s7_corr) {
-                Ok(p) => p,
-                Err(err) => {
-                    let _ = followup_wt.cleanup();
-                    self.log_stage7_error(
-                        s7_corr,
-                        issue.number,
-                        pr_number,
-                        "prompt_render_failed",
-                        &err.to_string(),
-                        true,
-                    )
-                    .await;
-                    return FollowupReport::SKIPPED;
-                }
-            };
+        let rendered = match self.stages().render_prompt(
+            Stage::Followup.into(),
+            &prompt_ctx,
+            s7_corr,
+            &self.prompt_overrides(Stage::Followup.into()),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = followup_wt.cleanup();
+                let incomplete = matches!(
+                    err,
+                    PromptError::OpenWorkTooLarge { .. } | PromptError::MissingOpenWork
+                );
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    if incomplete {
+                        "open_work_incomplete"
+                    } else {
+                        "prompt_render_failed"
+                    },
+                    &err.to_string(),
+                    !incomplete,
+                )
+                .await;
+                return FollowupReport::SKIPPED;
+            }
+        };
 
         let req = StageRunRequest {
             stage: Stage::Followup.into(),
@@ -1099,7 +1144,53 @@ impl IssueAgentRunner {
         // Always clean up detached Stage 7 worktree unconditionally.
         let _ = followup_wt.cleanup();
 
-        let proposal_count = followup_output.proposals.len();
+        let mut fields = Map::new();
+        fields.insert("open_issues".into(), json!(issues));
+        fields.insert("open_prs".into(), json!(prs));
+        fields.insert(
+            "summary".into(),
+            json!(self.redact(&followup_output.summary)),
+        );
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            "followup.discovery",
+            s7_corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+
+        let proposals = &followup_output.proposals;
+        // A repeated candidate cannot override a covered or uncertain disposition.
+        let mut seen: BTreeSet<_> = proposals
+            .iter()
+            .filter(|p| p.open_work_check != OpenWorkCheck::Distinct)
+            .map(|p| (p.title.trim(), p.body_markdown.trim()))
+            .collect();
+        let distinct: Vec<_> = proposals
+            .iter()
+            .filter(|p| seen.insert((p.title.trim(), p.body_markdown.trim())))
+            .collect();
+        if proposals
+            .iter()
+            .any(|p| p.open_work_check == OpenWorkCheck::Unverified)
+        {
+            self.log_stage7_error(
+                s7_corr,
+                issue.number,
+                pr_number,
+                "open_work_unverified",
+                &format!(
+                    "Skipped unverified proposals. Compare open issues and PRs manually. {}",
+                    followup_output.summary
+                ),
+                false,
+            )
+            .await;
+            if distinct.is_empty() {
+                return FollowupReport::SKIPPED;
+            }
+        }
+        let proposal_count = distinct.len();
         let mut filed_numbers = Vec::new();
         if proposal_count > 0 {
             let assignees: Vec<String> = match self.resolve_human_owner(issue.number).await {
@@ -1108,7 +1199,7 @@ impl IssueAgentRunner {
             };
             let labels = vec![LABEL_NEEDS_TRIAGE.to_string()];
 
-            for proposal in &followup_output.proposals {
+            for proposal in distinct {
                 let title = self.redact(proposal.title.trim());
                 let body = self.redact(&format_followup_issue_body(
                     proposal,

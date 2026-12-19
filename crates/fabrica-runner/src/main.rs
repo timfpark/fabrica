@@ -227,6 +227,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         head_branch: Some(format!("issue/{}-dry-run", args.issue)),
         head_sha: Some("0000000000000000000000000000000000000000".to_string()),
         merge_commit_sha: Some("0000000000000000000000000000000000000000".to_string()),
+        open_work: Some(Vec::new()),
         ..Default::default()
     };
     if let Some(path) = &args.fixture {

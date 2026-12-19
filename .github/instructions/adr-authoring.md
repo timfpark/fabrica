@@ -18,7 +18,7 @@ but is not an automatically loaded `*.instructions.md` file.
   ordering, or orchestration in the outer runner.
 * **Backlog selection:** For departures from human priority, review
   eligibility, the shared queue-age limit, claim rollback and the
-  merge-rate comparison against [ADR 0034](../../docs/adrs/0034-subsystem-aware-backlog-selection.md).
+  merge-rate comparison against [ADR 0035](../../docs/adrs/0035-subsystem-aware-backlog-selection.md).
   Require human sign-off before changing that boundary.
 * **Keep `Accepted` decisions immediately usable.** Every accepted follow-up
   becomes backlog work. Defer speculative extensions explicitly and avoid

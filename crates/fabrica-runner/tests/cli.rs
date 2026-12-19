@@ -274,15 +274,18 @@ elif [[ "$ARGS" == *"POST /repos/acme/demo/git/refs"* && -f "$HOME/held" ]]; the
 elif [[ "$ARGS" == *"DELETE /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
   hdr "204 No Content"
 elif [[ "$ARGS" == *"PATCH /repos/acme/demo/git/refs/fabrica/locks/runner/"* ]]; then
-  if [[ -z "${{WAIT_FOR_REJECTION:-}}" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
+  if [[ "${{LEASE_POLL_WAIT_FOR:-}}" != "rejected" ]]; then hdr "200 OK"; echo '{{}}'; exit 0; fi
   touch "$HOME/rejected"
   hdr "422 Conflict"; echo '{{}}'; exit 1
 elif [[ "$ARGS" == *"/issues?state=open&assignee="* ]]; then
-  if [[ -n "${{WAIT_FOR_REJECTION:-}}" ]]; then
+  if [[ -n "${{LEASE_POLL_WAIT_FOR:-}}" ]]; then
     for _ in {{1..100}}; do
-      if [[ -f "$HOME/rejected" ]]; then break; fi
+      if [[ -f "$HOME/$LEASE_POLL_WAIT_FOR" ]]; then break; fi
       sleep 0.05
     done
+    if [[ ! -f "$HOME/$LEASE_POLL_WAIT_FOR" ]]; then
+      echo "Timed out waiting for $LEASE_POLL_WAIT_FOR" >&2; exit 1
+    fi
   fi
   hdr "200 OK"; echo '[]'
 elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* ]]; then
@@ -1318,6 +1321,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
         let labels = dir.join("labels");
         let existing = r#"{"name":"fabrica:backlog"}
+{"name":"fabrica:pending"}
 {"name":"Needs-Review","color":"abcdef","description":"Team review"}
 {"name":"needs-clarification"}
 {"name":"needs-human"}
@@ -1766,6 +1770,11 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
         assert!(content(".github/CODEOWNERS").contains("/tools/check @acme/team"));
         let yaml = content(".fabrica/config.yml");
         assert!(yaml.contains("unit tests"));
+        assert!(
+            !yaml.contains("server_first")
+                && !yaml.contains("auto_merge")
+                && !yaml.contains("merge_queue")
+        );
         let cfg = fabrica_core::config::FabricaConfig::load_from_yaml_str(
             Some(yaml),
             &fabrica_core::config::EnvOverrides::default(),
@@ -1869,6 +1878,45 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
+    fn pending_index_upgrade_is_confirmed_create_only_and_repeatable() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, plan) = merged(dir);
+        fs::write(dir.join("active"), plan["rules"].to_string()).unwrap();
+        let labels = dir.join("labels");
+        let old = fs::read_to_string(&labels)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.contains("fabrica:pending"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&labels, format!("{old}\n")).unwrap();
+        let preview = run(&mut cmd, "yes\nno\n", false);
+        assert!(
+            preview.contains("create label: fabrica:pending"),
+            "{preview}"
+        );
+        assert_eq!(fs::read_to_string(&labels).unwrap(), format!("{old}\n"));
+        run(&mut cmd, "yes\nyes\nlater\n", true);
+        assert!(
+            fs::read_to_string(&labels)
+                .unwrap()
+                .contains("fabrica:pending")
+        );
+        let custom = format!(
+            "{old}\n{}\n",
+            json!({"name":"Fabrica:Pending","color":"abcdef","description":"custom"})
+        );
+        fs::write(&labels, &custom).unwrap();
+        let text = run(&mut cmd, "yes\nlater\n", true);
+        assert!(text.contains("already configured"), "{text}");
+        assert_eq!(fs::read_to_string(labels).unwrap(), custom);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("POST /repos/").count(), 1);
+        assert!(!calls.contains("PATCH ") && !calls.contains("PUT "));
+    }
+
+    #[test]
     fn fresh_preview_is_repeatable_and_does_not_touch_checkout_or_github() {
         let dir = tempdir().unwrap();
         let mut cmd = checkout(dir.path());
@@ -1890,6 +1938,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             "create .github/ISSUE_TEMPLATE/work-item.yml",
             "GitHub changes",
             "create label: needs-review",
+            "create label: fabrica:pending",
             "create label: needs-decomposition",
             "create and pin",
             "Pending operator steps",
@@ -2059,7 +2108,7 @@ fn runner_lease_command(root: &std::path::Path) -> Command {
 fn runner_lease_loss_aborts_active_poll_without_releasing_replacement() {
     let dir = tempdir().unwrap();
     let out = runner_lease_command(dir.path())
-        .env("WAIT_FOR_REJECTION", "1")
+        .env("LEASE_POLL_WAIT_FOR", "rejected")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2078,7 +2127,9 @@ fn runner_lease_sigterm_releases_before_process_exit() {
     use std::process::Stdio;
 
     let dir = tempdir().unwrap();
+    // Keep the one-shot poll from claiming fixture work before the parent sends SIGTERM.
     let mut child = runner_lease_command(dir.path())
+        .env("LEASE_POLL_WAIT_FOR", "signalled")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2094,6 +2145,7 @@ fn runner_lease_sigterm_releases_before_process_exit() {
                     .unwrap()
                     .success()
             );
+            std::fs::write(dir.path().join("signalled"), "").unwrap();
         }
         stderr.push_str(&line);
     }

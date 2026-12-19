@@ -918,41 +918,29 @@ pub fn evaluate_post_approval_needs_review(
 /// Computes the reference start timestamp for bounded waiting on offline automated
 /// `CHANGES_REQUESTED` reviewers while a PR carries `needs-review`.
 ///
-/// Uses the PR author's latest `type=feedback` `AttemptMarker` comment within the active
-/// `needs-human` reset window when available, falling back to the latest `submitted_at` timestamp
-/// among `active_bot_changes_requested` (or `reset_at`) when no author `type=feedback` marker
-/// exists yet. Advances the start timestamp to `reset_at` (after an authorized human `needs-human`
-/// unlabel) and `ci_ready_at` (when `review.wait_for_ci` gated review eligibility until CI
-/// completed) so neither human resets nor slow CI runs trigger premature escalation.
+/// The current uninterrupted queue interval bounds the wait, not the retry window. Only an
+/// authorized PR reset changes which feedback markers count. Never date an undated blocker
+/// from another review, a label or a comment.
 pub fn offline_blocking_bot_review_wait_since(
     pr_author: &str,
     active_bot_changes_requested: &[&PrReview],
     comments: &[PrConversationComment],
     reset_at: Option<DateTime<Utc>>,
     ci_ready_at: Option<DateTime<Utc>>,
+    eligible_since: DateTime<Utc>,
     policy: &TrustedActorPolicy,
 ) -> Option<DateTime<Utc>> {
-    if active_bot_changes_requested.is_empty() {
-        return None;
+    let (first, rest) = active_bot_changes_requested.split_first()?;
+    let mut since = eligible_since.max(first.submitted_at?);
+    for review in rest {
+        since = since.max(review.submitted_at?);
     }
-    let latest_feedback_at =
-        latest_author_feedback_marker_at(pr_author, comments, reset_at, policy);
-    let latest_blocking_review_at = active_bot_changes_requested
-        .iter()
-        .filter_map(|r| r.submitted_at)
-        .max();
-    let base = latest_feedback_at
-        .max(latest_blocking_review_at)
-        .or(reset_at)?;
-    let with_reset = match reset_at {
-        Some(reset) => base.max(reset),
-        None => base,
-    };
-    let effective = match ci_ready_at {
-        Some(ci_at) => with_reset.max(ci_at),
-        None => with_reset,
-    };
-    Some(effective)
+    Some(since)
+        .max(latest_author_feedback_marker_at(
+            pr_author, comments, reset_at, policy,
+        ))
+        .max(reset_at)
+        .max(ci_ready_at)
 }
 
 /// Returns `true` when `active_changes_requested` is non-empty and every active
@@ -3596,6 +3584,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                t_rev,
                 &policy,
             ),
             None
@@ -3609,6 +3598,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                t_rev,
                 &policy,
             ),
             Some(t_rev)
@@ -3622,6 +3612,7 @@ mod tests {
                 std::slice::from_ref(&fb_comment),
                 None,
                 None,
+                t_rev,
                 &untrusted_policy,
             ),
             Some(t_rev)
@@ -3635,6 +3626,7 @@ mod tests {
                 std::slice::from_ref(&fb_comment),
                 None,
                 None,
+                t_rev,
                 &policy,
             ),
             Some(t_fb)
@@ -3646,6 +3638,7 @@ mod tests {
                 std::slice::from_ref(&fb_comment),
                 None,
                 Some(t_ci),
+                t_rev,
                 &policy,
             ),
             Some(t_ci)
@@ -3660,9 +3653,27 @@ mod tests {
                 std::slice::from_ref(&fb_comment),
                 Some(t_reset),
                 Some(t_ci),
+                t_rev,
                 &policy,
             ),
             Some(t_reset)
+        );
+
+        let undated = PrReview {
+            submitted_at: None,
+            ..blocking.clone()
+        };
+        assert_eq!(
+            offline_blocking_bot_review_wait_since(
+                "agent-beatriz[bot]",
+                &[&blocking, &undated],
+                &[fb_comment],
+                Some(t_reset),
+                Some(t_ci),
+                t_rev,
+                &policy,
+            ),
+            None
         );
     }
 

@@ -205,6 +205,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             );
         }
         let entries = build_timeline_entries(&stored_runner, &github_events);
+        let followups = crate::followups::for_issue(&stored_runner, repo, issue_number);
         let runner_records: Vec<LogRecord> =
             stored_runner.into_iter().map(|ev| ev.record).collect();
         let stage_breakdown = build_stage_breakdown(&runner_records);
@@ -212,6 +213,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
         let breakdown = stored_issue_breakdown(&summary, runner_records, github_events, now);
 
         Ok(Some(IssueTimelineResponse {
+            followups,
             // The stored summary can lag newly ingested timeline evidence.
             post_escalation_requeue_ms: breakdown
                 .post_escalation_requeue_ms

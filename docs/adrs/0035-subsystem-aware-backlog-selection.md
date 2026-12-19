@@ -1,5 +1,5 @@
 ---
-title: "ADR 0034: Subsystem-Aware Backlog Selection"
+title: "ADR 0035: Subsystem-Aware Backlog Selection"
 description: Test whether spreading work across subsystems increases merged PRs per day without starving higher-priority issues.
 ms.date: 2026-12-18
 ms.topic: concept
@@ -89,7 +89,12 @@ rollback or dispatch. Only verified ownership permits Stage 2.
 
 1. **Baseline:** After upgrading the pool, run Fabrica with `off` for 14 full UTC days. Set the age limit to the measured P95 from verified triage to first Tier 3 claim in this period, rounded up to whole seconds. Without a reliable positive baseline, stay `off`. No runner consults telemetry to choose work.
 2. **Trial:** With human approval, switch the whole pool directly to `prefer` for the next 14 full UTC days. Keep fleet size, concurrency caps and merge policy fixed. No new GitHub permissions, provisioning or service are required.
-3. **Compare:** Use [Factory Metrics](./0018-factory-metrics-view-and-backlog-retirement.md) to compare distinct delivery PRs merged per elapsed day in the same repository, by actual merge time. Include both human and autonomous merges. Report counts and note carryover, changes in work mix, staffing or outages. A before-and-after difference is evidence for a decision, not proof of causation.
+3. **Compare:** Use [ADR 0032's verified merge cohort](./0032-delivery-efficiency-analytics.md#populations-and-evidence) for `feature_delivery` in the same repository. Count each `(repo, PR)` once, regardless of linked issues, in the period containing GitHub's `merged_at`. Include both human and autonomous merges. Divide each period's verified count by 14 elapsed days.
+
+Report missing or unverifiable merge evidence separately. Never substitute
+close, update or ingestion time for `merged_at`. Report counts and note
+carryover, changes in work mix, staffing or outages. A before-and-after
+difference is evidence for a decision, not proof of causation.
 
 Track P95 triage-to-first-claim wait, the oldest still-waiting eligible
 issue and period credits per merge alongside throughput. On verified Tier 3
