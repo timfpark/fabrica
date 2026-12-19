@@ -215,6 +215,8 @@ Example before and after Stage 6 completes issue `#4`:
 
 The lock lives at `refs/fabrica/locks/backlog`. Keeping lock refs under `refs/fabrica/locks/*` avoids cluttering `refs/heads/*` or `refs/tags/*`, avoids triggering branch-push CI workflows, and stays outside branch protection rules on `main`.
 
+Manual and scripted edits use the same lease via [`fabrica backlog lock`](../cli.md#fabrica-backlog-lock) (`./tools/cli backlog lock` from source). The operator must re-read under lock, patch surgically, verify ownership and remaining TTL immediately before saving, verify the result by re-reading and release only the matching SHA. `exec` manages the lease, not the edit.
+
 To prepare an acquisition attempt without requiring a local Git worktree or pushing objects:
 
 1. Resolve the default branch's current tree SHA via `gh api repos/{owner}/{repo}/commits/{default_branch}` (`commit.tree.sha`, cached briefly or refreshed per lock acquisition).
@@ -253,7 +255,7 @@ Field definitions:
 * `lock_id` (required): per-acquisition UUID v4 (emitted in [ADR 0003](./0003-stage-prompts-contracts-observability.md) `lock.acquired` and `lock.released` events).
 * `holder` (required): GitHub login of the acquiring agent (emitted as `holder` in `lock.contention`).
 * `run_id` (required): runner startup UUID matching [ADR 0003](./0003-stage-prompts-contracts-observability.md).
-* `purpose` (required): `claim`, `outcome`, `release`, or `complete`.
+* `purpose` (required): `claim`, `outcome`, `release`, `complete`, `decompose`, or `groom`.
 * `issue_number` (optional): positive integer target issue number when applicable.
 * `acquired_at` (required): UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for human auditability.
 * `expires_at` (required): UTC RFC 3339 timestamp (`acquired_at + ttl_seconds`) for human auditability.

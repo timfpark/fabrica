@@ -538,6 +538,7 @@ dependencies = [
  "chrono",
  "fabrica-core",
  "jsonwebtoken",
+ "process-wrap",
  "rand 0.9.5",
  "reqwest",
  "serde",

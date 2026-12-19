@@ -33,7 +33,6 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
-| Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  |
 | Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
 | Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            |
 
@@ -84,42 +83,16 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 `tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Invoke `fabrica pool` (or `./tools/cli pool`) directly instead; see the [`fabrica pool` CLI reference](../docs/cli.md#fabrica-pool) for all subcommands, flags, and examples.
 
-## `tools/backlog-lock`
+## Backlog lock migration
 
-`tools/backlog-lock` deterministically manages the central Backlog Issue Git-ref lease (`refs/fabrica/locks/backlog`) per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md):
-
-* `status`: inspects current lock state (`unlocked`, `locked`, or `expired`), holder, metadata, and GitHub server-clock expiry without modifying GitHub.
-* `acquire` (alias `lock`): creates a canonical ADR 0004 orphan lock commit reusing the default branch tree, atomically creates `refs/fabrica/locks/backlog`, applies equal-jitter exponential backoff on contention, cleans up expired locks using jittered SHA re-checks, and records the lock SHA in `<git-common-dir>/fabrica-backlog-lock.json`.
-* `verify`: runs the ADR 0004 pre-write ownership and remaining-TTL fencing check (`object.sha == expected_sha` and `remaining_ttl >= --min-remaining-ttl`).
-* `release` (alias `unlock`): performs safe SHA-checked release, deleting `refs/fabrica/locks/backlog` only when it still points to the expected lock commit SHA.
-* `exec` (alias `with-lock`): acquires the lock, executes a command with matching `gh` auth and `FABRICA_BACKLOG_LOCK_*` environment variables, and always performs safe SHA-checked release on exit or interruption.
-
-### Backlog lock prerequisites
-
-* `bash`, `git` (when resolving the repository from a remote), `gh`, and `jq`
-* A GitHub identity with `Contents: write` (for `refs/fabrica/locks/backlog`) and `Issues: write` (for Backlog Issue edits); pass `--gh-user <login>` (for example, `--gh-user timfpark`) or set `FABRICA_BACKLOG_GH_USER=<login>` to authenticate through a stored `gh` keyring profile when `GH_TOKEN` lacks `Issues: write`
-
-### Backlog lock usage
-
-For `acquire` and `exec`, `--purpose` accepts `claim`, `outcome`, `release`, `complete` (default), `decompose`, or `groom`.
-Use `decompose` for issue splits and `groom` for backlog grooming. The dry-run preview and lock commit record the selected purpose.
+Replace `./tools/backlog-lock` in scripts and shell aliases with [`fabrica backlog lock`](../docs/cli.md#fabrica-backlog-lock) or `./tools/cli backlog lock` from source. Keep the action and options, including `lock` (acquire), `unlock` (release) and `with-lock` (exec). The native CLI uses `gh` and the runner's lease implementation; no separate shell helper or `jq` is needed.
 
 ```bash
-# Inspect current lock state using the timfpark gh keyring profile
-./tools/backlog-lock status --gh-user timfpark
-
-# Preview lock acquisition without modifying GitHub
-./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2 --dry-run
-
-# Acquire, verify pre-write fencing, and safely release the lock
-./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2
-./tools/backlog-lock verify --gh-user timfpark
-./tools/backlog-lock release --gh-user timfpark
-
-# Run a Backlog Issue edit inside a lock with automatic SHA-checked release
-./tools/backlog-lock exec --gh-user timfpark --purpose complete --issue 2 -- \
-  gh issue edit 1 --body-file /tmp/backlog.md
+./tools/cli backlog lock status --repo timfpark/fabrica --gh-user timfpark
+./tools/cli backlog lock acquire --repo timfpark/fabrica --gh-user timfpark --purpose groom --dry-run
 ```
+
+Build first, before starting the short lease. Follow the [manual edit procedure](../docs/operations.md#manual-backlog-edits), including pre-write fencing and post-write verification.
 
 ## `tools/cli`
 

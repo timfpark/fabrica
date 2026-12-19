@@ -51,7 +51,7 @@ The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-
 
 ### Verify Backlog dependencies
 
-On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Projects v2 has no issue-table migration.
+On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](./cli.md#fabrica-backlog-lock). Projects v2 has no issue-table migration.
 
 With Issues write access, answer `yes` at the separate [onboarding prompt](./cli.md#fabrica-onboard). In `merged` mode you can instead enter `skip` and continue. Keep the Markdown prerequisites: this operation neither switches sources nor removes existing links. If the plan changes, review a new preview. For `FAILED` or `UNVERIFIED` pairs, inspect the dependent issue's **Blocked by** list, restore read and write access as needed and rerun. Confirmed changes are not rolled back.
 
@@ -345,13 +345,30 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
 
 After governance verification, `fabrica onboard` lists both default pools. For a new pool, enter `Alejandro,Beatriz,Carlos` and confirm the registrations, including the shared read-only App. To reuse a subset, choose the existing pool and enter just those names, such as `Alejandro,Carlos,Fernanda`. Review target access before confirming any browser steps. Add only the target without removing other repositories. If interrupted, finish pending installations and rerun with the same pool and names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first.
 
-With [isolated Copilot authentication](#decoupled-copilot-cli-authentication) configured, onboarding rechecks the merged configuration, owner eligibility, effective protection and pinned Backlog table, then runs online doctor for each selected identity. If any required check fails, no launch blocks are printed. For a Backlog schema error, repair the [table](./adrs/0004-backlog-schema-parser-and-lock-protocol.md) under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Correct the named App's access, local tools or Copilot settings as reported. Have an administrator reconcile any policy drift. Rerun `fabrica onboard` from the original checkout, not from a shared agent checkout.
+With [isolated Copilot authentication](#decoupled-copilot-cli-authentication) configured, onboarding rechecks the merged configuration, owner eligibility, effective protection and pinned Backlog table, then runs online doctor for each selected identity. If any required check fails, no launch blocks are printed. For a Backlog schema error, repair the [table](./adrs/0004-backlog-schema-parser-and-lock-protocol.md) under the [Backlog lock](./cli.md#fabrica-backlog-lock). Correct the named App's access, local tools or Copilot settings as reported. Have an administrator reconcile any policy drift. Rerun `fabrica onboard` from the original checkout, not from a shared agent checkout.
 
 ### Launch and queue the first issue
 
 Wait for **Launch ready**. In separate clean terminals on the same host, run one printed block per selected identity. Install `fabrica` on `PATH` and configure Git for HTTPS clone access to private repositories first. Each block creates a new, unique directory under `$HOME`, even on repeat execution. Never point two agents at one checkout. The blocks carry the verified App IDs, absolute key paths and selected peers only. They export the dedicated `COPILOT_HOME` or require a separately supplied `COPILOT_GITHUB_TOKEN`. Do not reload the full pool environment over the selection.
 
-Onboarding does not start agents or enqueue issues. Open a work item, review its acceptance criteria and remove `needs-triage` when ready. Follow the [Backlog lock protocol](../tools/README.md#toolsbacklog-lock) to insert a row in priority order in the linked pinned Backlog. For example, for unblocked issue 42 add `| 42 | #42 Update CLI help | cli | | Ready for implementation | None |`. Leave `Owner` blank and list real prerequisite issue references instead of `None` when applicable.
+Onboarding does not start agents or enqueue issues. Open a work item, review its acceptance criteria and remove `needs-triage` when ready. Follow the [Backlog lock protocol](./cli.md#fabrica-backlog-lock) to insert a row in priority order in the linked pinned Backlog. For example, for unblocked issue 42 add `| 42 | #42 Update CLI help | cli | | Ready for implementation | None |`. Leave `Owner` blank and list real prerequisite issue references instead of `None` when applicable.
+
+### Manual Backlog edits
+
+Use [`fabrica backlog lock`](./cli.md#fabrica-backlog-lock) for **every** manual or scripted Backlog Issue edit. The native CLI uses the existing runner lease; no onboarding changes are needed. From source use `./tools/cli backlog lock` and build before acquiring. Verify the target and authorized `gh` profile with `status` and a dry run first:
+
+```bash
+fabrica backlog lock status --repo example/demo --gh-user operator
+fabrica backlog lock acquire --repo example/demo --gh-user operator --purpose groom --issue 42 --dry-run
+```
+
+1. Remove `--dry-run` to acquire. Keep the returned SHA. Use the same repository and identity for every step, including issue reads and writes. `--gh-user` does not switch your shell's active `gh` user.
+2. Re-read the pinned Backlog Issue under the lease. Recheck owners and prerequisites and patch only the intended cells on that fresh body.
+3. Run `fabrica backlog lock verify -R example/demo -u operator --sha "$lock_sha"` with the SHA from step 1 immediately before saving. On failure, **abort**. Never reuse an old body after reacquiring.
+4. Re-read the issue after the write and verify the intended changes and surrounding rows. Reconcile concurrent edits against fresh state, never by blindly replaying the save.
+5. Even on error, run `fabrica backlog lock release -R example/demo -u operator --sha "$lock_sha"` for your own acquisition only.
+
+For automation, `fabrica backlog lock exec -R example/demo -u operator --purpose groom -- ./reviewed-edit-script` handles acquisition and cleanup. The script must perform steps 2–4, using `fabrica backlog lock verify --repo "$GH_REPO" --sha "$FABRICA_BACKLOG_LOCK_SHA"` immediately before each write. Only run trusted scripts: the child receives the selected identity.
 
 ### Manual identity setup
 

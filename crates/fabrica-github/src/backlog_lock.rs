@@ -16,6 +16,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub mod manual;
+
 const MAX_STALE_OR_RACE_RETRIES: u32 = 3;
 
 /// Pluggable runtime hooks for sleep, jitter, clock fallback, and UUID generation,
@@ -51,6 +53,9 @@ impl LockRuntime for SystemLockRuntime {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
+    #[error("GitHub response missing a valid Date header; cannot determine lease TTL")]
+    MissingServerDate,
+
     #[error("GitHub API error during lock operation: {0}")]
     Gh(#[from] GhError),
 
@@ -132,6 +137,7 @@ pub struct BacklogLockClient<'a, E: GhExecutor, R: LockRuntime = SystemLockRunti
     metrics: &'a dyn MetricsSinkPort,
     corr: CorrelationContext,
     runtime: R,
+    manual: bool,
     cached_tree_sha: Mutex<Option<String>>,
 }
 
@@ -188,6 +194,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             metrics,
             corr,
             runtime,
+            manual: false,
             cached_tree_sha: Mutex::new(None),
         }
     }
@@ -202,6 +209,39 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
 
     pub const fn runtime(&self) -> &R {
         &self.runtime
+    }
+
+    fn server_now(&self, date: Option<DateTime<Utc>>) -> Result<DateTime<Utc>, LockError> {
+        match date {
+            Some(now) => Ok(now),
+            None if self.manual => Err(LockError::MissingServerDate),
+            None => Ok(self.runtime.now_utc()),
+        }
+    }
+
+    async fn delete_ref(&self) -> Result<(), GhError> {
+        if self.manual {
+            // A retried DELETE would no longer be fenced by the last SHA check.
+            let endpoint = format!("/repos/{}/git/refs/{BACKLOG_LOCK_REF_PATH}", self.repo);
+            match self
+                .gh
+                .write_git_ref_once("DELETE", &endpoint, None)
+                .await?
+            {
+                204 | 404 => {}
+                status_code => {
+                    return Err(GhError::ApiStatus {
+                        status_code,
+                        message: "could not delete Backlog lock".into(),
+                    });
+                }
+            }
+        } else {
+            self.gh
+                .delete_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn resolve_tree_sha(&self) -> Result<String, GhError> {
@@ -306,7 +346,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                         });
                     };
 
-                    let server_now = lookup.server_date.unwrap_or_else(|| self.runtime.now_utc());
+                    let server_now = self.server_now(lookup.server_date)?;
                     let existing_commit = self.gh.get_git_commit(&self.repo, &existing_sha).await?;
 
                     let parsed_meta =
@@ -343,10 +383,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                             .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
                             .await?;
                         if recheck.sha.as_deref() == Some(existing_sha.as_str()) {
-                            let _ = self
-                                .gh
-                                .delete_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-                                .await?;
+                            self.delete_ref().await?;
                             self.emit_lock_stale_deleted(
                                 &stale_lock_id,
                                 &holder_name,
@@ -414,7 +451,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             .gh
             .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
             .await?;
-        let server_now = lookup.server_date.unwrap_or_else(|| self.runtime.now_utc());
+        let server_now = self.server_now(lookup.server_date)?;
 
         match evaluate_pre_write_fencing(
             lookup.sha.as_deref(),
@@ -466,10 +503,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
             .get_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
             .await?;
         let verified = if lookup.sha.as_deref() == Some(lease.lock_sha.as_str()) {
-            let _ = self
-                .gh
-                .delete_git_ref(&self.repo, BACKLOG_LOCK_REF_PATH)
-                .await?;
+            self.delete_ref().await?;
             true
         } else {
             self.emit_ownership_lost(&lease, lookup.sha.as_deref(), "release", None);
