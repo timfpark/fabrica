@@ -16,6 +16,10 @@ but is not an automatically loaded `*.instructions.md` file.
   decisions. Do not design shims for schemas that were never implemented.
 * **Prefer native GitHub and Actions features** over duplicating execution,
   ordering, or orchestration in the outer runner.
+* **Backlog selection:** For departures from human priority, review
+  eligibility, the shared queue-age limit, claim rollback and the
+  merge-rate comparison against [ADR 0035](../../docs/adrs/0035-subsystem-aware-backlog-selection.md).
+  Require human sign-off before changing that boundary.
 * **Keep `Accepted` decisions immediately usable.** Every accepted follow-up
   becomes backlog work. Defer speculative extensions explicitly and avoid
   dependencies on unsettled decisions. Use `Proposed` for exploratory designs.

@@ -33,7 +33,6 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
-| Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  |
 | Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
 | Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            |
 
@@ -84,39 +83,16 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 `tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Invoke `fabrica pool` (or `./tools/cli pool`) directly instead; see the [`fabrica pool` CLI reference](../docs/cli.md#fabrica-pool) for all subcommands, flags, and examples.
 
-## `tools/backlog-lock`
+## Backlog lock migration
 
-`tools/backlog-lock` deterministically manages the central Backlog Issue Git-ref lease (`refs/fabrica/locks/backlog`) per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md):
-
-* `status`: inspects current lock state (`unlocked`, `locked`, or `expired`), holder, metadata, and GitHub server-clock expiry without modifying GitHub.
-* `acquire` (alias `lock`): creates a canonical ADR 0004 orphan lock commit reusing the default branch tree, atomically creates `refs/fabrica/locks/backlog`, applies equal-jitter exponential backoff on contention, cleans up expired locks using jittered SHA re-checks, and records the lock SHA in `<git-common-dir>/fabrica-backlog-lock.json`.
-* `verify`: runs the ADR 0004 pre-write ownership and remaining-TTL fencing check (`object.sha == expected_sha` and `remaining_ttl >= --min-remaining-ttl`).
-* `release` (alias `unlock`): performs safe SHA-checked release, deleting `refs/fabrica/locks/backlog` only when it still points to the expected lock commit SHA.
-* `exec` (alias `with-lock`): acquires the lock, executes a command with matching `gh` auth and `FABRICA_BACKLOG_LOCK_*` environment variables, and always performs safe SHA-checked release on exit or interruption.
-
-### Backlog lock prerequisites
-
-* `bash`, `git` (when resolving the repository from a remote), `gh`, and `jq`
-* A GitHub identity with `Contents: write` (for `refs/fabrica/locks/backlog`) and `Issues: write` (for Backlog Issue edits); pass `--gh-user <login>` (for example, `--gh-user timfpark`) or set `FABRICA_BACKLOG_GH_USER=<login>` to authenticate through a stored `gh` keyring profile when `GH_TOKEN` lacks `Issues: write`
-
-### Backlog lock usage
+Replace `./tools/backlog-lock` in scripts and shell aliases with [`fabrica backlog lock`](../docs/cli.md#fabrica-backlog-lock) or `./tools/cli backlog lock` from source. Keep the action and options, including `lock` (acquire), `unlock` (release) and `with-lock` (exec). The native CLI uses `gh` and the runner's lease implementation; no separate shell helper or `jq` is needed.
 
 ```bash
-# Inspect current lock state using the timfpark gh keyring profile
-./tools/backlog-lock status --gh-user timfpark
-
-# Preview lock acquisition without modifying GitHub
-./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2 --dry-run
-
-# Acquire, verify pre-write fencing, and safely release the lock
-./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2
-./tools/backlog-lock verify --gh-user timfpark
-./tools/backlog-lock release --gh-user timfpark
-
-# Run a Backlog Issue edit inside a lock with automatic SHA-checked release
-./tools/backlog-lock exec --gh-user timfpark --purpose complete --issue 2 -- \
-  gh issue edit 1 --body-file /tmp/backlog.md
+./tools/cli backlog lock status --repo timfpark/fabrica --gh-user timfpark
+./tools/cli backlog lock acquire --repo timfpark/fabrica --gh-user timfpark --purpose groom --dry-run
 ```
+
+Build first, before starting the short lease. Follow the [manual edit procedure](../docs/operations.md#manual-backlog-edits), including pre-write fencing and post-write verification.
 
 ## `tools/cli`
 
@@ -270,7 +246,7 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
    * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file. `ADR` must be the first column. `Subsystems` and `Status` can appear in either order anywhere after it. Each required header must occur exactly once. Escaped pipes (`\|`) stay inside their cells.
    * **Subsystem parity:** the ADR's nonempty YAML `subsystems` list and the `Subsystems` cell in its index row must contain the same tags, in any order. Each block list item or quoted flow list item is one tag, even if it contains a comma. Errors identify missing and unexpected tags.
    * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
-8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture, Rust command selection and launcher builds (skipped when explicit Markdown path arguments are passed).
+8. Runs executable tool self-test scripts in `tools/tests/*.sh` covering guides, relative Markdown links, workspace READMEs, ADR integrity, crate architecture, backlog lock purposes, Rust command selection and launcher builds (skipped when explicit Markdown path arguments are passed).
 9. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
 10. Runs Rust checks when `Cargo.toml` is present, unless `--skip-rust` or explicit Markdown paths are passed:
     * Checks formatting with `cargo fmt --all -- --check`.

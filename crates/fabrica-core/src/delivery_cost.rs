@@ -1,7 +1,7 @@
 //! ADR 0032: delivery economics use the merge clock, not the activity clock.
 
 use crate::stage::{Stage, StageId};
-use crate::telemetry::{DEFAULT_WORKFLOW, LogRecord, events};
+use crate::telemetry::{CopilotUsage, DEFAULT_WORKFLOW, LogRecord, events};
 use crate::telemetry_api::{
     AgentIssueRole, IssueLifecycleSummary, MAX_TOPOLOGY_UNITS, SpanPassKind, TelemetryStoreError,
 };
@@ -112,16 +112,6 @@ pub struct DeliveryEvidence {
     pub events: Vec<LogRecord>,
 }
 
-#[must_use]
-pub fn measured_ai_credits(record: &LogRecord) -> Option<f64> {
-    record
-        .fields
-        .get("ai_credits")
-        .or_else(|| record.fields.get("credits"))
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-}
-
 #[derive(Default)]
 struct Invocation<'a> {
     started: Option<&'a LogRecord>,
@@ -149,7 +139,8 @@ impl<'a> Invocation<'a> {
             self.conflict |= previous.ts != record.ts
                 || previous.stage != record.stage
                 || model(previous) != model(record)
-                || measured_ai_credits(previous) != measured_ai_credits(record);
+                || CopilotUsage::event_credits(&previous.fields)
+                    != CopilotUsage::event_credits(&record.fields);
         } else {
             *slot = Some(record);
         }
@@ -287,7 +278,7 @@ impl DeliveryEvidence {
             let Some(event) = call.completed else {
                 continue;
             };
-            let Some(credits) = measured_ai_credits(event) else {
+            let Some(credits) = CopilotUsage::event_credits(&event.fields) else {
                 continue;
             };
             let role = event

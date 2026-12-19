@@ -10,7 +10,7 @@ use fabrica_core::telemetry_api::{
     TimelinePhaseBreakdown, decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) fn stored_issue_breakdown(
@@ -38,34 +38,6 @@ pub(crate) fn stored_issue_breakdown(
         runner_events,
         github_events,
     })
-}
-
-pub(crate) async fn for_each_issue_lifecycle<S: TelemetryStore + ?Sized>(
-    store: &S,
-    query: &IssuesQuery,
-    page_size: usize,
-    mut visit: impl FnMut(IssueLifecycleSummary),
-) -> Result<(), TelemetryStoreError> {
-    let mut pagination = PaginationQuery {
-        limit: Some(page_size),
-        cursor: None,
-    };
-    let mut seen = HashSet::new();
-    loop {
-        let page = store.list_issue_lifecycles(query, &pagination).await?;
-        for lifecycle in page.issues {
-            visit(lifecycle);
-        }
-        let Some(next) = page.next_cursor else {
-            return Ok(());
-        };
-        if next.trim().is_empty() || !seen.insert(next.clone()) {
-            return Err(TelemetryStoreError::Query(
-                "issue lifecycle pagination returned an empty or repeated cursor".into(),
-            ));
-        }
-        pagination.cursor = Some(next);
-    }
 }
 
 /// Read-only query service for `GET /v1/issues` and `GET /v1/issues/{issue_number}/timeline`
@@ -327,9 +299,7 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .get(event_fields::DURATION_MS)
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let ai_credits = fabrica_core::delivery_cost::measured_ai_credits(rec);
-        let input_tokens = rec.fields.get("input_tokens").and_then(Value::as_u64);
-        let output_tokens = rec.fields.get("output_tokens").and_then(Value::as_u64);
+        let usage = crate::copilot_usage::decode(&rec.fields);
 
         let entry =
             by_key
@@ -352,15 +322,15 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
                 });
         entry.invocations = entry.invocations.saturating_add(1);
         entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
-        if let Some(credits) = ai_credits {
+        if let Some(credits) = usage.ai_credits {
             entry.total_ai_credits += credits;
             entry.measured_ai_credits = entry.measured_ai_credits.saturating_add(1);
         }
-        if let Some(tokens) = input_tokens {
+        if let Some(tokens) = usage.input_tokens {
             entry.total_input_tokens = entry.total_input_tokens.saturating_add(tokens);
             entry.measured_input_tokens = entry.measured_input_tokens.saturating_add(1);
         }
-        if let Some(tokens) = output_tokens {
+        if let Some(tokens) = usage.output_tokens {
             entry.total_output_tokens = entry.total_output_tokens.saturating_add(tokens);
             entry.measured_output_tokens = entry.measured_output_tokens.saturating_add(1);
         }

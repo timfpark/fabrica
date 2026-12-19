@@ -1,12 +1,12 @@
+use crate::lifecycle_queries;
 use crate::merges::{MergedPrKey, MergedPrs};
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
-    AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary, AgentsSummaryResponse,
-    FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery, PaginationQuery,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status,
-    compute_fleet_liveness,
+    AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
+    IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -89,20 +89,6 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
         Self { store }
     }
 
-    // A human merge can occur long after the author's last event. Bound merges by
-    // lifecycle recency, independently of the participation window used for work history.
-    async fn merged_issues(
-        &self,
-        range: TimeRangeQuery,
-    ) -> Result<Vec<IssueLifecycleSummary>, TelemetryStoreError> {
-        let query = IssuesQuery {
-            role: range.agent.as_ref().map(|_| AgentRoleFilter::Author),
-            range,
-            statuses: vec![IssueLifecycleStatus::Merged],
-        };
-        crate::kpis::collect_all_issue_lifecycles(&*self.store, &query).await
-    }
-
     /// Returns the cross-repo (when `query.repo` is `None`) or single-repo agent roster
     /// grouped by unique agent identity with rolled-up liveness and activity totals.
     pub async fn list_agents(
@@ -175,7 +161,8 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             acc.observe_seen(rec.ts);
             match rec.event.as_str() {
                 events::COPILOT_COMPLETED => {
-                    acc.total_ai_credits += extract_ai_credits(&rec.fields);
+                    let usage = crate::copilot_usage::decode(&rec.fields);
+                    acc.total_ai_credits += usage.ai_credits.unwrap_or(0.0);
                 }
                 events::REVIEW_SUBMITTED => {
                     acc.reviews_submitted = acc.reviews_submitted.saturating_add(1);
@@ -191,7 +178,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
-        let merged = self.merged_issues(effective_query).await?;
+        let merged = lifecycle_queries::merged(&*self.store, effective_query).await?;
         let keys = merged
             .iter()
             .map(|lc| (lc.repo.clone(), lc.issue_number))
@@ -356,12 +343,13 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             repo_acc.observe_seen(rec.ts);
             match rec.event.as_str() {
                 events::COPILOT_COMPLETED => {
-                    repo_acc.total_ai_credits += extract_ai_credits(&rec.fields);
-                    if let Some(inp) = rec.fields.get("input_tokens").and_then(Value::as_u64) {
+                    let usage = crate::copilot_usage::decode(&rec.fields);
+                    repo_acc.total_ai_credits += usage.ai_credits.unwrap_or(0.0);
+                    if let Some(inp) = usage.input_tokens {
                         repo_acc.total_input_tokens =
                             repo_acc.total_input_tokens.saturating_add(inp);
                     }
-                    if let Some(out) = rec.fields.get("output_tokens").and_then(Value::as_u64) {
+                    if let Some(out) = usage.output_tokens {
                         repo_acc.total_output_tokens =
                             repo_acc.total_output_tokens.saturating_add(out);
                     }
@@ -408,7 +396,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
-        for lc in self.merged_issues(effective_query).await? {
+        for lc in lifecycle_queries::merged(&*self.store, effective_query).await? {
             repo_map
                 .entry(lc.repo.clone())
                 .or_default()
@@ -527,15 +515,6 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
 
 fn normalize_filter(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn extract_ai_credits(fields: &serde_json::Map<String, Value>) -> f64 {
-    fields
-        .get("ai_credits")
-        .or_else(|| fields.get("credits"))
-        .and_then(Value::as_f64)
-        .filter(|credits| credits.is_finite() && *credits >= 0.0)
-        .unwrap_or(0.0)
 }
 
 #[cfg(test)]

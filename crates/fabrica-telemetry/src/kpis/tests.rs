@@ -1,12 +1,114 @@
-use super::*;
+use super::KpisQueryService;
 use crate::test_support::{InMemoryTelemetryStore, dt};
+use chrono::{DateTime, Duration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, LogRecord, RunnerState, compute_issue_trace_id, event_fields,
+    events,
 };
-use fabrica_core::telemetry_api::{AgentFleetStateRecord, AgentIssueRole, IssueParticipantRecord};
-use serde_json::{Map, json};
+use fabrica_core::telemetry_api::{
+    ActiveWorkSummary, AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture,
+    DurationDistribution, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, RepoConwipCapacity, TelemetryStore,
+    TelemetryStoreError, ThroughputQuery, TimeRangeQuery, compute_duration_distribution,
+};
+use serde_json::{Map, Value, json};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct LifecycleSpy {
+    inner: Arc<InMemoryTelemetryStore>,
+    requests: Mutex<Vec<(IssuesQuery, bool)>>,
+    fail_capacity_page: bool,
+}
+
+impl TelemetryStore for LifecycleSpy {
+    fabrica_core::delegate_telemetry_store!(self => self.inner, except: [list_issue_lifecycles]);
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a IssuesQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        assert!(pagination.limit.is_some_and(|limit| limit > 0));
+        let continuation = pagination.cursor.is_some();
+        self.requests
+            .lock()
+            .unwrap()
+            .push((query.clone(), continuation));
+        Box::pin(async move {
+            if self.fail_capacity_page && continuation && query.range.agent.is_none() {
+                return Err(TelemetryStoreError::Query(
+                    "capacity page unavailable".into(),
+                ));
+            }
+            self.inner
+                .list_issue_lifecycles(
+                    query,
+                    &PaginationQuery {
+                        limit: Some(1),
+                        cursor: pagination.cursor.clone(),
+                    },
+                )
+                .await
+        })
+    }
+}
+
+impl LifecycleSpy {
+    fn assert_scopes(
+        &self,
+        range: &TimeRangeQuery,
+        merged_pages: usize,
+        live_pages: usize,
+        capacity_pages: usize,
+    ) {
+        let role = range.agent.as_ref().map(|_| AgentRoleFilter::Author);
+        let merged = IssuesQuery {
+            range: range.clone(),
+            statuses: vec![IssueLifecycleStatus::Merged],
+            role,
+        };
+        let live = IssuesQuery {
+            range: TimeRangeQuery {
+                from: None,
+                to: None,
+                ..range.clone()
+            },
+            statuses: vec![
+                IssueLifecycleStatus::InProgress,
+                IssueLifecycleStatus::AwaitingReview,
+                IssueLifecycleStatus::AwaitingHumanMerge,
+                IssueLifecycleStatus::Escalated,
+            ],
+            role,
+        };
+        let mut capacity = live.clone();
+        capacity.range.agent = None;
+        capacity.role = None;
+        let requests = std::mem::take(&mut *self.requests.lock().unwrap());
+        assert_eq!(requests.len(), merged_pages + live_pages + capacity_pages);
+        for (scope, pages) in [
+            (merged, merged_pages),
+            (live, live_pages),
+            (capacity, capacity_pages),
+        ] {
+            if pages > 0 {
+                let cursors: Vec<_> = requests
+                    .iter()
+                    .filter(|(query, _)| query == &scope)
+                    .map(|(_, continuation)| *continuation)
+                    .collect();
+                assert_eq!(
+                    cursors,
+                    (0..pages).map(|p| p > 0).collect::<Vec<_>>(),
+                    "{scope:?}"
+                );
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn make_event(
@@ -114,8 +216,8 @@ fn make_merged_lifecycle(
 
 #[tokio::test]
 async fn empty_window_returns_zeroed_kpis_and_none_per_merge_ratios() {
-    let store = Arc::new(InMemoryTelemetryStore::new());
-    let service = KpisQueryService::new(store);
+    let store = Arc::new(LifecycleSpy::default());
+    let service = KpisQueryService::new(store.clone());
 
     let summary = service
         .get_kpis_summary(&TimeRangeQuery::default(), dt("2026-12-12T12:00:00Z"))
@@ -135,6 +237,136 @@ async fn empty_window_returns_zeroed_kpis_and_none_per_merge_ratios() {
     assert_eq!(summary.active_conwip, 0);
     assert_eq!(summary.backlog_row_malformed_count, 0);
     assert_eq!(summary.backlog_prerequisite_anomaly_count, 0);
+    store.assert_scopes(&TimeRangeQuery::default(), 1, 1, 0);
+}
+
+#[tokio::test]
+async fn summary_pages_windowed_merges_and_live_work_with_distinct_author_and_capacity_scopes() {
+    let store = Arc::new(LifecycleSpy::default());
+    let service = KpisQueryService::new(store.clone());
+    let unpaged = KpisQueryService::new(store.inner.clone());
+    let from = dt("2026-12-12T12:00:00Z");
+    let to = from + Duration::hours(1);
+    let old = from - Duration::days(2);
+    let repo = "octo/alpha";
+    let mut first = make_merged_lifecycle(repo, 1, "a", from, None, 100, 80, 0);
+    first.updated_at = to + Duration::hours(1);
+    first.total_ai_credits = 3.0;
+    let mut prior = make_merged_lifecycle(repo, 3, "a", old, None, 100, 80, 0);
+    prior.total_ai_credits = 100.0;
+    let mut review = make_active_lifecycle(repo, 4, "b", IssueLifecycleStatus::AwaitingReview, old);
+    review.active_agent_execution_ms = 42;
+    store
+        .upsert_issue_participants(&[IssueParticipantRecord {
+            repo: repo.into(),
+            issue_number: 4,
+            issue_trace_id: review.issue_trace_id.clone(),
+            agent: "a".into(),
+            role: AgentIssueRole::Author,
+            first_seen_at: old,
+            last_seen_at: old,
+        }])
+        .await
+        .unwrap();
+    for row in [
+        first,
+        make_merged_lifecycle(repo, 2, "a", to, Some(old), 200, 160, 0),
+        prior,
+        review,
+        make_active_lifecycle(repo, 5, "b", IssueLifecycleStatus::AwaitingHumanMerge, old),
+        make_active_lifecycle(repo, 6, "a", IssueLifecycleStatus::Escalated, old),
+        make_merged_lifecycle(repo, 7, "b", to, None, 100, 80, 0),
+        make_active_lifecycle("octo/beta", 4, "a", IssueLifecycleStatus::InProgress, old),
+        make_merged_lifecycle("octo/beta", 1, "a", from, None, 100, 80, 0),
+    ] {
+        store.upsert_issue_lifecycle(&row).await.unwrap();
+    }
+    // Completion time, not the older merge time, selects this author's follow-up evidence.
+    store
+        .ingest_events(&[make_event(
+            "reconciled",
+            repo,
+            "reconciler",
+            events::ISSUE_COMPLETED_RECONCILED,
+            Some(3),
+            None,
+            to,
+            Map::new(),
+        )])
+        .await
+        .unwrap();
+    let window = TimeRangeQuery {
+        from: Some(from),
+        to: Some(to),
+        ..Default::default()
+    };
+    let all = service.get_kpis_summary(&window, to).await.unwrap();
+    assert_eq!(all, unpaged.get_kpis_summary(&window, to).await.unwrap());
+    assert_eq!(all.merged_prs, 4);
+    assert_eq!(all.active_work.issue_count, 4);
+    assert_eq!(all.active_conwip, 3);
+    assert_eq!(all.conwip_capacity.repos_total, 2);
+    store.assert_scopes(&window, 4, 4, 0);
+
+    let slice = TimeRangeQuery {
+        repo: Some(repo.into()),
+        agent: Some("a".into()),
+        ..window
+    };
+    let scoped = service.get_kpis_summary(&slice, to).await.unwrap();
+    assert_eq!(scoped, unpaged.get_kpis_summary(&slice, to).await.unwrap());
+    assert_eq!(scoped.merged_prs, 2);
+    assert_eq!(scoped.human_merged_prs, 1);
+    assert_eq!(scoped.lead_time_ms.count, 2);
+    assert_eq!(scoped.credits_per_merge, Some(1.5));
+    assert_eq!(scoped.followups.completions, 1);
+    assert_eq!(
+        scoped.active_work,
+        ActiveWorkSummary {
+            issue_count: 2,
+            in_progress_count: 1,
+            escalated_count: 1,
+            total_active_agent_execution_ms: 42,
+            ..Default::default()
+        }
+    );
+    assert_eq!(scoped.active_conwip, 1);
+    assert_eq!(
+        scoped.conwip_capacity.repos,
+        [all.conwip_capacity.repos[0].clone()]
+    );
+    store.assert_scopes(&slice, 2, 2, 3);
+}
+
+#[tokio::test]
+async fn summary_propagates_later_capacity_page_failure_instead_of_partial_totals() {
+    let store = Arc::new(LifecycleSpy {
+        fail_capacity_page: true,
+        ..Default::default()
+    });
+    let now = dt("2026-12-12T12:00:00Z");
+    for n in 1..=2 {
+        store
+            .upsert_issue_lifecycle(&make_active_lifecycle(
+                "octo/alpha",
+                n,
+                "b",
+                IssueLifecycleStatus::InProgress,
+                now,
+            ))
+            .await
+            .unwrap();
+    }
+    let query = TimeRangeQuery {
+        agent: Some("a".into()),
+        ..Default::default()
+    };
+    let err = KpisQueryService::new(store.clone())
+        .get_kpis_summary(&query, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TelemetryStoreError::Query(msg) if msg == "capacity page unavailable"));
+    store.assert_scopes(&query, 1, 1, 2);
 }
 
 #[tokio::test]
@@ -970,6 +1202,83 @@ async fn pr_only_reconciled_merges_preserve_distinct_issue_and_event_keys() {
         .unwrap();
     assert_eq!(summary.merged_prs, 5);
     assert_eq!(summary.human_merged_prs, 5);
+}
+
+#[tokio::test]
+async fn peer_evidence_changes_attribution_without_adding_raw_events_to_throughput() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let now = dt("2026-12-14T12:00:00Z");
+    let repo = "octo/alpha";
+    let author = "author";
+    let mut merged = make_merged_lifecycle(repo, 1, author, now, None, 1000, 600, 0);
+    merged.merged_by = Some("peer".into());
+    merged.total_ai_credits = 8.0;
+    store.upsert_issue_lifecycle(&merged).await.unwrap();
+
+    let mut peer = make_event(
+        "peer",
+        repo,
+        "peer",
+        events::PR_MERGED,
+        None,
+        None,
+        now + Duration::seconds(1),
+        Map::new(),
+    );
+    peer.issue_trace_id = Some(merged.issue_trace_id.clone());
+    store
+        .ingest_events(&[
+            peer,
+            make_event(
+                "unmatched",
+                repo,
+                author,
+                events::PR_MERGED_RECONCILED,
+                None,
+                Some(202),
+                now,
+                Map::new(),
+            ),
+            make_event(
+                "unmeasured",
+                repo,
+                author,
+                events::COPILOT_COMPLETED,
+                Some(1),
+                None,
+                now,
+                Map::new(),
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let service = KpisQueryService::new(store);
+    let range = TimeRangeQuery {
+        repo: Some(repo.into()),
+        agent: Some(author.into()),
+        from: Some(now - Duration::hours(1)),
+        to: Some(now),
+    };
+    let summary = service.get_kpis_summary(&range, now).await.unwrap();
+    assert_eq!((summary.merged_prs, summary.human_merged_prs), (2, 1));
+    // Even a completion without measurements suppresses lifecycle spend fallback.
+    assert_eq!(summary.credits_per_merge, Some(0.0));
+    let series = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                repo: range.repo,
+                agent: range.agent,
+                from: range.from,
+                to: range.to,
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.total_merged_prs, 1);
+    assert_eq!(series.total_human_merged_prs, 0);
 }
 
 #[tokio::test]
@@ -1902,6 +2211,25 @@ async fn execution_diagnostics_follow_tracked_merges_not_the_spend_window() {
     assert_eq!(pb.active_agent_execution_ms.count, 2);
     assert_eq!(pb.copilot_llm_ms, compute_duration_distribution(&[80, 0]));
     assert_eq!(pb.local_checks_ms, compute_duration_distribution(&[40]));
+}
+
+#[test]
+fn first_pass_distribution_subtracts_rework_before_ranking_merges() {
+    use super::phases::PhaseSamples;
+
+    let now = dt("2026-12-14T12:00:00Z");
+    let long = make_merged_lifecycle("octo/alpha", 1, "author", now, None, 1000, 600, 290);
+    let short = make_merged_lifecycle("octo/alpha", 2, "author", now, None, 1000, 200, 0);
+    let mut samples = PhaseSamples::default();
+    for lc in [&long, &short] {
+        samples.record(lc, lc.into());
+    }
+    let phases = samples.wall_clock();
+    // The longest execution has the shortest first pass: 300 - 290 vs. 100 - 0.
+    assert_eq!(
+        phases.first_pass_active_agent_execution_ms,
+        compute_duration_distribution(&[10, 100])
+    );
 }
 
 #[tokio::test]

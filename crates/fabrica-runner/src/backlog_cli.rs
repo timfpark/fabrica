@@ -1,12 +1,15 @@
-use crate::cli::{BacklogArgs, BacklogCommand, BacklogSyncDependenciesArgs};
+use crate::cli::{
+    BacklogArgs, BacklogCommand, BacklogLockArgs, BacklogSyncDependenciesArgs, LockAction,
+};
 use crate::config_loader::{load_config, resolve_matching_repo_root};
 use crate::doctor::{AgentAppEnvConfig, parse_origin_remote_repo, resolve_agent_app_env};
 use fabrica_core::backlog::{SyncDependenciesReport, SyncDependenciesSummary};
-use fabrica_core::config::CliOverrides;
+use fabrica_core::config::{CliOverrides, LocksConfig};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree::resolve_repo_root;
 use fabrica_github::app::AgentAppTokenProvider;
 use fabrica_github::backlog::sync_backlog_dependencies;
+use fabrica_github::backlog_lock::manual::{ManualLock, Operation};
 use fabrica_github::gh::GhClient;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,8 +17,63 @@ use std::sync::{Arc, RwLock};
 
 pub async fn handle_backlog(args: &BacklogArgs) -> ExitCode {
     match &args.command {
+        BacklogCommand::Lock(lock) => handle_lock(lock).await,
         BacklogCommand::SyncDependencies(sync_args) => handle_sync_dependencies(sync_args).await,
     }
+}
+
+async fn handle_lock(args: &BacklogLockArgs) -> ExitCode {
+    let request = ManualLock {
+        operation: match &args.action {
+            LockAction::Status => Operation::Status,
+            LockAction::Acquire => Operation::Acquire,
+            LockAction::Verify => Operation::Verify,
+            LockAction::Release => Operation::Release,
+            LockAction::Exec { command } => Operation::Exec(command),
+        },
+        repo: args.repo.as_deref(),
+        remote: &args.remote,
+        gh_user: args.gh_user.as_deref(),
+        use_keyring: args.use_keyring,
+        purpose: args.purpose,
+        issue: args.issue,
+        locks: LocksConfig {
+            backlog_ttl_seconds: args.ttl,
+            max_acquire_attempts: args.max_attempts,
+            min_remaining_ttl_seconds: args.min_remaining_ttl,
+            ..Default::default()
+        },
+        sha: args.sha.as_deref(),
+        state_file: args.state_file.as_deref(),
+        dry_run: args.dry_run,
+    };
+    let mut redactor = SecretRedactor::new();
+    redactor.register_from_env(&[], |key| std::env::var(key).ok());
+    let (report, code) = match request.run(&mut redactor).await {
+        Ok(result) => result,
+        Err(err) => {
+            let message = redactor.redact(&err.to_string());
+            if args.json {
+                println!("{}", serde_json::json!({"error": message}));
+            } else {
+                eprintln!("fabrica backlog lock: {message}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        println!("{}", redactor.redact(&report.to_string()));
+    } else if let Some(fields) = report.as_object() {
+        for (key, value) in fields {
+            if !value.is_null() {
+                println!(
+                    "{key}: {}",
+                    redactor.redact(value.as_str().unwrap_or(&value.to_string()))
+                );
+            }
+        }
+    }
+    ExitCode::from(code)
 }
 
 async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCode {

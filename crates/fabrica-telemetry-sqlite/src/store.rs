@@ -1229,6 +1229,15 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move { self.with_conn(|conn| current_schema_version(conn)).await })
     }
 
+    fn active_evidence<'a>(
+        &'a self,
+        scope: &'a fabrica_core::active_throughput::ActiveScope,
+    ) -> BoxFuture<'a, Result<fabrica_core::active_throughput::ActiveEvidence, TelemetryStoreError>>
+    {
+        let scope = scope.clone();
+        Box::pin(self.with_conn(move |conn| crate::active::read(conn, &scope)))
+    }
+
     fn due_merge_ci<'a>(
         &'a self,
         repos: &'a [String],
@@ -1262,14 +1271,19 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| {
             let evidence = serde_json::to_string(&update.evidence).map_err(merge_ci_error)?;
             conn.execute(
-                "UPDATE merge_ci SET checked_at = ?3, next_check = ?4, evidence = ?5
+                "UPDATE merge_ci SET checked_at = ?3, next_check = ?4, evidence = ?5, ci_at = ?6
                  WHERE repo = ?1 AND pr_number = ?2 AND (checked_at IS NULL OR checked_at < ?3)",
                 params![
                     update.key.repo,
                     update.key.pr_number,
                     format_ts(update.checked_at),
                     update.next_check.map(format_ts),
-                    evidence
+                    evidence,
+                    update
+                        .evidence
+                        .delivery
+                        .as_ref()
+                        .map(|m| format_ts(m.merged_at))
                 ],
             )
             .map_err(merge_ci_error)?;
@@ -1371,6 +1385,7 @@ impl TelemetryStore for SqliteTelemetryStore {
 
                     resp.accepted += 1;
                     let seq = tx.last_insert_rowid();
+                    crate::active::project(&tx, seq, record)?;
                     if let Some(key) = MergeKey::from_record(record) {
                         enqueue_merge_ci(&tx, &key)?;
                     }
@@ -1809,6 +1824,13 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "failed upserting github_timeline_events row: {err}"
                         ))
                     })?;
+                    if fabrica_core::active_throughput::snapshot_pr(ev).is_some() {
+                        tx.execute("INSERT INTO delivery_snapshots (repo, pr_number, merged_at, actor, sha)
+                            VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (repo, pr_number) DO UPDATE SET
+                            merged_at = excluded.merged_at, actor = excluded.actor, sha = excluded.sha",
+                            params![ev.repo, pr_num, format_ts(ev.occurred_at), ev.actor, ev.merge_commit_sha])
+                            .map_err(merge_ci_error)?;
+                    }
                     if ev.is_provisional() {
                         tx.execute(SCHEDULE_REPAIR, params![ev.repo, ev.entity_type, entity_num])
                             .map_err(webhook_error)?;

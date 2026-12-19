@@ -51,7 +51,7 @@ The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-
 
 ### Verify Backlog dependencies
 
-On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Projects v2 has no issue-table migration.
+On a fresh repository the starter table is empty: expect no dependency prompt or writes. On upgrade, check the repository and Backlog number in the preview against `backlog.issue` or the unique open issue matching `backlog.label`. For each `WOULD_CREATE` pair such as `#11 <- #10`, confirm that #10 really blocks #11. Review skipped issue numbers and malformed table lines. Repair Markdown only under the [Backlog lock](./cli.md#fabrica-backlog-lock). Projects v2 has no issue-table migration.
 
 With Issues write access, answer `yes` at the separate [onboarding prompt](./cli.md#fabrica-onboard). In `merged` mode you can instead enter `skip` and continue. Keep the Markdown prerequisites: this operation neither switches sources nor removes existing links. If the plan changes, review a new preview. For `FAILED` or `UNVERIFIED` pairs, inspect the dependent issue's **Blocked by** list, restore read and write access as needed and rerun. Confirmed changes are not rolled back.
 
@@ -174,6 +174,11 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 
 Roll out [background reconciliation](./adrs/0026-concurrent-agent-execution-and-deterministic-reconciliation.md)
 in four steps. No additional daemon, database, webhook, permission or credential is needed.
+
+The [timfpark/fabrica configuration](../.fabrica/config.yml) requires all seven
+[CI jobs](../.github/workflows/ci.yml) for promotion and foreground review. Keep
+`reconciliation.ci` in sync when adding, removing or renaming jobs. Switching only
+`mode` to `observe` or `off` stops background promotion without relaxing the CI check.
 
 #### 1. Establish an off baseline
 
@@ -340,13 +345,30 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
 
 After governance verification, `fabrica onboard` lists both default pools. For a new pool, enter `Alejandro,Beatriz,Carlos` and confirm the registrations, including the shared read-only App. To reuse a subset, choose the existing pool and enter just those names, such as `Alejandro,Carlos,Fernanda`. Review target access before confirming any browser steps. Add only the target without removing other repositories. If interrupted, finish pending installations and rerun with the same pool and names to reuse saved registrations. If a key is lost, recover the existing App's key and pool record first.
 
-With [isolated Copilot authentication](#decoupled-copilot-cli-authentication) configured, onboarding rechecks the merged configuration, owner eligibility, effective protection and pinned Backlog table, then runs online doctor for each selected identity. If any required check fails, no launch blocks are printed. For a Backlog schema error, repair the [table](./adrs/0004-backlog-schema-parser-and-lock-protocol.md) under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Correct the named App's access, local tools or Copilot settings as reported. Have an administrator reconcile any policy drift. Rerun `fabrica onboard` from the original checkout, not from a shared agent checkout.
+With [isolated Copilot authentication](#decoupled-copilot-cli-authentication) configured, onboarding rechecks the merged configuration, owner eligibility, effective protection and pinned Backlog table, then runs online doctor for each selected identity. If any required check fails, no launch blocks are printed. For a Backlog schema error, repair the [table](./adrs/0004-backlog-schema-parser-and-lock-protocol.md) under the [Backlog lock](./cli.md#fabrica-backlog-lock). Correct the named App's access, local tools or Copilot settings as reported. Have an administrator reconcile any policy drift. Rerun `fabrica onboard` from the original checkout, not from a shared agent checkout.
 
 ### Launch and queue the first issue
 
 Wait for **Launch ready**. In separate clean terminals on the same host, run one printed block per selected identity. Install `fabrica` on `PATH` and configure Git for HTTPS clone access to private repositories first. Each block creates a new, unique directory under `$HOME`, even on repeat execution. Never point two agents at one checkout. The blocks carry the verified App IDs, absolute key paths and selected peers only. They export the dedicated `COPILOT_HOME` or require a separately supplied `COPILOT_GITHUB_TOKEN`. Do not reload the full pool environment over the selection.
 
-Onboarding does not start agents or enqueue issues. Open a work item, review its acceptance criteria and remove `needs-triage` when ready. Follow the [Backlog lock protocol](../tools/README.md#toolsbacklog-lock) to insert a row in priority order in the linked pinned Backlog. For example, for unblocked issue 42 add `| 42 | #42 Update CLI help | cli | | Ready for implementation | None |`. Leave `Owner` blank and list real prerequisite issue references instead of `None` when applicable.
+Onboarding does not start agents or enqueue issues. Open a work item, review its acceptance criteria and remove `needs-triage` when ready. Follow the [Backlog lock protocol](./cli.md#fabrica-backlog-lock) to insert a row in priority order in the linked pinned Backlog. For example, for unblocked issue 42 add `| 42 | #42 Update CLI help | cli | | Ready for implementation | None |`. Leave `Owner` blank and list real prerequisite issue references instead of `None` when applicable.
+
+### Manual Backlog edits
+
+Use [`fabrica backlog lock`](./cli.md#fabrica-backlog-lock) for **every** manual or scripted Backlog Issue edit. The native CLI uses the existing runner lease; no onboarding changes are needed. From source use `./tools/cli backlog lock` and build before acquiring. Verify the target and authorized `gh` profile with `status` and a dry run first:
+
+```bash
+fabrica backlog lock status --repo example/demo --gh-user operator
+fabrica backlog lock acquire --repo example/demo --gh-user operator --purpose groom --issue 42 --dry-run
+```
+
+1. Remove `--dry-run` to acquire. Keep the returned SHA. Use the same repository and identity for every step, including issue reads and writes. `--gh-user` does not switch your shell's active `gh` user.
+2. Re-read the pinned Backlog Issue under the lease. Recheck owners and prerequisites and patch only the intended cells on that fresh body.
+3. Run `fabrica backlog lock verify -R example/demo -u operator --sha "$lock_sha"` with the SHA from step 1 immediately before saving. On failure, **abort**. Never reuse an old body after reacquiring.
+4. Re-read the issue after the write and verify the intended changes and surrounding rows. Reconcile concurrent edits against fresh state, never by blindly replaying the save.
+5. Even on error, run `fabrica backlog lock release -R example/demo -u operator --sha "$lock_sha"` for your own acquisition only.
+
+For automation, `fabrica backlog lock exec -R example/demo -u operator --purpose groom -- ./reviewed-edit-script` handles acquisition and cleanup. The script must perform steps 2–4, using `fabrica backlog lock verify --repo "$GH_REPO" --sha "$FABRICA_BACKLOG_LOCK_SHA"` immediately before each write. Only run trusted scripts: the child receives the selected identity.
 
 ### Manual identity setup
 
@@ -627,6 +649,20 @@ curl -sf \
 Fleet's `outstanding_escalation_count` and optional `escalation` refer to work escalated by that agent in that repository, not necessarily its current task. An `unknown` state means evidence is insufficient; it does not count as outstanding. See [work-level escalations](../crates/fabrica-telemetry/README.md#work-level-escalations) for selection and live update rules.
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
+
+### Active throughput
+
+Use [Factory Metrics trends](../webapp/README.md#factory-metrics-trends) at `/kpis?window=30d&bucket=day&rolling=7d` or the read-authenticated `GET /v1/kpis/active-throughput?window=30d&bucket=day&rolling=7d` to compare output with measured execution. This [ADR 0032](./adrs/0032-delivery-efficiency-analytics.md) series appears alongside `/v1/kpis/throughput`, which counts lifecycle merges per elapsed unit with inclusive bounds and its existing fallbacks.
+
+* **Merges:** Count a feature delivery PR once per repository. Use the verified merge CI identity or GitHub PR snapshot for `merged_at`, never runner, close or update time. `unverified_merge_time` counts undated candidates across the selected repositories and author, outside the buckets. An exact runner match on PR, SHA and actor, the delivery owner's App bot or GitHub's merge queue establishes automation. A verified non-agent user counts as human. Missing or unresolved actors, including unrelated bots, remain `unknown_merger`. A handoff or escalation alone decides neither result.
+* **Activity:** Count recorded delivery execution when performed, including unsuccessful attempts, open work and peer reviews. Clip stage execution, Copilot calls and local checks to the interval and merge boundary. Exclude Stage 7, remote CI, queues, human waits, polling and idle time. Union overlapping milliseconds per agent across selected repositories, sum across agents and divide by 3,600,000. Author and reviewer hours can overlap. Two autonomous merges and one human merge over 90 and 30 active minutes yield one autonomous PR per active agent-hour.
+* **Coverage:** Use the summary or rolling point directly, never an average of bucket rates. Zero autonomous merges over measured positive hours yields zero. Zero hours, missing execution boundaries (including orphaned invocations) or GitHub-only deliveries without runner history withhold the ratio. Known hours remain visible. These are observed samples, not evidence of complete telemetry during outages.
+
+Omit `repo` for all repositories or pass one `owner/name`. `agent` is a contribution view, not a ranking: it selects authored merges and that agent's activity, including reviews. Only `feature_delivery` is supported. Model filters return `400` because overlapping work has no unique model-hour.
+
+Use `window=24h|7d|30d|90d` (default `7d`) or RFC 3339 `[from,to)` bounds, up to 90 days. UTC `bucket=hour|day|week|month` defaults to day. Weeks start Monday and months start on the first. `is_partial` marks clipped edges. `rolling=7d|30d` uses exact trailing days at each bucket end, returning null until the complete interval fits inside the read. More than 366 buckets returns `400`. If `truncated` is true, the 10,000-row budget was exceeded and totals are withheld. Narrow the scope.
+
+For drill-down, repeat the returned `from`, `to` and `revision` with the same filters and `samples=merges|activity|exclusions`. Use `sample_from` and `sample_to` for a bucket or rolling point. Activity contributors show clipped intervals before union, in Unix milliseconds. A null start denotes a missing interval. Follow `next_cursor` with `cursor` (25 rows by default, `limit` up to 100). Changed evidence or a mismatched cursor returns `400`; refresh the series.
 
 ### Verify runner revisions in Fleet
 

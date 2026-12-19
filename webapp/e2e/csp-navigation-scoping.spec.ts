@@ -16,6 +16,7 @@ import {
   ISSUE_BETA_HANDOFF,
   ISSUE_BETA_MERGED,
   PR_ALPHA_ESCALATED,
+  PR_BETA_MERGED,
   REPO_ALPHA,
   REPO_BETA,
 } from "./fixtureData.ts";
@@ -146,6 +147,50 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await assertZeroInlineStyleAttributes(page, "/backlog redirect");
     await assertZeroSvgTextElements(page, "/backlog redirect");
     await guards.assertClean("/backlog redirect");
+  });
+
+  test("inspects seeded productivity and scoped contributors under strict CSP", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+    const response = await page.goto(
+      `/kpis?repo=${encodeURIComponent(REPO_BETA)}&agent=${AGENT_BEATRIZ_ENCODED}&window=90d&bucket=month&rolling=7d`,
+    );
+    assertStrictUiCspHeader(response, "/kpis");
+    await expect(page.getByTestId("productivity-summary")).toContainText(
+      "5.00 autonomous PRs / active agent-hour",
+    );
+    const slider = page.getByRole("slider", { name: /Inspect autonomous PRs/ });
+    await slider.press("Home");
+    await expect(slider).toHaveValue("1");
+    await slider.press("ArrowRight");
+    await expect(slider).toHaveValue("2");
+    await slider.press("End");
+    await expect(page.getByTestId("productivity-inspector")).toContainText(
+      "1 autonomous merge / 0.20 measured hours",
+    );
+    await page
+      .getByRole("button", { name: "Period contributors" })
+      .press("Enter");
+    await expect(
+      page.getByRole("link", { name: `PR #${PR_BETA_MERGED}` }),
+    ).toHaveAttribute(
+      "href",
+      `https://github.com/${REPO_BETA}/pull/${PR_BETA_MERGED}`,
+    );
+    await expect(
+      page.getByRole("link", { name: `Issue #${ISSUE_BETA_MERGED}` }),
+    ).toHaveAttribute(
+      "href",
+      `/issues/${ISSUE_BETA_MERGED}?repo=${encodeURIComponent(REPO_BETA)}&agent=${AGENT_BEATRIZ_ENCODED}&window=90d&bucket=month&rolling=7d`,
+    );
+    await page.getByText("Productivity data table").click();
+    await expect(
+      page.getByRole("table", { name: "Autonomous delivery by period" }),
+    ).toBeVisible();
+    await assertZeroInlineStyleAttributes(page, "/kpis productivity");
+    await assertZeroSvgTextElements(page, "/kpis productivity");
+    await guards.assertClean("/kpis productivity");
   });
 
   test("renders and interactively inspects all Factory Metrics bands and declarative SVG charts under style-src 'self'", async ({

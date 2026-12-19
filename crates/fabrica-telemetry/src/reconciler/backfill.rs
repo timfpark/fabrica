@@ -1,5 +1,6 @@
+use super::lifecycle::issue_topology;
 use super::{
-    GitHubTimelineReconciler, issue_topology, materialize_issue_projection, runner_replay_order,
+    GitHubTimelineReconciler, IssueEvidence, materialize_issue_projection, runner_replay_order,
 };
 use crate::ingestion::workflow_run_projection;
 use crate::issues::stored_issue_breakdown;
@@ -99,7 +100,17 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             let projection = issue_topology(&summary, breakdown);
             (summary, projection)
         } else {
-            materialize_issue_projection(repo, number, key, &runner, &github, None, None, None, now)
+            materialize_issue_projection(
+                repo,
+                number,
+                key,
+                IssueEvidence {
+                    runner_events: &runner,
+                    github_events: &github,
+                    ..Default::default()
+                },
+                now,
+            )
         };
         projection.workflow.clone_from(&unit.workflow);
         summary.workflow.clone_from(&unit.workflow);

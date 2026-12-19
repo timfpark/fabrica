@@ -64,7 +64,9 @@ export function FilterToolbar() {
     });
   }
 
-  function handleSelectPreset(preset: "24h" | "7d" | "30d"): void {
+  function handleSelectPreset(
+    preset: Parameters<typeof setWindowPreset>[0],
+  ): void {
     setEditorDraft(null);
     setWindowPreset(preset);
   }

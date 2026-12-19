@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router";
 import { isValidRepoSlug } from "./githubLinks";
 
-export type TimeWindowPreset = "24h" | "7d" | "30d" | "custom";
+export type TimeWindowPreset = "24h" | "7d" | "30d" | "90d" | "custom";
 
 export const DEFAULT_TIME_WINDOW: Exclude<TimeWindowPreset, "custom"> = "24h";
 
@@ -14,6 +14,7 @@ export const TIME_WINDOW_PRESETS: ReadonlyArray<{
   { value: "24h", label: "24h", durationMs: 24 * 60 * 60 * 1000 },
   { value: "7d", label: "7d", durationMs: 7 * 24 * 60 * 60 * 1000 },
   { value: "30d", label: "30d", durationMs: 30 * 24 * 60 * 60 * 1000 },
+  { value: "90d", label: "90d", durationMs: 90 * 24 * 60 * 60 * 1000 },
 ];
 
 const RFC3339_PATTERN =
@@ -42,7 +43,7 @@ export function isValidRfc3339(value: string): boolean {
 function isPresetWindow(
   value: string | null,
 ): value is Exclude<TimeWindowPreset, "custom"> {
-  return value === "24h" || value === "7d" || value === "30d";
+  return TIME_WINDOW_PRESETS.some((preset) => preset.value === value);
 }
 
 export function parseFilterState(searchParams: URLSearchParams): FilterState {

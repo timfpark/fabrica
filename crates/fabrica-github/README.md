@@ -2,7 +2,7 @@
 title: fabrica-github
 description: Implementation crate providing the deterministic gh CLI wrapper, GitHub App read-only verification, and GitHub-backed routing
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - rust
@@ -20,6 +20,10 @@ estimated_reading_time: 1
 `fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, 0004, 0006, 0019, 0020, 0021, 0022, and 0023:
 
 * `gh::delivery`: Reads uncached default-branch, protection, queue, method, API and actor evidence for `GhClient::delivery_evidence`. Queue diagnostics use Check Runs and Commit Statuses from a single verified `merge_group` SHA, not the PR head.
+* `gh::pending`: Uncached [ADR 0023](../../docs/adrs/0023-native-merge-and-branch-updates.md) recovery reads through `GitHubAgentPort`. `delivery_page` filters one repository page by author. `delivery_pr` reads identity and merge evidence independently of the branch, preserving GitHub event order across pages. Partial GraphQL results, changing snapshots and incomplete pages fail the read.
+  * Discovery skips PRs with an explicit `null` author but counts them toward pagination. An explicit `null` enqueuer leaves the queue entry active. Omitting either requested field fails the read.
+  * `NativeFields::None` omits native request fields. `AutoMerge` adds only auto-merge and its history. `All` also reads the queue. `delivery_branch` checks the live ref separately from pinned commit parents, `delivery_is_ancestor` compares revisions and `delivery_issue` reads disposition and the latest reopening.
+  * These reads add no polling or writes and need no new provisioning. Existing open-PR discovery and direct delivery are unchanged. Run `cargo test -p fabrica-github gh::tests::pending` to verify against fake GitHub responses.
 * `gh::observation`: `GhClient` implements `ObservationPort` with single-attempt conditional GETs, shared rate-limit feedback and no bulk hydration or token minting. Multi-page CI is deferred to foreground polling. Enabled promotion uses uncached CI, policy and GraphQL snapshots of the PR, issue, ownership and Draft history around a single-attempt Ready mutation.
 * `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching for single-page reads, bounded same-host REST `Link` and GraphQL cursor pagination, batched `get_issue_states_batch` GraphQL `blockedBy` hydration with overflow pagination, `probe_work_graph_capabilities` host capability probing, `add_blocked_by`/`remove_blocked_by` helpers, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure. Uncached PR reads combine REST mergeability with GraphQL `reviewDecision` only when both APIs report the same head SHA.
   * `SystemGhExecutor` strips the runner's [wakeup read token](../../docs/cli.md#idle-discovery-wakeups) from `gh` subprocesses.
@@ -51,6 +55,7 @@ estimated_reading_time: 1
 * `prerequisites`: Read-only, per-poll-cycle memoized live GitHub prerequisite evaluator across `merged`, `table`, and `native` dependency sources (ADR 0004 & ADR 0019), enforcing strict `CLOSED (COMPLETED | null)` satisfaction, fail-closed cross-repo redaction guards, and unified hybrid three-color DFS cycle detection.
   * Stage 1 and merged edit checks follow same-repository native blockers beyond the table in deduplicated batches, including closed issues. Each graph is limited to 1,000 distinct issues and 32 rounds including the initial rows and applicable Markdown prerequisites. Exceeding either limit or failing to read a local native blocker aborts the scan or edit before a claim or write. Cross-repository blockers affect direct eligibility only.
 * `backlog_lock`: Atomic `refs/fabrica/locks/backlog` Git-ref lease client with fresh orphan commits, `422` contention equal-jitter backoff, server-clock stale takeover, pre-write ownership/TTL fencing, and safe SHA-checked release.
+  * `backlog_lock::manual` shares the lease client with the runner, resolves the operator's `gh` profile, persists local lease state and runs a fenced child with interruption cleanup. It does not edit issues.
 * `runner_lease`: `GitHubRunnerLeaseAdapter` provides uncached version probes and holder details on contention. It rechecks the SHA before reclaiming expired or proven dead-local leases, renews by non-force fast-forward, and checks the last acquired or renewed SHA before release. The caller owns scheduling and shutdown.
 * `backlog`: Locked Backlog Issue mutation coordinator implementing surgical patching, pre-lock `merged`-mode `blockedBy` prefetch and `native`-mode row-only completion, semantic post-write verification, bounded concurrent human UI conflict reconciliation, stage-specific fallbacks, and dry-run-by-default `sync_backlog_dependencies` native `blocked_by` backfill.
   * `init::onboard::DependencyPlan` shares the standalone edge planner and writer. It compares a fresh Backlog and link plan with the confirmed preview before writing, then verifies native links even after partial failure.

@@ -35,8 +35,12 @@ use tokio::sync::watch;
 
 #[path = "support/delivery.rs"]
 mod delivery;
+#[path = "support/exec.rs"]
+mod exec;
 #[path = "support/webhook_parity.rs"]
 mod webhook_parity;
+
+use exec::write_exec_script;
 
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
@@ -102,14 +106,6 @@ fn run_git_bare(bare_dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 fn seed_origin_and_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {

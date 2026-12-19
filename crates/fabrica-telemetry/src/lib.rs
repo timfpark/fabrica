@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod baselines;
+mod copilot_usage;
 pub mod escalations;
 pub mod fleet;
 mod followups;
@@ -7,6 +8,7 @@ pub mod http;
 pub mod ingestion;
 pub mod issues;
 pub mod kpis;
+mod lifecycle_queries;
 pub mod locks;
 mod merges;
 pub mod openapi;

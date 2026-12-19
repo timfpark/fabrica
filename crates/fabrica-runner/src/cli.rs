@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use fabrica_core::backlog_lock::LockPurpose;
 use fabrica_core::config::{
     CliOverrides, ContextTier, DecompositionMode, LogFormat, ReasoningEffort,
 };
@@ -41,7 +42,7 @@ pub enum Command {
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
     Pool(PoolArgs),
 
-    /// Backlog inspection and ADR 0019 work-graph migration helpers.
+    /// Manage manual Backlog leases and migrate work-graph dependencies.
     Backlog(BacklogArgs),
 
     /// Print `SemVer`, commit SHA, target triple, and supported schema versions.
@@ -476,8 +477,94 @@ pub struct BacklogArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BacklogCommand {
+    /// Guard manual Backlog Issue edits with the ADR 0004 Git-ref lease.
+    Lock(BacklogLockArgs),
+
     /// Idempotently backfill native GitHub `blocked_by` links from valid Markdown `Prerequisite` cells (dry-run by default).
     SyncDependencies(BacklogSyncDependenciesArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LockAction {
+    /// Inspect the current lease and server-clock expiry.
+    Status,
+    /// Acquire the lease and save its SHA.
+    #[command(visible_alias = "lock")]
+    Acquire,
+    /// Check the expected SHA and remaining TTL immediately before writing.
+    Verify,
+    /// Release only the matching lease.
+    #[command(visible_alias = "unlock")]
+    Release,
+    /// Acquire, fence, run a command with the selected identity, then release.
+    #[command(visible_alias = "with-lock")]
+    Exec {
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BacklogLockArgs {
+    #[command(subcommand)]
+    pub action: LockAction,
+    /// Target [HOST/]OWNER/REPO instead of the Git remote.
+    #[arg(short = 'R', long, global = true)]
+    pub repo: Option<String>,
+    /// Git remote used when --repo is omitted.
+    #[arg(short, long, global = true, default_value = "origin")]
+    pub remote: String,
+    /// Select an authorized gh keyring profile instead of ambient tokens.
+    #[arg(
+        short = 'u',
+        long,
+        global = true,
+        env = "FABRICA_BACKLOG_GH_USER",
+        hide_env_values = true
+    )]
+    pub gh_user: Option<String>,
+    /// Use the active gh keyring account instead of ambient tokens.
+    #[arg(long, global = true)]
+    pub use_keyring: bool,
+    /// Purpose recorded by acquire or exec.
+    #[arg(short, long, global = true, default_value = "complete", value_parser = lock_purposes())]
+    pub purpose: LockPurpose,
+    /// Record a target issue in the lock commit.
+    #[arg(short, long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+    pub issue: Option<u64>,
+    /// Lease duration in seconds.
+    #[arg(short, long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..=300))]
+    pub ttl: u64,
+    /// Maximum acquisition attempts on live contention.
+    #[arg(long, global = true, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_attempts: u32,
+    /// Minimum seconds remaining for verify or exec.
+    #[arg(long, global = true, default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=300))]
+    pub min_remaining_ttl: u64,
+    /// Expected full commit SHA for verify or release, overriding saved state.
+    #[arg(short, long, global = true)]
+    pub sha: Option<String>,
+    /// Lease JSON (default: <git-common-dir>/fabrica-backlog-lock.json).
+    #[arg(long, global = true)]
+    pub state_file: Option<PathBuf>,
+    /// Preview without mutations or child execution.
+    #[arg(short = 'n', long, global = true)]
+    pub dry_run: bool,
+    /// Emit a single JSON result.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+fn lock_purposes()
+-> impl clap::builder::TypedValueParser<Value = fabrica_core::backlog_lock::LockPurpose> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser};
+    use fabrica_core::backlog_lock::LockPurpose::{
+        Claim, Complete, Decompose, Groom, Outcome, Release,
+    };
+    PossibleValuesParser::new(
+        [Claim, Outcome, Release, Complete, Decompose, Groom].map(LockPurpose::as_str),
+    )
+    .try_map(|value| value.parse())
 }
 
 #[derive(Debug, Args)]

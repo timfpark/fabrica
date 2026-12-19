@@ -152,7 +152,7 @@ fabrica/
 ├── webapp/                         # Observability Web UI SPA (React/TypeScript/Vite, ADR 0008 & ADR 0009)
 ├── deploy/                         # Container packaging (`Dockerfile`, `compose.example.yml`, App manifest)
 ├── docs/                           # Architecture Decision Records, CLI/dev/ops guides, prior-art references
-├── tools/                          # Repo-local scripts (`setup`, `backlog-lock`, `cli`, `run-agent`, `check`, `pr`)
+├── tools/                          # Repo-local scripts (`setup`, `cli`, `run-agent`, `check`, `pr`)
 ├── .devcontainer/                  # Contributor and agent development container
 └── .github/                        # CI workflows, release workflows, instructions, issue templates
 ```

@@ -98,13 +98,18 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 17,
-        name: "0017_delivery_cost",
-        sql: include_str!("../migrations/0017_delivery_cost.sql"),
+        name: "0017_active_throughput",
+        sql: include_str!("../migrations/0017_active_throughput.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "0018_delivery_cost",
+        sql: include_str!("../migrations/0018_delivery_cost.sql"),
     },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 17;
+pub const LATEST_SCHEMA_VERSION: u32 = 18;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -235,6 +240,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
         // Applying 0008 in this run already uses the corrected replay order.
         if migration.version == 8 || (migration.version == 10 && had_fleet_escalations) {
             crate::escalations::backfill(&mut tx).await?;
+        }
+        if migration.version == 17 {
+            crate::active::backfill(&mut tx).await?;
         }
         let version_i32 = i32::try_from(migration.version).map_err(|_| {
             TelemetryStoreError::Migration(format!(

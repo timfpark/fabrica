@@ -117,7 +117,7 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 * **Operator display:**
   * Active CONWIP utilization summary (grouped per repository when `All repositories` is selected, since `limits.max_active_backlog_items` and `refs/fabrica/locks/backlog` are per-repository) and per-agent active slot breakdown.
   * In-flight and human-handoff issue queue table with repository badge (in `All repositories` mode), elapsed wait time, and owner (link to `/agents/{agent}`).
-  * Backlog integrity & lock health panel surfacing `backlog.row_malformed` and `backlog.prerequisite_anomaly` signals alongside lock contention metrics, directing operators to GitHub Issues and `./tools/backlog-lock` for manual remediation (zero mutation actions in the UI).
+  * Backlog integrity & lock health panel surfacing `backlog.row_malformed` and `backlog.prerequisite_anomaly` signals alongside lock contention metrics, directing operators to GitHub Issues and `fabrica backlog lock` for manual remediation (zero mutation actions in the UI).
 
 ### 3. Live update transport, reconnection, and graceful degradation
 

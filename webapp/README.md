@@ -96,6 +96,15 @@ npm run test:e2e:a11y
 * On failure, inspect traces and screenshots in `webapp/test-results/` (`npx playwright show-trace <trace.zip>`) and the HTML report in `webapp/playwright-report/`. CI uploads both directories as `playwright-e2e-artifacts`.
 * If macOS Seatbelt prevents Chromium launching under `copilot --sandbox` (`MachPortRendezvousServer` permission denied), follow the [managed-stage browser guidance](./AGENTS.md#browser-e2e-tests-playwright). Report the local limitation separately from test failures; CI runs the browser checks.
 
+## Factory Metrics trends
+
+Open `/kpis?window=90d&bucket=month&rolling=7d` to compare autonomous productivity with raw delivery throughput. The shell defaults to 24 hours. Choose 24h, 7d, 30d, 90d or custom RFC 3339 bounds. Presets advance on refresh; custom bounds stay fixed. The URL carries the repository, agent, window, UTC bucket and trailing view across tabs that support those filters.
+
+* **Autonomous productivity** divides verified autonomous merges by measured agent-hours in the same interval, including reviews and unfinished work but not idle or wait time. Two merges in four agent-hours and four in eight both yield 0.50. At agent scope this measures contributions, not rank. Mixed execution cannot be attributed to a unique model.
+* **Delivery Throughput** keeps the autonomous/human split per elapsed hour, day or week. Both charts support up to 366 buckets. Productivity uses an exclusive end and a 90-day maximum. Raw throughput includes the end instant and uses a coarser unit if needed. Calendar months start on the first and apply only to productivity; raw delivery then shows weeks starting Monday.
+* **Unsmoothed** shows each bucket. **Trailing 7 days** and **Trailing 30 days** use the API's totals and exposure at each bucket end, not the average of rates. A short lookback, missing coverage or zero measured hours leaves a gap. Zero merges with measured hours is a point. Hollow points mark clipped buckets or fewer than ten classified merges. Narrow a truncated query rather than interpreting it as zero.
+* Point at a bucket or move the slider with the arrow keys, Home or End. Expand the data table or open full-window or period contributors to inspect merges, activity and exclusions. Pages stay pinned to the selected bounds and evidence revision. See [Active throughput](../docs/operations.md#active-throughput) for the clocks and coverage rules.
+
 ## Architecture and conventions
 
 * Fleet shows the server-selected escalation separately from agent health, current work and last error. **Needs attention** stays visible while outstanding. **Status unknown** does not confirm a blocker. **Resolved** shows the resolution age for 15 minutes from `resolved_at`, not from page load or reconnect. Without a valid resolution time, Fleet reports the time as unavailable and starts no countdown.

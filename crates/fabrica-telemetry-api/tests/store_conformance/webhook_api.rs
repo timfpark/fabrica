@@ -411,6 +411,8 @@ async fn handoff_history(
         let post = async |event: &str, id: u128, mut payload: Value| {
             payload["installation"] = json!({"id":11});
             payload["repository"] = json!({"id":22, "full_name":REPO});
+            // Stream the oversized delivery so an early Content-Length rejection
+            // cannot reset the connection while the client is still writing.
             signed(
                 &client,
                 &url,
@@ -419,6 +421,7 @@ async fn handoff_history(
                 SECRET,
                 payload.to_string(),
             )
+            .header("Transfer-Encoding", "chunked")
             .send()
             .await
             .unwrap()

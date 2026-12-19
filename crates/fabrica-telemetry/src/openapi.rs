@@ -1,12 +1,17 @@
 use crate::http::github_webhook::__path_github_webhook_handler;
 use crate::http::{
-    __path_get_agent_activity_handler, __path_get_ci_baselines_handler,
-    __path_get_command_baselines_handler, __path_get_issue_timeline_handler,
-    __path_get_kpis_summary_handler, __path_get_kpis_throughput_handler,
-    __path_get_locks_health_handler, __path_get_reviews_effectiveness_handler,
-    __path_health_handler, __path_ingest_events_handler, __path_ingest_metrics_handler,
-    __path_ingest_ndjson_handler, __path_list_agents_handler, __path_list_fleet_agents_handler,
-    __path_list_issues_handler, __path_stream_events_handler, ApiErrorResponse,
+    __path_get_active_throughput_handler, __path_get_agent_activity_handler,
+    __path_get_ci_baselines_handler, __path_get_command_baselines_handler,
+    __path_get_issue_timeline_handler, __path_get_kpis_summary_handler,
+    __path_get_kpis_throughput_handler, __path_get_locks_health_handler,
+    __path_get_reviews_effectiveness_handler, __path_health_handler, __path_ingest_events_handler,
+    __path_ingest_metrics_handler, __path_ingest_ndjson_handler, __path_list_agents_handler,
+    __path_list_fleet_agents_handler, __path_list_issues_handler, __path_stream_events_handler,
+    ApiErrorResponse,
+};
+use crate::kpis::active::{
+    ActiveBucketUnit, ActiveContributor, ActiveSamples, ActiveThroughputBucket,
+    ActiveThroughputSample, ActiveThroughputSeries,
 };
 use crate::stream::{
     FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
@@ -87,6 +92,7 @@ impl Modify for SecurityAddon {
         get_issue_timeline_handler,
         get_kpis_summary_handler,
         get_kpis_throughput_handler,
+        get_active_throughput_handler,
         get_locks_health_handler,
         get_reviews_effectiveness_handler,
         get_command_baselines_handler,
@@ -95,6 +101,13 @@ impl Modify for SecurityAddon {
     ),
     components(
         schemas(
+            ActiveBucketUnit,
+            ActiveContributor,
+            ActiveSamples,
+            ActiveThroughputBucket,
+            ActiveThroughputSample,
+            ActiveThroughputSeries,
+            fabrica_core::active_throughput::Merger,
             ActiveWorkSummary,
             AgentActivityResponse,
             AgentActivityTotals,

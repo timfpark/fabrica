@@ -32,8 +32,14 @@ use tokio::sync::watch;
 #[path = "support/delivery.rs"]
 mod delivery;
 #[cfg(unix)]
+#[path = "support/exec.rs"]
+mod exec;
+#[cfg(unix)]
 #[path = "support/reconciliation.rs"]
 mod reconciliation;
+
+#[cfg(unix)]
+use exec::write_exec_script;
 
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
@@ -81,15 +87,6 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-#[cfg(unix)]
-fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 #[cfg(unix)]

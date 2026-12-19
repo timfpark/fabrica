@@ -18,13 +18,14 @@ base64.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 fabrica-core.workspace = true
 jsonwebtoken.workspace = true
+process-wrap.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "signal", "time"] }
 url.workspace = true
 uuid.workspace = true
 

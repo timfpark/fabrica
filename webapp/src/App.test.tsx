@@ -332,6 +332,21 @@ function stubTelemetryFetch(
         );
       }
 
+      if (url.includes("/v1/kpis/active-throughput")) {
+        return Promise.resolve(
+          Response.json({
+            bucket: "hour",
+            from: "2026-12-12T00:00:00Z",
+            to: "2026-12-13T00:00:00Z",
+            observed_at: "2026-12-13T00:00:00Z",
+            evaluated: 0,
+            truncated: false,
+            buckets: [],
+            contributors: [],
+          } satisfies components["schemas"]["ActiveThroughputSeries"]),
+        );
+      }
+
       if (url.includes("/v1/kpis/throughput")) {
         const throughputPayload: components["schemas"]["ThroughputSeriesResponse"] =
           {
