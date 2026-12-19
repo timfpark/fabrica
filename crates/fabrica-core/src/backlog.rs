@@ -168,6 +168,10 @@ pub fn outcome_ready_for_human_merge(pr_number: u64) -> String {
     format!("Ready for human merge: PR #{pr_number}")
 }
 
+pub fn outcome_stale_handoff(pr_number: u64) -> String {
+    format!("Human merge blocked: PR #{pr_number} needs base sync")
+}
+
 /// Document line ending preserved verbatim across surgical patches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
@@ -1759,6 +1763,12 @@ pub enum BacklogMutation {
     /// `#<n>` from remaining valid rows' `Prerequisite` cells without posting Stage 6 diagnostic
     /// issue comments or sleeping for Stage 6 recovery on lock/verification failure.
     ReconcileComplete { issue_number: u64 },
+    /// Compare-and-set only the outcome of an unowned Stage 6 handoff.
+    ReconcileHandoff {
+        issue_number: u64,
+        pr_number: u64,
+        stale: bool,
+    },
     InsertRow {
         position: InsertPosition,
         row: NewBacklogRow,
@@ -1862,6 +1872,7 @@ impl BacklogMutation {
             | Self::Release { issue_number, .. }
             | Self::Complete { issue_number }
             | Self::ReconcileComplete { issue_number }
+            | Self::ReconcileHandoff { issue_number, .. }
             | Self::ReplaceRow { issue_number, .. }
             | Self::Decompose { issue_number, .. } => *issue_number,
             Self::InsertRow { row, .. } => row.issue_number,
@@ -1872,7 +1883,7 @@ impl BacklogMutation {
     pub const fn lock_purpose(&self) -> LockPurpose {
         match self {
             Self::Claim { .. } => LockPurpose::Claim,
-            Self::UpdateOutcome { .. } => LockPurpose::Outcome,
+            Self::UpdateOutcome { .. } | Self::ReconcileHandoff { .. } => LockPurpose::Outcome,
             Self::Release { .. } => LockPurpose::Release,
             Self::Complete { .. } | Self::ReconcileComplete { .. } => LockPurpose::Complete,
             Self::InsertRow { .. } | Self::ReplaceRow { .. } | Self::UpdatePrerequisites { .. } => {
@@ -1903,6 +1914,13 @@ impl BacklogMutation {
     pub fn expected_outcome_logical(&self) -> Option<String> {
         match self {
             Self::Claim { .. } => Some(OUTCOME_IN_PROGRESS.to_string()),
+            Self::ReconcileHandoff {
+                pr_number, stale, ..
+            } => Some(if *stale {
+                outcome_stale_handoff(*pr_number)
+            } else {
+                outcome_ready_for_human_merge(*pr_number)
+            }),
             Self::UpdateOutcome { outcome, .. }
             | Self::Release { outcome, .. }
             | Self::Decompose {
@@ -1926,6 +1944,8 @@ pub struct ClaimConwipLimit {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BacklogPatchError {
+    #[error("unowned human merge handoff for issue #{issue_number} changed")]
+    HandoffChanged { issue_number: u64 },
     #[error("backlog schema error: {0}")]
     SchemaError(#[from] BacklogSchemaError),
 
@@ -2492,6 +2512,31 @@ pub fn patch_backlog_body_with_complete_options(
                     (doc.columns.outcome, OUTCOME_IN_PROGRESS.to_string()),
                 ],
             );
+            replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+            expected_modified_indices.insert(idx);
+        }
+        BacklogMutation::ReconcileHandoff {
+            issue_number,
+            pr_number,
+            stale,
+        } => {
+            let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let valid = row.as_valid().expect("valid target row");
+            let previous = if *stale {
+                outcome_ready_for_human_merge(*pr_number)
+            } else {
+                outcome_stale_handoff(*pr_number)
+            };
+            if valid.owner.is_some() || valid.outcome != previous {
+                return Err(BacklogPatchError::HandoffChanged {
+                    issue_number: *issue_number,
+                });
+            }
+            let outcome = mutation
+                .expected_outcome_logical()
+                .expect("handoff outcome");
+            let rewritten =
+                rewrite_row_with_cell_edits(raw_body, &row.raw, &[(doc.columns.outcome, outcome)]);
             replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
             expected_modified_indices.insert(idx);
         }
@@ -3145,9 +3190,15 @@ fn verify_with_expectations(
                 }
             }
         }
-        BacklogMutation::Release { issue_number, .. } => {
+        BacklogMutation::ReconcileHandoff { issue_number, .. }
+        | BacklogMutation::Release { issue_number, .. } => {
             let expected_outcome = mutation.expected_outcome_logical().unwrap_or_default();
             match doc.find_row_by_issue(*issue_number) {
+                None if matches!(mutation, BacklogMutation::ReconcileHandoff { .. }) => {
+                    VerificationOutcome::Failed {
+                        details: format!("handoff row #{issue_number} missing"),
+                    }
+                }
                 None => VerificationOutcome::Verified,
                 Some((_, row)) => match row.as_valid() {
                     Some(valid) if valid.owner.is_none() && valid.outcome == expected_outcome => {
@@ -3402,6 +3453,9 @@ pub fn check_conflict_retry_precondition_with_options(
                 },
             }
         }
+        BacklogMutation::ReconcileHandoff { .. } => ConflictPrecondition::HumanSuperseded {
+            details: "handoff retries require fresh live evidence".into(),
+        },
         BacklogMutation::Release {
             issue_number,
             agent,
@@ -4180,6 +4234,40 @@ Trailing notes stay byte-for-byte identical.
                 .body
                 .contains("| 10 | #10 Valid row | `a` | `@agent-z` | In progress | None |\n")
         );
+    }
+
+    #[test]
+    fn handoff_correction_fences_the_unowned_row_and_exact_prior_outcome() {
+        let body = "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 4 | #4 Test | `agent` | | Ready for human merge: PR #77 | None |\n| 8 | #8 Other | `repo` | | Ready | #4 |\n";
+        let edit = |stale| BacklogMutation::ReconcileHandoff {
+            issue_number: 4,
+            pr_number: 77,
+            stale,
+        };
+        let blocked = patch_backlog_body(body, None, &edit(true)).unwrap();
+        assert_eq!(
+            blocked.body,
+            body.replace(
+                &outcome_ready_for_human_merge(77),
+                &outcome_stale_handoff(77)
+            )
+        );
+        assert_eq!(
+            patch_backlog_body(&blocked.body, None, &edit(false))
+                .unwrap()
+                .body,
+            body
+        );
+        for changed in [
+            body.replace("#77", "#79"),
+            body.replace("| | Ready", "| `@other` | Ready"),
+            body.replace("Ready for human merge", "Paused"),
+        ] {
+            assert!(matches!(
+                patch_backlog_body(&changed, None, &edit(true)),
+                Err(BacklogPatchError::HandoffChanged { .. })
+            ));
+        }
     }
 
     #[test]

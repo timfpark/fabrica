@@ -251,6 +251,7 @@ fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnap
     }
     Some(PromotionSnapshot {
         detail: AgentPullRequestDetail {
+            base_sha: tip.into(),
             pr: AgentPullRequest {
                 number: pr["number"].as_u64()?,
                 node_id: Some(pr["id"].as_str()?.into()),

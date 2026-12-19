@@ -70,6 +70,7 @@ use std::time::Duration;
 
 mod decomposition;
 pub mod delivery;
+mod handoff;
 mod observation;
 pub(crate) mod paired_hold;
 mod planning;
@@ -314,6 +315,7 @@ pub struct IssueAgentRunner {
     observed_split_approvals: BTreeMap<u64, String>,
     observed_ci: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
+    last_handoff_probe: Option<(DateTime<Utc>, u64)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
     delivery: Option<DeliveryEvidence>,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
@@ -336,6 +338,7 @@ impl IssueAgentRunner {
             observed_split_approvals: BTreeMap::new(),
             observed_ci: Arc::default(),
             ci_waits: BTreeMap::new(),
+            last_handoff_probe: None,
             work_graph_capabilities: None,
             delivery: None,
             emitted_unavailable_capabilities: HashSet::new(),
@@ -756,7 +759,7 @@ impl IssueAgentRunner {
         issue.number == issue_number
             && issue.is_open()
             && !issue.is_pull_request
-            && !issue.has_any_label(&[LABEL_NEEDS_HUMAN])
+            && !issue.has_any_label(&[LABEL_NEEDS_HUMAN, LABEL_NEEDS_CLARIFICATION])
     }
 
     pub(crate) async fn issue_allows_work(&self, number: u64) -> Result<bool, AgentPortError> {
@@ -981,6 +984,7 @@ impl IssueAgentRunner {
         hb.active_issue_count = active_count;
         self.heartbeat.update(hb);
         let open_prs = discovery_read!(self.ports.github.list_open_prs(&self.ctx.repo));
+        self.observe_handoff(&open_prs).await;
         if workers.is_some() {
             self.seed_observation(&open_prs);
         }
@@ -11628,6 +11632,7 @@ mod tests {
         let outcome = Box::pin(runner.execute_stage5_convergence(
             base_issue(12, &["agent-alpha"], &[]),
             AgentPullRequestDetail {
+                base_sha: "a".repeat(40),
                 pr,
                 mergeable: None,
                 mergeable_state: None,
@@ -11744,6 +11749,7 @@ mod tests {
             let outcome = Box::pin(runner.execute_stage5_convergence(
                 base_issue(12, &["agent-alpha"], &[]),
                 AgentPullRequestDetail {
+                    base_sha: "a".repeat(40),
                     pr,
                     mergeable: Some(true),
                     mergeable_state: Some("behind".to_string()),
@@ -14530,6 +14536,7 @@ mod tests {
             .execute_stage6_and_stage7(Stage6Context {
                 issue,
                 merge_detail: AgentPullRequestDetail {
+                    base_sha: "a".repeat(40),
                     pr,
                     mergeable: Some(true),
                     mergeable_state: Some("clean".to_string()),
