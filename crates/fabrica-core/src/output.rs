@@ -54,6 +54,7 @@ pub struct OutputValidationContext {
 pub struct ParsedStageOutput {
     pub output: StageOutput,
     pub source: ExtractionSource,
+    pub test_declarations: crate::test_validity::Declarations,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,7 +598,27 @@ pub fn parse_and_validate_stage_output(
         }
     };
 
-    Ok(ParsedStageOutput { output, source })
+    // Advisory metadata must not turn an otherwise valid stage into a model retry.
+    let test_declarations = match expected_stage {
+        Delivery(
+            Stage::Readiness
+            | Stage::Implementation
+            | Stage::Feedback
+            | Stage::CiFix
+            | Stage::ConflictResolution,
+        ) => serde_json::from_str(&json_payload).unwrap_or_else(|_| {
+            crate::test_validity::Declarations {
+                invalid: true,
+                ..Default::default()
+            }
+        }),
+        _ => crate::test_validity::Declarations::default(),
+    };
+    Ok(ParsedStageOutput {
+        output,
+        source,
+        test_declarations,
+    })
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, StageOutputError> {

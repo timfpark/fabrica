@@ -33,6 +33,7 @@ pub mod security_review;
 pub mod stage;
 pub mod telemetry;
 pub mod telemetry_api;
+pub mod test_validity;
 pub mod topology;
 pub mod webhook;
 pub mod worktree;

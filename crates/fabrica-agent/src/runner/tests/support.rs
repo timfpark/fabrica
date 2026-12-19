@@ -2126,6 +2126,58 @@ impl FakeGitWorkspace {
 }
 
 impl GitWorkspacePort for FakeGitWorkspace {
+    fn verification_base(&self, _head: &str) -> Result<String, AgentPortError> {
+        Ok("a".repeat(40))
+    }
+
+    fn verification_checkout(
+        &self,
+        sha: &str,
+        overlay: Option<(&str, &str)>,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lease = FakeWorktreeLease::new(
+            temp.path().to_owned(),
+            sha.into(),
+            None,
+            self.live_worktrees.clone(),
+        );
+        std::fs::create_dir(temp.path().join("tests")).unwrap();
+        if let Some((head, path)) = overlay {
+            assert_eq!(path, "tests/regression.rs");
+            assert_eq!(head, "b".repeat(40));
+            assert_eq!(sha, "a".repeat(40));
+        }
+        let source = if sha == "a".repeat(40) && overlay.is_none() {
+            ""
+        } else {
+            "#[test] fn regression() { assert_eq!(sample::increment(3), 4); }"
+        };
+        std::fs::write(temp.path().join("tests/regression.rs"), source).unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            if sha == "a".repeat(40) {
+                "pub fn increment(n: u32) -> u32 { n }"
+            } else {
+                "pub fn increment(n: u32) -> u32 { n + 1 }"
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        lease.review_dir = Some(temp);
+        Ok(Box::new(lease))
+    }
+
     fn uses_push_token_for(&self, repo: &str) -> bool {
         repo == "example-org/example-repo"
     }
@@ -2472,6 +2524,7 @@ impl StageRunnerPort for FakeStageRunner {
 }
 
 pub(super) struct FakeLocalChecks {
+    pub(super) nextest: Mutex<VecDeque<(bool, fabrica_core::test_validity::CommandOutput)>>,
     results: Mutex<VecDeque<LocalGateCommandResult>>,
     pub(super) calls: Mutex<Vec<(String, CacheState)>>,
 }
@@ -2479,6 +2532,7 @@ pub(super) struct FakeLocalChecks {
 impl FakeLocalChecks {
     pub(super) fn new(results: Vec<LocalGateCommandResult>) -> Arc<Self> {
         Arc::new(Self {
+            nextest: Mutex::default(),
             results: Mutex::new(results.into()),
             calls: Mutex::new(Vec::new()),
         })
@@ -2486,6 +2540,25 @@ impl FakeLocalChecks {
 }
 
 impl LocalCheckRunnerPort for FakeLocalChecks {
+    fn run_nextest<'a>(
+        &'a self,
+        _workdir: &'a Path,
+        _suite: &'a fabrica_core::config::RustTestSuite,
+        list: bool,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<fabrica_core::test_validity::CommandOutput, AgentPortError>> {
+        Box::pin(async move {
+            let (expected, report) = self
+                .nextest
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected nextest invocation");
+            assert_eq!(list, expected);
+            Ok(report)
+        })
+    }
+
     fn run_local_check<'a>(
         &'a self,
         _workdir: &'a Path,
@@ -2533,6 +2606,7 @@ pub(super) fn ok_stage_result(output: StageOutput, credits: f64) -> StageRunResu
         parsed_output: Some(ParsedStageOutput {
             output,
             source: ExtractionSource::Sentinels,
+            test_declarations: fabrica_core::test_validity::Declarations::default(),
         }),
         ..stage_result(StageOutcome::Success, credits)
     }

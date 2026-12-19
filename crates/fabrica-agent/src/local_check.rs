@@ -52,6 +52,101 @@ impl SystemLocalCheckRunner {
 }
 
 impl LocalCheckRunnerPort for SystemLocalCheckRunner {
+    fn run_nextest<'a>(
+        &'a self,
+        workdir: &'a Path,
+        suite: &'a fabrica_core::config::RustTestSuite,
+        list: bool,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<fabrica_core::test_validity::CommandOutput, AgentPortError>> {
+        Box::pin(async move {
+            let mut rx = self.shutdown_rx.clone();
+            let cancelled = || AgentPortError::LocalCheck("verification cancelled".into());
+            if *rx.borrow() {
+                return Err(cancelled());
+            }
+            let mut wrap = TokioCommandWrap::with_new("cargo-nextest", |cmd| {
+                cmd.current_dir(workdir)
+                    .env_clear()
+                    .envs(std::env::vars_os().filter(|(key, _)| {
+                        matches!(
+                            key.to_str(),
+                            Some(
+                                "PATH"
+                                    | "HOME"
+                                    | "TMPDIR"
+                                    | "CARGO_HOME"
+                                    | "RUSTUP_HOME"
+                                    | "SYSTEMROOT"
+                            )
+                        )
+                    }))
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("CARGO_TARGET_DIR", workdir.join("target"))
+                    .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .args([
+                        "nextest",
+                        if list { "list" } else { "run" },
+                        "--locked",
+                        "--package",
+                        &suite.package,
+                        "--test",
+                        suite.target(),
+                        "--ignore-default-filter",
+                        "--message-format",
+                        if list { "json" } else { "libtest-json" },
+                    ]);
+                if !list {
+                    cmd.args(["--no-fail-fast", "--retries", "0"]);
+                }
+            });
+            #[cfg(unix)]
+            wrap.wrap(ProcessSession);
+            let error = |e: std::io::Error| AgentPortError::LocalCheck(self.redact(&e.to_string()));
+            let mut child = wrap.spawn().map_err(error)?;
+            let mut stdout = child
+                .stdout()
+                .take()
+                .expect("piped stdout")
+                .take(8 * 1024 * 1024 + 1);
+            let mut bytes = Vec::new();
+            let exit_code = tokio::select! {
+                () = wait_for_shutdown(&mut rx) => {
+                    teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                    return Err(cancelled());
+                }
+                () = tokio::time::sleep(timeout) => {
+                    teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                    return Ok(fabrica_core::test_validity::CommandOutput {
+                        stdout: String::new(), exit_code: None, timed_out: true,
+                    });
+                }
+                result = async {
+                    stdout.read_to_end(&mut bytes).await?;
+                    if bytes.len() > 8 * 1024 * 1024 {
+                        return Err(std::io::Error::other("nextest report too large"));
+                    }
+                    std::pin::Pin::from(child.wait()).await
+                } => match result {
+                    Ok(status) => status.code(),
+                    Err(e) => {
+                        teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                        return Err(error(e));
+                    }
+                },
+            };
+            Ok(fabrica_core::test_validity::CommandOutput {
+                stdout: String::from_utf8(bytes)
+                    .map_err(|_| AgentPortError::LocalCheck("invalid nextest report".into()))?,
+                exit_code,
+                timed_out: false,
+            })
+        })
+    }
+
     fn run_local_check<'a>(
         &'a self,
         workdir: &'a Path,

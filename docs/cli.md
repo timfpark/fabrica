@@ -112,7 +112,44 @@ Online `delivery_capabilities` checks the actual default branch, allowed merge m
 
 Stage 5c compares the current head with the resolved default-branch tip before creating a sync checkout. The author repairs known conflicts and required updates before requesting review, including after feedback or CI fixes. A clean PR does not need an update just because the target advanced. Early repairs and post-review updates share the same `limits.max_sync_attempts` budget across restarts. The runner verifies the merged tip and runs `checks.local_command` before pushing. A failed gate blocks publication; `null` reports a skip. Each published head needs fresh CI and approvals.
 
-The server-first policy excludes conflicts, incomplete mergeability, required local-check evidence and any configured pre-push verification. This repository's `./tools/check` keeps updates local. Until the runner can execute [test validity verification](./adrs/0010-deterministic-test-validity-and-suite-integrity.md), it rejects `checks.test_validity.mode: advisory` and `enforce` rather than ignoring them. Omitted or `off` leaves this gate disabled.
+The server-first policy excludes conflicts, incomplete mergeability, required local-check evidence and any configured pre-push verification. This repository's `./tools/check` keeps updates local.
+
+### Advisory Rust regression verification
+
+[Test validity](./adrs/0010-deterministic-test-validity-and-suite-integrity.md) defaults to `off`. For a pilot, install `cargo-nextest` 0.9.100 or newer on author hosts, keep the normal local gate, and configure **one** Cargo integration test target. Use the package name and repository-relative path to its conventional `tests/<target>.rs` file:
+
+```yaml
+checks:
+  test_validity:
+    mode: advisory
+    timeout_seconds: 300
+    flake_reruns: 1
+    suites:
+      - id: rust-nextest
+        package: sample
+        test_path: crates/sample/tests/regression.rs
+```
+
+Check the file with `fabrica doctor --offline --config <path>` before deploying it. Startup rejects `enforce`, other suites, arbitrary commands and unknown verifier settings. No GitHub provisioning or Check Run is involved.
+
+The `bug` issue label, `change_class: bug_fix` from readiness or the writer, or a regression declaration triggers verification. Other changes are marked skipped. The author stage must return actual nextest IDs, not just `tests_run`:
+
+```json
+{
+  "regression_tests": [
+    {"suite": "rust-nextest", "test_id": "sample::regression/parser::empty_input", "kind": "regression"}
+  ],
+  "intentional_test_removals": []
+}
+```
+
+Repeat declarations for the full branch on later pushes. A deliberate removal needs `suite`, `test_id` and a nonempty `reason` for peer review. Missing declarations, including on model-free repairs, cannot reuse earlier proof. Stage 3 and local Stage 5 pushes refresh **Validation** after local checks. Warnings neither block publication nor spend fix attempts. Stage 4 still reviews the assertions independently and never runs the verifier.
+
+The runner compares nextest listings and executed IDs in separate detached checkouts of `git merge-base origin/<default> <head>` and the proposed commit. A new or deleted target file has an empty inventory on the side where it is absent. A third checkout restores only the committed test file onto the base. Every declared test must show a Rust assertion panic there and pass on the proposed head and all extra runs (`flake_reruns`: 0–5). The entire binary runs each time, with nextest retries disabled. Removals, new ignores, skip markers and executed-count drops are reported separately.
+
+This pilot requires locked Cargo builds and ordinary Rust test names. Inline tests, doctests, custom harnesses, multi-file overlays and other targets are outside its scope. Custom panic messages, setup failures, incomplete reports, zero matches, timeouts (per command), and incompatible base builds are not proof. A red-to-green result distinguishes revisions, not the quality of the assertion.
+
+Before expanding the pilot, compare similar bug fixes on the same hosts with verification off and advisory. Compare median and p95 time from implementation to push, and use `test_validity.completed` (`duration_ms`, `reason`, `verdict`, base and head counts) to isolate the extra wall time per push. Review `test_validity.integrity_violation` and warning examples with peers, separating real gaps from build failures and false alarms. Commands tagged `source: test_validity` do not enter normal execution baselines. Return to `mode: off` to stop collecting evidence.
 
 ## Shared override flags
 
