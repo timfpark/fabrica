@@ -1721,6 +1721,16 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(crate::delivery_cost::read(&self.pool, query))
     }
 
+    fn requirement_costs<'a>(
+        &'a self,
+        query: &'a fabrica_core::requirement_cost::RequirementCostQuery,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::requirement_cost::RequirementCostSnapshot, TelemetryStoreError>,
+    > {
+        Box::pin(crate::delivery_cost::requirements(&self.pool, query))
+    }
+
     fn list_merged_issue_throughput_records<'a>(
         &'a self,
         repo: Option<&'a str>,

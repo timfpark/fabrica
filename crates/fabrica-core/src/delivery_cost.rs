@@ -113,10 +113,26 @@ pub struct DeliveryEvidence {
 }
 
 #[derive(Default)]
-struct Invocation<'a> {
+pub(crate) struct Invocation<'a> {
     started: Option<&'a LogRecord>,
     completed: Option<&'a LogRecord>,
-    conflict: bool,
+    pub(crate) conflict: bool,
+}
+
+pub(crate) type InvocationKey<'a> = (&'a str, &'a str, bool, &'a str);
+
+pub(crate) fn invocation_key(event: &LogRecord) -> InvocationKey<'_> {
+    // Older terminal-only records have no session; only their event ID is stable.
+    let session = event
+        .copilot_session_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    (
+        &event.run_id,
+        &event.agent,
+        session.is_some(),
+        session.unwrap_or(&event.event_id),
+    )
 }
 
 fn model(record: &LogRecord) -> Option<&str> {
@@ -129,7 +145,14 @@ fn model(record: &LogRecord) -> Option<&str> {
 }
 
 impl<'a> Invocation<'a> {
-    fn observe(&mut self, record: &'a LogRecord) {
+    pub(crate) fn credits(&self) -> Option<f64> {
+        if self.conflict {
+            return None;
+        }
+        CopilotUsage::event_credits(&self.completed?.fields)
+    }
+
+    pub(crate) fn observe(&mut self, record: &'a LogRecord) {
         let slot = if record.event == events::COPILOT_COMPLETED {
             &mut self.completed
         } else {
@@ -249,18 +272,10 @@ impl DeliveryEvidence {
                 totals.ambiguous += 1;
                 return;
             }
-            // Older terminal-only records have no session; only their event ID is stable.
-            let session = event
-                .copilot_session_id
-                .as_deref()
-                .filter(|s| !s.is_empty());
-            let key = (
-                &event.run_id,
-                &event.agent,
-                session.is_some(),
-                session.unwrap_or(&event.event_id),
-            );
-            calls.entry(key).or_default().observe(event);
+            calls
+                .entry(invocation_key(event))
+                .or_default()
+                .observe(event);
         }
         if calls.is_empty() {
             totals.no_invocations += 1;
@@ -278,7 +293,7 @@ impl DeliveryEvidence {
             let Some(event) = call.completed else {
                 continue;
             };
-            let Some(credits) = CopilotUsage::event_credits(&event.fields) else {
+            let Some(credits) = call.credits() else {
                 continue;
             };
             let role = event

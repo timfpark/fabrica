@@ -10,6 +10,9 @@ use fabrica_core::escalations::{
     affects_escalations, derive_escalations,
 };
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
+use fabrica_core::requirement_cost::{
+    RequirementCostQuery, RequirementCostSnapshot, RequirementRead,
+};
 #[cfg(test)]
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, MetricKind, RunnerHeartbeatFields, RunnerState,
@@ -1495,6 +1498,119 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 state.next_seq,
                 units,
             ))
+        })
+    }
+
+    fn requirement_costs<'a>(
+        &'a self,
+        query: &'a RequirementCostQuery,
+    ) -> BoxFuture<'a, Result<RequirementCostSnapshot, TelemetryStoreError>> {
+        Box::pin(async move {
+            use fabrica_core::telemetry::events;
+            query.validate()?;
+            let state = self.inner.lock().unwrap();
+            let scope = &query.scope;
+            let scoped = |repo: &str| scope.repo.as_ref().is_none_or(|r| r == repo);
+            let records = state
+                .events
+                .iter()
+                .map(|s| &s.record)
+                .filter(|e| {
+                    e.workflow.as_str() == DEFAULT_WORKFLOW
+                        && scoped(&e.repo)
+                        && e.ts < scope.to
+                        && (matches!(
+                            e.event.as_str(),
+                            events::DECOMPOSITION_STARTED
+                                | events::DECOMPOSITION_PROPOSED
+                                | events::DECOMPOSITION_CRITIQUE_COMPLETED
+                                | events::DECOMPOSITION_APPROVED
+                                | events::DECOMPOSITION_MATERIALIZED
+                        ) || (e.event == events::MARKER_REJECTED
+                            && e.fields.get("marker_kind").is_some_and(|v| v == "lineage")))
+                })
+                .take(MAX_COST_ROWS + 1)
+                .cloned()
+                .collect();
+            let mut read = RequirementRead::new(query, state.next_seq, records);
+            if read.overflow() {
+                return Ok(read.finish());
+            }
+            let earlier: BTreeSet<_> = read.earlier_keys().into_iter().cloned().collect();
+            let candidates = state.lifecycles.values().filter(|lc| {
+                lc.workflow.as_str() == DEFAULT_WORKFLOW
+                    && lc.status == IssueLifecycleStatus::Merged
+                    && scoped(&lc.repo)
+            });
+            let mut prs = BTreeMap::new();
+            let mut traces = BTreeMap::new();
+            for lc in candidates.clone() {
+                *prs.entry((&lc.repo, lc.pr_number)).or_insert(0) += 1;
+                *traces.entry((&lc.repo, &lc.issue_trace_id)).or_insert(0) += 1;
+            }
+            for lc in candidates.filter(|lc| {
+                lc.merged_at.is_some_and(|t| {
+                    t < scope.to
+                        && (t >= scope.from
+                            || earlier.contains(&(lc.repo.clone(), lc.issue_number)))
+                })
+            }) {
+                let key = (
+                    lc.workflow.clone(),
+                    lc.repo.clone(),
+                    lc.issue_trace_id.clone(),
+                );
+                read.add_delivery(DeliveryEvidence {
+                    lifecycle: lc.clone(),
+                    ambiguous: prs[&(&lc.repo, lc.pr_number)] > 1
+                        || traces[&(&lc.repo, &lc.issue_trace_id)] > 1,
+                    backfilling: state
+                        .topology
+                        .get(&key)
+                        .is_some_and(|u| u.projection.is_none()),
+                    visits: Vec::new(),
+                    events: Vec::new(),
+                });
+                if read.overflow() {
+                    return Ok(read.finish());
+                }
+            }
+            read.select();
+            let mut remaining = read.remaining();
+            let mut sources = read.sources();
+            let mut by_pr = BTreeMap::new();
+            let mut by_trace = BTreeMap::new();
+            for (i, source) in sources.iter().enumerate() {
+                by_trace.insert((source.repo.clone(), source.trace.clone()), i);
+                if let Some(pr) = source.pr {
+                    by_pr.insert((source.repo.clone(), pr), i);
+                }
+            }
+            for e in state.events.iter().map(|s| &s.record).filter(|e| {
+                e.workflow.as_str() == DEFAULT_WORKFLOW
+                    && matches!(
+                        e.event.as_str(),
+                        events::COPILOT_INVOKED | events::COPILOT_COMPLETED
+                    )
+            }) {
+                let index = match e.pr_number {
+                    Some(pr) => by_pr.get(&(e.repo.clone(), pr)),
+                    None => e
+                        .issue_trace_id
+                        .as_ref()
+                        .and_then(|t| by_trace.get(&(e.repo.clone(), t.clone()))),
+                };
+                if let Some(&i) = index
+                    && e.ts <= sources[i].through
+                {
+                    sources[i].events.push(e.clone());
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            Ok(read.finish())
         })
     }
 

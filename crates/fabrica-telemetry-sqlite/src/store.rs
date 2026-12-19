@@ -2395,6 +2395,17 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(self.with_conn(move |conn| crate::delivery_cost::read(conn, query)))
     }
 
+    fn requirement_costs<'a>(
+        &'a self,
+        query: &'a fabrica_core::requirement_cost::RequirementCostQuery,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::requirement_cost::RequirementCostSnapshot, TelemetryStoreError>,
+    > {
+        let query = query.clone();
+        Box::pin(self.with_conn(move |conn| crate::delivery_cost::requirements(conn, &query)))
+    }
+
     fn list_merged_issue_throughput_records<'a>(
         &'a self,
         repo: Option<&'a str>,

@@ -22,6 +22,7 @@ pub mod merge_ci;
 pub mod output;
 pub mod pool;
 pub mod prompt;
+pub mod requirement_cost;
 pub mod routing;
 pub mod runner_lease;
 pub mod secret;
