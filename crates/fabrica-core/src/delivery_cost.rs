@@ -115,11 +115,11 @@ pub struct DeliveryEvidence {
 #[derive(Default)]
 pub(crate) struct Invocation<'a> {
     started: Option<&'a LogRecord>,
-    completed: Option<&'a LogRecord>,
+    pub(crate) completed: Option<&'a LogRecord>,
     pub(crate) conflict: bool,
 }
 
-pub(crate) type InvocationKey<'a> = (&'a str, &'a str, bool, &'a str);
+pub(crate) type InvocationKey<'a> = (&'a str, &'a str, &'a str, bool, &'a str);
 
 pub(crate) fn invocation_key(event: &LogRecord) -> InvocationKey<'_> {
     // Older terminal-only records have no session; only their event ID is stable.
@@ -128,6 +128,7 @@ pub(crate) fn invocation_key(event: &LogRecord) -> InvocationKey<'_> {
         .as_deref()
         .filter(|s| !s.is_empty());
     (
+        &event.repo,
         &event.run_id,
         &event.agent,
         session.is_some(),
@@ -135,7 +136,7 @@ pub(crate) fn invocation_key(event: &LogRecord) -> InvocationKey<'_> {
     )
 }
 
-fn model(record: &LogRecord) -> Option<&str> {
+pub(crate) fn model(record: &LogRecord) -> Option<&str> {
     record
         .fields
         .get("model")?

@@ -2386,6 +2386,17 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a fabrica_core::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+    > {
+        let query = query.clone();
+        Box::pin(self.with_conn(move |conn| crate::activity_spend::read(conn, query)))
+    }
+
     fn delivery_costs<'a>(
         &'a self,
         query: &'a fabrica_core::delivery_cost::DeliveryCostQuery,

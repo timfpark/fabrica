@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use fabrica_core::active_throughput::{
     ActiveEvidence, ActiveScope, Completion, Execution, snapshot_pr,
 };
+use fabrica_core::activity_spend::{ActivitySpendQuery, ActivitySpendSnapshot, SpendEvidence};
 use fabrica_core::delivery_cost::{
     CostVisit, DeliveryCostQuery, DeliveryCostSnapshot, DeliveryEvidence, MAX_COST_ROWS,
 };
@@ -1390,6 +1391,105 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 issues: matched,
                 next_cursor,
             })
+        })
+    }
+
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a ActivitySpendQuery,
+    ) -> BoxFuture<'a, Result<ActivitySpendSnapshot, TelemetryStoreError>> {
+        use fabrica_core::telemetry::events;
+        Box::pin(async move {
+            query.validate()?;
+            let state = self.inner.lock().unwrap();
+            let calls = state
+                .events
+                .iter()
+                .map(|e| &e.record)
+                .filter(|e| {
+                    e.event == events::COPILOT_COMPLETED
+                        && e.workflow.as_str() == DEFAULT_WORKFLOW
+                        && (query.from..query.to).contains(&e.ts)
+                        && query.repo.as_ref().is_none_or(|r| r == &e.repo)
+                        && query.agent.as_ref().is_none_or(|a| a == &e.agent)
+                })
+                .take(MAX_COST_ROWS + 1)
+                .cloned()
+                .collect();
+            let mut evidence = SpendEvidence::new(calls);
+            let replaced: BTreeSet<_> = state
+                .events
+                .iter()
+                .map(|e| &e.record)
+                .filter(|e| {
+                    e.event == events::DECOMPOSITION_MATERIALIZED
+                        && e.workflow.as_str() == DEFAULT_WORKFLOW
+                        && e.fields.get("parent_disposition").and_then(|v| v.as_str())
+                            == Some("replace_with_children")
+                })
+                .map(|e| (&e.repo, e.issue_number))
+                .collect();
+            let keys = evidence
+                .lifecycle_keys()
+                .into_iter()
+                .map(|(repo, issue, trace, pr)| {
+                    (repo.to_owned(), issue, trace.map(str::to_owned), pr)
+                })
+                .collect::<BTreeSet<_>>();
+            for lc in state
+                .lifecycles
+                .values()
+                .filter(|lc| lc.workflow.as_str() == DEFAULT_WORKFLOW)
+            {
+                for key in [
+                    (lc.repo.clone(), Some(lc.issue_number), None, None),
+                    (lc.repo.clone(), None, Some(lc.issue_trace_id.clone()), None),
+                    (lc.repo.clone(), None, None, lc.pr_number),
+                ] {
+                    if keys.contains(&key) && evidence.lifecycle_limit() > 0 {
+                        evidence.add_lifecycle(
+                            lc.clone(),
+                            replaced.contains(&(&lc.repo, Some(lc.issue_number))),
+                        );
+                    }
+                }
+            }
+            let threads = evidence.threads();
+            let snapshots: BTreeMap<_, _> = state
+                .github_events
+                .iter()
+                .filter_map(|ev| Some(((&ev.repo, snapshot_pr(ev)?), ev.occurred_at)))
+                .collect();
+            for (repo, kind, n) in &threads {
+                if *kind == "pr"
+                    && evidence.remaining() > 0
+                    && let Some(at) = state
+                        .merge_ci
+                        .get(&MergeKey {
+                            repo: repo.clone(),
+                            pr_number: *n,
+                        })
+                        .and_then(Option::as_ref)
+                        .and_then(|u| u.evidence.delivery.as_ref())
+                        .map(|d| d.merged_at)
+                        .or_else(|| snapshots.get(&(repo, *n)).copied())
+                {
+                    evidence.add_merge(repo.clone(), *n, at);
+                }
+            }
+            for ev in &state.github_events {
+                if evidence.remaining() > 0
+                    && matches!(ev.event_type.as_str(), "closed" | "reopened" | "merged")
+                    && threads.contains(&(
+                        ev.repo.clone(),
+                        ev.entity_type.as_str(),
+                        ev.entity_number,
+                    ))
+                {
+                    evidence.add_transition(ev);
+                }
+            }
+            Ok(evidence.finish(query.clone(), state.next_seq))
         })
     }
 

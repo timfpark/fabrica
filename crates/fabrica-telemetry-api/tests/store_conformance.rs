@@ -47,6 +47,8 @@ use uuid::Uuid;
 
 #[path = "store_conformance/active_throughput.rs"]
 mod active_throughput;
+#[path = "store_conformance/activity_spend.rs"]
+mod activity_spend;
 #[path = "store_conformance/merge_ci.rs"]
 mod merge_ci;
 #[path = "store_conformance/requirement_cost.rs"]
