@@ -1713,6 +1713,14 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a fabrica_core::delivery_cost::DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>>
+    {
+        Box::pin(crate::delivery_cost::read(&self.pool, query))
+    }
+
     fn list_merged_issue_throughput_records<'a>(
         &'a self,
         repo: Option<&'a str>,

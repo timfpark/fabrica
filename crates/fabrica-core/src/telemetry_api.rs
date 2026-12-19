@@ -3771,6 +3771,12 @@ pub trait TelemetryStore: Send + Sync {
         keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
 
+    /// ADR 0032 merge-clock costs from a single bounded lifecycle, visit and usage snapshot.
+    fn delivery_costs<'a>(
+        &'a self,
+        query: &'a crate::delivery_cost::DeliveryCostQuery,
+    ) -> BoxFuture<'a, Result<crate::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>>;
+
     /// Lists merged issue lifecycle records whose effective merge timestamp
     /// (`COALESCE(merged_at, closed_at, updated_at)`) falls within `[from, to]` inclusive,
     /// optionally filtered by `repo`, author `agent` (`owner_agent` or `issue_participants`
@@ -4571,6 +4577,20 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded delivery_costs [$($except)*] {
+            fn delivery_costs<'a>(
+                &'a $self,
+                query: &'a $crate::delivery_cost::DeliveryCostQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::delivery_cost::DeliveryCostSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.delivery_costs(query)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded list_merged_issue_throughput_records [$($except)*] {
             fn list_merged_issue_throughput_records<'a>(
                 &'a $self,
@@ -4855,6 +4875,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_lifecycles_scoped $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except delivery_costs $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except list_merged_issue_throughput_records $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4928,6 +4951,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles_scoped [list_issue_lifecycles_scoped $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded delivery_costs [delivery_costs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_known_repos [list_known_repos $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded upsert_issue_lifecycle [upsert_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
@@ -9566,6 +9590,16 @@ mod tests {
                     issues: Vec::new(),
                     next_cursor: None,
                 })))
+            }
+
+            fn delivery_costs<'a>(
+                &'a self,
+                _query: &'a crate::delivery_cost::DeliveryCostQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::delivery_cost::DeliveryCostSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
             }
 
             fn list_merged_issue_throughput_records<'a>(

@@ -222,6 +222,16 @@ The [standalone `wakeups` topic](../../docs/operations.md#private-repository-wak
 
 Each subscribed repository has a bounded broadcast channel in the same process (default 1,024 entries), released when its last listener disconnects. A burst cannot evict dashboard events or cause another repository to lag. Connections start at the live tail, ignore `Last-Event-ID` and never consult the replay store. Neither `github.wakeup` nor the 15-second heartbeat carries a sequence or SSE `id`. On lag, `stream.resync_required` reports `stream_lagged` with `replay_window: 0`; refresh from GitHub rather than replaying hints.
 
+## Delivery costs
+
+`TelemetryStore::delivery_costs` is a backend read for [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md), not a new HTTP route. It selects distinct `feature_delivery` PRs by repository and `merged_at` in UTC `[from, to)`, including reconciled human merges. An optional author filter selects `owner_agent`, not the merger or reviewer. It keeps all participants' costs. The existing period spend and credits-per-merge KPIs still use the activity window.
+
+The read includes calls through merge, even before `from`. A PR number must match the delivered PR; earlier calls without a PR number use its unique issue trace. Follow-up and decomposition are excluded. The store deduplicates event IDs. Within a run, the calculation pairs `copilot.invoked` and `copilot.completed` by session and counts a replay once. Legacy completions without a session use their event ID. Conflicting records, unmatched starts and absent or invalid credits leave a call unpriced. Neither duration nor lifecycle or visit credit totals fill missing usage.
+
+* `measured_credits / measured` uses only deliveries with at least one invocation and all observed calls priced. An explicit zero counts. No measured deliveries means no mean. Compare `measured` with `delivered` and `priced` with `invocations`. Known spend from incomplete changes stays in `partial_credits`. Missing PR links, ambiguous ownership, untracked or pending history and absent calls have separate counts.
+* `groups` partitions measured credits by invocation. The stored stage visit owns the charge: a local retry inside a backward cycle counts once as rework, while an initial retry is separate. An unmatched visit leaves cost unattributed. `rework_share` uses only fully attributed deliveries for both numerator and denominator and is undefined for zero attributed credits.
+* Each snapshot includes the scope and runner event sequence watermark. Reads reject windows longer than 90 days. Above 10,000 lifecycle rows or 100,000 combined invocation and visit rows, the snapshot reports the rows read including the overflow probe and withholds `totals`. Narrow the scope rather than extrapolating. Rerun after reconciliation or late usage to refresh an earlier merge cohort.
+
 ## Analytical Query Strategy and Performance Revisit Trigger
 
 Analytical services aggregate filtered store reads in memory rather than duplicating aggregation SQL in SQLite and PostgreSQL.
@@ -230,8 +240,8 @@ Use event-name, time and work-item filters and batch lifecycle lookups. Analytic
 
 ### Usage and issue history
 
-Change the aliases and validation rules for stored `copilot.completed` usage in [copilot_usage::decode](./src/copilot_usage.rs).
-Agent analytics, KPI summaries, issue stage breakdowns and lifecycle reconciliation share this decoder.
+Agent analytics, KPI summaries, issue stage breakdowns and lifecycle reconciliation share [copilot_usage::decode](./src/copilot_usage.rs) for stored `copilot.completed` usage.
+The decoder and delivery costs share [CopilotUsage::event_credits](../fabrica-core/src/telemetry.rs) for credit aliases and validation.
 Only an absent `ai_credits` key permits legacy `credits`. Credits must be finite and non-negative.
 Input and output tokens are independent unsigned integers. Each measurement preserves explicit zero separately from missing or invalid data.
 Services own event selection and presentation. KPI spend falls back to merged lifecycle totals only when the window contains no matching completions.
