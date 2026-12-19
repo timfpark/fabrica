@@ -17,6 +17,10 @@ use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
     ThrashingAlert, dirty_worktree_prefix,
 };
+use crate::delivery::{
+    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
+    NativeFields,
+};
 use crate::markdown::{MarkdownFence, backtick_fence_len, detect_opening_fence};
 use crate::marker::{
     ActorUserType, ByteSpan, MarkerActor, TraceVerificationContext, TrustedActorPolicy,
@@ -1577,6 +1581,60 @@ pub trait GitHubAgentPort: Send + Sync {
         branch: &'a str,
         config: &'a FabricaConfig,
     ) -> BoxFuture<'a, Result<crate::delivery::DeliveryEvidence, AgentPortError>>;
+
+    /// One fresh page: pending in all states or open regardless of labels.
+    fn delivery_page<'a>(
+        &'a self,
+        _repo: &'a str,
+        _author: &'a str,
+        _scan: DeliveryScan,
+        _cursor: Option<&'a DeliveryCursor>,
+    ) -> BoxFuture<'a, Result<DeliveryPage, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::GitHub(
+                "delivery discovery unavailable".into(),
+            ))
+        })
+    }
+
+    fn delivery_pr<'a>(
+        &'a self,
+        _repo: &'a str,
+        _number: u64,
+        _fields: NativeFields,
+    ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery PR unavailable".into())) })
+    }
+
+    fn delivery_branch<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: &'a str,
+        _commit: &'a str,
+    ) -> BoxFuture<'a, Result<DeliveryBranch, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery branch unavailable".into())) })
+    }
+
+    fn delivery_is_ancestor<'a>(
+        &'a self,
+        _repo: &'a str,
+        _ancestor: &'a str,
+        _descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        Box::pin(async {
+            Err(AgentPortError::GitHub(
+                "delivery ancestry unavailable".into(),
+            ))
+        })
+    }
+
+    fn delivery_issue<'a>(
+        &'a self,
+        _repo: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<DeliveryIssue, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("delivery issue unavailable".into())) })
+    }
 
     fn get_parent_chain<'a>(
         &'a self,

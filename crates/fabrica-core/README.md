@@ -2,7 +2,7 @@
 title: fabrica-core
 description: Pure, I/O-free Contract crate owning Fabrica configuration, domain types, secret redaction, routing, and diagnostic calculations
 author: Tim Park
-ms.date: 2026-12-17
+ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - rust
@@ -24,6 +24,8 @@ estimated_reading_time: 1
   * `reconciliation.mode` defaults to `off`. `observe` uses only reads on `agent::ObservationPort`. `enabled` requires explicit `reconciliation.ci` and permits one mutation, author Draft promotion, fenced by `PromotionSnapshot` and `DraftEvent` history. Both modes emit `reconciliation.attempt` and `reconciliation.result`.
   * [ADR 0023](../../docs/adrs/0023-native-merge-and-branch-updates.md) separates `merge.mode` and `merge.update_branch` from `merge.strategy`. `MergeConfig` checks runner support separately from compatibility with supplied target capabilities. Neither check performs GitHub I/O.
 * `delivery`: Checks uncached `GitHubAgentPort` evidence against effective branch rules, repository methods, operation grants and merge group producers. The dispatch guard rejects drift and foreign heads.
+  * `DeliveryScan::Pending` covers authored PRs with `fabrica:pending` in all states. `DeliveryScan::Open` covers authored open PRs without requiring the index. Follow `DeliveryPage.next` even after an empty page. Neither scan verifies intent.
+  * `DeliveryPr` supplies the PR body, author, repository and closing references for trace verification. `merge_for` matches the base ref and head against an actual GitHub merge, not a queue candidate. Verify ownership, trace and commit ancestry separately. `RequestState::NotQueried` is not absence, and `Absent` alone never authorizes resubmission.
 * `check_run`: ADR 0020 Check Run requests, trace-linked IDs, redacted output budgets, workflow command and diff-scoped diagnostic parsing, and prioritized append-only annotation batches. `checks.github_check_runs` defaults to `mode: auto`, `annotations: true`, and `max_annotations: 50` (range `1..=100`).
 * `stage`: Exhaustive seven-stage lifecycle enum (`readiness` through `followup`), `ReasoningStage` for delivery and auxiliary Copilot contracts, open-ended validated `StageId` (including `StageId::merge()`), and workspace mode metadata.
 * `decomposition`: [ADR 0011](../../docs/adrs/0011-automated-issue-decomposition.md) request, story, decision, proposal output and critique contracts. Validation uses the trusted prerequisite snapshot and configured child bounds, including cycles through rewritten downstream issues. `marker` verifies proposal, decline and lineage markers; `telemetry` builds parent-correlated `decomposition.*` events.

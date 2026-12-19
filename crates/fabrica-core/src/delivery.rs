@@ -1,11 +1,145 @@
 //! Read-only ADR 0023 evidence. Compatibility never enables an unwired dispatch path.
 
 use crate::agent::AgentPullRequest;
+use crate::backlog::LiveIssueState;
 use crate::config::{
     BranchUpdatePolicy, FabricaConfig, MergeMode, MergeQueueRequirements, MergeStrategy,
     MergeTargetCapabilities,
 };
 use crate::governance::{QueueParameters, RepositoryRule, RequiredStatusCheck, audit_branch_rules};
+use crate::marker::MarkerActor;
+use chrono::{DateTime, Utc};
+
+/// Discovery is an index only. Hydrate each candidate before evaluating its checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryScan {
+    Pending,
+    Open,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryCursor {
+    pub repo: String,
+    pub author: String,
+    pub scan: DeliveryScan,
+    pub after: String,
+    pub scanned: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryPage {
+    pub numbers: Vec<u64>,
+    /// An empty author-filtered page can still have a continuation.
+    pub next: Option<DeliveryCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFields {
+    None,
+    AutoMerge,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestState<T> {
+    NotQueried,
+    /// Explicit null in a complete snapshot. Not evidence of cancellation or safe retry.
+    Absent,
+    Active(T),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoMergeRequest {
+    pub enabled_by: Option<MarkerActor>,
+    pub enabled_at: Option<DateTime<Utc>>,
+    pub method: MergeStrategy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub id: String,
+    pub queue_id: Option<String>,
+    pub enqueuer: MarkerActor,
+    pub enqueued_at: DateTime<Utc>,
+    pub state: String,
+    pub base_sha: Option<String>,
+    pub head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryEventKind {
+    Enabled(MergeStrategy),
+    Disabled {
+        reason: Option<String>,
+        reason_code: Option<String>,
+    },
+    Added {
+        queue_id: Option<String>,
+    },
+    Removed {
+        queue_id: Option<String>,
+        before_sha: Option<String>,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryEvent {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub actor: Option<MarkerActor>,
+    pub kind: DeliveryEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryMerge {
+    pub at: DateTime<Utc>,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryPr {
+    pub repo: String,
+    pub pr: AgentPullRequest,
+    pub head_repo: Option<String>,
+    pub base_sha: String,
+    /// Only `merged` plus GitHub's `mergedAt` and `mergeCommit`, never a queue candidate.
+    pub merged: Option<DeliveryMerge>,
+    pub auto_merge: RequestState<AutoMergeRequest>,
+    pub queue: RequestState<QueueEntry>,
+    /// GitHub timeline order, including ties. IDs are opaque, not sequence numbers.
+    pub events: Vec<DeliveryEvent>,
+}
+
+impl DeliveryPr {
+    /// Match the observed revision. The caller still verifies ownership, lineage and trace.
+    pub fn merge_for(&self, base_ref: &str, head_sha: &str) -> Option<&DeliveryMerge> {
+        self.merged.as_ref().filter(|_| {
+            !self.pr.is_fork && self.pr.base_ref == base_ref && self.pr.head_sha == head_sha
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryBranch {
+    /// Live qualified ref, independently of the PR's retained head OID.
+    pub tip: Option<String>,
+    /// Ordered parents of the requested commit, even when the ref was reused or removed.
+    pub parents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueReopen {
+    pub id: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryIssue {
+    pub state: LiveIssueState,
+    pub last_reopen: Option<IssueReopen>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryOperation {

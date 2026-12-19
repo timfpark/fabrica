@@ -25,6 +25,10 @@ use fabrica_core::convergence::{
     ReviewSubmissionRequest,
 };
 use fabrica_core::copilot::BoxFuture;
+use fabrica_core::delivery::{
+    DeliveryBranch, DeliveryCursor, DeliveryIssue, DeliveryPage, DeliveryPr, DeliveryScan,
+    NativeFields,
+};
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
 use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
 use fabrica_core::telemetry::{
@@ -199,6 +203,76 @@ impl<E: GhExecutor> GitHubAgentAdapter<E> {
 }
 
 impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
+    fn delivery_page<'a>(
+        &'a self,
+        repo: &'a str,
+        author: &'a str,
+        scan: DeliveryScan,
+        cursor: Option<&'a DeliveryCursor>,
+    ) -> BoxFuture<'a, Result<DeliveryPage, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_page(repo, author, scan, cursor)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_pr<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        fields: NativeFields,
+    ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_pr(repo, number, fields)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_branch<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<DeliveryBranch, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_branch(repo, branch, commit)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_is_ancestor<'a>(
+        &'a self,
+        repo: &'a str,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_is_ancestor(repo, ancestor, descendant)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn delivery_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<DeliveryIssue, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .delivery_issue(repo, number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn delivery_evidence<'a>(
         &'a self,
         repo: &'a str,

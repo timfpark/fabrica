@@ -45,6 +45,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 mod delivery;
 mod observation;
+mod pending;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
@@ -4822,6 +4823,7 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
 mod tests {
     mod delivery;
     mod dismissal;
+    mod pending;
     mod runner_lease;
 
     use super::*;

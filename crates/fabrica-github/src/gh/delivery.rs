@@ -249,6 +249,37 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    pub(crate) async fn delivery_is_ancestor(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, GhError> {
+        if !is_valid_sha40(ancestor) || !is_valid_sha40(descendant) {
+            return Err(GhError::Json("invalid delivery comparison SHA".into()));
+        }
+        // The comparison metadata covers the whole history, independent of commit list paging.
+        let comparison: Value = self
+            .delivery_get(&format!(
+                "/repos/{repo}/compare/{ancestor}...{descendant}?per_page=1"
+            ))
+            .await?;
+        let common = comparison["merge_base_commit"]["sha"].as_str();
+        if comparison["base_commit"]["sha"] == ancestor && common.is_some_and(is_valid_sha40) {
+            let includes = common == Some(ancestor);
+            match (
+                comparison["status"].as_str(),
+                includes,
+                ancestor == descendant,
+            ) {
+                (Some("identical"), true, true) | (Some("ahead"), true, false) => return Ok(true),
+                (Some("behind" | "diverged"), false, false) => return Ok(false),
+                _ => {}
+            }
+        }
+        Err(GhError::Json("inconsistent delivery comparison".into()))
+    }
+
     async fn verify_group_base(&self, repo: &str, sha: &str, base: &str) -> Result<(), GhError> {
         if !is_valid_sha40(sha) || !is_valid_sha40(base) {
             return Err(GhError::Json("invalid merge group or base SHA".into()));
