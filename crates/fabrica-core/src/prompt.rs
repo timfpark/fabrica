@@ -31,7 +31,7 @@ static ADR_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid ADR reference regex")
 });
 
-const LOCKFILE_BASENAMES: &[&str] = &[
+pub const LOCKFILE_BASENAMES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",

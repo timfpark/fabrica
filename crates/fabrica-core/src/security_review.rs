@@ -1,6 +1,7 @@
 //! ADR 0015 cursor, scheduling and finding identity contracts. All inputs are snapshots.
+use crate::agent::{AgentPortError, WorktreeLease};
 use crate::check_run::normalized_path;
-use crate::config::{ConfigError, SecurityReviewConfig};
+use crate::config::{ConfigError, FabricaConfig, SecurityReviewConfig};
 use crate::copilot::BoxFuture;
 use crate::marker::is_valid_snake_slug;
 use crate::telemetry::{WorkflowId, sha256_hex};
@@ -87,6 +88,48 @@ pub trait WorkflowWatermarkStore: Send + Sync {
         expected_version: Option<&'a str>,
         watermark: &'a WorkflowWatermark,
     ) -> BoxFuture<'a, Result<String, WatermarkError>>;
+}
+
+/// `Scheduled` also covers an on-demand run without scope or base overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityReviewRequest<'a> {
+    Scheduled,
+    Diff { since: Option<&'a str> },
+    Subsystem,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityReviewAdvance {
+    pub last_audited_sha: String,
+    pub subsystem_cursor: u64,
+}
+
+pub struct SecurityReviewPlan {
+    pub base_sha: Option<String>,
+    /// The exact checkout target, including when the chunk stops before the tip.
+    pub chunk_target_sha: String,
+    pub unified_diff: String,
+    pub diff_truncated: bool,
+    /// One bounded pass per entry for a full sweep.
+    pub subsystems: Vec<String>,
+    pub watermark_reset: bool,
+    /// Never present for explicit requests. Apply only after all required work succeeds.
+    pub advance_on_success: Option<SecurityReviewAdvance>,
+}
+
+pub trait SecurityReviewWorkspace: Send + Sync {
+    fn plan_security_review(
+        &self,
+        config: &FabricaConfig,
+        watermark: Option<&WorkflowWatermark>,
+        request: SecurityReviewRequest<'_>,
+    ) -> Result<SecurityReviewPlan, AgentPortError>;
+
+    fn create_security_review_worktree(
+        &self,
+        plan: &SecurityReviewPlan,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
