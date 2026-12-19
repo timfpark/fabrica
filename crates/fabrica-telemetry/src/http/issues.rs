@@ -92,6 +92,7 @@ pub(super) async fn list_issues_handler(
         },
         statuses,
         role: query.role,
+        ..Default::default()
     };
     let pagination = PaginationQuery {
         limit: query.limit,

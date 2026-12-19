@@ -43,6 +43,7 @@ async fn collect<S: TelemetryStore + ?Sized>(
         role: range.agent.as_ref().map(|_| AgentRoleFilter::Author),
         range,
         statuses,
+        ..Default::default()
     };
     let mut rows = Vec::new();
     for_each_issue_lifecycle(store, &query, ANALYTICS_PAGE_SIZE, |lc| rows.push(lc)).await?;

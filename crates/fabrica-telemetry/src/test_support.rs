@@ -25,11 +25,12 @@ use fabrica_core::telemetry_api::{
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, GitHubSweepCheckpoint,
     GitHubTimelineBatch, GitHubTimelineTarget, IngestEventsOutcome, IngestResponse,
     IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, MAX_TOPOLOGY_UNITS,
-    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyStatus,
-    TopologyWrite, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, LegacyIssuesCursor,
+    MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, TopologyStatus, TopologyWrite, UnitTopologyProjection,
+    normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -1284,34 +1285,19 @@ impl TelemetryStore for InMemoryTelemetryStore {
         pagination: &'a PaginationQuery,
         keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        fn key(item: &IssueLifecycleSummary) -> (Reverse<DateTime<Utc>>, &str, Reverse<u64>) {
+            (
+                Reverse(item.effective_recency_at()),
+                &item.repo,
+                Reverse(item.issue_number),
+            )
+        }
+
         Box::pin(async move {
+            let cursor = query.decode_cursor(pagination, LegacyIssuesCursor::Delimited)?;
             if pagination.limit == Some(0) {
                 return Ok(IssuesListResponse::default());
             }
-            let cursor = match pagination.cursor.as_deref() {
-                Some(raw) => {
-                    let parts: Vec<&str> = raw.splitn(3, '|').collect();
-                    if parts.len() != 3 {
-                        return Err(TelemetryStoreError::Validation(format!(
-                            "invalid issue lifecycle cursor: {raw}"
-                        )));
-                    }
-                    let ts = DateTime::parse_from_rfc3339(parts[0])
-                        .map_err(|_| {
-                            TelemetryStoreError::Validation(format!(
-                                "invalid issue lifecycle cursor timestamp: {raw}"
-                            ))
-                        })?
-                        .with_timezone(&Utc);
-                    let issue_num = parts[2].parse::<u64>().map_err(|_| {
-                        TelemetryStoreError::Validation(format!(
-                            "invalid issue lifecycle cursor issue_number: {raw}"
-                        ))
-                    })?;
-                    Some((ts, parts[1].to_string(), issue_num))
-                }
-                None => None,
-            };
 
             let state = self.inner.lock().unwrap();
             let limit = pagination.limit.unwrap_or(50);
@@ -1355,42 +1341,16 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .cloned()
                 .collect();
 
-            matched.sort_by(|a, b| {
-                b.effective_recency_at()
-                    .cmp(&a.effective_recency_at())
-                    .then_with(|| a.repo.cmp(&b.repo))
-                    .then_with(|| b.issue_number.cmp(&a.issue_number))
-            });
-
-            if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
-                matched.retain(|item| {
-                    let recency = item.effective_recency_at();
-                    recency < cur_ts
-                        || (recency == cur_ts && item.repo > cur_repo)
-                        || (recency == cur_ts
-                            && item.repo == cur_repo
-                            && item.issue_number < cur_issue)
-                });
+            if let Some(cursor) = cursor {
+                let after = (
+                    Reverse(cursor.updated_at),
+                    cursor.repo.as_str(),
+                    Reverse(cursor.issue_number.unsigned_abs()),
+                );
+                matched.retain(|item| key(item) > after);
             }
-
-            let has_more = matched.len() > limit;
-            matched.truncate(limit);
-            let next_cursor = if has_more {
-                matched.last().map(|i| {
-                    format!(
-                        "{}|{}|{}",
-                        i.effective_recency_at().to_rfc3339(),
-                        i.repo,
-                        i.issue_number
-                    )
-                })
-            } else {
-                None
-            };
-            Ok(IssuesListResponse {
-                issues: matched,
-                next_cursor,
-            })
+            matched.sort_by(|a, b| key(a).cmp(&key(b)));
+            query.finish_page(matched, limit)
         })
     }
 

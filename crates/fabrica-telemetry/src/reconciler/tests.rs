@@ -2637,8 +2637,7 @@ async fn store_failure_does_not_cache_etags_so_next_pass_closes_out_human_merge(
                     repo: Some("octo/demo".to_string()),
                     ..TimeRangeQuery::default()
                 },
-                statuses: Vec::new(),
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )

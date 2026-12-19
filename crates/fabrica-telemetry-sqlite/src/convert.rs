@@ -148,34 +148,3 @@ pub fn str_to_agent_role(raw: &str) -> Result<AgentIssueRole, TelemetryStoreErro
         ))),
     }
 }
-
-/// Encodes a keyset cursor for `list_issue_lifecycles` ordered by
-/// `(COALESCE(merged_at, closed_at, updated_at) DESC, repo ASC, issue_number DESC)`.
-pub fn encode_lifecycle_cursor(recency_at: DateTime<Utc>, repo: &str, issue_number: u64) -> String {
-    format!("{}|{}|{}", format_ts(recency_at), repo, issue_number)
-}
-
-/// Decodes a keyset cursor for `list_issue_lifecycles`.
-pub fn decode_lifecycle_cursor(cursor: &str) -> Result<(String, String, i64), TelemetryStoreError> {
-    let mut parts = cursor.splitn(3, '|');
-    let ts_raw = parts
-        .next()
-        .ok_or_else(|| TelemetryStoreError::Validation("invalid lifecycle cursor".to_string()))?;
-    let repo = parts
-        .next()
-        .ok_or_else(|| TelemetryStoreError::Validation("invalid lifecycle cursor".to_string()))?;
-    let issue_raw = parts
-        .next()
-        .ok_or_else(|| TelemetryStoreError::Validation("invalid lifecycle cursor".to_string()))?;
-
-    // Validate timestamp and issue number.
-    let parsed_ts = parse_ts(ts_raw, "cursor.updated_at").map_err(|_| {
-        TelemetryStoreError::Validation("invalid lifecycle cursor timestamp".to_string())
-    })?;
-    let issue_number = issue_raw.parse::<u64>().map_err(|_| {
-        TelemetryStoreError::Validation("invalid lifecycle cursor issue_number".to_string())
-    })?;
-    let issue_i64 = u64_to_i64(issue_number, "cursor.issue_number")?;
-
-    Ok((format_ts(parsed_ts), repo.to_string(), issue_i64))
-}

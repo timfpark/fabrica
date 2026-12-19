@@ -99,6 +99,12 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 Services retain their own scope and validation rules. For example, inverted issue recency bounds produce `validation_error`, while the roster rejects them as `invalid_query`.
 Active throughput uses a half-open interval and rejects blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
 
+### Issue pagination
+
+`GET /v1/issues` orders by effective recency (`merged_at`, otherwise `closed_at`, otherwise `updated_at`) newest first, then repository ascending and issue number **descending**. The same timestamp determines the inclusive `from` and `to` bounds. There is no HTTP sort selector.
+
+Pass the opaque `next_cursor` unchanged as `cursor` with the same filters until it is absent. Invalid cursors return `400`. All stores emit the same versioned base64url format. For the default `updated_desc` order, SQLite and memory still accept their earlier `timestamp|repo|issue_number` cursors, and PostgreSQL accepts its earlier unversioned base64url JSON. The next page uses the new format without a migration.
+
 ## Ingest rejection diagnostics
 
 Ingestion accepts schema version 1 events, metrics and NDJSON. It scrubs secrets, limits event payloads to 64 KiB and projects issue participants.

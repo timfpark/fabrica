@@ -1,5 +1,5 @@
 use crate::escalations::query_escalations;
-use crate::query::{self, normalize_opt_string, normalized_range, validate_time_range};
+use crate::query::{normalize_opt_string, normalized_range, validate_time_range};
 use chrono::{DateTime, Utc};
 use fabrica_core::escalations::EscalationStatus;
 use fabrica_core::telemetry::{DiagnosticTarget, LogRecord, event_fields, events};
@@ -81,14 +81,12 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             ),
             statuses: normalize_issue_lifecycle_statuses(&query.statuses),
             role: query.role,
+            sort: query.sort,
         };
-        let normalized_pagination =
-            query::pagination(pagination.limit, pagination.cursor.as_deref());
-
         match escalation {
             None => {
                 self.store
-                    .list_issue_lifecycles(&normalized_query, &normalized_pagination)
+                    .list_issue_lifecycles(&normalized_query, pagination)
                     .await
             }
             Some(IssueEscalationFilter::Outstanding) => {
@@ -96,11 +94,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
                     .outstanding_issue_keys(normalized_query.range.repo.as_deref())
                     .await?;
                 self.store
-                    .list_issue_lifecycles_scoped(
-                        &normalized_query,
-                        &normalized_pagination,
-                        Some(&keys),
-                    )
+                    .list_issue_lifecycles_scoped(&normalized_query, pagination, Some(&keys))
                     .await
             }
         }
@@ -336,7 +330,7 @@ mod tests {
     use fabrica_core::telemetry::CorrelationContext;
     use fabrica_core::telemetry_api::{
         AgentIssueRole, AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary,
-        IssueParticipantRecord, PhaseBucket, TimeRangeQuery,
+        IssueParticipantRecord, IssuesSortMode, PhaseBucket, TimeRangeQuery,
     };
     use serde_json::json;
 
@@ -489,7 +483,7 @@ mod tests {
 
         let service = IssuesQueryService::new(store);
 
-        // All-repo listing ordered by updated_at DESC, with cursor pagination (limit=2).
+        // All-repo listing ordered by effective recency, with cursor pagination (limit=2).
         let page1 = service
             .list_issues(
                 &IssuesQuery::default(),
@@ -504,6 +498,24 @@ mod tests {
         assert_eq!(page1.issues[0].issue_number, 3);
         assert_eq!(page1.issues[1].issue_number, 2);
         assert!(page1.next_cursor.is_some());
+
+        for (sort, cursor) in [
+            (IssuesSortMode::CycleTimeDesc, page1.next_cursor.clone()),
+            (IssuesSortMode::UpdatedDesc, Some(" ".into())),
+        ] {
+            let query = IssuesQuery {
+                sort,
+                ..Default::default()
+            };
+            let pagination = PaginationQuery {
+                limit: Some(2),
+                cursor,
+            };
+            assert!(matches!(
+                service.list_issues(&query, &pagination).await,
+                Err(TelemetryStoreError::Validation(_))
+            ));
+        }
 
         let page2 = service
             .list_issues(
@@ -528,7 +540,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Any),
-                    statuses: Vec::new(),
+                    ..Default::default()
                 },
                 &PaginationQuery::default(),
             )
@@ -544,7 +556,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Reviewer),
-                    statuses: Vec::new(),
+                    ..Default::default()
                 },
                 &PaginationQuery::default(),
             )
@@ -562,7 +574,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Author),
-                    statuses: Vec::new(),
+                    ..Default::default()
                 },
                 &PaginationQuery::default(),
             )
@@ -581,7 +593,7 @@ mod tests {
                         ..Default::default()
                     },
                     statuses: vec![IssueLifecycleStatus::Merged],
-                    role: None,
+                    ..Default::default()
                 },
                 &PaginationQuery::default(),
             )
