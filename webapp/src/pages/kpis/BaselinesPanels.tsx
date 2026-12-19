@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { apiClient } from "../../api/client";
 import { TrendSparkline } from "../../charts/TrendSparkline";
 import {
@@ -9,66 +9,21 @@ import {
   StateNotice,
 } from "../../components";
 import { formatDurationMs } from "../../lib/format";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import {
+  buildKpisQuery,
   buildKpisScopeKey,
   formatBranchContextBadge,
   formatInteger,
   formatP50Delta,
   hasPostMergeCiBaselines,
+  kpiSnapshot,
   pairCiBaselines,
   toCiSparklineSamples,
 } from "./kpiHelpers";
-import type { CiBaselinesResponse, DurationDistribution } from "./kpiHelpers";
+import type { DurationDistribution } from "./kpiHelpers";
 import styles from "./BaselinesPanels.module.css";
-
-interface CiBaselinesState {
-  readonly key: string;
-  readonly response: CiBaselinesResponse | null;
-  readonly error: string | null;
-}
-
-async function fetchCiBaselines(
-  repo: string | null,
-  agent: string | null,
-  from: string,
-  to: string,
-): Promise<{
-  readonly data: CiBaselinesResponse | null;
-  readonly notFound: boolean;
-  readonly error: string | null;
-}> {
-  const query: { repo?: string; agent?: string; from?: string; to?: string } = {
-    from,
-    to,
-  };
-  if (repo !== null) {
-    query.repo = repo;
-  }
-  if (agent !== null) {
-    query.agent = agent;
-  }
-
-  try {
-    const result = await apiClient.GET("/v1/baselines/ci", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return { data: result.data, notFound: false, error: null };
-    }
-    return {
-      data: null,
-      notFound: result.response.status === 404,
-      error: `Unable to load CI baselines (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      data: null,
-      notFound: false,
-      error: "Unable to reach /v1/baselines/ci telemetry endpoint",
-    };
-  }
-}
 
 function BaselineLegend() {
   return (
@@ -131,75 +86,22 @@ function DeltaCell({
 export function CiBaselinesPanel() {
   const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
-  const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
-
-  const [panelState, setPanelState] = useState<CiBaselinesState | null>(null);
-
-  const isCurrentScope = panelState?.key === currentScopeKey;
-  const activeResponse = isCurrentScope ? panelState.response : null;
-  const activeError = isCurrentScope ? panelState.error : null;
-  const isLoading = !isCurrentScope;
-
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-
-  const loadData = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const targetKey = currentScopeKey;
-    const { from, to } = getTimeBounds();
-
-    return fetchCiBaselines(filters.repo, filters.agent, from, to).then(
-      (result) => {
-        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-          return;
-        }
-        setPanelState((prev) => {
-          if (result.data !== null) {
-            return {
-              key: targetKey,
-              response: result.data,
-              error: null,
-            };
-          }
-          const retainPrevious =
-            !result.notFound && prev !== null && prev.key === targetKey;
-          return {
-            key: targetKey,
-            response: retainPrevious ? prev.response : null,
-            error: result.error,
-          };
-        });
-      },
-    );
-  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadData();
-    return () => {
-      activeRef.current = false;
-      requestSeqRef.current += 1;
-    };
-  }, [loadData]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadData();
-    });
-  }, [subscribeToRefresh, loadData]);
-
-  const handleRetry = useCallback(() => {
-    setPanelState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.response !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    void loadData();
-  }, [currentScopeKey, loadData]);
+  const {
+    data: activeResponse,
+    errorMessage: activeError,
+    isLoading,
+    retry: handleRetry,
+  } = useScopedSnapshot({
+    scopeKey: buildKpisScopeKey(filters),
+    subscribeToRefresh,
+    networkErrorMessage: "Unable to reach /v1/baselines/ci telemetry endpoint",
+    load: async () => {
+      const result = await apiClient.GET("/v1/baselines/ci", {
+        params: { query: buildKpisQuery(filters, getTimeBounds()) },
+      });
+      return kpiSnapshot(result, "CI baselines");
+    },
+  });
 
   const hasPostMergeData = useMemo(
     () =>

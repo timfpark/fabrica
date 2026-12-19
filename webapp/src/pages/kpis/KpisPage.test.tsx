@@ -612,6 +612,8 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
 
 function stubDynamicKpisFetch(
   handler: (url: URL) => Response | Promise<Response>,
+  active: (url: URL) => Response | Promise<Response> = () =>
+    Response.json(activeSeries()),
 ) {
   const recordedUrls: URL[] = [];
   const spy = vi
@@ -643,9 +645,9 @@ function stubDynamicKpisFetch(
         );
       }
 
-      if (parsed.pathname === activePath)
-        return Promise.resolve(Response.json(activeSeries()));
-      return Promise.resolve(handler(parsed));
+      return Promise.resolve(
+        parsed.pathname === activePath ? active(parsed) : handler(parsed),
+      );
     });
 
   return { spy, recordedUrls };
@@ -2126,6 +2128,120 @@ describe("KpisPage (/kpis)", () => {
     expect(screen.getByText("active-fabrica-check")).toBeInTheDocument();
     expect(screen.queryByText("stale-demo-model")).not.toBeInTheDocument();
     expect(screen.queryByText("stale-demo-check")).not.toBeInTheDocument();
+  });
+
+  it("does not revive snapshots when returning to a window before its replacement loads", async () => {
+    const { spy } = stubKpisFetch();
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=24h"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+    await screen.findByTestId("kpi-merged-prs");
+    await screen.findByTestId("throughput-headline-rate");
+    await screen.findByText("rust-test");
+    await screen.findByText("claude-sonnet-4.6");
+
+    spy.mockRestore();
+    const pending: ((response: Response) => void)[] = [];
+    stubDynamicKpisFetch(
+      () => new Promise<Response>((resolve) => pending.push(resolve)),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    fireEvent.click(screen.getByRole("button", { name: "24h" }));
+    expect(pending).toHaveLength(8);
+    expect(screen.getByText("Loading engineering KPIs")).toBeInTheDocument();
+    expect(screen.getByText("Loading delivery throughput")).toBeInTheDocument();
+    expect(screen.getByText("Loading CI baselines")).toBeInTheDocument();
+    expect(
+      screen.getByText("Loading review effectiveness"),
+    ).toBeInTheDocument();
+    await act(async () => {
+      for (const resolve of pending)
+        resolve(new Response("{}", { status: 503 }));
+    });
+    expect(screen.getAllByText(/HTTP 503/)).toHaveLength(4);
+    expect(screen.queryByTestId("kpi-merged-prs")).toBeNull();
+    expect(screen.queryByTestId("throughput-headline-rate")).toBeNull();
+    expect(screen.queryByText("rust-test")).toBeNull();
+    expect(screen.queryByText("claude-sonnet-4.6")).toBeNull();
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+  });
+
+  it("ignores superseded resyncs and recovers each KPI snapshot by retry after a 404", async () => {
+    vi.stubGlobal("EventSource", StubEventSource);
+    const snapshots = new Map<string, unknown>([
+      ["/v1/kpis/summary", makeKpisSummary()],
+      ["/v1/kpis/throughput", makeThroughputSeries()],
+      [activePath, activeSeries({ evaluated: 4, summary: sample() })],
+      ["/v1/baselines/ci", makeCiBaselines()],
+      ["/v1/reviews/effectiveness", makeReviewsEffectiveness()],
+    ]);
+    const pending: ((response: Response) => void)[] = [];
+    let mode: "success" | "pending" | "missing" = "success";
+    const load = ({ pathname }: URL) => {
+      if (mode === "pending") {
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      }
+      return mode === "missing"
+        ? new Response("{}", { status: 404 })
+        : Response.json(snapshots.get(pathname));
+    };
+    stubDynamicKpisFetch(load, load);
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const resync = () =>
+      act(() =>
+        StubEventSource.instances
+          .at(-1)!
+          .emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+            reason: "replay_window_exceeded",
+            replay_window: 1000,
+          }),
+      );
+    await screen.findByTestId("productivity-summary");
+    mode = "pending";
+    resync();
+    await waitFor(() => expect(pending).toHaveLength(snapshots.size));
+    mode = "missing";
+    resync();
+    await waitFor(() =>
+      expect(screen.getAllByText(/HTTP 404/)).toHaveLength(6),
+    );
+    expect(screen.queryByTestId("conwip-aggregate")).toBeNull();
+    expect(screen.queryByTestId("kpi-merged-prs")).toBeNull();
+    expect(screen.queryByTestId("throughput-headline-rate")).toBeNull();
+    expect(screen.queryByTestId("productivity-summary")).toBeNull();
+    expect(screen.queryByText("rust-test")).toBeNull();
+    expect(screen.queryByText("claude-sonnet-4.6")).toBeNull();
+
+    mode = "success";
+    const retries = screen.getAllByRole("button", {
+      name: /^Retry( productivity)?$/,
+    });
+    expect(retries).toHaveLength(snapshots.size);
+    for (const button of retries) fireEvent.click(button);
+    await screen.findByTestId("kpi-merged-prs");
+    await screen.findByTestId("productivity-summary");
+    await screen.findByTestId("throughput-headline-rate");
+    await screen.findByText("rust-test");
+    await screen.findByText("claude-sonnet-4.6");
+    await act(async () => {
+      for (const resolve of pending)
+        resolve(new Response("{}", { status: 404 }));
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "0.5 PRs / hour",
+    );
+    expect(screen.getByTestId("productivity-summary")).toBeInTheDocument();
+    expect(screen.getByText("rust-test")).toBeInTheDocument();
+    expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("clears CI baselines and review effectiveness on same-scope HTTP 404 but retains both on transient errors", async () => {

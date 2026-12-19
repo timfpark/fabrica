@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import {
   ISSUE_COMPLETION_EVENTS,
@@ -20,14 +20,17 @@ import {
 import { cx } from "../../lib/cx";
 import { formatDurationMs, formatPercent } from "../../lib/format";
 import { useCoalescedRefresh } from "../../lib/useCoalescedRefresh";
+import { useScopedSnapshot } from "../../lib/useScopedSnapshot";
 import { useShell } from "../../shell/ShellContext";
 import {
+  buildKpisQuery,
   buildKpisScopeKey,
   CONWIP_SSE_DEBOUNCE_MS,
   CONWIP_SSE_MAX_WAIT_MS,
   formatCredits,
   formatInteger,
   formatTokensPerMerge,
+  kpiSnapshot,
   sortEscalations,
   sumEscalations,
 } from "./kpiHelpers";
@@ -37,82 +40,29 @@ import { ReviewEffectivenessPanel } from "./ReviewEffectivenessPanel";
 import { ThroughputPanel } from "./ThroughputPanel";
 import styles from "./KpisPage.module.css";
 
-interface KpisSummaryState {
-  readonly key: string;
-  readonly summary: KpisSummaryResponse | null;
-  readonly error: string | null;
-}
-
 interface ConwipCapacityState {
   readonly repo: string | null;
   readonly capacity: ConwipCapacitySummary | null;
   readonly error: string | null;
 }
 
-interface KpiResult<T> {
-  readonly data: T | null;
+interface ConwipResult {
+  readonly data: ConwipCapacitySummary | null;
   readonly notFound: boolean;
-  readonly error: string | null;
+  readonly errorMessage: string | null;
 }
 
-async function fetchKpisSummary(
-  repo: string | null,
-  agent: string | null,
-  from: string,
-  to: string,
-): Promise<KpiResult<KpisSummaryResponse>> {
-  const query: { repo?: string; agent?: string; from?: string; to?: string } = {
-    from,
-    to,
-  };
-  if (repo !== null) {
-    query.repo = repo;
-  }
-  if (agent !== null) {
-    query.agent = agent;
-  }
-
-  try {
-    const result = await apiClient.GET("/v1/kpis/summary", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return { data: result.data, notFound: false, error: null };
-    }
-    return {
-      data: null,
-      notFound: result.response.status === 404,
-      error: `Unable to load KPI summary (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      data: null,
-      notFound: false,
-      error: "Unable to reach /v1/kpis/summary telemetry endpoint",
-    };
-  }
-}
-
-async function fetchLiveConwip(
-  repo: string | null,
-): Promise<KpiResult<ConwipCapacitySummary>> {
+async function fetchLiveConwip(repo: string | null): Promise<ConwipResult> {
   try {
     const result = await apiClient.GET("/v1/kpis/conwip", {
       params: { query: repo === null ? {} : { repo } },
     });
-    if (result.data !== undefined) {
-      return { data: result.data, notFound: false, error: null };
-    }
-    return {
-      data: null,
-      notFound: result.response.status === 404,
-      error: `Unable to load CONWIP capacity (HTTP ${result.response.status})`,
-    };
+    return kpiSnapshot(result, "CONWIP capacity");
   } catch {
     return {
       data: null,
       notFound: false,
-      error: "Unable to reach /v1/kpis/conwip telemetry endpoint",
+      errorMessage: "Unable to reach /v1/kpis/conwip telemetry endpoint",
     };
   }
 }
@@ -120,14 +70,14 @@ async function fetchLiveConwip(
 function nextConwipState(
   prev: ConwipCapacityState | null,
   repo: string | null,
-  result: KpiResult<ConwipCapacitySummary>,
+  result: ConwipResult,
 ): ConwipCapacityState {
   const retainPrevious =
-    result.error !== null && !result.notFound && prev?.repo === repo;
+    result.errorMessage !== null && !result.notFound && prev?.repo === repo;
   return {
     repo,
     capacity: retainPrevious ? prev.capacity : result.data,
-    error: result.error,
+    error: result.errorMessage,
   };
 }
 
@@ -202,19 +152,9 @@ export function KpisPage() {
     subscribeToRefresh,
   } = useShell();
 
-  const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
-
-  const [summaryState, setSummaryState] = useState<KpisSummaryState | null>(
-    null,
-  );
   const [conwipState, setConwipState] = useState<ConwipCapacityState | null>(
     null,
   );
-
-  const isCurrentScope = summaryState?.key === currentScopeKey;
-  const summary = isCurrentScope ? summaryState.summary : null;
-  const summaryError = isCurrentScope ? summaryState.error : null;
-  const isLoading = !isCurrentScope;
 
   const { repo } = filters;
   const isConwipCurrentScope = conwipState?.repo === repo;
@@ -239,60 +179,52 @@ export function KpisPage() {
     },
   });
 
-  const { refresh: refreshSummary } = useCoalescedRefresh({
-    scopeKey: currentScopeKey,
-    debounceMs: CONWIP_SSE_DEBOUNCE_MS,
-    maxWaitMs: CONWIP_SSE_MAX_WAIT_MS,
+  const conwipAtSummaryStart = useRef<number | null>(null);
+  const {
+    data: summary,
+    errorMessage: summaryError,
+    isLoading,
+    refresh: loadKpis,
+    retry: handleRetry,
+  } = useScopedSnapshot({
+    scopeKey: buildKpisScopeKey(filters),
+    subscribeToRefresh,
+    networkErrorMessage: "Unable to reach /v1/kpis/summary telemetry endpoint",
     load: async () => {
-      // A live read overlapping this summary owns Band 1, regardless of finish order.
-      const conwipSeq = getConwipSequence();
-      const { from, to } = getTimeBounds();
-      const result = await fetchKpisSummary(repo, filters.agent, from, to);
-      return { result, conwipSeq };
+      conwipAtSummaryStart.current = getConwipSequence();
+      const result = await apiClient.GET("/v1/kpis/summary", {
+        params: { query: buildKpisQuery(filters, getTimeBounds()) },
+      });
+      return kpiSnapshot(result, "KPI summary");
     },
-    onResult: ({ result, conwipSeq }, kind) => {
-      setSummaryState((prev) => ({
-        key: currentScopeKey,
-        summary:
-          result.data ??
-          (!result.notFound && prev?.key === currentScopeKey
-            ? prev.summary
-            : null),
-        error: result.error,
-      }));
-      if (conwipSeq !== null && conwipSeq === getConwipSequence()) {
-        setConwipState((prev) => {
-          if (
-            kind !== "full" &&
-            prev?.repo === repo &&
-            prev.capacity !== null
-          ) {
-            return prev;
-          }
-          return nextConwipState(prev, repo, {
-            ...result,
-            data: result.data?.conwip_capacity ?? null,
-          });
+    onResult: (result, kind) => {
+      // Only the latest summary reaches here. An overlapping live read owns Band 1.
+      const sequence = conwipAtSummaryStart.current;
+      if (sequence === null || sequence !== getConwipSequence()) return;
+      setConwipState((prev) => {
+        // Filter changes only hydrate missing capacity.
+        if (
+          kind === "initial" &&
+          prev?.repo === repo &&
+          prev.capacity !== null
+        ) {
+          return prev;
+        }
+        return nextConwipState(prev, repo, {
+          ...result,
+          data: result.data?.conwip_capacity ?? null,
         });
-      }
+      });
+    },
+    onRetry: () => {
+      setConwipState((prev) =>
+        prev?.repo === repo && prev.capacity !== null
+          ? { ...prev, error: null }
+          : null,
+      );
+      void telemetry.refresh();
     },
   });
-
-  const loadKpis = useCallback(() => refreshSummary("full"), [refreshSummary]);
-
-  useEffect(() => {
-    // Filter changes only hydrate missing capacity; full refreshes can replace it.
-    void refreshSummary();
-  }, [refreshSummary]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadKpis();
-    });
-  }, [subscribeToRefresh, loadKpis]);
 
   useEffect(() => {
     let completionTimer: number | undefined;
@@ -329,21 +261,6 @@ export function KpisPage() {
       window.clearTimeout(completionTimer);
     };
   }, [subscribeToStream, repo, filters.agent, loadKpis, scheduleConwipRefresh]);
-
-  const handleRetry = useCallback(() => {
-    setSummaryState((prev) =>
-      prev !== null && prev.key === currentScopeKey && prev.summary !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    setConwipState((prev) =>
-      prev?.repo === repo && prev.capacity !== null
-        ? { ...prev, error: null }
-        : null,
-    );
-    void loadKpis();
-    void telemetry.refresh();
-  }, [currentScopeKey, repo, loadKpis, telemetry]);
 
   const handleConwipRetry = useCallback(() => {
     setConwipState((prev) =>
