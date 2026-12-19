@@ -3,7 +3,8 @@ use crate::query::{
     u64_to_i64,
 };
 use fabrica_core::escalations::{
-    FleetEscalationState, FleetEscalationSummary, FleetEscalations, derive_fleet_escalation,
+    FleetEscalationPage, FleetEscalationQuery, FleetEscalationState, FleetEscalationSummary,
+    FleetEscalations, derive_fleet_escalation,
 };
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{IssueLifecycleMap, TelemetryStoreError};
@@ -179,4 +180,47 @@ pub(crate) async fn list(
         );
     }
     Ok(result)
+}
+
+pub(crate) async fn page(
+    pool: &PgPool,
+    request: FleetEscalationQuery,
+) -> Result<FleetEscalationPage, TelemetryStoreError> {
+    let rows = query(
+        "WITH counts AS (
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE work_key > 0) AS issue_count
+            FROM fleet_escalations WHERE repo = $1 AND agent = $2 AND outstanding
+         ), page AS (
+            SELECT occurred_at, event_id, summary FROM fleet_escalations
+            WHERE repo = $1 AND agent = $2 AND outstanding
+              AND (occurred_at, event_id) < (COALESCE($3, 'infinity'::timestamptz), $4)
+            ORDER BY occurred_at DESC, event_id DESC LIMIT $5
+         )
+         SELECT total, issue_count, event_id, summary FROM counts LEFT JOIN page ON TRUE
+         ORDER BY occurred_at DESC, event_id DESC",
+    )
+    .bind(&request.repo)
+    .bind(&request.agent)
+    .bind(request.before.as_ref().map(|(at, _)| *at))
+    .bind(request.before.as_ref().map(|(_, id)| id.as_str()))
+    .bind(i64::try_from(request.fetch_limit()).map_err(error)?)
+    .fetch_all(pool)
+    .await
+    .map_err(error)?;
+    let first = rows.first().ok_or_else(|| error("missing counts"))?;
+    let total = i64_to_u64(first.try_get("total").map_err(error)?, "total")?;
+    let issue_count = i64_to_u64(first.try_get("issue_count").map_err(error)?, "issue_count")?;
+    let mut items = Vec::new();
+    for row in rows {
+        if row
+            .try_get::<Option<&str>, _>("event_id")
+            .map_err(error)?
+            .is_some()
+        {
+            let Json(summary): Json<FleetEscalationSummary> =
+                row.try_get("summary").map_err(error)?;
+            items.push(summary);
+        }
+    }
+    request.finish(items, total, issue_count)
 }

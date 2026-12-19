@@ -1890,6 +1890,14 @@ impl TelemetryStore for SqliteTelemetryStore {
         }))
     }
 
+    fn page_fleet_escalations(
+        &self,
+        query: fabrica_core::escalations::FleetEscalationQuery,
+    ) -> BoxFuture<'_, Result<fabrica_core::escalations::FleetEscalationPage, TelemetryStoreError>>
+    {
+        Box::pin(self.with_conn(move |conn| crate::escalations::page(conn, query)))
+    }
+
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,
