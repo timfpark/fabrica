@@ -1,11 +1,13 @@
 use super::*;
 use axum::routing::post;
 use fabrica_core::merge_ci::VerifiedMerge;
-use fabrica_core::reversal::{Coverage, ReversalUpdate};
+use fabrica_core::reversal::{Coverage, History, Reversal, ReversalUpdate, Unresolved};
 
 const REVERT: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const REDO: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const AGAIN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const EDITED_REVERT: usize = 12;
+const CUTOFF_PARTIAL: usize = 13;
 
 fn delivery() -> VerifiedMerge {
     VerifiedMerge {
@@ -19,6 +21,26 @@ fn delivery() -> VerifiedMerge {
         merged_by: "operator".into(),
         merged_at: dt("2025-01-05T23:00:00Z"),
     }
+}
+
+#[test]
+fn reversal_landing_can_follow_the_completeness_watermark() {
+    let merge = delivery();
+    let started = merge.merged_at + Duration::days(6);
+    let server_date = started + Duration::seconds(1);
+    let mut history = History {
+        source_through: Some(started),
+        ..History::default()
+    };
+    let reversal = Reversal {
+        sha: REVERT.into(),
+        first_parent: merge.sha.clone(),
+        pr_number: 8,
+        landed_at: server_date,
+    };
+    history.observe(&merge, reversal.clone());
+    assert_eq!(history.first, Some(reversal));
+    assert_eq!(history.unresolved, None);
 }
 
 fn history(phase: Arc<AtomicUsize>) -> Router {
@@ -39,7 +61,7 @@ fn history(phase: Arc<AtomicUsize>) -> Router {
                     nodes = vec![original.clone()];
                 } else if step == 2 {
                     nodes.remove(1);
-                } else if step == 5 {
+                } else if matches!(step, 5 | CUTOFF_PARTIAL) {
                     nodes = vec![commit(REVERT, SHA, SHA, REDO), original.clone()];
                 } else if step == 6 {
                     if request["variables"]["cursor"] == REDO {
@@ -47,10 +69,13 @@ fn history(phase: Arc<AtomicUsize>) -> Router {
                     } else {
                         nodes.truncate(1);
                     }
-                } else if step >= 9 {
+                } else if matches!(step, 9..=11 | EDITED_REVERT) {
                     nodes = vec![commit(REVERT, REDO, REDO, REVERT),
                         commit(REDO, SHA, SHA, REDO), original.clone()];
                     nodes[0]["messageBody"] = json!(format!("This reverts commit {SHA}."));
+                    if step == EDITED_REVERT {
+                        nodes[0]["additions"] = json!(2);
+                    }
                 }
                 let page = json!({"oid":nodes[0]["oid"],"history":{
                     "pageInfo":{"hasNextPage":step == 6 && nodes.len() == 1},"nodes":nodes}});
@@ -65,7 +90,7 @@ fn history(phase: Arc<AtomicUsize>) -> Router {
         .route("/repos/sample/widget/commits/{sha}/pulls", get(move |Path(sha):Path<String>| {
             let step = phase.load(Ordering::SeqCst);
             async move {
-                let day = if step == 3 { 7 } else { 6 };
+                let day = if matches!(step, 3 | CUTOFF_PARTIAL) { 7 } else { 6 };
                 Json(json!([{"number":if sha == AGAIN {10} else {8},
                     "state":if step == 4 {"open"} else {"closed"},
                     "merged_at":delivery().merged_at + Duration::days(day) + Duration::hours(i64::from(sha == AGAIN)),
@@ -75,9 +100,11 @@ fn history(phase: Arc<AtomicUsize>) -> Router {
         .route("/repos/sample/widget/git/trees/{sha}", get(move |Path(sha):Path<String>| {
             let step = tree_phase.load(Ordering::SeqCst);
             async move {
-            if step >= 9 {
+            if matches!(step, 9..=11 | EDITED_REVERT) {
                 let blob = match sha.as_str() {
                     PARENT => PARENT,
+                    REDO if step == EDITED_REVERT => REDO,
+                    REVERT if step == EDITED_REVERT => AGAIN,
                     REVERT if step != 10 => PARENT,
                     _ => SHA,
                 };
@@ -101,15 +128,26 @@ fn history(phase: Arc<AtomicUsize>) -> Router {
 
 #[tokio::test]
 async fn reversals_reconcile_late_history_and_reapplication() {
-    exercise_reversals(Arc::new(InMemoryTelemetryStore::default())).await;
-    exercise_reversals(Arc::new(SqliteTelemetryStore::open_in_memory().unwrap())).await;
-    if let Some(env) = IsolatedPostgresSchema::setup().await {
-        exercise_reversals(Arc::new(env.store.clone())).await;
-        env.teardown().await;
+    // Each sequence ends with a covered scan after the retirement horizon.
+    for steps in [
+        &[1, 2, 3, 6][..],
+        &[4, 5, 7, EDITED_REVERT, CUTOFF_PARTIAL],
+        &[8, 11, 9, 10],
+    ] {
+        exercise_reversals(Arc::new(InMemoryTelemetryStore::default()), steps).await;
+        exercise_reversals(
+            Arc::new(SqliteTelemetryStore::open_in_memory().unwrap()),
+            steps,
+        )
+        .await;
+        if let Some(env) = IsolatedPostgresSchema::setup().await {
+            exercise_reversals(Arc::new(env.store.clone()), steps).await;
+            env.teardown().await;
+        }
     }
 }
 
-async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
+async fn exercise_reversals(store: Arc<dyn TelemetryStore>, steps: &[usize]) {
     let merge = delivery();
     let key = &merge.key;
     let start = merge.merged_at;
@@ -155,9 +193,9 @@ async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
     );
     assert!(empty.covered_negative_at(end));
     assert_eq!(store.due_reversals(&[], end).await.unwrap(), []);
-    for step in 1..=11 {
+    for (index, &step) in steps.iter().enumerate() {
         phase.store(step, Ordering::SeqCst);
-        let now = end + Duration::days(8 * i64::try_from(step).unwrap());
+        let now = end + Duration::weeks(i64::try_from(index + 1).unwrap());
         worker.reconcile_reversals(now).await.unwrap();
         let evidence = store.reversals(key).await.unwrap().unwrap();
         assert_eq!(evidence.delivery, merge);
@@ -165,6 +203,7 @@ async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
             1 | 6 | 9 => {
                 if step == 6 {
                     assert!(evidence.pending.is_some());
+                    assert!(evidence.covered_negative_at(end));
                     worker
                         .reconcile_reversals(now + Duration::minutes(5))
                         .await
@@ -179,7 +218,7 @@ async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
                 store
                     .record_reversals(ReversalUpdate {
                         checked_at: end,
-                        next_check: end,
+                        next_check: Some(end),
                         evidence: empty.clone(),
                     })
                     .await
@@ -190,18 +229,30 @@ async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
                 assert!(evidence.covered_negative_at(end));
                 assert_eq!(evidence.history.later.unwrap().landed_at, end);
             }
-            4 | 5 => {
+            4 | 5 | EDITED_REVERT => {
                 assert!(evidence.hit().is_none());
-                assert!(evidence.history.unresolved.is_some());
+                let expected = if step == 4 {
+                    Unresolved::AmbiguousLanding(REVERT.into())
+                } else {
+                    Unresolved::Partial(REVERT.into())
+                };
+                assert_eq!(evidence.history.unresolved, Some(expected));
                 assert!(!evidence.covered_negative_at(end));
             }
-            10 => assert!(evidence.covered_negative_at(end)),
+            10 | CUTOFF_PARTIAL => assert!(evidence.covered_negative_at(end)),
             _ => {
                 assert!(evidence.read_failed);
                 assert_eq!(evidence.coverage_at(end), Coverage::Missing);
             }
         }
     }
+    assert_eq!(
+        store
+            .due_reversals(&[], start + Duration::days(90))
+            .await
+            .unwrap(),
+        []
+    );
     assert!(store.regressions(key).await.unwrap().is_none());
     assert!(
         store
@@ -223,6 +274,19 @@ async fn exercise_reversals(store: Arc<dyn TelemetryStore>) {
         .await
         .unwrap();
     assert!(store.reversals(key).await.unwrap().is_none());
+    store
+        .record_merge_ci(MergeCiUpdate {
+            key: key.clone(),
+            checked_at: end + Duration::hours(1),
+            next_check: None,
+            evidence: MergeCi {
+                delivery: Some(merge.clone()),
+                ..MergeCi::default()
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.due_reversals(&[], end).await.unwrap(), [merge]);
     server.abort();
 }
 

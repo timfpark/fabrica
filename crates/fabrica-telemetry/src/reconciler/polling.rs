@@ -4,7 +4,7 @@ use super::{
 use crate::lifecycle_queries::for_each_issue_lifecycle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::merge_ci::{
-    CI_WINDOW, CiOutcome, CiReadFailure, MergeCi, MergeCiUpdate, MergeKey,
+    CI_WINDOW, CiOutcome, CiReadFailure, Coverage, MergeCi, MergeCiUpdate, MergeKey,
 };
 use fabrica_core::regression::{REGRESSION_WINDOW, RegressionEvidence, RegressionUpdate};
 use fabrica_core::reversal::{History, REVERSAL_WINDOW, ReversalEvidence, ReversalUpdate};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
+
+const DELIVERY_REFRESH_WINDOW: ChronoDuration = ChronoDuration::days(30);
 
 impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelineReconciler<S, C> {
     /// Returns the last complete REST sweep per configured or reconciled repository
@@ -172,19 +174,23 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 }
             };
             let next_check = if evidence.read_failed {
-                now + ChronoDuration::hours(1)
+                Some(now + ChronoDuration::hours(1))
             } else if evidence.pending.is_some() {
-                now + ChronoDuration::minutes(5)
+                Some(now + ChronoDuration::minutes(5))
             } else if now < deadline {
-                (now + ChronoDuration::hours(1)).min(deadline)
+                Some((now + ChronoDuration::hours(1)).min(deadline))
             } else if evidence
                 .history
                 .source_through
                 .is_none_or(|through| through < deadline)
             {
-                now + ChronoDuration::hours(1)
+                Some(now + ChronoDuration::hours(1))
+            } else if now - evidence.delivery.merged_at >= DELIVERY_REFRESH_WINDOW
+                && evidence.coverage_at(now) == Coverage::Covered
+            {
+                None
             } else {
-                now + ChronoDuration::weeks(1)
+                Some(now + ChronoDuration::weeks(1))
             };
             self.store
                 .record_reversals(ReversalUpdate {
@@ -304,7 +310,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 Some(age) if age < CI_WINDOW => {
                     Some(now + ChronoDuration::hours(1).min(CI_WINDOW - age))
                 }
-                Some(age) if age >= ChronoDuration::days(30) => None,
+                Some(age) if age >= DELIVERY_REFRESH_WINDOW => None,
                 _ => Some(now + ChronoDuration::days(7)),
             };
             self.store

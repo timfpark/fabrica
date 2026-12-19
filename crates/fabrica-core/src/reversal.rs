@@ -25,6 +25,7 @@ pub enum Unresolved {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct History {
     pub head: String,
+    /// Completeness watermark, not an upper bound on observed landing times.
     pub source_through: Option<DateTime<Utc>>,
     pub first: Option<Reversal>,
     pub later: Option<Reversal>,
@@ -34,11 +35,7 @@ pub struct History {
 impl History {
     /// Keep bounded witnesses, never a count of commits or a net tree state.
     pub fn observe(&mut self, merge: &VerifiedMerge, reversal: Reversal) {
-        if reversal.landed_at < merge.merged_at
-            || self
-                .source_through
-                .is_some_and(|at| reversal.landed_at > at)
-        {
+        if reversal.landed_at < merge.merged_at {
             self.unresolved = Some(Unresolved::AmbiguousLanding(reversal.sha));
             return;
         }
@@ -81,7 +78,6 @@ impl ReversalEvidence {
         if cutoff < deadline {
             Coverage::Immature
         } else if !self.read_failed
-            && self.pending.is_none()
             && self
                 .history
                 .source_through
@@ -102,6 +98,6 @@ impl ReversalEvidence {
 #[derive(Debug, Clone)]
 pub struct ReversalUpdate {
     pub checked_at: DateTime<Utc>,
-    pub next_check: DateTime<Utc>,
+    pub next_check: Option<DateTime<Utc>>,
     pub evidence: ReversalEvidence,
 }

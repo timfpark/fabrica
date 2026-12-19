@@ -580,8 +580,8 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 let at = state
                     .reversals
                     .get(key)
-                    .map_or(DateTime::UNIX_EPOCH, |r| r.next_check);
-                if at <= now
+                    .map_or(Some(DateTime::UNIX_EPOCH), |r| r.next_check);
+                if at.is_some_and(|t| t <= now)
                     && (repos.is_empty() || repos.contains(&key.repo))
                     && let Some(merge) = update.as_ref().and_then(|u| u.evidence.delivery.as_ref())
                 {

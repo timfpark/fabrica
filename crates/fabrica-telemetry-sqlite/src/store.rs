@@ -1353,7 +1353,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 "UPDATE merge_ci SET reversal_checked_at = ?3, reversal_next_check = ?4, reversal_evidence = ?5
                  WHERE repo = ?1 AND pr_number = ?2 AND evidence -> 'delivery' = ?5 -> 'delivery'
                  AND (reversal_checked_at IS NULL OR reversal_checked_at < ?3)",
-                params![key.repo, key.pr_number, format_ts(update.checked_at), format_ts(update.next_check),
+                params![key.repo, key.pr_number, format_ts(update.checked_at), update.next_check.map(format_ts),
                     serde_json::to_string(&update.evidence).map_err(merge_ci_error)?],
             ).map_err(merge_ci_error)?;
             Ok(())

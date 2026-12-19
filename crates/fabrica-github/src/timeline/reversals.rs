@@ -2,7 +2,9 @@ use super::{HttpGitHubTimelineClient, merge_ci::Read, validate_repo_slug};
 use chrono::{DateTime, SubsecRound, Utc};
 use fabrica_core::attempt::is_valid_sha40;
 use fabrica_core::merge_ci::VerifiedMerge;
-use fabrica_core::reversal::{History, Reversal, ReversalEvidence, Scan, Unresolved};
+use fabrica_core::reversal::{
+    History, REVERSAL_WINDOW, Reversal, ReversalEvidence, Scan, Unresolved,
+};
 use fabrica_core::telemetry_api::GitHubTimelineClientError as Error;
 use serde::Deserialize;
 use serde_json::json;
@@ -220,6 +222,7 @@ async fn check_candidate(
     read: &mut Read<'_>,
     original: &Change,
     change: &Change,
+    has_revert_hint: bool,
     expected: &mut Option<Delta>,
     merge: &VerifiedMerge,
     history: &mut History,
@@ -238,9 +241,15 @@ async fn check_candidate(
         }
         let changes = delta(read, parent, &change.tree.oid).await?;
         if changes != *inverse {
-            if changes
-                .iter()
-                .any(|(path, pair)| inverse.get(path) == Some(pair))
+            let partial = changes.iter().any(|(path, pair)| {
+                inverse
+                    .get(path)
+                    .is_some_and(|expected| has_revert_hint || expected == pair)
+            });
+            if partial
+                && landing(read, merge, change)
+                    .await?
+                    .is_none_or(|pr| pr.landed_at < merge.merged_at + REVERSAL_WINDOW)
             {
                 history.unresolved = Some(Unresolved::Partial(change.oid.clone()));
             }
@@ -338,11 +347,12 @@ impl HttpGitHubTimelineClient {
             let parent = change.parent()?;
             let swapped =
                 change.tree.oid == before.tree.oid && parent.tree.oid == original.tree.oid;
+            let has_revert_hint = change.message_body.contains(&hint);
             // Counts and the conventional revert trailer only select candidates, never prove them.
             if swapped
                 || (change.additions == original.deletions
                     && change.deletions == original.additions)
-                || change.message_body.contains(&hint)
+                || has_revert_hint
             {
                 if candidates == MAX_CANDIDATES {
                     break;
@@ -352,6 +362,7 @@ impl HttpGitHubTimelineClient {
                     &mut read,
                     &original,
                     &change,
+                    has_revert_hint,
                     &mut expected,
                     merge,
                     &mut scan.history,
