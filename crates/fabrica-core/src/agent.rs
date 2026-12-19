@@ -279,6 +279,124 @@ pub struct EligibleBacklogItem {
     pub subsystems: Vec<String>,
 }
 
+/// Latest verified needs-triage removal and the GitHub Date of the same read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriageObservation {
+    pub triaged_at: DateTime<Utc>,
+    pub server_date: DateTime<Utc>,
+}
+
+impl TriageObservation {
+    pub fn within_limit(self, policy: EffectiveConflictPolicy) -> bool {
+        let age = self.server_date - self.triaged_at;
+        matches!(policy, EffectiveConflictPolicy::Prefer { max_deferral_age }
+            if age >= chrono::TimeDelta::zero() && age < max_deferral_age)
+    }
+}
+
+/// ADR 0035 age evidence, not authority to claim. Only the oldest removal can
+/// reach the limit first; keep its time rather than a host-local expiry timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferralEvidence {
+    repo: String,
+    policy: EffectiveConflictPolicy,
+    eligible: Vec<EligibleBacklogItem>,
+    winner: u64,
+    oldest: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+}
+
+impl DeferralEvidence {
+    /// Input is the complete, live-eligible window in priority order, not raw backlog rows.
+    pub fn skipped(
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+    ) -> Option<&[EligibleBacklogItem]> {
+        let EffectiveConflictPolicy::Prefer { max_deferral_age } = policy else {
+            return None;
+        };
+        if max_deferral_age <= chrono::TimeDelta::zero() || !(2..=5).contains(&eligible.len()) {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        if eligible
+            .iter()
+            .any(|row| row.issue_number == 0 || !seen.insert(row.issue_number))
+        {
+            return None;
+        }
+        let index = eligible.iter().position(|row| row.issue_number == winner)?;
+        (index > 0).then_some(&eligible[..index])
+    }
+
+    pub fn verify(
+        repo: &str,
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+        readings: &[(u64, TriageObservation)],
+    ) -> Option<Self> {
+        let skipped = Self::skipped(policy, eligible, winner)?;
+        if readings.len() != skipped.len()
+            || readings
+                .iter()
+                .zip(skipped)
+                .any(|((number, reading), row)| {
+                    *number != row.issue_number || !reading.within_limit(policy)
+                })
+        {
+            return None;
+        }
+        let observed_at = readings.last()?.1.server_date;
+        let oldest = readings
+            .iter()
+            .map(|(_, reading)| reading.triaged_at)
+            .min()?;
+        if readings
+            .windows(2)
+            .any(|pair| pair[0].1.server_date > pair[1].1.server_date)
+        {
+            return None;
+        }
+        let evidence = Self {
+            repo: repo.to_owned(),
+            policy,
+            eligible: eligible.to_vec(),
+            winner,
+            oldest,
+            observed_at,
+        };
+        evidence.current_at(observed_at).then_some(evidence)
+    }
+
+    fn current_at(&self, now: DateTime<Utc>) -> bool {
+        now >= self.observed_at
+            && TriageObservation {
+                triaged_at: self.oldest,
+                server_date: now,
+            }
+            .within_limit(self.policy)
+    }
+
+    /// Repeat at every write fence, including verification retries. Supply the
+    /// raw server Date, never a lock runtime's local fallback.
+    pub fn permits(
+        &self,
+        repo: &str,
+        policy: EffectiveConflictPolicy,
+        eligible: &[EligibleBacklogItem],
+        winner: u64,
+        server_date: Option<DateTime<Utc>>,
+    ) -> bool {
+        self.repo == repo
+            && self.policy == policy
+            && self.eligible == eligible
+            && self.winner == winner
+            && server_date.is_some_and(|now| self.current_at(now))
+    }
+}
+
 /// Ownership and priority from one backlog read, independent of Tier 3 claim eligibility.
 #[derive(Debug, Default)]
 pub struct Tier1Backlog {
@@ -492,6 +610,9 @@ pub enum StageRunError {
 pub enum AgentPortError {
     #[error("GitHub operation failed: {0}")]
     GitHub(String),
+
+    #[error("GitHub rate pressure: backoff {0:?}")]
+    GitHubBackoff(Duration),
 
     #[error("Backlog operation failed: {0}")]
     Backlog(String),
@@ -1759,6 +1880,13 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>>;
+
+    /// One uncached, single-attempt timeline read outside the backlog lease.
+    fn deferral_triage<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>>;
 
     fn add_issue_assignees<'a>(
         &'a self,

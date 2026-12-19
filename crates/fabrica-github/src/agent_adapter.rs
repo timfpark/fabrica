@@ -10,6 +10,7 @@ use fabrica_core::agent::{
     CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem, GitHubAgentPort,
     IssueAssignmentEvent, IssueLinkMutation, LabelApplication, LabeledBacklogItem,
     MergePullRequestResult, NeedsHumanEvent, ReviewRequestOutcome, ReviewWaitHistory, Tier1Backlog,
+    TriageObservation,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -30,7 +31,7 @@ use fabrica_core::delivery::{
     NativeFields,
 };
 use fabrica_core::marker::{ActorUserType, TrustedActorPolicy};
-use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
+use fabrica_core::routing::HumanOwnerResolution;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
@@ -423,17 +424,26 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>> {
         Box::pin(async move {
-            let events = self
-                .gh
-                .get_issue_unlabel_events(repo, issue_number)
+            self.gh
+                .issue_triage_timestamp(repo, issue_number)
                 .await
-                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            let latest = events
-                .into_iter()
-                .filter(|ev| ev.label.eq_ignore_ascii_case(NEEDS_TRIAGE_LABEL))
-                .filter_map(|ev| ev.created_at)
-                .max();
-            Ok(latest)
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn deferral_triage<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<TriageObservation>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .deferral_triage(repo, issue_number)
+                .await
+                .map_err(|e| match e {
+                    GhError::DeferralBackoff(delay) => AgentPortError::GitHubBackoff(delay),
+                    other => AgentPortError::GitHub(other.to_string()),
+                })
         })
     }
 
