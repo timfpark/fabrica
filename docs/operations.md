@@ -491,6 +491,37 @@ Replace the sample key. A null `checked_at` means queued. Check `delivery.sha`, 
 
 Compare matching logical jobs only with the exact first parent. Its initial CI may finish after the child merges, but must finish within the parent's own 24-hour window. A retry must turn green before the child merges to establish a recurrence. A repeated failure is not proof of a new regression.
 
+### Maintainer-confirmed regressions
+
+Use the **original merged PR's Conversation tab**. Post a new, unedited top-level comment containing only the following line, replacing the sample repository, PR, merge SHA, incident ID and evidence SHA:
+
+```text
+/fabrica-regression confirm sample/widget#7 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa INC-9 reproducer=cccccccccccccccccccccccccccccccccccccccc
+```
+
+Use the verified [default-branch merge](#default-branch-ci-evidence), not the PR head. Supply a stable, case-insensitive incident ID (1-64 ASCII letters, digits or hyphens, starting with a letter or digit). Use `reproducer=` for a commit demonstrating the defect or `verified-fix=` for a fix you verified. Both SHAs must be full lowercase hashes. The worker checks that the distinct evidence commit resolves in the same repository. The maintainer attests to what it demonstrates; the service does not run code or infer causation.
+
+Only a non-agent GitHub `User` with live `write`, `maintain` or `admin` permission can confirm or withdraw. Set `FABRICA_TRUSTED_AGENT_LOGINS` on the telemetry service to exclude pool accounts, including user-based agents. Bots cannot confirm. Quoted, indented, fenced or commented examples, mentions, labels, red checks, review findings, follow-ups, fixes and reverts alone do not count.
+
+To correct a false attribution, **append** a withdrawal for the same merge and incident, even after the deadline:
+
+```text
+/fabrica-regression withdraw sample/widget#7 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa INC-9
+```
+
+Do not edit or delete the original. To replace evidence, post a fresh confirmation within the window. The latest eligible decision by GitHub creation time, then comment ID, wins per incident and original merge. A confirmation at merge counts; one exactly seven elapsed days later or beyond is diagnostic only. Late imports and withdrawals revise the original UTC merge, not the import period.
+
+Migration `0020` automatically queues verified deliveries, including those no longer checked for CI. The existing read-only App or token needs Metadata, Issues or Pull requests, and Contents read access. No onboarding write, webhook or additional permission is needed. Without read credentials, reconciliation stays disabled. The repository allowlist applies. At startup and every five minutes, the worker takes up to four due PRs, reading up to 20 pages of 100 comments, four distinct collaborator permissions and four evidence commits per PR before authentication retries. It revisits hourly through the deadline, then weekly for corrections. Gaps retry hourly. Authentication and throttling stop the batch.
+
+Verify with a read-only database query:
+
+```sql
+SELECT repo, pr_number, regression_checked_at, regression_next_check, regression_evidence
+FROM merge_ci WHERE repo = 'sample/widget' AND pr_number = 7;
+```
+
+Compare `delivery.sha` and `delivery.merged_at` with GitHub and `reports` with the PR's `#issuecomment-<comment_id>` links, actors, UTC times, incident IDs and decisions. Reports are source records, not a count. A null `regression_checked_at` means not yet read. Before the deadline, evidence is immature even if a positive is already visible. Afterward, missing or early `source_through` means missing coverage. The watermark uses the earlier of read start and GitHub's first-page clock. Incomplete pagination, ambiguous commands, edited attestations or unavailable corroboration cannot establish a negative. Failed reads retain prior observations without coverage; check `regressions` reconciliation warnings. Only complete coverage through the deadline with no standing in-window confirmation means **no recorded confirmation**, not proof of no defect.
+
 ### Optional shared App webhook
 
 Polling remains the default. **Behind NAT**, run `fabrica run` without `--wakeup-url` and leave App hooks inactive. Allow outbound GitHub access; open no inbound ports. The runner discovers work and checks external CI on its own timers. Optional telemetry can still reconcile by outbound REST.

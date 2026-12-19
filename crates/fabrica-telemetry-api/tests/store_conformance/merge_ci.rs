@@ -12,6 +12,9 @@ const REPO: &str = "sample/widget";
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+#[path = "regressions.rs"]
+mod regressions;
+
 #[tokio::test]
 async fn merge_ci_queues_human_merges_without_handoff() {
     async fn check(store: &dyn TelemetryStore) {
@@ -320,8 +323,8 @@ fn fixture(phase: Arc<AtomicUsize>, start: DateTime<Utc>) -> Router {
                 else { Json(json!([{"number":7}])) }
             }
         }))
-        .route("/repos/sample/widget/git/commits/{sha}", get(|| async {
-            Json(json!({"sha":SHA,"parents":[{"sha":PARENT}]}))
+        .route("/repos/sample/widget/git/commits/{sha}", get(|Path(sha):Path<String>| async move {
+            Json(json!({"sha":sha,"parents":[{"sha":PARENT}]}))
         }))
         .route("/repos/sample/widget/actions/runs", get(move |Query(query): Query<BTreeMap<String,String>>| {
             assert_eq!(query["branch"], "stable");

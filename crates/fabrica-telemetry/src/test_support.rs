@@ -10,7 +10,8 @@ use fabrica_core::escalations::{
     Escalation, EscalationStatus, FleetEscalationPage, FleetEscalationQuery, FleetEscalations,
     affects_escalations, derive_escalations,
 };
-use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey};
+use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
+use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
 use fabrica_core::requirement_cost::{
     RequirementCostQuery, RequirementCostSnapshot, RequirementRead,
 };
@@ -105,6 +106,7 @@ impl IndexedUnit {
 #[derive(Default)]
 struct StoreState {
     merge_ci: BTreeMap<MergeKey, Option<MergeCiUpdate>>,
+    regressions: BTreeMap<MergeKey, RegressionUpdate>,
     sweeps: BTreeMap<String, GitHubSweepCheckpoint>,
     pending_webhooks: BTreeMap<WebhookDeliveryKey, PendingWebhook>,
     repairs: BTreeSet<TimelineRepairKey>,
@@ -462,12 +464,18 @@ impl TelemetryStore for InMemoryTelemetryStore {
         update: MergeCiUpdate,
     ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
-            if let Some(row) = self.inner.lock().unwrap().merge_ci.get_mut(&update.key)
+            let mut state = self.inner.lock().unwrap();
+            if let Some(row) = state.merge_ci.get_mut(&update.key)
                 && row
                     .as_ref()
                     .is_none_or(|v| v.checked_at < update.checked_at)
             {
-                *row = Some(update);
+                let previous = row.replace(update);
+                if let Some(previous) = previous
+                    && previous.evidence.delivery != row.as_ref().unwrap().evidence.delivery
+                {
+                    state.regressions.remove(&previous.key);
+                }
             }
             Ok(())
         })
@@ -486,6 +494,74 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .get(key)
                 .and_then(Option::as_ref)
                 .map(|v| v.evidence.clone()))
+        })
+    }
+
+    fn due_regressions<'a>(
+        &'a self,
+        repos: &'a [String],
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedMerge>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut due = Vec::new();
+            for (key, update) in &state.merge_ci {
+                let at = state
+                    .regressions
+                    .get(key)
+                    .map_or(DateTime::UNIX_EPOCH, |r| r.next_check);
+                if at <= now
+                    && (repos.is_empty() || repos.contains(&key.repo))
+                    && let Some(merge) = update.as_ref().and_then(|u| u.evidence.delivery.as_ref())
+                {
+                    due.push((at, Reverse(key.pr_number), key, merge));
+                }
+            }
+            due.sort_by_key(|&(at, number, key, _)| (at, number, key));
+            Ok(due
+                .into_iter()
+                .take(REGRESSION_BATCH as usize)
+                .map(|(_, _, _, m)| m.clone())
+                .collect())
+        })
+    }
+
+    fn record_regressions(
+        &self,
+        update: RegressionUpdate,
+    ) -> BoxFuture<'_, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let key = &update.evidence.delivery.key;
+            if state
+                .merge_ci
+                .get(key)
+                .and_then(Option::as_ref)
+                .and_then(|u| u.evidence.delivery.as_ref())
+                == Some(&update.evidence.delivery)
+                && state
+                    .regressions
+                    .get(key)
+                    .is_none_or(|r| r.checked_at < update.checked_at)
+            {
+                state.regressions.insert(key.clone(), update);
+            }
+            Ok(())
+        })
+    }
+
+    fn regressions<'a>(
+        &'a self,
+        key: &'a MergeKey,
+    ) -> BoxFuture<'a, Result<Option<RegressionEvidence>, TelemetryStoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .regressions
+                .get(key)
+                .map(|r| r.evidence.clone()))
         })
     }
 

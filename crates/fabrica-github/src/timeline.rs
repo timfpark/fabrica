@@ -31,6 +31,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 mod merge_ci;
+mod regressions;
 
 /// Default TCP connect timeout for [`HttpGitHubTimelineClient`].
 pub const DEFAULT_TIMELINE_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -560,7 +561,7 @@ impl HttpGitHubTimelineClient {
                 .and_then(|(_, value)| value.parse::<usize>().ok())
                 == Some(page_index + 2)
                 && pages.next().is_none();
-            if initial.path().ends_with("/issues") {
+            if initial.path().ends_with("/issues") || initial.path().ends_with("/comments") {
                 if !sequential {
                     return Err(GitHubTimelineClientError::Request(
                         "incomplete issue sweep pagination".into(),
@@ -1343,6 +1344,16 @@ fn normalize_timeline_event(
 }
 
 impl GitHubTimelineClient for HttpGitHubTimelineClient {
+    fn fetch_regressions<'a>(
+        &'a self,
+        merge: &'a VerifiedMerge,
+    ) -> BoxFuture<
+        'a,
+        Result<fabrica_core::regression::RegressionEvidence, GitHubTimelineClientError>,
+    > {
+        Box::pin(self.read_regressions(merge))
+    }
+
     fn verify_merge<'a>(
         &'a self,
         key: &'a MergeKey,

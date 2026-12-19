@@ -138,6 +138,7 @@ An authoritative write or Backlog exclusion clears the retry; exhaustion warns b
 PR snapshot ETags are per repository, issue and PR. New or restored links require full snapshots until the lifecycle records the matching PR and opening time.
 Corrected blocker or merge evidence on an escalation PR refreshes linked terminal issues from stored timelines. Failed refreshes stay pending across `304` responses and recorded merges.
 The separate [merge CI pass](../../docs/operations.md#default-branch-ci-evidence) revisits closed deliveries from a durable queue.
+The same worker reconciles [maintainer-confirmed regressions](../../docs/operations.md#maintainer-confirmed-regressions) on an independent schedule, including corrections after CI polling ends.
 
 ### Evidence and publication order
 
