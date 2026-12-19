@@ -4759,6 +4759,10 @@ mod tests {
         triage: VecDeque<Result<Option<TriageObservation>, AgentPortError>>,
         triage_delay: Duration,
         followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
+        delivery_pr: Option<fabrica_core::delivery::DeliveryPr>,
+        group_parents: Vec<String>,
+        delivery_checks: HashMap<String, Vec<fabrica_core::delivery::DeliveryCheck>>,
+        delivery_runs: HashMap<u64, fabrica_core::delivery::DeliveryRun>,
         delivery_change: Option<fn(&mut DeliveryEvidence)>,
         parents: Vec<u64>,
         links: Vec<IssueLinkMutation>,
@@ -4897,6 +4901,94 @@ mod tests {
     }
 
     impl GitHubAgentPort for FakeGitHub {
+        fn delivery_pr<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            fields: fabrica_core::delivery::NativeFields,
+        ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryPr, AgentPortError>> {
+            assert_eq!(fields, fabrica_core::delivery::NativeFields::All);
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .delivery_pr
+                    .clone()
+                    .ok_or_else(|| AgentPortError::GitHub("missing PR".into()))
+            })
+        }
+
+        fn delivery_branch<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            commit: &'a str,
+        ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryBranch, AgentPortError>> {
+            Box::pin(async move {
+                let state = self.0.lock().unwrap();
+                assert!(state.delivery_checks.contains_key(commit));
+                Ok(fabrica_core::delivery::DeliveryBranch {
+                    tip: None,
+                    parents: state.group_parents.clone(),
+                })
+            })
+        }
+
+        fn delivery_checks<'a>(
+            &'a self,
+            _: &'a str,
+            sha: &'a str,
+            _: bool,
+        ) -> BoxFuture<'a, Result<Vec<fabrica_core::delivery::DeliveryCheck>, AgentPortError>>
+        {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .delivery_checks
+                    .get(sha)
+                    .cloned()
+                    .ok_or_else(|| AgentPortError::GitHub("missing checks".into()))
+            })
+        }
+
+        fn delivery_run<'a>(
+            &'a self,
+            _: &'a str,
+            sha: &'a str,
+            id: u64,
+        ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryRun, AgentPortError>> {
+            Box::pin(async move {
+                let state = self.0.lock().unwrap();
+                assert!(
+                    state.delivery_checks[sha]
+                        .iter()
+                        .any(|c| c.check.run_id == Some(id))
+                );
+                state
+                    .delivery_runs
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| AgentPortError::GitHub("missing run".into()))
+            })
+        }
+
+        fn delivery_job_log<'a>(
+            &'a self,
+            _: &'a str,
+            id: u64,
+        ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .failed_run_logs
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| AgentPortError::GitHub("missing job log".into()))
+            })
+        }
+
         fn delivery_evidence<'a>(
             &'a self,
             _: &'a str,

@@ -4,6 +4,8 @@ use fabrica_core::agent::LABEL_PENDING;
 use fabrica_core::marker::delivery::{DeliveryOperation, DeliveryPhase, DeliveryTarget};
 use std::fmt::Write as _;
 
+mod ejection;
+
 fn target() -> DeliveryTarget {
     DeliveryTarget {
         repo: "example-org/example-repo".into(),
