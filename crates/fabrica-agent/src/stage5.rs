@@ -400,7 +400,6 @@ impl IssueAgentRunner {
                     counts.reset_at,
                     &comment_policy,
                 );
-            let early_sync = needs_pre_review_sync(&live_detail, self.config.merge.mode);
             // GitHub timestamps can tie within one second. Match the exact
             // just-addressed reviews while the durable marker becomes visible.
             let just_addressed = completed_feedback.as_ref().is_some_and(|(sha, ids)| {
@@ -410,7 +409,8 @@ impl IssueAgentRunner {
                         .iter()
                         .all(|review| ids.contains(&review.id))
             });
-            let feedback_done = just_addressed || (early_sync && addressed);
+            let feedback_done = just_addressed
+                || (addressed && needs_pre_review_sync(&live_detail, self.config.merge.mode));
             if !has_needs_review
                 && !feedback_done
                 && (!unresolved_threads.is_empty() || changes_requested)
@@ -1159,7 +1159,7 @@ impl IssueAgentRunner {
                     live_detail.review_decision.as_deref(),
                     &reviews,
                 );
-            // CI polls a captured SHA, not the PR's current head or issue links.
+            // Revalidate after the last SHA-pinned CI read before acting on its result.
             let refresh_after_ci = async || {
                 self.linked_stage5_pr(pr_number, issue.number)
                     .await
@@ -1213,7 +1213,7 @@ impl IssueAgentRunner {
                     }
                     let detail = match last_poll_error {
                         Some(err) => format!(
-                            "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s; last check-runs API error: {err}).",
+                            "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s; last CI poll error: {err}).",
                             self.config.polling.ci_timeout_seconds, elapsed_secs
                         ),
                         None if waiting_for_rerun => format!(
@@ -1995,9 +1995,11 @@ impl IssueAgentRunner {
             conv_corr.head_sha = Some(current_head_sha.clone());
             let mut convergence = self.stage_phase(&conv_corr, "convergence");
             // Clean PRs go through Stage 6's live guard; unknown mergeability is polled below.
-            // Refresh before Stage 5 itself can requeue or sync after a green watch.
+            // A sync can become necessary during the watch, even on an approved head.
+            let early_sync = ci_status.is_none();
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
-            if awaiting_review
+            if early_sync
+                || awaiting_review
                 || ci_status == Some(CiCheckStatus::NotRequired)
                 || is_pr_github_behind_or_conflicted(&live_detail)
                 || stage6_base_sync_required
@@ -3088,7 +3090,8 @@ impl IssueAgentRunner {
             .ci_wait_start(&detail.pr)
             .unwrap_or_else(|| self.ports.runtime.now_utc());
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
-        let mut early = false;
+        let mut poll_kind = Poll::Once;
+        let mut needs_sync = needs_pre_review_sync(detail, self.config.merge.mode);
         let mut latest_attempts: BTreeMap<_, _> = targets
             .baselines
             .iter()
@@ -3111,7 +3114,9 @@ impl IssueAgentRunner {
                 return CiWatchOutcome::Cancelled;
             }
 
-            let poll = if early {
+            // Only the initial poll can use the convergence snapshot. The base
+            // can advance without changing the watched SHA or waking the runner.
+            let poll = if poll_kind != Poll::Once {
                 match self.linked_stage5_pr(detail.pr.number, issue_number).await {
                     Err(err) => Err(err),
                     Ok(None) => return CiWatchOutcome::Ineligible,
@@ -3124,7 +3129,10 @@ impl IssueAgentRunner {
                     Ok(Some(_)) if self.ports.runtime.is_shutdown() => {
                         return CiWatchOutcome::Cancelled;
                     }
-                    Ok(Some(_)) => self.get_ci_checks(head_sha).await,
+                    Ok(Some(live)) => {
+                        needs_sync = needs_pre_review_sync(&live, self.config.merge.mode);
+                        self.get_ci_checks(head_sha).await
+                    }
                 }
             } else if let Some(checks) = refreshed_checks.take() {
                 Ok(checks)
@@ -3166,9 +3174,7 @@ impl IssueAgentRunner {
                     summary = self.head_ci(head_sha, &checks);
                     // GitHub may never start CI on a conflicting head. Only
                     // Stage 5c can use this result; a cleared conflict restarts CI checks.
-                    if summary.status != CiCheckStatus::Unavailable
-                        && needs_pre_review_sync(detail, self.config.merge.mode)
-                    {
+                    if summary.status != CiCheckStatus::Unavailable && needs_sync {
                         return CiWatchOutcome::SyncRequired;
                     }
                     let waiting_for_rerun = stale_attempt
@@ -3252,12 +3258,16 @@ impl IssueAgentRunner {
             }
 
             let Some(next) = self
-                .wait_for_ci_poll(&detail.pr, timeout.saturating_sub(elapsed), early)
+                .wait_for_ci_poll(
+                    &detail.pr,
+                    timeout.saturating_sub(elapsed),
+                    poll_kind == Poll::Early,
+                )
                 .await
             else {
                 return CiWatchOutcome::Cancelled;
             };
-            early = next == Poll::Early;
+            poll_kind = next;
         }
     }
 

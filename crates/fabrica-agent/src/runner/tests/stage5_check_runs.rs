@@ -355,6 +355,77 @@ fn sync_fixture() -> (FakeGitHubState, Arc<FakeGitWorkspace>) {
 }
 
 #[tokio::test]
+async fn stage5b_pending_ci_syncs_a_new_conflict_or_keeps_the_original_deadline() {
+    for conflict in [false, true] {
+        let (mut state, git) = sync_fixture();
+        state.pr_mergeable.insert(
+            70,
+            (Some(true), Some("clean".into()), Some("APPROVED".into())),
+        );
+        state.check_runs.insert(
+            "b".repeat(40),
+            vec![make_check(1, "CI", "in_progress", None, Some(901))],
+        );
+        if conflict {
+            state.on_first_check = Some(|state| {
+                state.pr_mergeable.insert(
+                    70,
+                    (Some(false), Some("dirty".into()), Some("APPROVED".into())),
+                );
+            });
+        }
+        let issue = state.issues[&12].clone();
+        let github = FakeGitHub::new(state);
+        let runtime = FakeRuntime::new();
+        let mut config = FabricaConfig::default();
+        config.polling.ci_timeout_seconds = 65;
+        let runner = make_runner(
+            config,
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            runtime.clone(),
+            RecordingTelemetry::new(),
+        );
+        let detail = github.get_pr_uncached(&runner.ctx.repo, 70).await.unwrap();
+        let outcome = Box::pin(runner.execute_stage5_convergence(issue, detail, None))
+            .await
+            .unwrap();
+        let sleeps = runtime.sleeps.lock().unwrap();
+        if conflict {
+            assert_eq!(*sleeps, [Duration::from_secs(30)]);
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 70,
+                    head_sha: "c".repeat(40),
+                }
+            );
+            let state = github.0.lock().unwrap();
+            let markers: Vec<_> = state.pr_conversation_comments[&70]
+                .iter()
+                .flat_map(|comment| parse_attempt_markers(&comment.body))
+                .collect();
+            assert_eq!(markers.len(), 1);
+            assert_eq!(markers[0].attempt_type, AttemptType::Sync);
+        } else {
+            assert_eq!(*sleeps, [30, 30, 5].map(Duration::from_secs));
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_timeout".into(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn stage5c_publishes_local_repair_only_if_it_preserves_the_pinned_target() {
     for preserves_target in [true, false] {
         let (state, git) = sync_fixture();
