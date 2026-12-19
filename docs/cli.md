@@ -272,6 +272,8 @@ Online `trusted_agent_logins` counts distinct [configured peers](#trusted-agent-
 
 If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
+With [`backlog.issue_types.enabled: true`](./operations.md#verify-github-issue-types), online `doctor` and `run` validate `followup_map` against the organization's enabled Issue Types, even with `dependency_source: table`. Personal repositories and unavailable mappings emit `backlog.capability_unavailable` once per run with `capability: issue_types` and `fallback: labels`. The default is `false`, with no catalog lookup.
+
 Online `doctor` and every `run` preflight enforce [ADR 0021](./adrs/0021-server-enforced-governance-rulesets-and-scoped-codeowners.md) `rulesets_audit`. Tier 1 checks active rules on GitHub's default branch, including inherited rules. Missing, contradictory, or unreadable core protections fail with exit `1`, including classic Branch Protection alone and GitHub Free private repositories. The Enterprise `commit_message_pattern` rule is optional.
 
 Tier 2 inspects individual branch and push Rulesets for hazards such as agent bypasses. Inaccessible policies (`403`/`404`) are skipped. Omitted `bypass_actors` means inspection requires ruleset write access, not that the list is empty. Both `doctor` and `pool status` warn about `administration: write` on agent App installations.
@@ -330,6 +332,7 @@ preview=$(mktemp -d)
 cat > "$preview/issue.json" <<'JSON'
 {
   "issue_title": "Check review suggestions",
+  "issue_type": "Task",
   "issue_body": "Follow ADR 0022.\n\n## Subsystems\nagent",
   "issue_comments": ["Check how the change handles multiline suggestions."],
   "changed_files": ["crates/fabrica-core/src/config.rs"]
@@ -342,7 +345,7 @@ cat "$preview/report.json"
 
 Check `selection.matched_scoped_guides` for `crates/AGENTS.md` and `.github/instructions/rust.instructions.md`, then look for your edit in `prompt.md`. The explicit citation puts `docs/adrs/0022-native-pull-request-ergonomics.md` first in `selection.packed_adrs` despite its late index position. Try a Markdown path instead of the Rust path to drop the Rust instructions.
 
-`issue_title` and `issue_body` are required nonblank strings. `issue_comments` and `changed_files` are optional arrays of strings. Unknown fields are errors. Use repository-relative paths with `/` separators and no `.` or `..` components. The paths select guides and ADRs; the command does not read changed file contents or generate a diff. PR fields remain synthetic.
+`issue_title` and `issue_body` are required nonblank strings. The optional `issue_type` string previews `<untrusted_issue_metadata>`; omit it or use `null` to leave out the block. `issue_comments` and `changed_files` are optional arrays of strings. Unknown fields are errors. Use repository-relative paths with `/` separators and no `.` or `..` components. The paths select guides and ADRs; the command does not read changed file contents or generate a diff. PR fields remain synthetic.
 
 Fixture mode reads guides and accepted ADRs from the worktree root (current directory outside Git), including untracked changes. It uses built-in templates without prompt overrides, and skips automatic config lookup; pass `--config .fabrica/config.yml` to exercise local budgets. It never runs Copilot, executes fixture content, contacts GitHub, or changes the checkout. Production Stage 4 still reads policy exclusively from `origin/<default>`.
 

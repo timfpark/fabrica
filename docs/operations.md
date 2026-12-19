@@ -59,6 +59,28 @@ After verification, rerun `fabrica onboard` on the unchanged repository. Expect 
 
 [Approved splits](#approve-a-proposed-split) create dependency and Sub-issue links at runtime according to the repository settings. Onboarding only backfills dependencies from the table. It does not attach Sub-issues or change explicit opt-outs.
 
+### Verify GitHub Issue Types
+
+No provisioning or new App grants are needed. On fresh setup and upgrade, `fabrica onboard` previews the write setting without creating types or changing existing issues. Rerunning preserves the setting. Writes default to off. Independently, readiness, implementation, review and decomposition prompts include an existing issue's type as untrusted metadata when available. It never determines eligibility or replaces labels.
+
+For organization repositories, confirm the enabled type names with an organization owner. To opt in, merge the following under the existing `backlog` key in `.fabrica/config.yml`, using exact names from your organization:
+
+```yaml
+backlog:
+  issue_types:
+    enabled: true
+    inherit_on_decompose: true
+    followup_map:
+      bug: Bug
+      feature: Feature
+      tech_debt: Task
+      conventions: Task
+```
+
+Run `fabrica doctor --json` with the runner identity and check `backlog_issue_types`. On a personal repository, an unreadable catalog or any missing or disabled name, expect a warning and labels only. Correct the mapping or access and restart the runner to refresh the catalog. Set `enabled: false` to opt out.
+
+Check the next ordinary Stage 7 filing in GitHub. A mapped category should have the configured type; unmapped categories omit it. All follow-ups retain `needs-triage`, and bugs also get `bug`. For approved splits, check [parent type inheritance](#approve-a-proposed-split).
+
 ### Upgrade existing GitHub App permissions
 
 New pool manifests already request Checks (Read and write) for writers and Commit statuses (Read-only) for both roles. For an older pool, use the identity preview in `fabrica onboard` to identify the App, repository and missing grant. The App owner and the account that installed the App may differ.

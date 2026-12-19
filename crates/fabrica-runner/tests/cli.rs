@@ -208,6 +208,8 @@ elif [[ "$ARGS" == *"/user"* ]]; then
 JSON
 elif [[ "$ARGS" == *"GET /versions"* ]]; then
   hdr "200 OK"; echo '["2022-11-28"]'
+elif [[ "$ARGS" == *"GET /orgs/acme/issue-types"* ]]; then
+  hdr "200 OK"; echo '[{{"name":"Defect"}}]'
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
   if [[ "$BODY_DATA" == *"DeliveryCapabilities"* ]]; then
@@ -418,6 +420,9 @@ elif [[ "$ARGS" == *"/labels"* ]]; then
   if [[ -f "$HOME/labels" ]]; then printf '[%s]' "$(paste -sd, "$HOME/labels")"; else echo '[]'; fi
 elif [[ "$ARGS" == *"/repos/acme/demo"* ]]; then
   hdr "200 OK"
+  if [[ -n "${{TEST_PERSONAL_REPO:-}}" ]]; then
+    echo '{{"full_name":"acme/demo","default_branch":"trunk","has_issues":true,"owner":{{"type":"User"}}}}'; exit 0
+  fi
   if [[ -n "${{TEST_RENAMED:-}}" ]]; then
     echo '{{"full_name":"other/demo","default_branch":"trunk","has_issues":true}}'; exit 0
   fi
@@ -1407,12 +1412,16 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
     }
 
     #[test]
-    fn approved_split_links_are_runtime_only_on_upgrade_and_rerun() {
+    fn approved_split_links_and_issue_types_are_runtime_only_on_upgrade_and_rerun() {
         let dir = tempdir().unwrap();
-        let (mut cmd, _) = merged_with(dir.path(), "decomposition: {mode: manual}\n");
+        let (mut cmd, _) = merged_with(
+            dir.path(),
+            "decomposition: {mode: manual}\nbacklog: {issue_types: {enabled: true, followup_map: {bug: Defect}}}\n",
+        );
         for _ in 0..2 {
             let text = run(&mut cmd, "y\nno\n", false);
             assert!(text.contains("Sub-issues: runtime"), "{text}");
+            assert!(text.contains("Issue Type writes: runtime"), "{text}");
             assert!(!text.contains("update .fabrica/config.yml"));
         }
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
@@ -1984,6 +1993,7 @@ merge: {mode: merge_queue, strategy: squash, require_human_paths: [.github/CODEO
             "Pending operator steps",
             "Native GitHub preview",
             "Sub-issues: unavailable",
+            "Issue Type writes: disabled",
             "CODEOWNERS: change needed",
             "Rulesets: change needed",
             "Check Runs: pending",
@@ -2646,6 +2656,78 @@ fn init_ruleset_prints_only_the_configured_payload_and_rejects_merge_before_writ
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("merge.strategy"));
     assert!(!dir.path().join(".github").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_validates_issue_types_independently_of_native_dependencies() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = dir.path().join("calls");
+    install_fake_cli_tools(&bin, true, &calls);
+    let config = dir.path().join("types.yml");
+    for (enabled, personal, name, status) in [
+        (false, false, "Missing", None),
+        (true, false, "Defect", Some("pass")),
+        (true, false, "Missing", Some("warn")),
+        (true, true, "Defect", Some("warn")),
+    ] {
+        std::fs::write(&calls, "").unwrap();
+        std::fs::write(&config, format!(
+            "version: 1\nrepo: acme/demo\nbacklog:\n  dependency_source: table\n  issue_types:\n    enabled: {enabled}\n    followup_map:\n      bug: {name}\n"
+        )).unwrap();
+        let out = fabrica_bin()
+            .args(["doctor", "--json", "--config"])
+            .arg(&config)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+            .env("COPILOT_GITHUB_TOKEN", "github_pat_synthetic_copilot_22222")
+            .env("TEST_PERSONAL_REPO", if personal { "1" } else { "" })
+            .env_remove("FABRICA_REPO")
+            .env_remove("COPILOT_HOME")
+            .env_remove("FABRICA_AGENT_APP_ID")
+            .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+            .env_remove("FABRICA_GITHUB_READ_APP_ID")
+            .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
+            .env_remove("FABRICA_GITHUB_READ_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "backlog_issue_types");
+        assert_eq!(check.and_then(|c| c["status"].as_str()), status);
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            log.matches("GET /orgs/acme/issue-types").count(),
+            usize::from(enabled && !personal)
+        );
+        let events: Vec<Value> = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["event"] == "backlog.capability_unavailable")
+            .collect();
+        assert_eq!(events.len(), usize::from(status == Some("warn")));
+        if let Some(event) = events.first() {
+            assert_eq!(event["capability"], "issue_types");
+            assert_eq!(event["fallback"], "labels");
+            assert_eq!(
+                event["repo_owner_type"],
+                if personal { "User" } else { "Organization" }
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

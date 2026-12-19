@@ -75,5 +75,6 @@ estimated_reading_time: 1
 * `agent_adapter`: Concrete `GitHubAgentPort` and `BacklogPort` implementations bridging `GhClient`, `PrerequisiteResolver`, and `BacklogCoordinator` to `fabrica-core` contracts.
   * `deferral_triage` pairs the same latest `needs-triage` removal used for reporting with its GitHub response `Date`. It makes one uncached request and rejects paginated history or rate pressure. Reporting still reads all pages. Neither uses an older removal when the latest transition is ambiguous.
   * `followup_open_work` uses the uncached repository issues endpoint, retaining PRs and all labels. Each of at most three pages gets one attempt. Never return a partial list on error or overflow.
+  * Issue reads retain `type.name` without another request. `probe_issue_types` skips personal repositories and reads the organization catalog for opt-in writes. Issue creation sends `type` alongside labels and assignees.
   * `comment_issue_with_id` returns the positive numeric `id` from the issue or PR conversation comment POST. Missing or malformed metadata after a successful write returns `None` without a retry or lookup. Write failures still propagate.
   * `get_pr_conversation_comments` reads all pages uncached and fails on missing creation times rather than silently dropping checkpoints.

@@ -520,6 +520,7 @@ impl PlanningRuntime<'_> {
             repo: repo.clone(),
             issue_number: number,
             issue_title: issue.title.clone(),
+            issue_type: issue.issue_type.clone(),
             issue_body: issue.body.clone(),
             issue_comments: comments.iter().map(CommentEntry::from).collect(),
             agents_guide,

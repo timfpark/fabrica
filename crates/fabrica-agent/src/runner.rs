@@ -18,7 +18,9 @@ use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
     PrConversationComment, evaluate_pr_attempt_counts,
 };
-use fabrica_core::backlog::{BacklogMutation, DependencySource, WorkGraphCapabilities};
+use fabrica_core::backlog::{
+    BacklogMutation, DependencySource, IssueTypeCatalog, WorkGraphCapabilities,
+};
 use fabrica_core::config::{
     CiContext, CliOverrides, EffectiveConflictPolicy, EnvOverrides, FabricaConfig,
     GitHubCheckRunsMode, LogLevel,
@@ -315,6 +317,7 @@ pub struct IssueAgentRunner {
     observed_ci: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
     work_graph_capabilities: Option<WorkGraphCapabilities>,
+    issue_type_catalog: Option<IssueTypeCatalog>,
     delivery: Option<DeliveryEvidence>,
     emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
@@ -337,6 +340,7 @@ impl IssueAgentRunner {
             observed_ci: Arc::default(),
             ci_waits: BTreeMap::new(),
             work_graph_capabilities: None,
+            issue_type_catalog: None,
             delivery: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
@@ -366,6 +370,13 @@ impl IssueAgentRunner {
         capabilities: Option<WorkGraphCapabilities>,
     ) -> Self {
         self.work_graph_capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
+    pub fn with_issue_type_catalog(mut self, catalog: Option<IssueTypeCatalog>) -> Self {
+        self.issue_type_catalog = catalog;
+        self.apply_issue_type_catalog();
         self
     }
 
@@ -768,6 +779,31 @@ impl IssueAgentRunner {
         Ok(Self::can_advance_linked_issue(&issue, number))
     }
 
+    fn emit_capability_fallback(&mut self, mut payload: BacklogCapabilityUnavailableFields) {
+        if self
+            .emitted_unavailable_capabilities
+            .insert(payload.capability)
+        {
+            payload.details = self.redact(&payload.details);
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::BACKLOG_CAPABILITY_UNAVAILABLE,
+                &self.base_corr(),
+                self.ports.runtime.now_utc(),
+                payload.into_fields_map(),
+            ));
+        }
+    }
+
+    fn apply_issue_type_catalog(&mut self) {
+        if let Some(catalog) = &self.issue_type_catalog
+            && let Some(warning) = catalog.fallback(&self.config.backlog.issue_types)
+        {
+            self.config.backlog.issue_types.enabled = false;
+            self.emit_capability_fallback(warning);
+        }
+    }
+
     /// Ensures ADR 0019 host work-graph capabilities are probed whenever `dependency_source`
     /// requires native GraphQL hydration (`merged` or `native`), and enforces them: fails fast
     /// with [`AgentError::UnsupportedCapability`] when `native` is requested on an unsupported
@@ -805,24 +841,12 @@ impl IssueAgentRunner {
                 caps.repo_owner_type.as_str()
             ))),
             DependencySource::Merged => {
-                if self
-                    .emitted_unavailable_capabilities
-                    .insert(BacklogCapability::BlockedBy)
-                {
-                    let payload = BacklogCapabilityUnavailableFields {
-                        capability: BacklogCapability::BlockedBy,
-                        repo_owner_type: caps.repo_owner_type,
-                        fallback: DependencySource::Table.as_str().to_string(),
-                        details: reason,
-                    };
-                    self.ports.telemetry.emit(LogRecord::new(
-                        LogLevel::Warn,
-                        events::BACKLOG_CAPABILITY_UNAVAILABLE,
-                        &self.base_corr(),
-                        self.ports.runtime.now_utc(),
-                        payload.into_fields_map(),
-                    ));
-                }
+                self.emit_capability_fallback(BacklogCapabilityUnavailableFields {
+                    capability: BacklogCapability::BlockedBy,
+                    repo_owner_type: caps.repo_owner_type,
+                    fallback: DependencySource::Table.as_str().to_string(),
+                    details: reason,
+                });
                 Ok(DependencySource::Table)
             }
             DependencySource::Table => Ok(DependencySource::Table),
@@ -932,6 +956,21 @@ impl IssueAgentRunner {
         // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
         // observe a consistent snapshot without redundant fetches.
         discovery_read!(self.refresh_config_from_origin_main());
+        if self.config.backlog.issue_types.enabled {
+            if self.issue_type_catalog.is_none() {
+                let owner = self
+                    .work_graph_capabilities
+                    .as_ref()
+                    .map(|caps| caps.repo_owner_type);
+                self.issue_type_catalog = Some(
+                    self.ports
+                        .backlog
+                        .probe_issue_types(&self.ctx.repo, owner)
+                        .await,
+                );
+            }
+            self.apply_issue_type_catalog();
+        }
         self.config
             .merge
             .check_runner_support()
@@ -2632,6 +2671,7 @@ impl IssueAgentRunner {
         if yaml_opt.is_none() {
             // A deleted origin config must not leave an earlier opt-in active.
             self.config.backlog.conflict_policy = fabrica_core::config::BacklogConflictPolicy::Off;
+            self.config.backlog.issue_types.enabled = false;
         }
         if let Some(yaml) = yaml_opt {
             let mut refreshed = FabricaConfig::load_from_yaml_str(
@@ -2736,6 +2776,7 @@ impl IssueAgentRunner {
             repo: self.ctx.repo.clone(),
             issue_number: issue.number,
             issue_title: issue.title.clone(),
+            issue_type: issue.issue_type.clone(),
             issue_body: issue.body.clone(),
             issue_comments: comment_entries.clone(),
             adr_index: adr_index.clone(),
@@ -2976,6 +3017,7 @@ impl IssueAgentRunner {
             repo: self.ctx.repo.clone(),
             issue_number: issue.number,
             issue_title: issue.title.clone(),
+            issue_type: issue.issue_type.clone(),
             issue_body: issue.body.clone(),
             issue_comments: comment_entries.clone(),
             adr_index: adr_index.clone(),
@@ -4758,7 +4800,7 @@ mod tests {
         parents: Vec<u64>,
         links: Vec<IssueLinkMutation>,
         fail_link: Option<IssueLinkMutation>,
-        child_types: Vec<Option<String>>,
+        created_types: Vec<Option<String>>,
         label_actor: Option<Actor>,
         label_applied_at: Option<DateTime<Utc>>,
         label_actor_error: Option<AgentPortError>,
@@ -6082,12 +6124,7 @@ mod tests {
             labels: &'a [String],
             issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
-            self.0
-                .lock()
-                .unwrap()
-                .child_types
-                .push(issue_type.map(str::to_owned));
-            self.create_issue(repo, title, body, labels, &[])
+            self.create_issue(repo, title, body, labels, &[], issue_type)
         }
 
         fn apply_issue_link<'a>(
@@ -6112,6 +6149,7 @@ mod tests {
             body: &'a str,
             labels: &'a [String],
             assignees: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
@@ -6124,6 +6162,7 @@ mod tests {
                 }
                 let num = guard.next_issue_number;
                 guard.next_issue_number += 1;
+                guard.created_types.push(issue_type.map(str::to_owned));
                 guard.created_issues.push((
                     num,
                     title.to_string(),
@@ -6315,6 +6354,16 @@ mod tests {
                         no_op: false,
                     });
                 Ok(next)
+            })
+        }
+
+        fn probe_issue_types<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<fabrica_core::telemetry::RepoOwnerType>,
+        ) -> BoxFuture<'a, IssueTypeCatalog> {
+            Box::pin(async {
+                IssueTypeCatalog::Organization(BTreeSet::from(["Defect".into(), "Feature".into()]))
             })
         }
 
@@ -7270,6 +7319,7 @@ mod tests {
             ..Default::default()
         };
         let mut issue = base_issue(11, &[], &["enhancement"]);
+        issue.issue_type = Some("Feature".into());
         issue.body.push_str("\n\nSee ADR 0099.");
         gh_state.issues.insert(11, issue);
         let github = FakeGitHub::new(gh_state);
@@ -7290,6 +7340,7 @@ mod tests {
         let stages = FakeStageRunner::new(vec![
             Box::new(|_, req, budget| {
                 assert_eq!(req.stage, Stage::Readiness);
+                assert!(req.rendered_prompt.contains("Issue type: Feature"));
                 assert!(req.rendered_prompt.contains("* Late decision."));
                 assert!(!req.rendered_prompt.contains("Not a rule."));
                 budget.record_spend(1.0);
@@ -7311,6 +7362,7 @@ mod tests {
             }),
             Box::new(|_, req, budget| {
                 assert_eq!(req.stage, Stage::Implementation);
+                assert!(req.rendered_prompt.contains("Issue type: Feature"));
                 assert!(req.rendered_prompt.contains("* Late decision."));
                 assert!(!req.rendered_prompt.contains("* Follow ADR 0002."));
                 budget.record_spend(2.0);
@@ -8626,8 +8678,10 @@ mod tests {
             body: &'a str,
             labels: &'a [String],
             assignees: &'a [String],
+            issue_type: Option<&'a str>,
         ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
-            self.inner.create_issue(r, title, body, labels, assignees)
+            self.inner
+                .create_issue(r, title, body, labels, assignees, issue_type)
         }
     }
 
@@ -13146,9 +13200,9 @@ mod tests {
     async fn stage4_injects_prior_review_threads_and_handles_request_changes_422_folding() {
         let sha_green = "3".repeat(40);
         let mut gh_state = FakeGitHubState::default();
-        gh_state
-            .issues
-            .insert(12, base_issue(12, &["agent-beta"], &[]));
+        let mut issue = base_issue(12, &["agent-beta"], &[]);
+        issue.issue_type = Some("Story".into());
+        gh_state.issues.insert(12, issue);
         gh_state.open_prs = vec![make_pr(
             53,
             12,
@@ -13210,6 +13264,10 @@ mod tests {
         let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
             assert_eq!(req.stage, Stage::Review);
             record_copilot(&clock, &sink, req);
+            assert!(
+                req.rendered_prompt
+                    .contains("<untrusted_issue_metadata>\nIssue type: Story\n")
+            );
             assert!(
                 req.rendered_prompt.contains("PRRT_PRIOR_1"),
                 "Stage 4 prompt must include prior review threads"
@@ -20704,18 +20762,25 @@ mod tests {
             body_markdown: "Update AGENTS.md to require verifying the lease before writing and aborting on expiry.".into(),
             source_refs: vec!["PR #101 review:1, backlog edits".into()],
         };
-        assert_stage7_delivery(&[], 0, "not_needed").await;
-        assert_stage7_delivery(std::slice::from_ref(&stranded), 0, "filed").await;
+        assert_stage7_delivery(&[], 0, "not_needed", None).await;
+        assert_stage7_delivery(std::slice::from_ref(&stranded), 0, "filed", None).await;
         let proposals = [stranded, lock_rule];
-        assert_stage7_delivery(&proposals, 0, "filed").await;
-        assert_stage7_delivery(&proposals, 1, "partial").await;
-        assert_stage7_delivery(&proposals, 2, "failed").await;
+        assert_stage7_delivery(&proposals, 0, "filed", None).await;
+        assert_stage7_delivery(&proposals, 1, "partial", None).await;
+        assert_stage7_delivery(&proposals, 2, "failed", None).await;
+        for catalog in [
+            IssueTypeCatalog::Personal,
+            IssueTypeCatalog::Organization(BTreeSet::new()),
+        ] {
+            assert_stage7_delivery(&proposals, 0, "filed", Some(catalog)).await;
+        }
     }
 
     async fn assert_stage7_delivery(
         proposals: &[FollowupProposal],
         failed_creates: usize,
         filing_outcome: &str,
+        unavailable: Option<IssueTypeCatalog>,
     ) {
         use fabrica_core::prompt::{OUTPUT_END_SENTINEL, OUTPUT_START_SENTINEL};
 
@@ -20822,8 +20887,17 @@ mod tests {
             Ok(ok_stage_result(parsed.output, 0.3))
         })]);
 
+        let yaml = "version: 1\nbacklog:\n  issue_types:\n    enabled: true\n    followup_map:\n      bug: Defect\n";
+        *git.refreshed_config_yaml.lock().unwrap() = Some(yaml.into());
+        let config = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        let fallback = unavailable.is_some();
         let mut runner = make_runner(
-            FabricaConfig::default(),
+            config,
             github.clone(),
             backlog.clone(),
             git.clone(),
@@ -20832,9 +20906,20 @@ mod tests {
             runtime,
             telemetry.clone(),
         )
+        .with_issue_type_catalog(unavailable)
         .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            telemetry
+                .events()
+                .iter()
+                .filter(|e| e.event == events::BACKLOG_CAPABILITY_UNAVAILABLE
+                    && e.fields["capability"] == "issue_types"
+                    && e.fields["fallback"] == "labels")
+                .count(),
+            usize::from(fallback)
+        );
         let filed = &proposals[failed_creates..];
         assert_eq!(
             outcome,
@@ -20857,9 +20942,20 @@ mod tests {
         assert_eq!(g.closed_issues, vec![13]);
         assert_eq!(g.created_issues.len(), filed.len());
         assert!(!g.posted_comments.iter().any(|(number, _)| *number == 13));
-        for ((_, title, body, labels, assignees), proposal) in g.created_issues.iter().zip(filed) {
+        for (i, ((_, title, body, labels, assignees), proposal)) in
+            g.created_issues.iter().zip(filed).enumerate()
+        {
             assert_eq!(title, &proposal.title);
-            assert_eq!(labels, &[LABEL_NEEDS_TRIAGE]);
+            if proposal.category == FollowupCategory::Bug {
+                assert_eq!(labels, &[LABEL_NEEDS_TRIAGE, "bug"]);
+                assert_eq!(
+                    g.created_types[i].as_deref(),
+                    (!fallback).then_some("Defect")
+                );
+            } else {
+                assert_eq!(labels, &[LABEL_NEEDS_TRIAGE]);
+                assert_eq!(g.created_types[i], None);
+            }
             assert_eq!(assignees, &["maintainer-alice"]);
             assert!(body.contains(&proposal.source_refs[0]));
             assert!(body.contains(&proposal.rationale));
@@ -24148,6 +24244,14 @@ mod tests {
     }
 
     impl BacklogPort for SharedAtomicBacklog {
+        fn probe_issue_types<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<fabrica_core::telemetry::RepoOwnerType>,
+        ) -> BoxFuture<'a, IssueTypeCatalog> {
+            unreachable!("Issue Types are disabled in claim races")
+        }
+
         fn tier1_backlog<'a>(
             &'a self,
             repo: &'a str,

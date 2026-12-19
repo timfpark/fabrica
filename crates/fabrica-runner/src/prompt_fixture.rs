@@ -12,6 +12,7 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 struct Fixture {
     issue_title: String,
+    issue_type: Option<String>,
     issue_body: String,
     #[serde(default)]
     issue_comments: Vec<String>,
@@ -36,6 +37,7 @@ pub fn render(
         return Err("issue_title and issue_body must be non-empty strings".into());
     }
     ctx.issue_title = fixture.issue_title;
+    ctx.issue_type = fixture.issue_type;
     ctx.issue_body = fixture.issue_body;
     ctx.issue_comments = fixture
         .issue_comments

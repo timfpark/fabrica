@@ -54,7 +54,7 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 
 ### Issue title
 
-{{issue_title}}
+{{issue_title}}{{issue_metadata}}
 
 ### Issue body
 

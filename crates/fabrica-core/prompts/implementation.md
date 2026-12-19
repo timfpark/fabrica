@@ -38,7 +38,7 @@ You are working inside a dedicated feature branch worktree created from `origin/
 
 ### Issue title
 
-{{issue_title}}
+{{issue_title}}{{issue_metadata}}
 
 ### Issue body
 
