@@ -3771,6 +3771,12 @@ pub trait TelemetryStore: Send + Sync {
         keys: Option<&'a BTreeSet<IssueLifecycleKey>>,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
 
+    /// ADR 0032 activity-clock charges, classified by the latest known disposition.
+    fn activity_spend<'a>(
+        &'a self,
+        query: &'a crate::activity_spend::ActivitySpendQuery,
+    ) -> BoxFuture<'a, Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>>;
+
     /// ADR 0032 merge-clock costs from a single bounded lifecycle, visit and usage snapshot.
     fn delivery_costs<'a>(
         &'a self,
@@ -4577,6 +4583,20 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded activity_spend [$($except)*] {
+            fn activity_spend<'a>(
+                &'a $self,
+                query: &'a $crate::activity_spend::ActivitySpendQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<$crate::activity_spend::ActivitySpendSnapshot, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.activity_spend(query)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded delivery_costs [$($except)*] {
             fn delivery_costs<'a>(
                 &'a $self,
@@ -4875,6 +4895,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except list_issue_lifecycles_scoped $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except activity_spend $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except delivery_costs $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -4951,6 +4974,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_issue_lifecycles_scoped [list_issue_lifecycles_scoped $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded activity_spend [activity_spend $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded delivery_costs [delivery_costs $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_known_repos [list_known_repos $($rest:ident)*] { $($item:tt)* }) => {};
@@ -9590,6 +9614,16 @@ mod tests {
                     issues: Vec::new(),
                     next_cursor: None,
                 })))
+            }
+
+            fn activity_spend<'a>(
+                &'a self,
+                _query: &'a crate::activity_spend::ActivitySpendQuery,
+            ) -> BoxFuture<
+                'a,
+                Result<crate::activity_spend::ActivitySpendSnapshot, TelemetryStoreError>,
+            > {
+                unreachable!()
             }
 
             fn delivery_costs<'a>(

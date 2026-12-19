@@ -1,4 +1,5 @@
 pub mod active_throughput;
+pub mod activity_spend;
 pub mod agent;
 pub mod attempt;
 pub mod backlog;

@@ -113,13 +113,13 @@ pub struct DeliveryEvidence {
 }
 
 #[derive(Default)]
-struct Invocation<'a> {
+pub(crate) struct Invocation<'a> {
     started: Option<&'a LogRecord>,
-    completed: Option<&'a LogRecord>,
-    conflict: bool,
+    pub(crate) completed: Option<&'a LogRecord>,
+    pub(crate) conflict: bool,
 }
 
-fn model(record: &LogRecord) -> Option<&str> {
+pub(crate) fn model(record: &LogRecord) -> Option<&str> {
     record
         .fields
         .get("model")?
@@ -128,8 +128,22 @@ fn model(record: &LogRecord) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn invocation_key(event: &LogRecord) -> (&str, &str, &str, bool, &str) {
+    let session = event
+        .copilot_session_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    (
+        &event.repo,
+        &event.run_id,
+        &event.agent,
+        session.is_some(),
+        session.unwrap_or(&event.event_id),
+    )
+}
+
 impl<'a> Invocation<'a> {
-    fn observe(&mut self, record: &'a LogRecord) {
+    pub(crate) fn observe(&mut self, record: &'a LogRecord) {
         let slot = if record.event == events::COPILOT_COMPLETED {
             &mut self.completed
         } else {
@@ -250,17 +264,10 @@ impl DeliveryEvidence {
                 return;
             }
             // Older terminal-only records have no session; only their event ID is stable.
-            let session = event
-                .copilot_session_id
-                .as_deref()
-                .filter(|s| !s.is_empty());
-            let key = (
-                &event.run_id,
-                &event.agent,
-                session.is_some(),
-                session.unwrap_or(&event.event_id),
-            );
-            calls.entry(key).or_default().observe(event);
+            calls
+                .entry(invocation_key(event))
+                .or_default()
+                .observe(event);
         }
         if calls.is_empty() {
             totals.no_invocations += 1;

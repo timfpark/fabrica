@@ -232,6 +232,25 @@ The read includes calls through merge, even before `from`. A PR number must matc
 * `groups` partitions measured credits by invocation. The stored stage visit owns the charge: a local retry inside a backward cycle counts once as rework, while an initial retry is separate. An unmatched visit leaves cost unattributed. `rework_share` uses only fully attributed deliveries for both numerator and denominator and is undefined for zero attributed credits.
 * Each snapshot includes the scope and runner event sequence watermark. Reads reject windows longer than 90 days. Above 10,000 lifecycle rows or 100,000 combined invocation and visit rows, the snapshot reports the rows read including the overflow probe and withholds `totals`. Narrow the scope rather than extrapolating. Rerun after reconciliation or late usage to refresh an earlier merge cohort.
 
+### Activity spend
+
+`TelemetryStore::activity_spend` answers a different [ADR 0032](../../docs/adrs/0032-delivery-efficiency-analytics.md) question: where did the credits spent during this period go? It selects `feature_delivery` calls by `copilot.completed` time in UTC `[from, to)`, optionally filtering by repository, executing agent and recorded model. A start without a completion has no activity charge time. Repeating the read after reconciliation can change a call's class, not its original period. **Do not add these credits to merge-cohort costs.**
+
+Each invocation belongs to one class:
+
+* `PostMerge`: linked work strictly after merge, including follow-up. A call at the merge instant belongs to `Delivered`.
+* `Abandoned`: a confirmed `not_planned` issue close matching the closed lifecycle, or a closed, unmerged PR without a reopening or ongoing lifecycle. A materialized replacement parent is not a cancellation.
+* `Unsuccessful`: a terminal Copilot failure or cancellation not recovered into delivery. Failed checks alone do not qualify.
+* `Delivered`: linked calls through merge, including failed attempts that contributed to the later delivery.
+* `Pending`: open work, including escalations and human handoffs. Inactivity never implies abandonment.
+* `Unknown`: missing, ambiguous or contradictory links or outcomes, including a close alone without a known disposition.
+
+`classes` and `groups` (class, stage, model and agent) each partition `period`. Each reports invocations, missing usage and measured credits. Explicit zero is measured. A class's share uses measured period credits and is undefined when that denominator is zero. Unknown stage and model stay in the breakdown.
+
+Compare `recorded` with the operational KPI only for the same scope and completion times. The KPI uses an inclusive end, can include other workflows and can fall back to lifecycle totals. This read never uses that fallback. `recorded` counts stored completion events before session deduplication. `period` counts one call per repository, agent, run and session (event ID for legacy calls), with conflicting replays counted once as unpriced. Neither missing nor invalid usage is estimated.
+
+The snapshot includes the query and event watermark. Narrow the query if `totals` is absent: reads allow at most 90 days, 10,000 lookup keys or lifecycle rows and 100,000 combined evidence rows, including the calls examined before model filtering. Counts include the overflow probe.
+
 ## Analytical Query Strategy and Performance Revisit Trigger
 
 Analytical services aggregate filtered store reads in memory rather than duplicating aggregation SQL in SQLite and PostgreSQL.
