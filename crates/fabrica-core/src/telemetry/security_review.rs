@@ -263,7 +263,9 @@ impl SecurityReviewEvent<'_> {
             ..Default::default()
         };
         let mut fields = fields_from_serialize(self);
-        fields.insert("workflow_run_id".into(), workflow_run_id.to_string().into());
+        if !matches!(self, Self::Skipped { .. }) {
+            fields.insert("workflow_run_id".into(), workflow_run_id.to_string().into());
+        }
         if let Self::VerifyCompleted { counts, .. } | Self::Completed { counts, .. } = self {
             fields.insert(
                 "verification_precision".into(),

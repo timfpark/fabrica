@@ -7,8 +7,9 @@ use crate::marker::{
 use crate::secret::SecretRedactor;
 use crate::telemetry::{
     CorrelationContext, DeduplicationReason, FindingCap, FindingTarget, SecurityReviewEvent,
-    SecurityReviewSink, VerificationCounts,
+    SecurityReviewSink, SecurityReviewSkip, VerificationCounts,
 };
+use crate::topology::TopologyEventUnit;
 use chrono::TimeDelta;
 use serde_json::json;
 use uuid::Uuid;
@@ -245,6 +246,23 @@ fn finding_footer_requires_matching_scope_and_trusted_issue_author() {
         assert_eq!(result.markers, []);
         assert_ne!(result.rejections, []);
     }
+}
+
+#[test]
+fn skipped_security_review_does_not_create_a_workflow_unit() {
+    let record = SecurityReviewEvent::Skipped {
+        reason_code: SecurityReviewSkip::NotDue,
+    }
+    .record(
+        &CorrelationContext::default(),
+        Uuid::nil(),
+        DateTime::UNIX_EPOCH,
+        SecurityReviewSink::AuthenticatedPrivate,
+        &SecretRedactor::new(),
+    );
+    assert_eq!(record.fields["reason_code"], "not_due");
+    assert!(!record.fields.contains_key("workflow_run_id"));
+    assert!(TopologyEventUnit::from_record(&record).is_none());
 }
 
 #[test]
