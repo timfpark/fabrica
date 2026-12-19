@@ -24023,9 +24023,11 @@ mod tests {
             self.body.lock().unwrap().clone()
         }
 
-        fn snapshot(raw: &str) -> Result<(BacklogScanSnapshot, BacklogOwners), AgentPortError> {
-            let doc = fabrica_core::backlog::parse_backlog_document(raw, None)
-                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+        fn snapshot(
+            raw: &str,
+        ) -> Result<(BacklogScanSnapshot, BacklogOwners), fabrica_core::backlog::BacklogSchemaError>
+        {
+            let doc = fabrica_core::backlog::parse_backlog_document(raw, None)?;
             let owners = BacklogOwners::from_document(&doc);
             let eligible_items = doc
                 .valid_rows()
@@ -24095,7 +24097,8 @@ mod tests {
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
-                let (scan, owners) = Self::snapshot(&self.body())?;
+                let (scan, owners) = Self::snapshot(&self.body())
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
                 Ok(BacklogScanResult::Ready(
                     self.stale_scan.clone().unwrap_or(scan),
                     owners,
@@ -24144,7 +24147,10 @@ mod tests {
                         },
                     ),
                     ClaimCheck::Guarded(guard) => {
-                        let (scan, owners) = Self::snapshot(&self.body())?;
+                        let (scan, owners) = match Self::snapshot(&self.body()) {
+                            Ok(snapshot) => snapshot,
+                            Err(err) => return Ok(BacklogMutationStatus::AbortedSchemaError(err)),
+                        };
                         let limit = guard.revalidate(&scan, &owners).await?;
                         if limit.is_none() || !guard.permits_write(Some(DateTime::UNIX_EPOCH)) {
                             return Ok(BacklogMutationStatus::AbortedIneligible {

@@ -477,6 +477,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         let max_fencing_restarts = self.lock_client.locks_config().max_acquire_attempts.max(1);
         let max_verify_retries = self.lock_client.locks_config().max_verify_retries;
         let verify_delay = Duration::from_millis(self.lock_client.locks_config().verify_delay_ms);
+        let abort_schema_error = |err| {
+            self.emit_schema_error(&err, Some(mutation.issue_number()));
+            BacklogMutationOutcome::AbortedSchemaError(err)
+        };
 
         let mut fencing_restarts: u32 = 0;
         let mut original_rescope: Option<PatchedBacklog> = None;
@@ -495,8 +499,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     .unwrap_or_default()
             };
             let claim_limit = if let Some(guard) = self.claim_guard {
-                let doc = parse_backlog_document(&current_body, Some(&self.repo))
-                    .map_err(BacklogPatchError::SchemaError)?;
+                let doc = match parse_backlog_document(&current_body, Some(&self.repo)) {
+                    Ok(doc) => doc,
+                    Err(err) => return Ok(abort_schema_error(err)),
+                };
                 let resolver = PrerequisiteResolver::new(
                     self.gh,
                     &self.repo,
@@ -555,10 +561,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             };
             let mut patched = match candidate {
                 Ok(p) => p,
-                Err(BacklogPatchError::SchemaError(err)) => {
-                    self.emit_schema_error(&err, Some(mutation.issue_number()));
-                    return Ok(BacklogMutationOutcome::AbortedSchemaError(err));
-                }
+                Err(BacklogPatchError::SchemaError(err)) => return Ok(abort_schema_error(err)),
                 Err(BacklogPatchError::MalformedTargetRow {
                     issue_number,
                     row_index,
@@ -2898,6 +2901,50 @@ mod tests {
         fn permits_write(&self, date: Option<DateTime<Utc>>) -> bool {
             date.is_some_and(|date| date < self.0)
         }
+    }
+
+    #[tokio::test]
+    async fn tier3_guarded_claim_reports_pre_write_schema_error_without_patching() {
+        let mut responses = acquire_sequence("lease");
+        responses.push(issue_resp(1, "No backlog table"));
+        responses.extend(release_sequence("lease"));
+        let gh =
+            GhClient::with_executor(QueueExecutor::new(responses), None, SecretRedactor::new())
+                .without_sleep();
+        let sink = RecordingSink::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+        let outcome = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".into()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &NoopMetricsSinkPort,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_claim_guard(&AgeFence(now + chrono::TimeDelta::seconds(60)))
+        .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedSchemaError(
+                BacklogSchemaError::MissingBacklogTable { .. }
+            )
+        ));
+        assert!(sink.events().iter().any(|event| {
+            event.event == events::BACKLOG_SCHEMA_ERROR
+                && event.fields["reason_code"] == "missing_backlog_table"
+        }));
+        let calls = gh.executor_for_test().calls();
+        assert!(!calls.iter().any(|call| call.method == "PATCH"));
+        assert_eq!(calls.last().unwrap().method, "DELETE");
+        assert!(calls.last().unwrap().endpoint.ends_with("locks/backlog"));
     }
 
     #[tokio::test]

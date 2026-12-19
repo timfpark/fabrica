@@ -190,6 +190,7 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
         "prerequisite",
         "assignee",
         "inventory",
+        "schema",
     ] {
         let (github, backlog) = racing_hosts();
         if change == "agent cap" {
@@ -242,6 +243,7 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
                     state.issues.insert(22, base_issue(22, &["human"], &[]));
                 }
                 "inventory" => *body = QUEUE.replace("@other", "invalid owner"),
+                "schema" => *body = "No backlog table".into(),
                 _ => unreachable!(),
             }
             body.clone()
@@ -261,6 +263,12 @@ async fn tier3_user_discards_changed_inputs_and_restarts_at_owned_work() {
         }
         let state = github.0.lock().unwrap();
         assert_eq!(state.triage_reads, [21], "{change}");
+        if change == "schema" {
+            let events = &state.timelines[&22];
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event_type, AssignmentEventType::Assigned);
+            assert_eq!(events[1].event_type, AssignmentEventType::Unassigned);
+        }
         assert!(!state.issues[&22].has_assignee("agent-alpha"), "{change}");
         assert_eq!(
             state.issues[&22].has_assignee("human"),
