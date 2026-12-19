@@ -91,8 +91,8 @@ Options:
   -u, --gh-user <login>         Use stored `gh` keyring profile for <login>
                                 (overrides GH_TOKEN; also reads FABRICA_BACKLOG_GH_USER)
       --use-keyring             Use active `gh` keyring account instead of GH_TOKEN
-  -p, --purpose <purpose>       Lock purpose: claim | outcome | release | complete
-                                (default: complete)
+  -p, --purpose <purpose>       Lock purpose: claim | outcome | release | complete |
+                                decompose | groom (default: complete)
   -i, --issue <number>          Optional target issue number recorded in lock metadata
   -t, --ttl <seconds>           Lock TTL in seconds (default: 60)
       --max-attempts <n>        Max acquisition attempts on contention (default: 5)
@@ -1251,9 +1251,9 @@ parse_args() {
   done
 
   case "$PURPOSE" in
-    claim|outcome|release|complete) ;;
+    claim|outcome|release|complete|decompose|groom) ;;
     *)
-      err "Invalid --purpose '${PURPOSE}'. Expected one of: claim, outcome, release, complete."
+      err "Invalid --purpose '${PURPOSE}'. Expected one of: claim, outcome, release, complete, decompose, groom."
       exit 2
       ;;
   esac
