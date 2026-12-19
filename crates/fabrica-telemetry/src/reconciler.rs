@@ -1755,20 +1755,14 @@ pub(crate) fn materialize_issue_projection(
                 escalation_count = escalation_count.saturating_add(1);
             }
             events::COPILOT_COMPLETED => {
-                if let Some(credits) = ev
-                    .fields
-                    .get("ai_credits")
-                    .or_else(|| ev.fields.get("credits"))
-                    .and_then(Value::as_f64)
-                    && credits.is_finite()
-                    && credits >= 0.0
-                {
+                let usage = crate::copilot_usage::decode(&ev.fields);
+                if let Some(credits) = usage.ai_credits {
                     total_ai_credits += credits;
                 }
-                if let Some(inp) = ev.fields.get("input_tokens").and_then(Value::as_u64) {
+                if let Some(inp) = usage.input_tokens {
                     total_input_tokens = total_input_tokens.saturating_add(inp);
                 }
-                if let Some(out) = ev.fields.get("output_tokens").and_then(Value::as_u64) {
+                if let Some(out) = usage.output_tokens {
                     total_output_tokens = total_output_tokens.saturating_add(out);
                 }
             }

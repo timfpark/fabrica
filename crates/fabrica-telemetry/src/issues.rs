@@ -327,14 +327,7 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
             .get(event_fields::DURATION_MS)
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let ai_credits = rec
-            .fields
-            .get("ai_credits")
-            .or_else(|| rec.fields.get("credits"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let input_tokens = rec.fields.get("input_tokens").and_then(Value::as_u64);
-        let output_tokens = rec.fields.get("output_tokens").and_then(Value::as_u64);
+        let usage = crate::copilot_usage::decode(&rec.fields);
 
         let entry =
             by_key
@@ -357,15 +350,15 @@ pub fn build_stage_breakdown(runner_events: &[LogRecord]) -> Vec<StageBreakdownI
                 });
         entry.invocations = entry.invocations.saturating_add(1);
         entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
-        if let Some(credits) = ai_credits {
+        if let Some(credits) = usage.ai_credits {
             entry.total_ai_credits += credits;
             entry.measured_ai_credits = entry.measured_ai_credits.saturating_add(1);
         }
-        if let Some(tokens) = input_tokens {
+        if let Some(tokens) = usage.input_tokens {
             entry.total_input_tokens = entry.total_input_tokens.saturating_add(tokens);
             entry.measured_input_tokens = entry.measured_input_tokens.saturating_add(1);
         }
-        if let Some(tokens) = output_tokens {
+        if let Some(tokens) = usage.output_tokens {
             entry.total_output_tokens = entry.total_output_tokens.saturating_add(tokens);
             entry.measured_output_tokens = entry.measured_output_tokens.saturating_add(1);
         }
