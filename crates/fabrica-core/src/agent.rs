@@ -7,7 +7,7 @@ use crate::backlog::{
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
-use crate::config::{FabricaConfig, MergeStrategy};
+use crate::config::{EffectiveConflictPolicy, FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiReadMode, MergeOriginMainResult,
     PrDiffSnapshot, PrReview, PrReviewThread, ReviewCommentSource, ReviewDismissalOutcome,
@@ -517,6 +517,73 @@ pub fn is_issue_eligible_for_tier3_claim(issue: &AgentIssue) -> bool {
         && !issue.is_pull_request
         && issue.assignees.is_empty()
         && !issue.has_any_label(TIER3_BLOCKING_LABELS)
+}
+
+/// Maximum number of live-eligible issues to gather for ADR 0035.
+pub const TIER3_PREFERENCE_WINDOW: usize = 5;
+
+/// A proposal, not a claim. The caller must check every bypassed row's age
+/// before choosing `proposed` over `first`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tier3Choice<'a> {
+    pub first: &'a EligibleBacklogItem,
+    pub proposed: &'a EligibleBacklogItem,
+    pub bypassed: &'a [EligibleBacklogItem],
+}
+
+/// Rank already eligible rows in human order. `owned` must include all owned
+/// backlog issues from the same snapshot (including this agent's, not PR-only
+/// work). Pass `None` for incomplete evidence, `Some(&[])` for known empty.
+pub fn rank_tier3_candidates<'a>(
+    policy: EffectiveConflictPolicy,
+    eligible: &'a [EligibleBacklogItem],
+    owned: Option<&[EligibleBacklogItem]>,
+) -> Option<Tier3Choice<'a>> {
+    let first = eligible.first()?;
+    let index = match (policy, owned) {
+        (EffectiveConflictPolicy::Prefer { .. }, Some(owned)) => {
+            preferred_tier3_index(eligible, owned).unwrap_or(0)
+        }
+        (EffectiveConflictPolicy::Off, _) | (_, None) => 0,
+    };
+    Some(Tier3Choice {
+        first,
+        proposed: &eligible[index],
+        bypassed: &eligible[..index],
+    })
+}
+
+fn preferred_tier3_index(
+    eligible: &[EligibleBacklogItem],
+    owned: &[EligibleBacklogItem],
+) -> Option<usize> {
+    let tags = |item: &EligibleBacklogItem| {
+        let keys: BTreeSet<_> = item
+            .subsystems
+            .iter()
+            .filter_map(|tag| usable_subsystem_tag(tag))
+            .map(str::to_lowercase)
+            .collect();
+        (!keys.is_empty()).then_some(keys)
+    };
+    let mut by_issue = BTreeMap::<u64, BTreeSet<String>>::new();
+    for item in owned {
+        by_issue
+            .entry(item.issue_number)
+            .or_default()
+            .extend(tags(item)?);
+    }
+
+    let mut best = (usize::MAX, 0);
+    for (index, item) in eligible.iter().take(TIER3_PREFERENCE_WINDOW).enumerate() {
+        let candidate = tags(item)?;
+        let score = by_issue
+            .values()
+            .filter(|active| !candidate.is_disjoint(active))
+            .count();
+        best = best.min((score, index));
+    }
+    Some(best.1)
 }
 
 /// Evaluates live individual issue eligibility inside `refs/fabrica/locks/backlog` for
@@ -1049,6 +1116,17 @@ fn strip_adr_comments(mut line: &str, in_comment: &mut bool) -> String {
     visible
 }
 
+fn usable_subsystem_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim().trim_matches('`').trim();
+    (!tag.is_empty()
+        && !tag.eq_ignore_ascii_case("_No response_")
+        && !tag.eq_ignore_ascii_case("none")
+        && !tag.eq_ignore_ascii_case("n/a")
+        && !matches!(tag, "-" | "—")
+        && !tag.contains(['\r', '\n', '`']))
+    .then_some(tag)
+}
+
 pub(crate) fn normalize_issue_subsystems<'a>(
     values: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
@@ -1056,16 +1134,8 @@ pub(crate) fn normalize_issue_subsystems<'a>(
     values
         .into_iter()
         .flat_map(|value| value.split([',', ';']))
-        .map(|tag| tag.trim().trim_matches('`').trim())
-        .filter(|tag| {
-            !tag.is_empty()
-                && !tag.eq_ignore_ascii_case("_No response_")
-                && !tag.eq_ignore_ascii_case("none")
-                && !tag.eq_ignore_ascii_case("n/a")
-                && !matches!(*tag, "-" | "—")
-                && !tag.contains(['\r', '\n', '`'])
-                && seen.insert(tag.to_ascii_lowercase())
-        })
+        .filter_map(usable_subsystem_tag)
+        .filter(|tag| seen.insert(tag.to_ascii_lowercase()))
         .map(str::to_owned)
         .collect()
 }
@@ -2369,6 +2439,99 @@ mod tests {
         let mut closed = make_issue(11, &[], &[]);
         closed.state = "closed".to_string();
         assert!(!is_issue_eligible_for_tier3_claim(&closed));
+    }
+
+    const PREFER: EffectiveConflictPolicy = EffectiveConflictPolicy::Prefer {
+        max_deferral_age: chrono::TimeDelta::seconds(60),
+    };
+
+    fn backlog_item(issue_number: u64, tags: &[&str]) -> EligibleBacklogItem {
+        EligibleBacklogItem {
+            issue_number,
+            subsystems: tags.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn tier3_ranking_counts_issues_not_owners_or_tags_and_stops_at_five() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 11 | #11 One | `API`, `db`, `UI` | @agent-alpha | | None |
+| 12 | #12 Two | `api`, `db` | @agent-alpha | | None |
+| 13 | #13 Three | `api`, `cli` | @agent-alpha | | None |
+";
+        let doc = crate::backlog::parse_backlog_document(body, None).unwrap();
+        let mut owned = Tier1Backlog::from_document(&doc, "agent-alpha").owned;
+        // Scores [3, 2, 1, 1, 3]; the sixth issue would score zero.
+        let mut eligible = [
+            backlog_item(60, &["api"]),
+            backlog_item(50, &["DB"]),
+            backlog_item(40, &["ui", "UI"]),
+            backlog_item(30, &["cli"]),
+            backlog_item(20, &["api", "db"]),
+            backlog_item(10, &["docs"]),
+        ];
+        for _ in 0..3 {
+            assert_eq!(
+                rank_tier3_candidates(PREFER, &eligible, Some(&owned)),
+                Some(Tier3Choice {
+                    first: &eligible[0],
+                    proposed: &eligible[2],
+                    bypassed: &eligible[..2],
+                })
+            );
+            owned.rotate_left(1);
+        }
+        eligible.swap(4, 5);
+        eligible[5].subsystems.clear();
+        let choice = rank_tier3_candidates(PREFER, &eligible, Some(&owned)).unwrap();
+        assert_eq!(choice.proposed.issue_number, 10);
+        assert_eq!(choice.bypassed, &eligible[..4]);
+    }
+
+    #[test]
+    fn tier3_ranking_deduplicates_owned_issues_and_keeps_priority_on_ties() {
+        let eligible = [backlog_item(9, &["a"]), backlog_item(2, &["b", "c"])];
+        let owned = [
+            backlog_item(11, &["a"]),
+            backlog_item(12, &["B", "C"]),
+            backlog_item(12, &["b"]),
+            backlog_item(13, &["a"]),
+        ];
+        let tied = rank_tier3_candidates(PREFER, &eligible, Some(&owned[..3])).unwrap();
+        assert_eq!(tied.proposed, &eligible[0]);
+        assert_eq!(tied.bypassed, []);
+        let choice = rank_tier3_candidates(PREFER, &eligible, Some(&owned)).unwrap();
+        assert_eq!(choice.proposed, &eligible[1]);
+        assert_eq!(choice.bypassed, &eligible[..1]);
+        assert_eq!(rank_tier3_candidates(PREFER, &[], Some(&owned)), None);
+    }
+
+    #[test]
+    fn tier3_ranking_falls_back_for_off_or_incomplete_evidence() {
+        let eligible = [
+            backlog_item(1, &["api"]),
+            backlog_item(2, &["docs"]),
+            backlog_item(3, &[" ", "None", "-"]),
+        ];
+        let owned = [backlog_item(4, &["api"]), backlog_item(5, &[])];
+        let complete = Some(&owned[..1]);
+        let candidates = &eligible[..2];
+        let preferred = rank_tier3_candidates(PREFER, candidates, complete).unwrap();
+        assert_eq!(preferred.proposed, &eligible[1]);
+        for (policy, rows, inventory) in [
+            (EffectiveConflictPolicy::Off, candidates, complete),
+            (PREFER, candidates, None),
+            (PREFER, candidates, Some(&owned[..])),
+            (PREFER, &eligible[..], complete),
+            (PREFER, candidates, Some(&[][..])),
+        ] {
+            let choice = rank_tier3_candidates(policy, rows, inventory).unwrap();
+            assert_eq!(choice.first, &eligible[0]);
+            assert_eq!(choice.proposed, choice.first);
+            assert_eq!(choice.bypassed, []);
+        }
     }
 
     #[test]
