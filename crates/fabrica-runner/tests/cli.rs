@@ -2,6 +2,12 @@ use serde_json::Value;
 use std::process::Command;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[path = "support/exec.rs"]
+mod exec;
+#[cfg(unix)]
+use exec::write_exec_script;
+
 fn fabrica_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fabrica"))
 }
@@ -126,11 +132,9 @@ fn install_fake_cli_tools(
     blocked_by_supported: bool,
     log_path: &std::path::Path,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fake_copilot = bin_dir.join("copilot");
-    std::fs::write(
-        &fake_copilot,
+    write_exec_script(
+        bin_dir,
+        "copilot",
         "#!/usr/bin/env bash\n\
 if [[ \"${1:-}\" == \"--version\" ]]; then\n\
   echo \"1.0.100\"\n\
@@ -148,9 +152,7 @@ cat <<'EOF'\n\
   --sync-session[=<on|off>]\n\
   --usage-output-file <file>\n\
 EOF\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_copilot, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let graphql_probe_resp = if blocked_by_supported {
         r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":{"totalCount":0}}]}}}}"#
@@ -435,9 +437,7 @@ fi
         starter_issue = serde_json::json!({"number":7,"title":"Backlog","state":"open","body":fabrica_core::init::STARTER_BACKLOG_ISSUE_BODY}),
     );
 
-    let fake_gh = bin_dir.join("gh");
-    std::fs::write(&fake_gh, gh_script).unwrap();
-    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(bin_dir, "gh", &gh_script);
 }
 
 #[cfg(unix)]
@@ -452,7 +452,6 @@ mod onboard {
     use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
 
@@ -764,9 +763,7 @@ fi
 printf '%s\n' "$PWD" "$FABRICA_AGENT_APP_ID" "$FABRICA_AGENT_APP_KEY_FILE" "$FABRICA_TRUSTED_AGENT_LOGINS""#,
             ),
         ] {
-            let path = bin.join(tool);
-            fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_exec_script(&bin, tool, &format!("#!/bin/sh\nset -eu\n{script}\n"));
         }
         let blocks: Vec<_> = text
             .split("```sh\n")
@@ -3137,7 +3134,6 @@ fn doctor_validates_trusted_agent_login_cli_and_env_overrides() {
 #[cfg(unix)]
 #[test]
 fn tools_run_agent_exits_immediately_on_duplicate_instance_exit_code() {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::Instant;
 
@@ -3171,9 +3167,8 @@ fn tools_run_agent_exits_immediately_on_duplicate_instance_exit_code() {
         .join("../../tools/run-agent")
         .canonicalize()
         .expect("locate tools/run-agent");
-    let dst_run_agent = tools_dir.join("run-agent");
-    std::fs::copy(&src_run_agent, &dst_run_agent).unwrap();
-    std::fs::set_permissions(&dst_run_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run_agent = std::fs::read_to_string(src_run_agent).unwrap();
+    let dst_run_agent = write_exec_script(&tools_dir, "run-agent", &run_agent);
 
     run_git(&["add", "tools/run-agent"]);
     run_git(&["commit", "-m", "chore: seed run-agent"]);
@@ -3186,14 +3181,12 @@ fn tools_run_agent_exits_immediately_on_duplicate_instance_exit_code() {
     let target_dir = scratch_dir.path().join("target-cache");
     let bin_cache_dir = target_dir.join("fabrica-agent-bins");
     std::fs::create_dir_all(&bin_cache_dir).unwrap();
-    let fake_bin = bin_cache_dir.join(format!("fabrica-{short_sha}"));
     let runs_log = scratch_dir.path().join("invocations.log");
     let script = format!(
         "#!/usr/bin/env bash\nif [[ \"${{1:-}}\" == \"version\" ]]; then\n  echo \"fabrica 0.1.0 ({short_sha}, test)\"\n  exit 0\nfi\necho \"$*\" >> \"{}\"\necho \"fatal_config_error: duplicate runner instance\" >&2\nexit 78\n",
         runs_log.display()
     );
-    std::fs::write(&fake_bin, script).unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&bin_cache_dir, &format!("fabrica-{short_sha}"), &script);
 
     let started = Instant::now();
     let output = Command::new(&dst_run_agent)
