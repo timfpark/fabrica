@@ -1,0 +1,5462 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Fabrica Telemetry API",
+    "description": "Observability ingestion, optional GitHub App webhooks, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009, 0024).",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/agents": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Lists the cross-repo or single-repo agent roster grouped by unique agent identity.",
+        "operationId": "list_agents_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive lower bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive upper bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-12T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Agent roster grouped by unique agent identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsSummaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agents/{agent}/activity": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Returns per-agent cross-repo (or single-repo) fleet liveness, per-repo and aggregate metrics,\nparticipated issues, and cursor-paginated recent runner events.",
+        "operationId": "get_agent_activity_handler",
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "path",
+            "description": "RFC 3986 percent-encoded agent login (for example `octo-agent-alejandro%5Bbot%5D`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive lower bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive upper bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-12T23:59:59Z"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of recent runner events returned per page (default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 50
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque pagination cursor returned as `next_cursor` by a previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-agent cross-repo activity drill-down",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentActivityResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path or query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/baselines/ci": {
+      "get": {
+        "tags": [
+          "baselines"
+        ],
+        "summary": "Returns rolling pre/post-merge CI check (or aggregate CI run wait) execution baselines\ngrouped by `(repo, check_name, runner_label, branch_context)`.",
+        "operationId": "get_ci_baselines_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to include all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "check_name",
+            "in": "query",
+            "description": "Optional exact CI check name filter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "rust-test"
+          },
+          {
+            "name": "runner_label",
+            "in": "query",
+            "description": "Optional runner label filter (for example `ubuntu-latest`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "ubuntu-latest"
+          },
+          {
+            "name": "branch_context",
+            "in": "query",
+            "description": "Optional branch context filter (`pr`, `main`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "pr"
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Optional baseline source filter (`ci_check` by default, or `ci_run` for aggregate CI wait time).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "ci_check"
+          },
+          {
+            "name": "max_recent_samples",
+            "in": "query",
+            "description": "Maximum number of recent samples returned per baseline group (default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rolling CI execution duration baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiBaselinesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/baselines/commands": {
+      "get": {
+        "tags": [
+          "baselines"
+        ],
+        "summary": "Returns rolling pre/post-merge command execution baselines grouped by\n`(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`.",
+        "operationId": "get_command_baselines_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to include all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "command_fingerprint",
+            "in": "query",
+            "description": "Optional exact command fingerprint filter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "cmd:aaa111"
+          },
+          {
+            "name": "host_profile_hash",
+            "in": "query",
+            "description": "Optional exact host profile hash filter (for example `host:0123456789abcdef`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "host:0123456789abcdef"
+          },
+          {
+            "name": "cache_state",
+            "in": "query",
+            "description": "Optional cache state filter (`cold`, `warm`, `unknown`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "warm"
+          },
+          {
+            "name": "branch_context",
+            "in": "query",
+            "description": "Optional branch context filter (`pr`, `main`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "pr"
+          },
+          {
+            "name": "max_recent_samples",
+            "in": "query",
+            "description": "Maximum number of recent samples returned per baseline group (default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rolling command execution duration baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandBaselinesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/fleet/agents": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Lists live agent fleet liveness snapshots across one or all repositories.",
+        "operationId": "list_fleet_agents_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live fleet snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetAgentsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/fleet/escalations": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Lists current outstanding handoffs, newest trigger first, without a time window.",
+        "operationId": "list_fleet_escalations_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Exact nonblank `owner/name` repository.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Exact nonblank login of the triggering agent.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Positive page size (default 50, capped at 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the same repository and agent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outstanding work and full-scope counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetEscalationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Service health, active storage backend, schema version, and per-repo reconciler sync status.",
+        "operationId": "health_handler",
+        "responses": {
+          "200": {
+            "description": "Service is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage health check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingest/events": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests a batch of structured Fabrica runner log events idempotently by `event_id`.",
+        "operationId": "ingest_events_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestEventsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Batch processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds maximum size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Content-Type; expected application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid JSON payload schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/ingest/metrics": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests a batch of Fabrica metric samples idempotently by `event_id`.",
+        "operationId": "ingest_metrics_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestMetricsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Batch processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds maximum size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Content-Type; expected application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid JSON payload schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/ingest/ndjson": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests newline-delimited JSON (`stderr` NDJSON) runner events idempotently by `event_id`.",
+        "operationId": "ingest_ndjson_handler",
+        "requestBody": {
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "NDJSON stream processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid UTF-8 request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds maximum size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/issues": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Lists tracked issue lifecycles across one or all repositories with optional status,\nescalation, agent/role, time-range, and cursor pagination filters.",
+        "operationId": "list_issues_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Optional issue lifecycle status filter: a single `IssueLifecycleStatus` value (for example\n`escalated`) or a comma-separated list of distinct statuses (`open`, `in_progress`,\n`awaiting_review`, `awaiting_human_merge`, `merged`, `closed`, `escalated`; for example\n`in_progress,awaiting_review`). Empty or unknown status tokens return `400 Bad Request`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "in_progress,awaiting_review"
+          },
+          {
+            "name": "escalation",
+            "in": "query",
+            "description": "Restrict to issues with a confirmed outstanding escalation before pagination.\nIndependent of lifecycle status and agent liveness. Other values return 400.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/IssueEscalationFilter"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "description": "Optional agent participation role filter (`any`, `author`, or `reviewer`; defaults to `any` when `agent` is set).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AgentRoleFilter"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound on effective recency (`COALESCE(merged_at, closed_at, updated_at)`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of issue summaries to return per page (default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 50
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque pagination cursor returned in `next_cursor` by a previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of tracked issue lifecycles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuesListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters or pagination cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/issues/{issue_number}/timeline": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,\nper-stage breakdown and Stage 7 follow-up evidence for a single repository-scoped issue.",
+        "operationId": "get_issue_timeline_handler",
+        "parameters": [
+          {
+            "name": "issue_number",
+            "in": "path",
+            "description": "GitHub issue number within the specified repository",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Required `owner/name` repository slug (issue numbers are repository-scoped).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unified issue timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueTimelineResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/blank `repo` query parameter or invalid issue number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Issue not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/kpis/active-throughput": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Verified autonomous PRs per measured active agent-hour in [from,to).\nFeature delivery only. No model filter: overlapping commands have no unique model.",
+        "operationId": "get_active_throughput_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "One owner/name or omit for all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Contribution view: authored merges and this agent's execution, including reviews.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "description": "Only `feature_delivery` is supported. Model filtering is not supported.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/WorkflowId"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive UTC start (use instead of window).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive UTC end; defaults to now. Pin for subsequent pages.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "window",
+            "in": "query",
+            "description": "24h, 7d (default), 30d or 90d.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "UTC calendar unit (default day).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActiveBucketUnit"
+            }
+          },
+          {
+            "name": "rolling",
+            "in": "query",
+            "description": "Trailing 7d or 30d at each bucket end, only with a full lookback.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "samples",
+            "in": "query",
+            "description": "Request a contributor page in addition to the series.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActiveSamples"
+            }
+          },
+          {
+            "name": "sample_from",
+            "in": "query",
+            "description": "Narrow contributors to a returned bucket or rolling interval.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sample_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Pin to the evidence revision from the original read.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque continuation for the same bounds, filters and sample kind.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Contributor page size (default 25, maximum 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active throughput, coverage and optional contributor page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActiveThroughputSeries"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid scope, stale cursor, or more than 90 days / 366 buckets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/kpis/conwip": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns live CONWIP capacity for one or all repositories.",
+        "description": "The response is the `conwip_capacity` object from `GET /v1/kpis/summary`,\nindependent of agent and time filters.",
+        "operationId": "get_kpis_conwip_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live repository capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConwipCapacitySummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/kpis/summary": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns engineering system KPIs across one or all repositories, optionally sliced by agent.",
+        "description": "Includes throughput, lead and cycle times, phase breakdown, escalations, AI spend,\nactive CONWIP and backlog anomalies. For the non-additive Copilot and local check\ndistributions, the window selects tracked merges, not individual execution events.\nStage 7 follow-up rates use parent completion times, not merge times.",
+        "operationId": "get_kpis_summary_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Engineering system KPI summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KpisSummaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/kpis/throughput": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns UTC time-bucketed merge throughput (`hour`, `day`, or `week`) split into\nautonomous vs. human-merged PRs, with contiguous zero-filling, `is_partial` boundary\nflags, and exact elapsed-window rates across one or all repositories (ADR 0018 §3.2).",
+        "operationId": "get_kpis_throughput_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional author agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "description": "Optional workflow identifier filter (for example `feature_delivery`). Omit to include all workflows.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/WorkflowId"
+            },
+            "example": "feature_delivery"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp (defaults to `to - 30d`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp (defaults to current UTC time).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "Optional UTC time bucket granularity (`hour`, `day`, or `week`). Defaults automatically from `[from, to]` span.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ThroughputBucketUnit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UTC time-bucketed merge throughput series",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThroughputSeriesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters, `from > to`, or bucket count exceeds 366",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/locks/health": {
+      "get": {
+        "tags": [
+          "locks"
+        ],
+        "summary": "Returns Backlog lock health metrics (acquisitions, contention rate, stale lock deletions,\nexhaustion count, conflict retries, and wait/hold duration distributions) across one or\nall repositories.",
+        "operationId": "get_locks_health_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backlog lock health summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocksHealthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/reviews/effectiveness": {
+      "get": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Returns peer review effectiveness metrics grouped by `(author_model, reviewer_model)`\nacross one or all repositories, optionally sliced by `agent` and `[from, to]`.",
+        "operationId": "get_reviews_effectiveness_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (matches either reviewer or author on the reviewed PR/issue).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound on review submission timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound on review submission timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Peer review effectiveness metrics grouped by (author_model, reviewer_model)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewsEffectivenessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/stream/events": {
+      "get": {
+        "tags": [
+          "stream"
+        ],
+        "summary": "Streams dashboard events with bounded replay or private, live-only GitHub wakeups.",
+        "description": "`topics=wakeups` requires an explicitly configured read bearer even on loopback.\nThe repository filter is not access control. `github.wakeup` carries a `GitHubWakeup`\nwithout an SSE id; `Last-Event-ID` is ignored for this topic.",
+        "operationId": "stream_events_handler",
+        "parameters": [
+          {
+            "name": "topics",
+            "in": "query",
+            "description": "Comma-separated dashboard topics (`fleet`, `lifecycle`, `events`; all three if omitted or empty), or `wakeups` alone.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "fleet,lifecycle,events"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Exactly one `owner/name` is required for `wakeups`. Optional for dashboard topics.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional dashboard agent login filter. Not allowed for `wakeups`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Last received telemetry sequence for bounded dashboard replay; ignored for wakeups",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events: fleet.updated, lifecycle.updated and telemetry.event, or github.wakeup alone. Both streams emit stream.heartbeat and stream.resync_required.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid stream query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/webhooks/github": {
+      "post": {
+        "tags": [
+          "webhooks"
+        ],
+        "summary": "Receive a signed delivery for the configured shared GitHub App.",
+        "description": "Disabled by default. Sign the exact unencoded JSON bytes (at most 1 MiB).\nBearer tokens never authenticate deliveries. Acknowledgement does not wait for projection.",
+        "operationId": "github_webhook_handler",
+        "parameters": [
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "description": "sha256= followed by the 64 hex digits of the HMAC-SHA256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Delivery",
+            "in": "header",
+            "description": "Hyphenated delivery UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "description": "GitHub event matching the signed body",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "New receipt committed"
+          },
+          "204": {
+            "description": "Duplicate, ping or ignored action"
+          },
+          "400": {
+            "description": "Invalid delivery, event or body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid signature",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Installation or repository not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receiver disabled or paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Delivery exceeds 1 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unencoded JSON required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Overloaded, timed out or commit not confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "github_webhook_hmac": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActiveBucketUnit": {
+        "type": "string",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month"
+        ]
+      },
+      "ActiveContributor": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "repo",
+              "pr_number",
+              "merger",
+              "untracked",
+              "kind"
+            ],
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "merge"
+                ]
+              },
+              "merged_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "merger": {
+                "$ref": "#/components/schemas/Merger"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              },
+              "sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "untracked": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Clipped evidence before per-agent union. A null start denotes a missing interval.",
+            "required": [
+              "repo",
+              "agent",
+              "reviewer",
+              "end_ms",
+              "kind"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "end_ms": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "issue_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "execution"
+                ]
+              },
+              "pr_number": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              },
+              "reviewer": {
+                "type": "boolean"
+              },
+              "start_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            }
+          }
+        ]
+      },
+      "ActiveSamples": {
+        "type": "string",
+        "enum": [
+          "merges",
+          "activity",
+          "exclusions"
+        ]
+      },
+      "ActiveThroughputBucket": {
+        "type": "object",
+        "required": [
+          "is_partial",
+          "sample"
+        ],
+        "properties": {
+          "is_partial": {
+            "type": "boolean"
+          },
+          "rolling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ActiveThroughputSample",
+                "description": "Absent when not requested or the trailing interval extends outside the read."
+              }
+            ]
+          },
+          "sample": {
+            "$ref": "#/components/schemas/ActiveThroughputSample"
+          }
+        }
+      },
+      "ActiveThroughputSample": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "autonomous_merged_prs",
+          "human_merged_prs",
+          "unknown_merger",
+          "unknown_author",
+          "untracked_merges",
+          "active_agents",
+          "active_agent_hours",
+          "author_hours",
+          "reviewer_hours",
+          "missing_intervals"
+        ],
+        "properties": {
+          "active_agent_hours": {
+            "type": "number",
+            "format": "double"
+          },
+          "active_agents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "author_hours": {
+            "type": "number",
+            "format": "double",
+            "description": "Author and reviewer hours may overlap. Do not add them."
+          },
+          "autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autonomous_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "missing_intervals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prs_per_active_agent_hour": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "reviewer_hours": {
+            "type": "number",
+            "format": "double"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "unknown_author": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unknown_merger": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "untracked_merges": {
+            "type": "integer",
+            "format": "int32",
+            "description": "GitHub-only completions without linked runner history.",
+            "minimum": 0
+          }
+        }
+      },
+      "ActiveThroughputSeries": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "observed_at",
+          "bucket",
+          "evaluated",
+          "truncated",
+          "buckets",
+          "contributors"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/ActiveBucketUnit"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveThroughputBucket"
+            }
+          },
+          "contributors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveContributor"
+            }
+          },
+          "evaluated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rolling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ActiveThroughputSample"
+              }
+            ]
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Narrow the query on overflow. No partial totals or sample pages are returned."
+          },
+          "unverified_merge_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Undated candidates across this scope, never assigned to a time window.",
+            "minimum": 0
+          }
+        }
+      },
+      "ActiveWorkSummary": {
+        "type": "object",
+        "required": [
+          "issue_count",
+          "in_progress_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "total_active_agent_execution_ms",
+          "total_human_wait_ms"
+        ],
+        "properties": {
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_progress_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentActivityResponse": {
+        "type": "object",
+        "description": "Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "agent",
+          "overall_status",
+          "fleet_states",
+          "repos",
+          "totals",
+          "recent_issues",
+          "recent_events"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "fleet_states": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetAgentView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overall_status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "recent_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoredTelemetryEvent"
+            }
+          },
+          "recent_issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentIssueWorkItem"
+            }
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentRepoActivitySummary"
+            }
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AgentActivityTotals"
+          }
+        }
+      },
+      "AgentActivityTotals": {
+        "type": "object",
+        "description": "Aggregate activity totals across matched repositories in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "active_execution_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "active_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentIssueRole": {
+        "type": "string",
+        "description": "Role an agent played on a tracked issue/PR (`issue_participants` table).",
+        "enum": [
+          "author",
+          "reviewer"
+        ]
+      },
+      "AgentIssueWorkItem": {
+        "type": "object",
+        "description": "Cross-repo participated issue/PR row in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "repo",
+          "issue_number",
+          "issue_trace_id",
+          "roles",
+          "status",
+          "updated_at"
+        ],
+        "properties": {
+          "issue_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentIssueRole"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/IssueLifecycleStatus"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AgentRepoActivitySummary": {
+        "type": "object",
+        "description": "Per-repository activity breakdown for a single agent in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "repo",
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "active_execution_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "active_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentRoleFilter": {
+        "type": "string",
+        "description": "Query filter for `/v1/issues?agent=<actor>&role=...`.",
+        "enum": [
+          "any",
+          "author",
+          "reviewer"
+        ]
+      },
+      "AgentRosterSummary": {
+        "type": "object",
+        "description": "Per-agent roster row returned by `GET /v1/agents` (grouped across one or all repositories).",
+        "required": [
+          "agent",
+          "overall_status",
+          "repos",
+          "active_issue_count",
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "total_ai_credits",
+          "last_seen_at"
+        ],
+        "properties": {
+          "active_issue_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "agent": {
+            "type": "string"
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "overall_status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "AgentsSummaryResponse": {
+        "type": "object",
+        "required": [
+          "agents"
+        ],
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentRosterSummary"
+            }
+          }
+        }
+      },
+      "ApiErrorResponse": {
+        "type": "object",
+        "description": "Structured JSON error payload returned by `/v1/*` endpoints on 4xx/5xx responses.",
+        "required": [
+          "error",
+          "message"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "CiBaselineGroup": {
+        "type": "object",
+        "required": [
+          "repo",
+          "check_name",
+          "runner_label",
+          "branch_context",
+          "distribution",
+          "recent_samples"
+        ],
+        "properties": {
+          "branch_context": {
+            "type": "string"
+          },
+          "check_name": {
+            "type": "string"
+          },
+          "distribution": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "recent_samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CiBaselineSample"
+            }
+          },
+          "repo": {
+            "type": "string"
+          },
+          "runner_label": {
+            "type": "string"
+          }
+        }
+      },
+      "CiBaselineSample": {
+        "type": "object",
+        "required": [
+          "ts",
+          "duration_ms"
+        ],
+        "properties": {
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CiBaselinesResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CiBaselineGroup"
+            }
+          }
+        }
+      },
+      "CiCheckKind": {
+        "type": "string",
+        "enum": [
+          "check_run",
+          "commit_status"
+        ]
+      },
+      "CommandBaselineGroup": {
+        "type": "object",
+        "required": [
+          "repo",
+          "command_fingerprint",
+          "cache_state",
+          "host_profile_hash",
+          "branch_context",
+          "distribution",
+          "recent_samples"
+        ],
+        "properties": {
+          "branch_context": {
+            "type": "string"
+          },
+          "cache_state": {
+            "type": "string"
+          },
+          "command_fingerprint": {
+            "type": "string"
+          },
+          "distribution": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "host_profile_hash": {
+            "type": "string"
+          },
+          "recent_samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandBaselineSample"
+            }
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "CommandBaselineSample": {
+        "type": "object",
+        "required": [
+          "ts",
+          "duration_ms"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CommandBaselinesResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandBaselineGroup"
+            }
+          }
+        }
+      },
+      "ConwipCapacitySummary": {
+        "type": "object",
+        "description": "Aggregate repository-scoped live CONWIP capacity rollup on `GET /v1/kpis/summary` (ADR 0018 §3.1).",
+        "required": [
+          "active_conwip",
+          "in_flight_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "repos_with_cap",
+          "repos_total",
+          "over_capacity",
+          "repos"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_flight_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "over_capacity": {
+            "type": "boolean"
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoConwipCapacity"
+            }
+          },
+          "repos_total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repos_with_cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "DiagnosticComment": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DiagnosticTarget"
+          },
+          {
+            "type": "object",
+            "required": [
+              "comment_id"
+            ],
+            "properties": {
+              "comment_id": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 1
+              }
+            }
+          }
+        ]
+      },
+      "DiagnosticTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "target_number",
+              "target_kind"
+            ],
+            "properties": {
+              "target_kind": {
+                "type": "string",
+                "enum": [
+                  "issue"
+                ]
+              },
+              "target_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "target_number",
+              "target_kind"
+            ],
+            "properties": {
+              "target_kind": {
+                "type": "string",
+                "enum": [
+                  "pr"
+                ]
+              },
+              "target_number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "GitHub conversation containing the diagnostic, independent of the agent's current work."
+      },
+      "DurationDistribution": {
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mean_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "p50_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "p90_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "p95_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "EscalationCheck": {
+        "type": "object",
+        "description": "Only identifiers belong in `escalation.triggered`, not provider URLs, logs or descriptions.",
+        "required": [
+          "check_kind",
+          "check_id"
+        ],
+        "properties": {
+          "check_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "check_kind": {
+            "$ref": "#/components/schemas/CiCheckKind"
+          },
+          "workflow_run_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "FleetAgentStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "idle",
+          "stale",
+          "offline",
+          "unmonitored"
+        ]
+      },
+      "FleetAgentView": {
+        "type": "object",
+        "description": "Query view returned by `GET /v1/fleet/agents`.",
+        "required": [
+          "repo",
+          "agent",
+          "run_id",
+          "runner_version",
+          "status",
+          "active_issue_count",
+          "host_profile",
+          "last_seen_at"
+        ],
+        "properties": {
+          "active_issue_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "agent": {
+            "type": "string"
+          },
+          "elapsed_stage_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FleetEscalationSummary",
+                "description": "Newest outstanding escalation, otherwise the newest known trigger."
+              }
+            ]
+          },
+          "host_profile": {
+            "$ref": "#/components/schemas/HostProfile"
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outstanding_escalation_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct work items confirmed outstanding, not historical trigger count.",
+            "minimum": 0
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "revision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunnerRevision"
+              }
+            ]
+          },
+          "revision_status": {
+            "$ref": "#/components/schemas/RevisionStatus"
+          },
+          "revision_valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last instant the revision classification is supported by fresh evidence."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "runner_version": {
+            "type": "string"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "stage_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        }
+      },
+      "FleetAgentsResponse": {
+        "type": "object",
+        "required": [
+          "agents"
+        ],
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetAgentView"
+            }
+          }
+        }
+      },
+      "FleetEscalationPage": {
+        "type": "object",
+        "description": "Confirmed outstanding handoffs for one repository and triggering agent.",
+        "required": [
+          "items",
+          "total",
+          "issue_count"
+        ],
+        "properties": {
+          "issue_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Work with an original issue number across the entire matching set.",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetEscalationSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All outstanding work in this scope, including earlier pages.",
+            "minimum": 0
+          }
+        }
+      },
+      "FleetEscalationState": {
+        "type": "string",
+        "enum": [
+          "outstanding",
+          "resolved",
+          "unknown"
+        ]
+      },
+      "FleetEscalationSummary": {
+        "type": "object",
+        "description": "Safe references to the original work, independent of the current heartbeat.",
+        "required": [
+          "event_id",
+          "occurred_at",
+          "state"
+        ],
+        "properties": {
+          "assigned_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EscalationCheck"
+            }
+          },
+          "diagnostic_comment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiagnosticComment"
+              }
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reason_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FleetEscalationState"
+          }
+        }
+      },
+      "FleetUpdatedEvent": {
+        "type": "object",
+        "description": "SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes.",
+        "required": [
+          "agent"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/FleetAgentView"
+          }
+        }
+      },
+      "FollowupDiscoveryOutcome": {
+        "type": "string",
+        "enum": [
+          "measured",
+          "skipped_or_failed",
+          "unknown"
+        ]
+      },
+      "FollowupFilingOutcome": {
+        "type": "string",
+        "enum": [
+          "not_attempted",
+          "not_needed",
+          "filed",
+          "partial",
+          "failed"
+        ]
+      },
+      "FollowupSummary": {
+        "type": "object",
+        "description": "Stage 7 coverage and rates per distinct parent in the inclusive completion window.",
+        "required": [
+          "completions",
+          "measured_discoveries",
+          "measured_filings",
+          "total_proposed",
+          "total_filed",
+          "zero_proposals",
+          "skipped_or_failed",
+          "unknown_discoveries"
+        ],
+        "properties": {
+          "completions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mean_filed": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "mean_proposed": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "measured_discoveries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Parents with a validated proposal count, including zero.",
+            "minimum": 0
+          },
+          "measured_filings": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Parents with known successful create counts, including legacy evidence but not skips.",
+            "minimum": 0
+          },
+          "skipped_or_failed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_filed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_proposed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unknown_discoveries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "zero_proposal_fraction": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Share of measured discoveries proposing nothing, or null without samples."
+          },
+          "zero_proposals": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GitHubWakeup": {
+        "type": "object",
+        "description": "Live-only `github.wakeup` SSE payload. Advisory only, never a command or timeline evidence.",
+        "required": [
+          "v",
+          "repo",
+          "kind"
+        ],
+        "properties": {
+          "head_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "issue": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "kind": {
+            "$ref": "#/components/schemas/WakeupKind"
+          },
+          "pr": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "repo": {
+            "type": "string"
+          },
+          "v": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 1,
+            "minimum": 1
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "storage_backend",
+          "schema_version",
+          "repo_sync"
+        ],
+        "properties": {
+          "repo_sync": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoSyncStatus"
+            }
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          },
+          "storage_backend": {
+            "type": "string"
+          }
+        }
+      },
+      "HostProfile": {
+        "type": "object",
+        "required": [
+          "os",
+          "arch",
+          "cpu_count",
+          "containerized"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "containerized": {
+            "type": "boolean"
+          },
+          "cpu_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "os": {
+            "type": "string"
+          }
+        }
+      },
+      "IngestEventsRequest": {
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogRecord"
+            }
+          }
+        }
+      },
+      "IngestMetricsRequest": {
+        "type": "object",
+        "required": [
+          "metrics"
+        ],
+        "properties": {
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricRecord"
+            }
+          }
+        }
+      },
+      "IngestResponse": {
+        "type": "object",
+        "required": [
+          "accepted",
+          "duplicates",
+          "rejected"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "IssueEscalationFilter": {
+        "type": "string",
+        "description": "Work-level filter independent of lifecycle status and current fleet assignment.",
+        "enum": [
+          "outstanding"
+        ]
+      },
+      "IssueFollowups": {
+        "type": "object",
+        "description": "Stage 7 evidence from the parent completion. Null means unreported, not zero.",
+        "required": [
+          "discovery_outcome"
+        ],
+        "properties": {
+          "discovery_outcome": {
+            "$ref": "#/components/schemas/FollowupDiscoveryOutcome"
+          },
+          "filed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "filing_outcome": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FollowupFilingOutcome"
+              }
+            ]
+          },
+          "issue_numbers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          "proposed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "IssueLifecycleStatus": {
+        "type": "string",
+        "enum": [
+          "open",
+          "in_progress",
+          "awaiting_review",
+          "awaiting_human_merge",
+          "merged",
+          "closed",
+          "escalated"
+        ]
+      },
+      "IssueLifecycleSummary": {
+        "type": "object",
+        "required": [
+          "repo",
+          "issue_number",
+          "issue_trace_id",
+          "status",
+          "pre_claim_triage_wait_ms",
+          "pre_claim_backlog_wait_ms",
+          "active_agent_execution_ms",
+          "remote_ci_wait_ms",
+          "peer_review_queue_wait_ms",
+          "human_wait_ms",
+          "unattributed_gap_ms",
+          "rework_ms",
+          "rework_rounds",
+          "review_rounds",
+          "escalation_count",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens",
+          "updated_at"
+        ],
+        "properties": {
+          "active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "backward_loop_cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "backward_loop_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "cycle_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalation_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_claimed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "first_pass_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "handoff_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "has_runner_telemetry": {
+            "type": "boolean"
+          },
+          "human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "intra_phase_loop_cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "intra_phase_loop_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "issue_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": "string"
+          },
+          "lead_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "loop_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssueLoopSummary"
+            }
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "merged_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer_review_queue_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_opened_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pre_claim_backlog_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pre_claim_human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pre_claim_triage_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remote_ci_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "review_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rework_active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_peer_review_queue_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_remote_ci_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/IssueLifecycleStatus"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "triage_completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "unattributed_gap_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        }
+      },
+      "IssueLoopSummary": {
+        "type": "object",
+        "description": "Compact per-loop summary stored on `issue_lifecycles.loop_summary_json` and returned on\n`GET /v1/issues` so the Longitudinal Issue Execution View requires zero N+1 requests.",
+        "required": [
+          "loop_id",
+          "kind",
+          "cycles",
+          "wall_clock_ms"
+        ],
+        "properties": {
+          "cycles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TopologyLoopKind"
+          },
+          "loop_id": {
+            "type": "string"
+          },
+          "wall_clock_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "IssueTimelineResponse": {
+        "type": "object",
+        "required": [
+          "summary",
+          "entries",
+          "phase_spans",
+          "stage_breakdown"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineEntry"
+            }
+          },
+          "followups": {
+            "$ref": "#/components/schemas/IssueFollowups"
+          },
+          "loop_cycles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowLoopCycleItem"
+            }
+          },
+          "phase_spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PhaseSpan"
+            }
+          },
+          "post_escalation_requeue_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-additive portion of `unattributed_gap_ms` spent awaiting Tier 3 reclaim\nafter the final human blocker was removed. Zero without matching evidence.",
+            "minimum": 0
+          },
+          "stage_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StageBreakdownItem"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/IssueLifecycleSummary"
+          },
+          "transitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowTransitionItem"
+            }
+          }
+        }
+      },
+      "IssuesListResponse": {
+        "type": "object",
+        "required": [
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssueLifecycleSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "KpisSummaryResponse": {
+        "type": "object",
+        "required": [
+          "merged_prs",
+          "human_merged_prs",
+          "lead_time_ms",
+          "cycle_time_ms",
+          "phase_breakdown",
+          "escalations_by_reason",
+          "total_ai_credits",
+          "active_conwip",
+          "backlog_row_malformed_count",
+          "backlog_prerequisite_anomaly_count"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "active_work": {
+            "$ref": "#/components/schemas/ActiveWorkSummary"
+          },
+          "backlog_prerequisite_anomaly_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "backlog_row_malformed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "conwip_capacity": {
+            "$ref": "#/components/schemas/ConwipCapacitySummary"
+          },
+          "credits_per_merge": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cycle_time_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "escalations_by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "followups": {
+            "$ref": "#/components/schemas/FollowupSummary"
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lead_time_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "phase_breakdown": {
+            "$ref": "#/components/schemas/PhaseBreakdownSummary"
+          },
+          "tokens_per_merge": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "LifecycleUpdatedEvent": {
+        "type": "object",
+        "description": "SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes\nor updates an issue lifecycle.",
+        "required": [
+          "lifecycle"
+        ],
+        "properties": {
+          "lifecycle": {
+            "$ref": "#/components/schemas/IssueLifecycleSummary"
+          }
+        }
+      },
+      "LocksHealthResponse": {
+        "type": "object",
+        "required": [
+          "acquisitions",
+          "contention_events",
+          "contention_rate",
+          "stale_locks_deleted",
+          "acquire_exhausted_count",
+          "conflict_retries",
+          "lock_wait_ms",
+          "lock_hold_ms"
+        ],
+        "properties": {
+          "acquire_exhausted_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "acquisitions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "conflict_retries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "contention_events": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "contention_rate": {
+            "type": "number",
+            "format": "double"
+          },
+          "lock_hold_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "lock_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "stale_locks_deleted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "LogLevel": {
+        "type": "string",
+        "enum": [
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ]
+      },
+      "LogRecord": {
+        "type": "object",
+        "description": "Ingestion-ready NDJSON structured log record per ADR 0003 Section 5.",
+        "required": [
+          "telemetry_schema_version",
+          "event_id",
+          "ts",
+          "level",
+          "event",
+          "agent",
+          "repo",
+          "run_id"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "base_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "copilot_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/components/schemas/LogLevel"
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "telemetry_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        },
+        "additionalProperties": {
+          "type": "object"
+        }
+      },
+      "Merger": {
+        "type": "string",
+        "enum": [
+          "autonomous",
+          "human",
+          "unknown"
+        ]
+      },
+      "MetricKind": {
+        "type": "string",
+        "enum": [
+          "counter",
+          "histogram"
+        ]
+      },
+      "MetricRecord": {
+        "type": "object",
+        "required": [
+          "telemetry_schema_version",
+          "event_id",
+          "ts",
+          "name",
+          "kind",
+          "value",
+          "labels"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MetricKind"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "telemetry_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "value": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "PhaseBreakdownSummary": {
+        "type": "object",
+        "required": [
+          "pre_claim_triage_wait_ms",
+          "pre_claim_backlog_wait_ms",
+          "active_agent_execution_ms",
+          "remote_ci_wait_ms",
+          "peer_review_queue_wait_ms",
+          "human_wait_ms",
+          "unattributed_gap_ms",
+          "rework_ms"
+        ],
+        "properties": {
+          "active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "copilot_llm_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Non-additive Copilot LLM time across all passes including rework, per tracked merge\nwith a measured Copilot completion through the merge."
+          },
+          "first_pass_active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3)."
+          },
+          "first_pass_peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass peer review queue wait (`peer_review_queue_wait_ms - rework_peer_review_queue_wait_ms`, ADR 0018 §3.3)."
+          },
+          "first_pass_remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass remote CI wait (`remote_ci_wait_ms - rework_remote_ci_wait_ms`, ADR 0018 §3.3)."
+          },
+          "human_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "local_checks_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Non-additive local check time across all passes including rework, per tracked merge\nwith a measured command completion through the merge."
+          },
+          "peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "pre_claim_backlog_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "pre_claim_triage_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "rework_active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `active_agent_execution_ms` (ADR 0018 §3.3)."
+          },
+          "rework_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "rework_peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `peer_review_queue_wait_ms` (ADR 0018 §3.3)."
+          },
+          "rework_remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `remote_ci_wait_ms` (ADR 0018 §3.3)."
+          },
+          "unattributed_gap_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          }
+        }
+      },
+      "PhaseBucket": {
+        "type": "string",
+        "enum": [
+          "pre_claim_triage_wait",
+          "pre_claim_backlog_wait",
+          "active_agent_execution",
+          "remote_ci_wait",
+          "peer_review_queue_wait",
+          "human_wait",
+          "unattributed_gap"
+        ]
+      },
+      "PhaseSpan": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "start_at",
+          "end_at",
+          "duration_ms"
+        ],
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/PhaseBucket"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "loop_cycle": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loop_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pass_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpanPassKind"
+              }
+            ]
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RepoConwipCapacity": {
+        "type": "object",
+        "description": "Per-repository live CONWIP capacity rollup reported on `GET /v1/kpis/summary` (ADR 0018 §3.1).",
+        "required": [
+          "repo",
+          "active_conwip",
+          "in_flight_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "cap_conflict",
+          "over_capacity"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cap_conflict": {
+            "type": "boolean"
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_flight_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "over_capacity": {
+            "type": "boolean"
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "RepoSyncStatus": {
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "ReviewEffectivenessGroup": {
+        "type": "object",
+        "required": [
+          "author_model",
+          "reviewer_model",
+          "review_count",
+          "blocking_findings",
+          "non_blocking_findings",
+          "fixed_count",
+          "disputed_count",
+          "deferred_count",
+          "first_pass_approval_rate",
+          "mean_rework_rounds",
+          "review_queue_wait_ms"
+        ],
+        "properties": {
+          "author_model": {
+            "type": "string"
+          },
+          "blocking_findings": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "deferred_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "disputed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "first_pass_approval_rate": {
+            "type": "number",
+            "format": "double"
+          },
+          "fixed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mean_rework_rounds": {
+            "type": "number",
+            "format": "double"
+          },
+          "non_blocking_findings": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "review_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "reviewer_model": {
+            "type": "string"
+          }
+        }
+      },
+      "ReviewsEffectivenessResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewEffectivenessGroup"
+            }
+          }
+        }
+      },
+      "RevisionStatus": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "current",
+          "mismatch",
+          "pending",
+          "stale"
+        ]
+      },
+      "RunnerRevision": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "build_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Embedded binary revision, which may be abbreviated."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/UpdateMode"
+          },
+          "observation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpdateObservation"
+              }
+            ]
+          }
+        }
+      },
+      "SpanPassKind": {
+        "type": "string",
+        "description": "Orthogonal pass classification partitioning `PhaseSpan` intervals\nwithout breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.",
+        "enum": [
+          "pre_claim",
+          "first_pass",
+          "backward_loop",
+          "intra_phase_loop"
+        ]
+      },
+      "StageBreakdownItem": {
+        "type": "object",
+        "required": [
+          "stage",
+          "invocations",
+          "total_duration_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "context_tier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invocations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "measured_ai_credits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with measured AI credits, including zero.",
+            "minimum": 0
+          },
+          "measured_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured input token count, including zero.",
+            "minimum": 0
+          },
+          "measured_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Invocations with a measured output token count, including zero.",
+            "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "$ref": "#/components/schemas/StageId"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "StageId": {
+        "type": "string",
+        "description": "Validated open-ended stage identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase `snake_case` identifiers matching `^[a-z][a-z0-9_]*$`, including all\nbuilt-in [`Stage`] variants as well as future or custom workflow stages (for example,\n`security_scan` or `design_critique`).",
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "StoredTelemetryEvent": {
+        "type": "object",
+        "required": [
+          "seq",
+          "record"
+        ],
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/LogRecord"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "StreamHeartbeatEvent": {
+        "type": "object",
+        "description": "SSE `stream.heartbeat` keep-alive frame emitted periodically so reverse proxies do not drop\nidle connections.",
+        "required": [
+          "server_time"
+        ],
+        "properties": {
+          "last_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "server_time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "StreamResyncRequiredEvent": {
+        "type": "object",
+        "description": "SSE `stream.resync_required` requests a full REST snapshot refresh after a replay or\nlive delivery failure, an invalid `Last-Event-ID`, or a projection topic reconnect.",
+        "required": [
+          "reason",
+          "replay_window"
+        ],
+        "properties": {
+          "last_event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,\n`replay_store_error`, `stream_lagged`, `projection_topic_reconnect`, or `fleet_publish_failed`)."
+          },
+          "replay_window": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "TelemetryStreamEvent": {
+        "type": "object",
+        "description": "SSE `telemetry.event` payload carrying a persisted telemetry event and its store sequence\nnumber.",
+        "required": [
+          "seq",
+          "record"
+        ],
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/LogRecord"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ThroughputBucket": {
+        "type": "object",
+        "description": "Single UTC-aligned half-open time bucket `[bucket_start, bucket_end)` in\n`GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "required": [
+          "bucket_start",
+          "bucket_end",
+          "merged_prs",
+          "autonomous_merged_prs",
+          "human_merged_prs",
+          "is_partial"
+        ],
+        "properties": {
+          "autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bucket_end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bucket_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "is_partial": {
+            "type": "boolean"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ThroughputBucketUnit": {
+        "type": "string",
+        "description": "Time bucket granularity for `GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "enum": [
+          "hour",
+          "day",
+          "week"
+        ]
+      },
+      "ThroughputSeriesResponse": {
+        "type": "object",
+        "description": "Server-side UTC time-bucketed merge throughput series returned by\n`GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "required": [
+          "bucket",
+          "from",
+          "to",
+          "total_merged_prs",
+          "total_autonomous_merged_prs",
+          "total_human_merged_prs",
+          "rate_per_bucket",
+          "autonomous_rate_per_bucket",
+          "human_rate_per_bucket",
+          "buckets"
+        ],
+        "properties": {
+          "autonomous_rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/ThroughputBucketUnit"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThroughputBucket"
+            }
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "total_autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "TimelineEntry": {
+        "type": "object",
+        "required": [
+          "source",
+          "ts",
+          "event",
+          "details"
+        ],
+        "properties": {
+          "agent_or_actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {},
+          "event": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "source": {
+            "$ref": "#/components/schemas/TimelineEntrySource"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workflow": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkflowId"
+              }
+            ]
+          }
+        }
+      },
+      "TimelineEntrySource": {
+        "type": "string",
+        "enum": [
+          "runner",
+          "git_hub"
+        ]
+      },
+      "TopologyEdgeKind": {
+        "type": "string",
+        "description": "Directed edge classification inside a [`TopologyDescriptor`] and recorded transitions.",
+        "enum": [
+          "forward",
+          "backward_loop",
+          "intra_phase_loop",
+          "escalation"
+        ]
+      },
+      "TopologyLoopKind": {
+        "type": "string",
+        "description": "Classification separating backward PR rework loops from intra-phase retry loops.",
+        "enum": [
+          "backward",
+          "intra_phase"
+        ]
+      },
+      "UpdateMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "pinned"
+        ]
+      },
+      "UpdateObservation": {
+        "type": "object",
+        "required": [
+          "default_branch_sha",
+          "observed_at",
+          "restart_pending"
+        ],
+        "properties": {
+          "default_branch_sha": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "previous_mismatch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Latest earlier mismatch at least one poll apart in this run."
+          },
+          "restart_pending": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WakeupKind": {
+        "type": "string",
+        "enum": [
+          "discovery",
+          "ci"
+        ]
+      },
+      "WorkflowId": {
+        "type": "string",
+        "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
+        "pattern": "^[a-z][a-z0-9_-]*$"
+      },
+      "WorkflowLoopCycleItem": {
+        "type": "object",
+        "description": "Attributed loop cycle projected into `workflow_loop_cycles` and returned on\n`GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).",
+        "required": [
+          "loop_id",
+          "loop_kind",
+          "cycle_number",
+          "trigger_node",
+          "return_node",
+          "started_at",
+          "ended_at",
+          "wall_clock_ms",
+          "active_duration_ms"
+        ],
+        "properties": {
+          "active_duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cycle_number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "loop_id": {
+            "type": "string"
+          },
+          "loop_kind": {
+            "$ref": "#/components/schemas/TopologyLoopKind"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "return_node": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trigger_node": {
+            "type": "string"
+          },
+          "wall_clock_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "WorkflowTransitionItem": {
+        "type": "object",
+        "description": "Directed node-to-node transition projected into `workflow_transitions` and returned on\n`GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).",
+        "required": [
+          "transition_index",
+          "from_node",
+          "to_node",
+          "edge_kind",
+          "occurred_at"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge_kind": {
+            "$ref": "#/components/schemas/TopologyEdgeKind"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "loop_cycle": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loop_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to_node": {
+            "type": "string"
+          },
+          "transition_index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Bearer token authentication (FABRICA_TELEMETRY_INGEST_TOKEN for /v1/ingest/*, FABRICA_TELEMETRY_READ_TOKEN for read-only /v1/* routes)"
+      },
+      "github_webhook_hmac": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Hub-Signature-256",
+        "description": "Per-delivery sha256=<hex HMAC-SHA256 of the exact request body>. Never send the App secret."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Service liveness and storage/reconciler status"
+    },
+    {
+      "name": "webhooks",
+      "description": "Opt-in signed GitHub App deliveries"
+    },
+    {
+      "name": "ingestion",
+      "description": "Idempotent telemetry event and metric ingestion"
+    },
+    {
+      "name": "fleet",
+      "description": "Live agent fleet liveness views"
+    },
+    {
+      "name": "agents",
+      "description": "Cross-repo and single-repo agent roster and activity drill-down"
+    },
+    {
+      "name": "issues",
+      "description": "Tracked issue lifecycles and unified runner + GitHub timelines"
+    },
+    {
+      "name": "kpis",
+      "description": "Engineering system KPIs, phase breakdowns, escalations, AI spend, and CONWIP"
+    },
+    {
+      "name": "locks",
+      "description": "Backlog lock acquisition, contention, staleness, and wait/hold distributions"
+    },
+    {
+      "name": "reviews",
+      "description": "Peer review effectiveness grouped by author and reviewer models"
+    },
+    {
+      "name": "baselines",
+      "description": "Rolling pre-merge and post-merge command and CI duration baselines"
+    },
+    {
+      "name": "stream",
+      "description": "Server-Sent Events (SSE) with bounded dashboard replay or live-only GitHub wakeups"
+    }
+  ]
+}

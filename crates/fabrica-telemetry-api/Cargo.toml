@@ -1,0 +1,48 @@
+[package]
+name = "fabrica-telemetry-api"
+description = "HTTP telemetry ingestion, observability query API, and GitHub timeline reconciler binary for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[package.metadata.fabrica]
+kind = "binary"
+
+[[bin]]
+name = "fabrica-telemetry-api"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["embed-ui"]
+embed-ui = ["dep:rust-embed"]
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+fabrica-core.workspace = true
+fabrica-github.workspace = true
+fabrica-telemetry.workspace = true
+fabrica-telemetry-postgres.workspace = true
+fabrica-telemetry-sqlite.workspace = true
+reqwest.workspace = true
+rust-embed = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+base64.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+fabrica-telemetry = { workspace = true, features = ["test-support"] }
+hex.workspace = true
+hmac.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx-core = { workspace = true, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "json"] }
+sqlx-postgres = { workspace = true, features = ["chrono", "json"] }
+tempfile.workspace = true
+uuid.workspace = true

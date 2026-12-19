@@ -1,0 +1,629 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local launcher for `fabrica-telemetry-api` with the embedded Observability Web UI.
+#
+# Reads telemetry settings (`telemetry.api_url`, `telemetry.ingest_token`) and shared
+# read-only GitHub App credentials (`read_only_app`) from `pool.json` so the API server
+# and local Issue Agents (`./tools/run-agent`) stay aligned on a single mode-0600 source
+# of truth outside Git.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+
+readonly DEFAULT_PORT="8090"
+
+BIND_ARG=""
+DATABASE_URL_ARG=""
+POOL_DIR_ARG=""
+POOL_FILE_ARG=""
+INIT_POOL="false"
+SKIP_WEBAPP_BUILD="false"
+NO_GITHUB_SYNC="false"
+REQUIRE_READ_AUTH="false"
+NO_UI="false"
+DRY_RUN="false"
+FORWARDED_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: tools/start-api [options] [-- <fabrica-telemetry-api args...>]
+
+Build the Observability Web UI bundle (`webapp/dist/`) and start `fabrica-telemetry-api`
+for local loopback use, reading `telemetry.api_url`, `telemetry.ingest_token`, and
+`read_only_app` credentials from `pool.json`.
+
+Precedence (highest to lowest):
+  1. Explicit CLI flags (--bind, --database-url, --pool-dir / --pool-file)
+  2. Environment variables (FABRICA_TELEMETRY_BIND, FABRICA_TELEMETRY_INGEST_TOKEN,
+     FABRICA_TELEMETRY_DATABASE_URL, FABRICA_GITHUB_READ_*)
+  3. Local pool.json (${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/pools/shared/pool.json)
+  4. Built-in defaults (127.0.0.1:${FABRICA_TELEMETRY_PORT:-8090},
+     ${XDG_DATA_HOME:-$HOME/.local/share}/fabrica/telemetry.db)
+
+Options:
+  --bind <addr>          Socket address to bind (e.g., 127.0.0.1:8090)
+  --database-url <url>   SQLite path or postgres:// URL for telemetry persistence
+  --pool-dir <dir>       Pool directory containing pool.json
+  --pool-file <path>     Explicit path to pool.json (conflicts with --pool-dir)
+  --init-pool            Initialize/sync the "telemetry" block in pool.json (mode 0600),
+                         generating a 32-byte hex ingest token if not already present
+  --skip-webapp-build    Skip running `npm run build` in webapp/ (requires webapp/dist/)
+  --no-github-sync       Do not load read_only_app credentials from pool.json
+  --require-read-auth    Require bearer auth on read routes (omits --allow-insecure-no-auth
+                         and preserves FABRICA_TELEMETRY_READ_TOKEN)
+  --no-ui                Start in headless API-only mode (skips webapp build)
+  -n, --dry-run          Print resolved configuration and command without executing
+  -h, --help             Show this help text
+
+Examples:
+  # First-time local setup: generate token in pool.json and start on 127.0.0.1:8090
+  ./tools/start-api --init-pool
+
+  # Subsequent local runs: reads bind URL, ingest token, and read-only App from pool.json
+  ./tools/start-api
+
+  # Start on a custom loopback port without rebuilding webapp/dist/
+  ./tools/start-api --bind 127.0.0.1:8095 --skip-webapp-build
+
+  # Preview resolved configuration without modifying pool.json or starting the server
+  ./tools/start-api --dry-run
+EOF
+}
+
+log() {
+  printf '[start-api] %s\n' "$*" >&2
+}
+
+err() {
+  printf '[start-api] error: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    err "Required command '${cmd}' not found in PATH."
+    exit 1
+  fi
+}
+
+ensure_cargo_in_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+  if [[ -x "${cargo_bin}/cargo" ]]; then
+    export PATH="${cargo_bin}:${PATH}"
+  fi
+}
+
+ensure_node_in_path() {
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local nvm_dir="${NVM_DIR:-${HOME}/.nvm}"
+  local candidate_bin=""
+
+  if [[ -f "${nvm_dir}/alias/default" ]]; then
+    local default_alias
+    default_alias="$(tr -d '[:space:]' < "${nvm_dir}/alias/default")"
+    if [[ -n "$default_alias" ]]; then
+      local match
+      for match in "${nvm_dir}/versions/node/${default_alias}"* "${nvm_dir}/versions/node/v${default_alias}"*; do
+        if [[ -x "${match}/bin/npm" ]]; then
+          candidate_bin="${match}/bin"
+        fi
+      done
+    fi
+  fi
+
+  if [[ -z "$candidate_bin" && -d "${nvm_dir}/versions/node" ]]; then
+    local latest_dir
+    latest_dir="$(
+      find "${nvm_dir}/versions/node" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+        | awk -F/ '{ print $NF "\t" $0 }' \
+        | sed 's/^v//' \
+        | LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n \
+        | tail -n 1 \
+        | cut -f2- || true
+    )"
+    if [[ -n "$latest_dir" && -x "${latest_dir}/bin/npm" ]]; then
+      candidate_bin="${latest_dir}/bin"
+    fi
+  fi
+
+  if [[ -n "$candidate_bin" ]]; then
+    export PATH="${candidate_bin}:${PATH}"
+  fi
+}
+
+is_loopback_bind() {
+  local addr="$1"
+  if [[ "$addr" =~ ^127\.([0-9]{1,3}\.){2}[0-9]{1,3}:[0-9]+$ ]]; then
+    return 0
+  fi
+  if [[ "$addr" =~ ^\[::1\]:[0-9]+$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Extracts a SocketAddr (<ip>:<port>) from a plain http:// telemetry API URL.
+extract_bind_from_url() {
+  local url="$1"
+  if [[ "$url" != http://* ]]; then
+    return 1
+  fi
+
+  local authority="${url#http://}"
+  authority="${authority%/}"
+
+  # Reject paths, queries, fragments, or userinfo.
+  case "$authority" in
+    */* | *\?* | *#* | *@*)
+      return 1
+      ;;
+  esac
+
+  if [[ "$authority" =~ ^localhost:([0-9]+)$ ]]; then
+    printf '127.0.0.1:%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+
+  if [[ "$authority" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]]; then
+    printf '%s\n' "$authority"
+    return 0
+  fi
+
+  if [[ "$authority" =~ ^\[[0-9a-fA-F:]+\]:[0-9]+$ ]]; then
+    printf '%s\n' "$authority"
+    return 0
+  fi
+
+  return 1
+}
+
+resolve_pool_file() {
+  if [[ -n "$POOL_DIR_ARG" && -n "$POOL_FILE_ARG" ]]; then
+    err "Cannot specify both --pool-dir and --pool-file."
+    exit 1
+  fi
+
+  if [[ -n "$POOL_FILE_ARG" ]]; then
+    printf '%s\n' "$POOL_FILE_ARG"
+    return 0
+  fi
+
+  if [[ -n "$POOL_DIR_ARG" ]]; then
+    printf '%s/pool.json\n' "${POOL_DIR_ARG%/}"
+    return 0
+  fi
+
+  local config_base="${XDG_CONFIG_HOME:-}"
+  if [[ -z "$config_base" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      err "Could not determine default pool directory (neither XDG_CONFIG_HOME nor HOME is set)."
+      exit 1
+    fi
+    config_base="${HOME}/.config"
+  fi
+
+  printf '%s/fabrica/pools/shared/pool.json\n' "${config_base%/}"
+}
+
+resolve_default_database_url() {
+  local data_base="${XDG_DATA_HOME:-}"
+  if [[ -z "$data_base" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      err "Could not determine default database directory (neither XDG_DATA_HOME nor HOME is set)."
+      exit 1
+    fi
+    data_base="${HOME}/.local/share"
+  fi
+
+  printf '%s/fabrica/telemetry.db\n' "${data_base%/}"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --bind)
+        if [[ $# -lt 2 ]]; then
+          err "--bind requires a value (e.g., 127.0.0.1:8090)."
+          exit 1
+        fi
+        BIND_ARG="$2"
+        shift 2
+        ;;
+      --bind=*)
+        BIND_ARG="${1#--bind=}"
+        shift
+        ;;
+      --database-url)
+        if [[ $# -lt 2 ]]; then
+          err "--database-url requires a value."
+          exit 1
+        fi
+        DATABASE_URL_ARG="$2"
+        shift 2
+        ;;
+      --database-url=*)
+        DATABASE_URL_ARG="${1#--database-url=}"
+        shift
+        ;;
+      --pool-dir)
+        if [[ $# -lt 2 ]]; then
+          err "--pool-dir requires a directory path."
+          exit 1
+        fi
+        POOL_DIR_ARG="$2"
+        shift 2
+        ;;
+      --pool-dir=*)
+        POOL_DIR_ARG="${1#--pool-dir=}"
+        shift
+        ;;
+      --pool-file)
+        if [[ $# -lt 2 ]]; then
+          err "--pool-file requires a file path."
+          exit 1
+        fi
+        POOL_FILE_ARG="$2"
+        shift 2
+        ;;
+      --pool-file=*)
+        POOL_FILE_ARG="${1#--pool-file=}"
+        shift
+        ;;
+      --init-pool)
+        INIT_POOL="true"
+        shift
+        ;;
+      --skip-webapp-build)
+        SKIP_WEBAPP_BUILD="true"
+        shift
+        ;;
+      --no-github-sync)
+        NO_GITHUB_SYNC="true"
+        shift
+        ;;
+      --require-read-auth)
+        REQUIRE_READ_AUTH="true"
+        shift
+        ;;
+      --no-ui)
+        NO_UI="true"
+        shift
+        ;;
+      -n | --dry-run)
+        DRY_RUN="true"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          FORWARDED_ARGS+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        err "Unknown option '$1'. Pass extra fabrica-telemetry-api flags after '--', or run with --help."
+        exit 1
+        ;;
+      *)
+        err "Unexpected positional argument '$1'. Pass extra fabrica-telemetry-api flags after '--', or run with --help."
+        exit 1
+        ;;
+    esac
+  done
+}
+
+write_pool_telemetry() {
+  local pool_file="$1"
+  local api_url="$2"
+  local token="$3"
+
+  require_cmd jq
+
+  local pool_dir
+  pool_dir="$(dirname "$pool_file")"
+  local tmp_file
+  tmp_file="$(mktemp "${pool_dir}/.pool.json.tmp.XXXXXX")"
+
+  if ! chmod 0600 "$tmp_file"; then
+    rm -f "$tmp_file"
+    err "Failed to set mode 0600 on temporary pool file."
+    exit 1
+  fi
+
+  # Pass token via environment so it never appears in process argument lists.
+  if ! FABRICA_START_API_TOKEN="$token" jq \
+    --arg api_url "$api_url" \
+    '.telemetry = ((.telemetry // {}) + {api_url: $api_url, ingest_token: env.FABRICA_START_API_TOKEN})' \
+    "$pool_file" > "$tmp_file"; then
+    rm -f "$tmp_file"
+    err "Failed updating telemetry settings in ${pool_file}."
+    exit 1
+  fi
+
+  if [[ ! -s "$tmp_file" ]] || ! jq empty "$tmp_file" >/dev/null 2>&1; then
+    rm -f "$tmp_file"
+    err "Refusing to write invalid JSON to ${pool_file}."
+    exit 1
+  fi
+
+  if ! mv -f "$tmp_file" "$pool_file"; then
+    rm -f "$tmp_file"
+    err "Failed atomically replacing ${pool_file}."
+    exit 1
+  fi
+
+  chmod 0600 "$pool_file"
+}
+
+main() {
+  parse_args "$@"
+
+  local pool_file
+  pool_file="$(resolve_pool_file)"
+
+  local pool_exists="false"
+  local pool_api_url=""
+  local pool_token=""
+  local pool_ro_app_id=""
+  local pool_ro_key_file=""
+
+  if [[ -f "$pool_file" ]]; then
+    pool_exists="true"
+    require_cmd jq
+    if ! jq empty "$pool_file" >/dev/null 2>&1; then
+      err "Invalid JSON in pool file: ${pool_file}"
+      exit 1
+    fi
+    pool_api_url="$(jq -r '.telemetry.api_url // empty' "$pool_file")"
+    pool_token="$(jq -r '.telemetry.ingest_token // empty' "$pool_file")"
+    pool_ro_app_id="$(jq -r '.read_only_app.app_id // empty' "$pool_file")"
+    pool_ro_key_file="$(jq -r '.read_only_app.key_file // empty' "$pool_file")"
+  elif [[ -n "$POOL_DIR_ARG" || -n "$POOL_FILE_ARG" ]]; then
+    err "Specified pool file does not exist: ${pool_file}"
+    exit 1
+  fi
+
+  # 1. Resolve bind address: --bind > FABRICA_TELEMETRY_BIND > pool.json telemetry.api_url > default.
+  local bind_addr=""
+  local bind_source=""
+  if [[ -n "$BIND_ARG" ]]; then
+    bind_addr="$BIND_ARG"
+    bind_source="flag"
+  elif [[ -n "${FABRICA_TELEMETRY_BIND:-}" ]]; then
+    bind_addr="$FABRICA_TELEMETRY_BIND"
+    bind_source="env"
+  elif [[ -n "$pool_api_url" ]]; then
+    if bind_addr="$(extract_bind_from_url "$pool_api_url")"; then
+      bind_source="pool.json"
+    else
+      log "Ignoring non-local or non-socket telemetry.api_url '${pool_api_url}' for bind resolution; using default."
+    fi
+  fi
+
+  if [[ -z "$bind_addr" ]]; then
+    local fallback_port="${FABRICA_TELEMETRY_PORT:-${DEFAULT_PORT}}"
+    if [[ ! "$fallback_port" =~ ^[0-9]+$ ]]; then
+      err "FABRICA_TELEMETRY_PORT must be a numeric port (got '${fallback_port}')."
+      exit 1
+    fi
+    bind_addr="127.0.0.1:${fallback_port}"
+    bind_source="default"
+  fi
+
+  # Enforce loopback safety invariant when running with --allow-insecure-no-auth.
+  if [[ "$REQUIRE_READ_AUTH" == "false" ]] && ! is_loopback_bind "$bind_addr"; then
+    err "Refusing to bind non-loopback address '${bind_addr}' without read-route authentication."
+    err "Bind a loopback address (e.g., 127.0.0.1:${DEFAULT_PORT}) or pass --require-read-auth with FABRICA_TELEMETRY_READ_TOKEN."
+    exit 1
+  fi
+
+  # 2. Resolve database URL: --database-url > FABRICA_TELEMETRY_DATABASE_URL > XDG default.
+  local database_url=""
+  if [[ -n "$DATABASE_URL_ARG" ]]; then
+    database_url="$DATABASE_URL_ARG"
+  elif [[ -n "${FABRICA_TELEMETRY_DATABASE_URL:-}" ]]; then
+    database_url="$FABRICA_TELEMETRY_DATABASE_URL"
+  else
+    database_url="$(resolve_default_database_url)"
+  fi
+
+  # 3. Resolve ingest token: FABRICA_TELEMETRY_INGEST_TOKEN > pool.json telemetry.ingest_token > --init-pool.
+  local ingest_token=""
+  local token_source=""
+  if [[ -n "${FABRICA_TELEMETRY_INGEST_TOKEN:-}" && -n "${FABRICA_TELEMETRY_INGEST_TOKEN//[[:space:]]/}" ]]; then
+    ingest_token="$FABRICA_TELEMETRY_INGEST_TOKEN"
+    token_source="env"
+  elif [[ -n "$pool_token" && -n "${pool_token//[[:space:]]/}" ]]; then
+    ingest_token="$pool_token"
+    token_source="pool.json"
+  fi
+
+  local api_url="http://${bind_addr}"
+
+  if [[ "$INIT_POOL" == "true" ]]; then
+    if [[ "$pool_exists" != "true" ]]; then
+      err "Cannot run --init-pool: pool file does not exist at ${pool_file}."
+      err "Provision a pool first with 'fabrica pool provision' (or './tools/cli pool provision')."
+      exit 1
+    fi
+
+    local generated_token="false"
+    if [[ -z "$ingest_token" ]]; then
+      require_cmd openssl
+      ingest_token="$(openssl rand -hex 32)"
+      token_source="generated"
+      generated_token="true"
+    fi
+
+    local needs_write="false"
+    if [[ "$generated_token" == "true" || "$pool_token" != "$ingest_token" || "$pool_api_url" != "$api_url" ]]; then
+      needs_write="true"
+    fi
+
+    if [[ "$needs_write" == "true" ]]; then
+      if [[ "$DRY_RUN" == "true" ]]; then
+        log "[dry-run] Would write telemetry block (api_url=${api_url}, ingest_token=[REDACTED]) to ${pool_file} (mode 0600)."
+      else
+        write_pool_telemetry "$pool_file" "$api_url" "$ingest_token"
+        if [[ "$generated_token" == "true" ]]; then
+          log "Generated ingest token and saved telemetry config (${api_url}) to ${pool_file} (mode 0600)."
+        else
+          log "Synchronized telemetry config (${api_url}) in ${pool_file} (mode 0600)."
+        fi
+      fi
+    else
+      log "Pool telemetry config in ${pool_file} is already up to date (${api_url})."
+    fi
+  elif [[ -z "$ingest_token" ]]; then
+    err "No telemetry ingest token found in FABRICA_TELEMETRY_INGEST_TOKEN or ${pool_file}."
+    if [[ "$pool_exists" == "true" ]]; then
+      err "Run './tools/start-api --init-pool' to generate a token and save it to ${pool_file} (shared with ./tools/run-agent),"
+      err "or export FABRICA_TELEMETRY_INGEST_TOKEN in your shell."
+    else
+      err "Provision a pool with './tools/cli pool provision' and run './tools/start-api --init-pool',"
+      err "or export FABRICA_TELEMETRY_INGEST_TOKEN in your shell."
+    fi
+    exit 1
+  fi
+
+  # 4. Wire shared read-only GitHub App credentials from pool.json for timeline reconciliation.
+  local github_sync_source="disabled"
+  if [[ "$NO_GITHUB_SYNC" == "true" ]]; then
+    github_sync_source="pool credentials skipped (--no-github-sync)"
+  elif [[ -n "${FABRICA_GITHUB_READ_APP_ID:-}" && -n "${FABRICA_GITHUB_READ_APP_KEY_FILE:-}" ]]; then
+    github_sync_source="env (read-only App)"
+  elif [[ -n "${FABRICA_GITHUB_READ_TOKEN:-}" ]]; then
+    github_sync_source="env (FABRICA_GITHUB_READ_TOKEN)"
+  elif [[ "$pool_exists" == "true" && -n "$pool_ro_app_id" && -n "$pool_ro_key_file" ]]; then
+    if [[ "$pool_ro_key_file" != /* ]]; then
+      pool_ro_key_file="$(dirname "$pool_file")/${pool_ro_key_file}"
+    fi
+    if [[ -r "$pool_ro_key_file" ]]; then
+      export FABRICA_GITHUB_READ_APP_ID="$pool_ro_app_id"
+      export FABRICA_GITHUB_READ_APP_KEY_FILE="$pool_ro_key_file"
+      github_sync_source="pool.json (read-only App ${pool_ro_app_id})"
+    else
+      log "Warning: read_only_app key file '${pool_ro_key_file}' is not readable; skipping pool GitHub sync credentials."
+    fi
+  elif [[ -n "${GH_TOKEN:-}" ]]; then
+    github_sync_source="env (GH_TOKEN fallback)"
+  fi
+
+  # Export ingest token and enforce local browser auth mode.
+  export FABRICA_TELEMETRY_INGEST_TOKEN="$ingest_token"
+  if [[ "$REQUIRE_READ_AUTH" == "false" ]]; then
+    unset FABRICA_TELEMETRY_READ_TOKEN || true
+  fi
+
+  local should_build_webapp="true"
+  if [[ "$SKIP_WEBAPP_BUILD" == "true" || "$NO_UI" == "true" ]]; then
+    should_build_webapp="false"
+  fi
+
+  local cargo_build_args=(
+    build
+    --release
+    --manifest-path "${REPO_ROOT}/Cargo.toml"
+    --package fabrica-telemetry-api
+    --bin fabrica-telemetry-api
+  )
+  if [[ "$NO_UI" == "true" && ! -f "${REPO_ROOT}/webapp/dist/index.html" ]]; then
+    cargo_build_args+=(--no-default-features)
+  fi
+
+  local server_args=(
+    --bind "$bind_addr"
+    --database-url "$database_url"
+  )
+  if [[ "$REQUIRE_READ_AUTH" == "false" ]]; then
+    server_args+=(--allow-insecure-no-auth)
+  fi
+  if [[ "$NO_UI" == "true" ]]; then
+    server_args+=(--no-ui)
+  fi
+  if [[ ${#FORWARDED_ARGS[@]} -gt 0 ]]; then
+    server_args+=("${FORWARDED_ARGS[@]}")
+  fi
+
+  log "Bind address:  ${bind_addr} (source: ${bind_source})"
+  log "Dashboard URL: ${api_url}"
+  log "Database URL:  ${database_url}"
+  log "Ingest token:  configured (source: ${token_source})"
+  log "Read auth:     $([[ "$REQUIRE_READ_AUTH" == "true" ]] && printf 'required' || printf 'loopback open (--allow-insecure-no-auth)')"
+  log "GitHub sync:   ${github_sync_source}"
+  log "Embedded UI:   $([[ "$NO_UI" == "true" ]] && printf 'disabled (--no-ui)' || printf 'enabled')"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    if [[ "$should_build_webapp" == "true" ]]; then
+      if [[ ! -d "${REPO_ROOT}/webapp/node_modules" ]]; then
+        log "[dry-run] Would run: (cd ${REPO_ROOT}/webapp && npm ci)"
+      fi
+      log "[dry-run] Would run: (cd ${REPO_ROOT}/webapp && npm run build)"
+    fi
+    log "[dry-run] Would run: cargo ${cargo_build_args[*]}"
+    log "[dry-run] Would exec: fabrica-telemetry-api ${server_args[*]}"
+    exit 0
+  fi
+
+  # 5. Build embedded webapp bundle unless skipped or headless.
+  if [[ "$should_build_webapp" == "true" ]]; then
+    ensure_node_in_path
+    require_cmd npm
+    if [[ ! -d "${REPO_ROOT}/webapp/node_modules" ]]; then
+      log "Installing webapp dependencies (npm ci)..."
+      (cd "${REPO_ROOT}/webapp" && npm ci)
+    fi
+    log "Building webapp bundle (webapp/dist/)..."
+    (cd "${REPO_ROOT}/webapp" && npm run build)
+  elif [[ "$NO_UI" == "false" && ! -f "${REPO_ROOT}/webapp/dist/index.html" ]]; then
+    err "Embedded UI assets missing at ${REPO_ROOT}/webapp/dist/index.html."
+    err "Re-run without --skip-webapp-build, or pass --no-ui for headless mode."
+    exit 1
+  fi
+
+  # 6. Build and exec fabrica-telemetry-api so signals reach the server directly.
+  ensure_cargo_in_path
+  require_cmd cargo
+
+  log "Building fabrica-telemetry-api (release)..."
+  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  (
+    if [[ "$target_dir" != /* ]]; then
+      export CARGO_TARGET_DIR="${PWD}/${target_dir}"
+    fi
+    # Rustup selects the toolchain from the working directory, not --manifest-path.
+    cd "$REPO_ROOT"
+    cargo "${cargo_build_args[@]}"
+  )
+
+  local bin_path
+  if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+    bin_path="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica-telemetry-api"
+  else
+    bin_path="${target_dir}/release/fabrica-telemetry-api"
+  fi
+
+  if [[ ! -x "$bin_path" ]]; then
+    err "Built binary not found or not executable: ${bin_path}"
+    exit 1
+  fi
+
+  log "Starting fabrica-telemetry-api on ${api_url}..."
+  exec "$bin_path" "${server_args[@]}"
+}
+
+main "$@"

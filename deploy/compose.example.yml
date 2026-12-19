@@ -1,0 +1,195 @@
+# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006, 0008, 0016).
+#
+# Pool sizing guidance:
+# - Minimum distinct actor identities: review.required_approvals + 1 (2 when required_approvals=1).
+# - Recommended starter pool: 3-5 identities (Alejandro, Beatriz, Carlos, ...) paired with
+#   limits.max_active_backlog_items: 3.
+# - NEVER share mutable /work volumes or agent private keys/tokens across sibling containers.
+#
+# Usage:
+#   1. Provision a 3-agent GitHub App pool (plus the shared read-only context App) and
+#      generate a local untracked .env file:
+#        fabrica pool provision --count 3
+#        fabrica pool env --format dotenv > deploy/.env
+#      Then append your decoupled Copilot token to deploy/.env:
+#        FABRICA_COPILOT_GITHUB_TOKEN=<copilot-requests-token>
+#      (Alternatively, replace FABRICA_AGENT_APP_* with per-agent GH_TOKEN env vars for machine users,
+#      or comment out fabrica_ro_app_key below if you ran provision with --skip-readonly.)
+#   2. Prepare a clean repo clone inside each agent's /work/repo or mount/entrypoint-clone
+#      your target repository (HTTPS origin remote) before running `fabrica run`.
+#   3. Start the stateless agent pool (default):
+#        docker compose --env-file deploy/.env -f deploy/compose.example.yml up -d
+#   4. Optional observability dashboard + SQLite telemetry API (ADR 0008):
+#      Add to deploy/.env:
+#        FABRICA_TELEMETRY_API_URL=http://telemetry-api:8080
+#        FABRICA_TELEMETRY_INGEST_TOKEN=<openssl rand -hex 32>
+#      Then start with the observability profile (dashboard bound only to host 127.0.0.1:8080):
+#        docker compose --env-file deploy/.env -f deploy/compose.example.yml --profile observability up -d
+#
+# Language toolchains:
+#   For repositories whose `checks.local_command` requires project SDKs (Rust, .NET, Python,
+#   Node.js, Go, etc.), extend `ghcr.io/timfpark/fabrica-agent` via `FROM` or copy
+#   `/usr/local/bin/fabrica` via `COPY --from` into your project image and set FABRICA_IMAGE.
+
+x-fabrica-agent: &fabrica-agent
+  image: ${FABRICA_IMAGE:-ghcr.io/timfpark/fabrica-agent:v0.1.0}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  mem_limit: 4g
+  cpus: "2.0"
+  pids_limit: 512
+  environment: &fabrica-common-env
+    FABRICA_REPO: ${FABRICA_REPO:?Set FABRICA_REPO=owner/repo}
+    COPILOT_GITHUB_TOKEN: ${FABRICA_COPILOT_GITHUB_TOKEN:?Set decoupled COPILOT_GITHUB_TOKEN}
+    FABRICA_AGENT_APP_KEY_FILE: /run/secrets/agent-app.pem
+    # Trusted peer logins for cross-agent [bot] Tier 1 markers (ADR 0016; emitted by `fabrica pool env --format dotenv`):
+    FABRICA_TRUSTED_AGENT_LOGINS: ${FABRICA_TRUSTED_AGENT_LOGINS:-}
+    # Optional container overrides. FABRICA_MODEL overrides all YAML stages, including review.
+    # FABRICA_MODEL: gpt-6.3-astra
+    # FABRICA_MODEL_REVIEW: gemini-4-neon
+    # Optional read-only GitHub App credentials (ADR 0003 & ADR 0005):
+    FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
+    FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
+    # Optional telemetry shipping (ADR 0007 & ADR 0008; leave unset for stateless default pools):
+    FABRICA_TELEMETRY_API_URL: ${FABRICA_TELEMETRY_API_URL:-}
+    FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:-}
+    # When nested Copilot --sandbox is unsupported by the container runtime, set
+    # FABRICA_COPILOT_SANDBOX=false explicitly and enforce egress firewall / NetworkPolicy
+    # restricting outbound traffic to GitHub APIs, Copilot APIs, and approved package feeds
+    # while blocking cloud metadata endpoints (169.254.169.254) and internal services.
+    FABRICA_COPILOT_SANDBOX: ${FABRICA_COPILOT_SANDBOX:-false}
+    FABRICA_LOG_FORMAT: json
+  command:
+    - run
+    - --workdir
+    - /work/worktrees
+  networks:
+    - fabrica_egress
+    - fabrica_telemetry
+
+services:
+  telemetry-api:
+    profiles:
+      - observability
+    image: ${FABRICA_TELEMETRY_IMAGE:-ghcr.io/timfpark/fabrica-telemetry-api:v0.1.0}
+    container_name: fabrica-telemetry-api
+    restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
+    ports:
+      # Publish exclusively to host loopback; place a reverse proxy with server-side
+      # FABRICA_TELEMETRY_READ_TOKEN injection in front for shared/non-loopback access.
+      - "127.0.0.1:${FABRICA_TELEMETRY_PORT:-8080}:8080"
+    environment:
+      FABRICA_TELEMETRY_DATABASE_URL: ${FABRICA_TELEMETRY_DATABASE_URL:-/var/lib/fabrica/telemetry.db}
+      FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:-}
+      FABRICA_TELEMETRY_READ_TOKEN: ${FABRICA_TELEMETRY_READ_TOKEN:-}
+      FABRICA_TELEMETRY_UI_ENABLED: ${FABRICA_TELEMETRY_UI_ENABLED:-true}
+      FABRICA_TELEMETRY_REPOS: ${FABRICA_TELEMETRY_REPOS:-}
+      FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
+      FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
+    command:
+      - --bind
+      - 0.0.0.0:8080
+      - --allow-insecure-no-auth
+    secrets:
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
+    volumes:
+      - telemetry_data:/var/lib/fabrica
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/fabrica-telemetry-api", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - fabrica_egress
+      - fabrica_telemetry
+
+  agent-alejandro:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-alejandro
+    environment:
+      <<: *fabrica-common-env
+      FABRICA_AGENT_APP_ID: ${FABRICA_ALEJANDRO_APP_ID:?Set FABRICA_ALEJANDRO_APP_ID}
+    secrets:
+      - source: alejandro_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
+    volumes:
+      - alejandro_work:/work
+
+  agent-beatriz:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-beatriz
+    environment:
+      <<: *fabrica-common-env
+      FABRICA_AGENT_APP_ID: ${FABRICA_BEATRIZ_APP_ID:?Set FABRICA_BEATRIZ_APP_ID}
+    secrets:
+      - source: beatriz_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
+    volumes:
+      - beatriz_work:/work
+
+  agent-carlos:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-carlos
+    environment:
+      <<: *fabrica-common-env
+      FABRICA_AGENT_APP_ID: ${FABRICA_CARLOS_APP_ID:?Set FABRICA_CARLOS_APP_ID}
+    secrets:
+      - source: carlos_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
+    volumes:
+      - carlos_work:/work
+
+volumes:
+  alejandro_work:
+  beatriz_work:
+  carlos_work:
+  telemetry_data:
+
+secrets:
+  alejandro_app_key:
+    file: ${FABRICA_ALEJANDRO_APP_KEY_PATH:?Set FABRICA_ALEJANDRO_APP_KEY_PATH}
+  beatriz_app_key:
+    file: ${FABRICA_BEATRIZ_APP_KEY_PATH:?Set FABRICA_BEATRIZ_APP_KEY_PATH}
+  carlos_app_key:
+    file: ${FABRICA_CARLOS_APP_KEY_PATH:?Set FABRICA_CARLOS_APP_KEY_PATH}
+  # Shared read-only GitHub App private key (mode 0400, provisioned by default via fabrica pool):
+  fabrica_ro_app_key:
+    file: ${FABRICA_RO_APP_KEY_PATH:?Set FABRICA_RO_APP_KEY_PATH}
+
+networks:
+  fabrica_egress:
+    driver: bridge
+    # For production pools, pair this network with an egress proxy or host firewall
+    # allowing only github.com, api.github.com, api.githubcopilot.com, and approved
+    # package registries while denying 169.254.169.254 and internal RFC1918 ranges.
+  fabrica_telemetry:
+    driver: bridge
+    internal: true
+    # Private agent-to-telemetry bridge network for /v1/ingest/* traffic.

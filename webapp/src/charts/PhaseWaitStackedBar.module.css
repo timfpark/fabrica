@@ -1,0 +1,200 @@
+.container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.chartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 2.25rem;
+  overflow: visible;
+}
+
+.track {
+  fill: var(--color-chart-track);
+}
+
+.segment {
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.segmentDimmed {
+  opacity: 0.45;
+}
+
+.segmentActive {
+  stroke: var(--color-text);
+  stroke-width: 1.5;
+}
+
+.divider {
+  stroke: var(--color-surface);
+  stroke-width: 1;
+}
+
+.phaseTriage {
+  fill: var(--color-phase-triage);
+  background-color: var(--color-phase-triage);
+}
+
+.phaseBacklog {
+  fill: var(--color-phase-backlog);
+  background-color: var(--color-phase-backlog);
+}
+
+.phaseExecution {
+  fill: var(--color-phase-execution);
+  background-color: var(--color-phase-execution);
+}
+
+.phaseCi {
+  fill: var(--color-phase-ci);
+  background-color: var(--color-phase-ci);
+}
+
+.phaseReview {
+  fill: var(--color-phase-review);
+  background-color: var(--color-phase-review);
+}
+
+.phaseRework {
+  fill: var(--color-phase-rework);
+  background-color: var(--color-phase-rework);
+}
+
+.phaseHuman {
+  fill: var(--color-phase-human);
+  background-color: var(--color-phase-human);
+}
+
+.phaseGap {
+  fill: var(--color-phase-gap);
+  background-color: var(--color-phase-gap);
+}
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--text-xs);
+}
+
+.inspectorMain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.inspectorDetail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.inspectorDetailLabel {
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+
+.inspectorTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.inspectorMetrics {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.legendButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.25rem var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.legendButton:hover {
+  background-color: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
+.legendButtonActive {
+  border-color: var(--color-accent-border);
+  background-color: var(--color-accent-subtle);
+  color: var(--color-text);
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.legendValue {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.bucketCell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rowActive {
+  background-color: var(--color-accent-subtle);
+}
+
+.scopeBanner {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
