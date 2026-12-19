@@ -45,7 +45,11 @@ Tier 1 checks indexed PRs in **all states** and inspects authored open PRs even 
 
 Recovery runs even under `direct` and `local`. No new setup or opt-in is needed. The author can withdraw its own verified request after a policy change, lost eligibility or timeout. A standalone `fabrica:idempotency` comment with a `withdraw:` key records the attempt **before** the mutation. Only a fresh matching timeline and inactive request confirm removal. A verified merge wins a cancellation race. An unmerged closure routes an unresolved issue to `needs-human` before retirement.
 
-Check `delivery.recovery` in the author's logs against the PR timeline. `completion`, `update`, `withdrawn` and `ejected` identify continuations, not permission to push or submit again. Their downstream handlers are not enabled here. For an unconfirmed withdrawal, missing evidence, timeout or external cancellation, have a human inspect the live request, actor, head and base. Do not release ownership or change labels while cancellation is uncertain. Never reverse a human cancellation.
+Check `delivery.recovery` in the author's logs against the PR timeline. `update`, `withdrawn` and `ejected` identify continuations, not permission to push or submit again. For an unconfirmed withdrawal, missing evidence, timeout or external cancellation, have a human inspect the live request, actor, head and base. Do not release ownership or change labels while cancellation is uncertain. Never reverse a human cancellation.
+
+`completion` means the author verified the merged PR, target, original head and actual merge commit, then confirmed the issue and Backlog state. No feature checkout or Backlog row is required. Compare `pr.merged` with GitHub's merge time and commit, not a queue group SHA. Repeated observations share an event ID and the original issue trace. With `merge.delete_branch` enabled, an absent branch needs no action. The runner leaves changed heads and branches in use by another PR alone.
+
+Stage 6 requires a unique closing reference. It closes an open issue only after checking for a reopening and verifies `CLOSED` with `COMPLETED` or a legacy null reason. Inspect conflicting dispositions before releasing a `needs-human` hold. On `backlog_unverified`, check the diagnostic on the issue and the remaining prerequisites. Tier 3 can repair the table without consuming the author's checkpoint. Recovered merges stop before Stage 7 and retain `fabrica:pending`; neither a repaired row nor a synthetic telemetry event means follow-up ran.
 
 ### Upgrade an existing repository
 

@@ -509,6 +509,51 @@ async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
 }
 
 #[tokio::test]
+async fn stage6_direct_mismatched_github_merge_never_retries_deletes_or_completes() {
+    let head = "d".repeat(40);
+    let mut state = approved_pr(&head);
+    state.open_prs[0].head_ref = "issue/13-work".into();
+    state.check_runs.insert(head.clone(), green_ci());
+    let github = FakeGitHub::new(state);
+    let mut proof = github
+        .delivery_pr(&test_ctx().repo, 110, NativeFields::All)
+        .await
+        .unwrap();
+    proof.pr.state = "MERGED".into();
+    proof.merged = Some(fabrica_core::delivery::DeliveryMerge {
+        at: FakeRuntime::new().now_utc(),
+        sha: "e".repeat(40),
+    });
+    github.0.lock().unwrap().delivery_pr = Some(proof);
+    let git = FakeGitWorkspace::new();
+    *git.remote_branch.lock().unwrap() = Ok(Some(head));
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        git.clone(),
+        FakeStageRunner::new(vec![]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated { .. }
+    ));
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.merge_pr_attempts, 1);
+    assert_eq!(state.closed_issues, [] as [u64; 0]);
+    assert!(git.deleted_branches.lock().unwrap().is_empty());
+    assert_eq!(git.live_worktree_count(), 0);
+    assert!(!telemetry.events().iter().any(|e| matches!(
+        e.event.as_str(),
+        events::PR_MERGED | events::ISSUE_COMPLETED
+    )));
+}
+
+#[tokio::test]
 async fn delivery_drift_after_cycle_preflight_stops_dispatch_and_rediscovery() {
     type Drift = fn(&mut DeliveryEvidence);
     for change in [

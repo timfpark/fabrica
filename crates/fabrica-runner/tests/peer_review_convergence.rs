@@ -244,7 +244,6 @@ struct SharedGitHubState {
     timelines: HashMap<u64, Vec<Value>>,
     prs: Vec<MockPrRecord>,
     merged_prs: Vec<(u64, String, String)>,
-    deleted_remote_branches: Vec<String>,
     created_issues: Vec<CreatedIssueTuple>,
     next_issue_number: u64,
     reviews: HashMap<u64, Vec<Value>>,
@@ -368,20 +367,33 @@ impl GhExecutor for MultiAgentMockGh {
             if query.contains("DeliveryPage") {
                 return Ok(http_ok(delivery::empty_pending()));
             }
+            if query.contains("DeliveryIssue") {
+                let n = payload["variables"]["number"].as_u64().unwrap();
+                let closed = st.closed_issues.contains(&n);
+                return Ok(http_ok(
+                    json!({"data":{"repository":{"nameWithOwner":"example-org/example-repo",
+                        "issue":{"number":n, "state":if closed { "CLOSED" } else { "OPEN" },
+                            "stateReason":closed.then_some("COMPLETED"),
+                            "timelineItems":{"pageCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}
+                    }}}),
+                ));
+            }
             if query.contains("DeliveryPr") {
                 let n = payload["variables"]["number"].as_u64().unwrap();
                 let pr = st.prs.iter().find(|p| p.number == n).unwrap();
                 let repo = "example-org/example-repo";
+                let merged = st.merged_prs.iter().find(|(number, ..)| *number == n);
                 return Ok(http_ok(
                     json!({"data":{"repository":{"nameWithOwner":repo,"pullRequest":{
-                        "id":format!("PR_{n}"),"number":n,"state":"OPEN","title":pr.title,"body":pr.body,"isDraft":false,
+                        "id":format!("PR_{n}"),"number":n,"state":if merged.is_some() {"MERGED"} else {"OPEN"},"title":pr.title,"body":pr.body,"isDraft":false,
                         "author":{"__typename":"User","login":pr.author},"headRepository":{"nameWithOwner":repo},
-                        "headRefName":pr.head_ref,"headRefOid":st.resolve_branch_sha(&pr.head_ref),
+                        "headRefName":pr.head_ref,"headRefOid":merged.map_or_else(||st.resolve_branch_sha(&pr.head_ref), |m|m.2.clone()),
                         "baseRefName":pr.base_ref,"baseRefOid":st.resolve_branch_sha(&pr.base_ref),
                         "closingIssuesReferences":pr.closing_issues(),
                         "labels":{"totalCount":pr.labels.len(),"nodes":pr.labels.iter().map(|l|json!({"name":l})).collect::<Vec<_>>()},
                         "assignees":{"totalCount":pr.assignees.len(),"nodes":pr.assignees.iter().map(|l|json!({"login":l})).collect::<Vec<_>>()},
-                        "merged":false,"mergedAt":null,"mergeCommit":null,"autoMergeRequest":null,"mergeQueueEntry":null,
+                        "merged":merged.is_some(),"mergedAt":merged.map(|_|"2026-12-10T20:59:59Z"),
+                        "mergeCommit":merged.map(|m|json!({"oid":m.2})),"autoMergeRequest":null,"mergeQueueEntry":null,
                         "timelineItems":{"updatedAt":"2026-12-10T15:00:00Z","pageCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}
                     }}}}),
                 ));
@@ -601,22 +613,6 @@ impl GhExecutor for MultiAgentMockGh {
                 "merged": true,
                 "message": "Pull Request successfully merged"
             })));
-        }
-
-        // Delete remote feature branch ref after merge (Stage 6)
-        if method == "DELETE" && endpoint.contains("/git/refs/heads/") {
-            let branch = endpoint
-                .split("/git/refs/heads/")
-                .nth(1)
-                .unwrap()
-                .to_string();
-            let _ = Command::new("git")
-                .arg("--git-dir")
-                .arg(&st.origin_dir)
-                .args(["update-ref", "-d", &format!("refs/heads/{branch}")])
-                .output();
-            st.deleted_remote_branches.push(branch);
-            return Ok(http_status(204, "No Content", json!({})));
         }
 
         // Create PR
@@ -1481,7 +1477,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 200,
         reviews: HashMap::new(),
@@ -1770,7 +1765,10 @@ fi
         assert_eq!(st.merged_prs.len(), 1);
         assert_eq!(st.merged_prs[0].0, 100);
         assert_eq!(st.merged_prs[0].1, "squash");
-        assert_eq!(st.deleted_remote_branches, vec![pr_branch.clone()]);
+        assert_eq!(
+            run_git_bare(&st.origin_dir, &["branch", "--list", &pr_branch]),
+            ""
+        );
         assert!(st.closed_issues.contains(&12));
 
         // Backlog row #12 removed, #13 unblocked to None, #14 stripped to #99, malformed row preserved verbatim!
@@ -1944,7 +1942,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 300,
         reviews: HashMap::new(),
@@ -2173,7 +2170,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 400,
         reviews: HashMap::new(),
@@ -2358,7 +2354,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 500,
         reviews: HashMap::new(),
@@ -2569,7 +2564,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 600,
         reviews: HashMap::new(),
@@ -2798,7 +2792,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 600,
         reviews: HashMap::new(),
@@ -2999,7 +2992,6 @@ fi
         timelines: HashMap::new(),
         prs: vec![],
         merged_prs: vec![],
-        deleted_remote_branches: vec![],
         created_issues: vec![],
         next_issue_number: 300,
         reviews: HashMap::new(),

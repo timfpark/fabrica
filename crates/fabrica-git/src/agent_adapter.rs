@@ -131,6 +131,17 @@ impl GitWorkspaceAdapter {
             None => Ok(None),
         }
     }
+
+    fn check_push_lease(&self) -> Result<(), AgentPortError> {
+        if self
+            .lease_lost
+            .as_ref()
+            .is_some_and(|lost| lost.load(Ordering::Acquire))
+        {
+            return Err(AgentPortError::Git("runner lease ownership lost".into()));
+        }
+        Ok(())
+    }
 }
 
 impl GitWorkspacePort for GitWorkspaceAdapter {
@@ -255,6 +266,41 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         let token = self.resolve_token()?;
         remote_branch_sha_with_token(&self.repo_root, branch, token.as_ref())
             .map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
+    fn delete_remote_branch(&self, branch: &str, expected_sha: &str) -> Result<(), AgentPortError> {
+        let token = self.resolve_token()?;
+        let target = format!("refs/heads/{branch}");
+        if branch == self.default_branch
+            || !fabrica_core::attempt::is_valid_sha40(expected_sha)
+            || crate::worktree::run_git(&self.repo_root, &["check-ref-format", &target]).is_err()
+        {
+            return Err(AgentPortError::Git("invalid branch deletion target".into()));
+        }
+        let url = |args: &[&str]| {
+            crate::worktree::run_git(&self.repo_root, args)
+                .map_err(|_| AgentPortError::Git("unverified origin for branch deletion".into()))
+        };
+        let fetch = url(&["remote", "get-url", "--all", "origin"])?;
+        let push = url(&["remote", "get-url", "--push", "--all", "origin"])?;
+        if fetch.lines().count() != 1 || fetch != push {
+            return Err(AgentPortError::Git(
+                "ambiguous origin for branch deletion".into(),
+            ));
+        }
+        self.check_push_lease()?;
+        crate::worktree::run_git_with_token(
+            &self.repo_root,
+            &[
+                "push",
+                &format!("--force-with-lease={target}:{expected_sha}"),
+                "origin",
+                &format!(":{target}"),
+            ],
+            token.as_ref(),
+        )
+        .map(|_| ())
+        .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn uses_push_token_for(&self, repo: &str) -> bool {
@@ -394,13 +440,7 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         branch: &str,
         gh_token: Option<&SecretString>,
     ) -> Result<(), AgentPortError> {
-        if self
-            .lease_lost
-            .as_ref()
-            .is_some_and(|lost| lost.load(Ordering::Acquire))
-        {
-            return Err(AgentPortError::Git("runner lease ownership lost".into()));
-        }
+        self.check_push_lease()?;
         push_branch_with_token(workdir, branch, gh_token)
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
@@ -539,6 +579,33 @@ mod tests {
             ))
         );
         assert_eq!(remote_refs(), refs);
+    }
+
+    #[test]
+    fn branch_deletion_rejects_reuse_at_push_time_and_honors_runner_lease() {
+        let tmp = tempdir().unwrap();
+        let (origin, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let lost = Arc::new(AtomicBool::new(false));
+        let adapter = GitWorkspaceAdapter::new(&repo, manager).with_lease_fence(lost.clone());
+        let branch = "issue/11-work";
+        git(&origin, &["--git-dir=.", "branch", branch]);
+        let head = adapter.remote_branch_sha(branch).unwrap().unwrap();
+        assert!(
+            adapter
+                .delete_remote_branch(branch, &"d".repeat(40))
+                .is_err()
+        );
+        assert!(adapter.delete_remote_branch("main", &head).is_err());
+        lost.store(true, Ordering::Release);
+        assert!(adapter.delete_remote_branch(branch, &head).is_err());
+        assert_eq!(
+            adapter.remote_branch_sha(branch).unwrap().as_ref(),
+            Some(&head)
+        );
+        lost.store(false, Ordering::Release);
+        adapter.delete_remote_branch(branch, &head).unwrap();
+        assert_eq!(adapter.remote_branch_sha(branch).unwrap(), None);
     }
 
     #[test]

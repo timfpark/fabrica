@@ -188,6 +188,8 @@ pub(super) struct FakeGitHubState {
     pub(super) triage_delay: Duration,
     pub(super) followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
     pub(super) delivery_pr: Option<fabrica_core::delivery::DeliveryPr>,
+    pub(super) last_reopen: Option<fabrica_core::delivery::IssueReopen>,
+    pub(super) ignore_close: bool,
     pub(super) group_parents: Vec<String>,
     pub(super) delivery_checks: HashMap<String, Vec<fabrica_core::delivery::DeliveryCheck>>,
     pub(super) delivery_runs: HashMap<u64, fabrica_core::delivery::DeliveryRun>,
@@ -284,7 +286,7 @@ pub(super) struct FakeGitHubState {
     pub(super) owner_unlabel_events: Option<Vec<TimelineUnlabelEvent>>,
     pub(super) owner_agent_logins: Vec<String>,
     pub(super) closed_issues: Vec<u64>,
-    pub(super) merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
+    pub(super) merged_prs: Vec<(u64, MergeStrategy, String)>,
     pub(super) merge_clock: Option<Arc<FakeRuntime>>,
     pub(super) merge_pr_error: Option<String>,
     /// Optional queued outcomes for `merge_pull_request` (`Some(err)` fails with `AgentPortError::GitHub(err)`).
@@ -388,7 +390,7 @@ impl GitHubAgentPort for FakeGitHub {
         number: u64,
         fields: NativeFields,
     ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
-        assert_eq!(fields, NativeFields::All);
+        assert!(matches!(fields, NativeFields::All | NativeFields::None));
         Box::pin(async move {
             let state = self.0.lock().unwrap();
             if let Some(snapshot) = &state.delivery_pr {
@@ -416,6 +418,28 @@ impl GitHubAgentPort for FakeGitHub {
                 });
             live.pr.clone_from(pr);
             Ok(live)
+        })
+    }
+
+    fn delivery_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<fabrica_core::delivery::DeliveryIssue, AgentPortError>> {
+        use fabrica_core::backlog::{IssueStateReason, LiveIssueState};
+        Box::pin(async move {
+            let issue = self.get_issue_uncached(repo, number).await?;
+            let state = if issue.is_open() {
+                LiveIssueState::Open
+            } else {
+                LiveIssueState::Closed {
+                    state_reason: IssueStateReason::from_github_str(issue.state_reason.as_deref()),
+                }
+            };
+            Ok(fabrica_core::delivery::DeliveryIssue {
+                state,
+                last_reopen: self.0.lock().unwrap().last_reopen.clone(),
+            })
         })
     }
 
@@ -1546,12 +1570,10 @@ impl GitHubAgentPort for FakeGitHub {
 
     fn merge_pull_request<'a>(
         &'a self,
-        _repo: &'a str,
+        repo: &'a str,
         pr_number: u64,
         strategy: MergeStrategy,
         expected_head_sha: &'a str,
-        head_branch: &'a str,
-        delete_branch: bool,
     ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
         Box::pin(async move {
             let mut guard = self.0.lock().unwrap();
@@ -1569,23 +1591,38 @@ impl GitHubAgentPort for FakeGitHub {
             if let Some(err) = guard.merge_pr_error.clone() {
                 return Err(AgentPortError::GitHub(err));
             }
-            guard.merged_prs.push((
-                pr_number,
-                strategy,
-                expected_head_sha.to_string(),
-                head_branch.to_string(),
-                delete_branch,
-            ));
-            if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == pr_number) {
-                pr.state = "closed".to_string();
-            }
-            Ok(MergePullRequestResult {
-                merge_commit_sha: "9".repeat(40),
-                merged_at: Some(guard.merge_clock.as_ref().map_or_else(
+            guard
+                .merged_prs
+                .push((pr_number, strategy, expected_head_sha.to_string()));
+            let pr = guard
+                .open_prs
+                .iter_mut()
+                .find(|p| p.number == pr_number)
+                .unwrap();
+            pr.state = "MERGED".into();
+            let pr = pr.clone();
+            let merged = fabrica_core::delivery::DeliveryMerge {
+                sha: "9".repeat(40),
+                at: guard.merge_clock.as_ref().map_or_else(
                     || Utc.with_ymd_and_hms(2026, 12, 10, 15, 30, 0).unwrap(),
                     |clock| clock.now_utc(),
-                )),
-                branch_deleted: delete_branch,
+                ),
+            };
+            guard.native.insert(
+                pr_number,
+                DeliveryPr {
+                    repo: repo.into(),
+                    head_repo: Some(repo.into()),
+                    pr,
+                    base_sha: "b".repeat(40),
+                    merged: Some(merged),
+                    auto_merge: RequestState::Absent,
+                    queue: RequestState::Absent,
+                    events: vec![],
+                },
+            );
+            Ok(MergePullRequestResult {
+                merge_commit_sha: "9".repeat(40),
             })
         })
     }
@@ -1598,8 +1635,11 @@ impl GitHubAgentPort for FakeGitHub {
         Box::pin(async move {
             let mut guard = self.0.lock().unwrap();
             guard.closed_issues.push(issue_number);
-            if let Some(issue) = guard.issues.get_mut(&issue_number) {
+            if !guard.ignore_close
+                && let Some(issue) = guard.issues.get_mut(&issue_number)
+            {
                 issue.state = "closed".to_string();
+                issue.state_reason = Some("completed".into());
             }
             Ok(())
         })
@@ -1989,6 +2029,7 @@ pub(super) struct FakeGitWorkspace {
     pub(super) live_worktrees: Arc<AtomicUsize>,
     pub(super) fail_detached_cleanup: AtomicBool,
     pub(super) branch_probes: Mutex<Vec<String>>,
+    pub(super) deleted_branches: Mutex<Vec<(String, String)>>,
     pub(super) remote_branch: Mutex<Result<Option<String>, String>>,
     pub(super) pushed_branches: Mutex<Vec<String>>,
     pub(super) remote: Mutex<Option<Arc<FakeGitHub>>>,
@@ -2019,6 +2060,7 @@ impl FakeGitWorkspace {
             live_worktrees: Arc::new(AtomicUsize::new(0)),
             fail_detached_cleanup: AtomicBool::new(false),
             branch_probes: Mutex::new(Vec::new()),
+            deleted_branches: Mutex::new(Vec::new()),
             remote_branch: Mutex::new(Ok(None)),
             pushed_branches: Mutex::new(Vec::new()),
             remote: Mutex::new(None),
@@ -2151,6 +2193,17 @@ impl GitWorkspacePort for FakeGitWorkspace {
         );
         lease.review_dir = Some(dir);
         Ok(Box::new(lease))
+    }
+
+    fn delete_remote_branch(&self, branch: &str, expected_sha: &str) -> Result<(), AgentPortError> {
+        let mut tip = self.remote_branch.lock().unwrap();
+        assert_eq!(tip.as_ref().unwrap().as_deref(), Some(expected_sha));
+        self.deleted_branches
+            .lock()
+            .unwrap()
+            .push((branch.into(), expected_sha.into()));
+        *tip = Ok(None);
+        Ok(())
     }
 
     fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError> {

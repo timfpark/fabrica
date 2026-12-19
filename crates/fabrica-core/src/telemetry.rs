@@ -195,6 +195,21 @@ pub fn compute_issue_trace_id(repo: &str, issue_number: u64) -> String {
     }
 }
 
+/// `UUIDv8` scoped to one GitHub delivery and event, independent of the observing run.
+pub fn completion_event_id(repo: &str, pr: u64, merge_sha: &str, event: &str) -> String {
+    let key = format!(
+        "fabrica:delivery:{}:{pr}:{}:{event}",
+        repo.to_ascii_lowercase(),
+        merge_sha.to_ascii_lowercase()
+    );
+    let digest = Sha256::digest(key.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
 /// Computes lowercase hex SHA-256 of arbitrary bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -1789,6 +1804,32 @@ mod tests {
                 .contains("private-diagnostic")
         );
     }
+    #[test]
+    fn completion_identity_is_scoped_to_repository_pr_revision_and_event() {
+        let sha = "a".repeat(40);
+        let id = completion_event_id("org/repo", 42, &sha, events::PR_MERGED);
+        assert_eq!(
+            id,
+            completion_event_id("Org/Repo", 42, &sha, events::PR_MERGED)
+        );
+        assert_ne!(
+            id,
+            completion_event_id("org/other", 42, &sha, events::PR_MERGED)
+        );
+        assert_ne!(
+            id,
+            completion_event_id("org/repo", 43, &sha, events::PR_MERGED)
+        );
+        assert_ne!(
+            id,
+            completion_event_id("org/repo", 42, &"b".repeat(40), events::PR_MERGED)
+        );
+        assert_ne!(
+            id,
+            completion_event_id("org/repo", 42, &sha, events::ISSUE_COMPLETED)
+        );
+    }
+
     #[test]
     fn issue_trace_id_is_deterministic_case_insensitive_and_32_hex() {
         let a = compute_issue_trace_id("TimFPark/Fabrica", 10);

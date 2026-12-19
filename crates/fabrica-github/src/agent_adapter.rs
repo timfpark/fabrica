@@ -992,19 +992,10 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         pr_number: u64,
         strategy: MergeStrategy,
         expected_head_sha: &'a str,
-        head_branch: &'a str,
-        delete_branch: bool,
     ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
         Box::pin(async move {
             self.gh
-                .merge_pull_request(
-                    repo,
-                    pr_number,
-                    strategy,
-                    expected_head_sha,
-                    head_branch,
-                    delete_branch,
-                )
+                .merge_pull_request(repo, pr_number, strategy, expected_head_sha)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

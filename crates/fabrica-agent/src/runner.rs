@@ -6314,17 +6314,9 @@ mod tests {
             pr_number: u64,
             strategy: MergeStrategy,
             expected_head_sha: &'a str,
-            head_branch: &'a str,
-            delete_branch: bool,
         ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
-            self.inner.merge_pull_request(
-                r,
-                pr_number,
-                strategy,
-                expected_head_sha,
-                head_branch,
-                delete_branch,
-            )
+            self.inner
+                .merge_pull_request(r, pr_number, strategy, expected_head_sha)
         }
         fn close_issue<'a>(
             &'a self,
@@ -12490,7 +12482,10 @@ mod tests {
         assert_eq!(g.gate_at_merge.as_ref().unwrap()["conclusion"], "skipped");
         assert_eq!(g.merged_prs[0].0, 101);
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
-        assert!(g.merged_prs[0].4);
+        assert_eq!(
+            *git.branch_probes.lock().unwrap().last().unwrap(),
+            "issue/13-work"
+        );
         assert_eq!(g.closed_issues, vec![13]);
         assert_eq!(g.created_issues.len(), filed.len());
         assert!(!g.posted_comments.iter().any(|(number, _)| *number == 13));
