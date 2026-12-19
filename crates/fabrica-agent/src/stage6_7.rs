@@ -919,16 +919,20 @@ impl IssueAgentRunner {
                 .list_open_prs(&self.ctx.repo)
                 .await?
                 .iter()
-                .any(|other| !other.is_fork && other.head_ref == pr.head_ref)
+                .any(|other| {
+                    other.number != pr.number && !other.is_fork && other.head_ref == pr.head_ref
+                })
         {
             return Ok(false);
         }
-        if let Err(err) = git.delete_remote_branch(&pr.head_ref, &pr.head_sha)
-            && git.remote_branch_sha(&pr.head_ref)?.is_some()
-        {
-            return Err(err.into());
+        match git.delete_remote_branch(&pr.head_ref, &pr.head_sha) {
+            Ok(()) => Ok(true),
+            Err(err) => match git.remote_branch_sha(&pr.head_ref)? {
+                None => Ok(true),
+                Some(tip) if tip != pr.head_sha => Ok(false),
+                Some(_) => Err(err.into()),
+            },
         }
-        Ok(true)
     }
 
     pub(crate) async fn complete_merge(
@@ -953,6 +957,12 @@ impl IssueAgentRunner {
         let claim_to_merge_ms = non_negative_duration_ms(ctx.first_claimed_at, Some(merged_at));
         let pr_open_to_merge_ms = non_negative_duration_ms(ctx.pr_opened_at, Some(merged_at));
         let branch_deleted = self.cleanup_merged_branch(pr, issue).await;
+        // Recovery can retry before publishing the replay-stable merge event.
+        if ctx.intent_at.is_some()
+            && let Err(err) = branch_deleted
+        {
+            return Err(err);
+        }
 
         let mut merged_fields = Map::new();
         merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));

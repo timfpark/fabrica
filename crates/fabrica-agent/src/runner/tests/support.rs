@@ -2030,6 +2030,7 @@ pub(super) struct FakeGitWorkspace {
     pub(super) fail_detached_cleanup: AtomicBool,
     pub(super) branch_probes: Mutex<Vec<String>>,
     pub(super) deleted_branches: Mutex<Vec<(String, String)>>,
+    pub(super) delete_failure_tips: Mutex<VecDeque<Option<String>>>,
     pub(super) remote_branch: Mutex<Result<Option<String>, String>>,
     pub(super) pushed_branches: Mutex<Vec<String>>,
     pub(super) remote: Mutex<Option<Arc<FakeGitHub>>>,
@@ -2061,6 +2062,7 @@ impl FakeGitWorkspace {
             fail_detached_cleanup: AtomicBool::new(false),
             branch_probes: Mutex::new(Vec::new()),
             deleted_branches: Mutex::new(Vec::new()),
+            delete_failure_tips: Mutex::new(VecDeque::new()),
             remote_branch: Mutex::new(Ok(None)),
             pushed_branches: Mutex::new(Vec::new()),
             remote: Mutex::new(None),
@@ -2198,6 +2200,10 @@ impl GitWorkspacePort for FakeGitWorkspace {
     fn delete_remote_branch(&self, branch: &str, expected_sha: &str) -> Result<(), AgentPortError> {
         let mut tip = self.remote_branch.lock().unwrap();
         assert_eq!(tip.as_ref().unwrap().as_deref(), Some(expected_sha));
+        if let Some(after) = self.delete_failure_tips.lock().unwrap().pop_front() {
+            *tip = Ok(after);
+            return Err(AgentPortError::Git("remote delete failed".into()));
+        }
         self.deleted_branches
             .lock()
             .unwrap()

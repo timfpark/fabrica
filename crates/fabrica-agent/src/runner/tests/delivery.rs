@@ -291,7 +291,14 @@ async fn recovered_merge_closes_only_a_still_open_issue_and_requires_readback() 
 
 #[tokio::test]
 async fn recovered_merge_deletes_only_the_unchanged_owned_head() {
-    for case in ["unchanged", "reused", "new_pr", "disabled", "other_branch"] {
+    for case in [
+        "unchanged",
+        "stale_self",
+        "reused",
+        "new_pr",
+        "disabled",
+        "other_branch",
+    ] {
         let gh = landed().await;
         let git = FakeGitWorkspace::new();
         let tip = if case == "reused" {
@@ -300,7 +307,15 @@ async fn recovered_merge_deletes_only_the_unchanged_owned_head() {
             target().head_sha
         };
         *git.remote_branch.lock().unwrap() = Ok(Some(tip.clone()));
-        if case == "new_pr" {
+        if case == "stale_self" {
+            let live = gh
+                .delivery_pr(&target().repo, 23, NativeFields::All)
+                .await
+                .unwrap();
+            let mut state = gh.0.lock().unwrap();
+            state.delivery_pr = Some(live);
+            state.open_prs[0].state = "OPEN".into();
+        } else if case == "new_pr" {
             gh.0.lock()
                 .unwrap()
                 .open_prs
@@ -313,7 +328,7 @@ async fn recovered_merge_deletes_only_the_unchanged_owned_head() {
         author.config.merge.delete_branch = case != "disabled";
         author.reconcile_pending(&[]).await.unwrap();
         let deleted = git.deleted_branches.lock().unwrap();
-        if case == "unchanged" {
+        if matches!(case, "unchanged" | "stale_self") {
             assert_eq!(*deleted, [("issue/17-work".into(), target().head_sha)]);
         } else {
             assert!(deleted.is_empty(), "{case}");
@@ -321,6 +336,93 @@ async fn recovered_merge_deletes_only_the_unchanged_owned_head() {
         }
         assert_eq!(gh.0.lock().unwrap().merge_pr_attempts, 0);
     }
+}
+
+#[tokio::test]
+async fn recovered_merge_accepts_a_branch_removed_or_reused_during_deletion() {
+    for after in [None, Some("d".repeat(40))] {
+        let gh = landed().await;
+        let git = FakeGitWorkspace::new();
+        *git.remote_branch.lock().unwrap() = Ok(Some(target().head_sha));
+        git.delete_failure_tips
+            .lock()
+            .unwrap()
+            .push_back(after.clone());
+        let telemetry = RecordingTelemetry::new();
+        let mut author = runner(&gh, telemetry.clone());
+        author.ports.git = git.clone();
+        author.reconcile_pending(&[]).await.unwrap();
+
+        assert!(matches!(
+            author.pending_continuation(23),
+            Some(Continuation::Completion(_))
+        ));
+        assert!(git.deleted_branches.lock().unwrap().is_empty());
+        assert_eq!(*git.remote_branch.lock().unwrap(), Ok(after.clone()));
+        let merged = telemetry
+            .events()
+            .into_iter()
+            .find(|e| e.event == events::PR_MERGED)
+            .unwrap();
+        assert_eq!(merged.fields["branch_deleted"], json!(after.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn recovered_merge_retries_cleanup_before_emitting_or_closing_the_issue() {
+    let gh = landed().await;
+    gh.0.lock().unwrap().issues.get_mut(&17).unwrap().state = "open".into();
+    let git = FakeGitWorkspace::new();
+    *git.remote_branch.lock().unwrap() = Ok(Some(target().head_sha));
+    git.delete_failure_tips
+        .lock()
+        .unwrap()
+        .push_back(Some(target().head_sha));
+    let clock = FakeRuntime::new();
+    let telemetry = RecordingTelemetry::new();
+    let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+    let mut author = runner(&gh, telemetry.clone());
+    author.ports.git = git.clone();
+    author.ports.runtime = clock.clone();
+    author.ports.backlog = backlog.clone();
+
+    author.reconcile_pending(&[]).await.unwrap();
+    assert!(
+        !telemetry
+            .events()
+            .iter()
+            .any(|e| e.event == events::PR_MERGED)
+    );
+    assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+    {
+        let state = gh.0.lock().unwrap();
+        assert_eq!(state.closed_issues, [] as [u64; 0]);
+        assert!(!state.issues[&17].has_any_label(&[LABEL_NEEDS_HUMAN]));
+        assert!(!has_any_label_ci(
+            &state.open_prs[0].labels,
+            &[LABEL_NEEDS_HUMAN]
+        ));
+    }
+
+    *clock.now.lock().unwrap() += chrono::Duration::seconds(60);
+    author.reconcile_pending(&[]).await.unwrap();
+    assert!(matches!(
+        author.pending_continuation(23),
+        Some(Continuation::Completion(_))
+    ));
+    assert_eq!(*git.remote_branch.lock().unwrap(), Ok(None));
+    assert_eq!(gh.0.lock().unwrap().closed_issues, [17]);
+    assert_eq!(
+        *backlog.recorded_mutations.lock().unwrap(),
+        [BacklogMutation::complete(17)]
+    );
+    let merged: Vec<_> = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.event == events::PR_MERGED)
+        .collect();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].fields["branch_deleted"], json!(true));
 }
 
 fn remove(live: &mut DeliveryPr, actor: &str) {
