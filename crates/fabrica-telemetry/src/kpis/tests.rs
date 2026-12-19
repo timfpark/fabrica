@@ -1,16 +1,20 @@
-use super::*;
+use super::KpisQueryService;
 use crate::test_support::{InMemoryTelemetryStore, dt};
+use chrono::{DateTime, Duration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, LogRecord, RunnerState, compute_issue_trace_id, event_fields,
+    events,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery,
+    ActiveWorkSummary, AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture,
+    DurationDistribution, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, RepoConwipCapacity, TelemetryStore,
+    TelemetryStoreError, ThroughputQuery, TimeRangeQuery, compute_duration_distribution,
 };
-use serde_json::{Map, json};
-use std::sync::Mutex;
+use serde_json::{Map, Value, json};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct LifecycleSpy {
@@ -1201,6 +1205,83 @@ async fn pr_only_reconciled_merges_preserve_distinct_issue_and_event_keys() {
 }
 
 #[tokio::test]
+async fn peer_evidence_changes_attribution_without_adding_raw_events_to_throughput() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let now = dt("2026-12-14T12:00:00Z");
+    let repo = "octo/alpha";
+    let author = "author";
+    let mut merged = make_merged_lifecycle(repo, 1, author, now, None, 1000, 600, 0);
+    merged.merged_by = Some("peer".into());
+    merged.total_ai_credits = 8.0;
+    store.upsert_issue_lifecycle(&merged).await.unwrap();
+
+    let mut peer = make_event(
+        "peer",
+        repo,
+        "peer",
+        events::PR_MERGED,
+        None,
+        None,
+        now + Duration::seconds(1),
+        Map::new(),
+    );
+    peer.issue_trace_id = Some(merged.issue_trace_id.clone());
+    store
+        .ingest_events(&[
+            peer,
+            make_event(
+                "unmatched",
+                repo,
+                author,
+                events::PR_MERGED_RECONCILED,
+                None,
+                Some(202),
+                now,
+                Map::new(),
+            ),
+            make_event(
+                "unmeasured",
+                repo,
+                author,
+                events::COPILOT_COMPLETED,
+                Some(1),
+                None,
+                now,
+                Map::new(),
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let service = KpisQueryService::new(store);
+    let range = TimeRangeQuery {
+        repo: Some(repo.into()),
+        agent: Some(author.into()),
+        from: Some(now - Duration::hours(1)),
+        to: Some(now),
+    };
+    let summary = service.get_kpis_summary(&range, now).await.unwrap();
+    assert_eq!((summary.merged_prs, summary.human_merged_prs), (2, 1));
+    // Even a completion without measurements suppresses lifecycle spend fallback.
+    assert_eq!(summary.credits_per_merge, Some(0.0));
+    let series = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                repo: range.repo,
+                agent: range.agent,
+                from: range.from,
+                to: range.to,
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.total_merged_prs, 1);
+    assert_eq!(series.total_human_merged_prs, 0);
+}
+
+#[tokio::test]
 async fn counts_human_merged_prs_from_non_bot_merged_by_and_deduplicates() {
     let store = Arc::new(InMemoryTelemetryStore::new());
     let now = dt("2026-12-12T12:00:00Z");
@@ -2130,6 +2211,25 @@ async fn execution_diagnostics_follow_tracked_merges_not_the_spend_window() {
     assert_eq!(pb.active_agent_execution_ms.count, 2);
     assert_eq!(pb.copilot_llm_ms, compute_duration_distribution(&[80, 0]));
     assert_eq!(pb.local_checks_ms, compute_duration_distribution(&[40]));
+}
+
+#[test]
+fn first_pass_distribution_subtracts_rework_before_ranking_merges() {
+    use super::phases::PhaseSamples;
+
+    let now = dt("2026-12-14T12:00:00Z");
+    let long = make_merged_lifecycle("octo/alpha", 1, "author", now, None, 1000, 600, 290);
+    let short = make_merged_lifecycle("octo/alpha", 2, "author", now, None, 1000, 200, 0);
+    let mut samples = PhaseSamples::default();
+    for lc in [&long, &short] {
+        samples.record(lc, lc.into());
+    }
+    let phases = samples.wall_clock();
+    // The longest execution has the shortest first pass: 300 - 290 vs. 100 - 0.
+    assert_eq!(
+        phases.first_pass_active_agent_execution_ms,
+        compute_duration_distribution(&[10, 100])
+    );
 }
 
 #[tokio::test]
