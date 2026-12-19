@@ -398,9 +398,9 @@ impl PlanningRuntime<'_> {
         input: DecompositionInput<'_>,
         budget: &mut IssueCreditBudget,
     ) -> Result<DecompositionProposal, Stop> {
+        budget.start_decomposition();
         let prepared = self.prepare(input, budget).await?;
         let runner = self.0;
-        budget.start_decomposition();
         let mut execution = PlanningAttempts {
             stages: runner.stages(),
             worktree: prepared.worktree.as_ref(),
@@ -503,6 +503,9 @@ impl PlanningRuntime<'_> {
         let depth = runner
             .check_split_history(issue, &comments, trigger, &adr_hash)
             .await?;
+        budget
+            .planning_credits(ReasoningStage::Decomposition, config.max_credits)
+            .map_err(|error| Stop::Failure(Failure::CreditExceeded, error.to_string()))?;
         let request = DecompositionRequest {
             issue_number: number,
             trigger_source: trigger,

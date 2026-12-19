@@ -34,7 +34,7 @@ fn readiness() -> StageCallback {
 type Reply = Box<
     dyn FnOnce(
             &PlanningSnapshot,
-            &IssueCreditBudget,
+            &mut IssueCreditBudget,
         ) -> Result<DecompositionProposal, DecompositionStop>
         + Send,
 >;
@@ -134,7 +134,7 @@ impl Fixture {
         &mut self,
         reply: impl FnOnce(
             &PlanningSnapshot,
-            &IssueCreditBudget,
+            &mut IssueCreditBudget,
         ) -> Result<DecompositionProposal, DecompositionStop>
         + Send
         + 'static,
@@ -488,6 +488,115 @@ async fn decomposition_discards_changed_evidence_before_preview_or_delivery() {
             assert!(matches!(f.plan(false).await, Err(DecompositionStop::Stale)));
         }
     }
+}
+
+#[tokio::test]
+async fn stale_decomposition_polls_share_issue_credits_but_not_the_run_limit() {
+    struct RevisingPlanner;
+
+    impl DecompositionPlanner for RevisingPlanner {
+        fn plan<'a>(
+            &'a self,
+            snapshot: &'a PlanningSnapshot,
+            execution: &'a mut dyn PlanningExecution,
+            budget: &'a mut IssueCreditBudget,
+        ) -> BoxFuture<'a, Result<DecompositionProposal, DecompositionStop>> {
+            Box::pin(async move {
+                let targets = BTreeSet::from(["c2".into()]);
+                let mut prompt = snapshot.prompt.clone();
+                for _ in 0..2 {
+                    execution
+                        .run(PlanningCall::Draft(&snapshot.request), &prompt, budget)
+                        .await?;
+                    prompt.candidate_proposal = json!(draft(None)).to_string();
+                    execution
+                        .run(PlanningCall::Critique(&targets), &prompt, budget)
+                        .await?;
+                }
+                Ok(approved(snapshot))
+            })
+        }
+    }
+
+    let mut f = fixture(DecompositionMode::Auto, false, vec![]);
+    f.runner.config.limits.max_credits_per_issue = Some(3.0);
+    f.runner.config.decomposition.max_credits = Some(1.0);
+    f.runner.ports.decomposition_planner = Arc::new(RevisingPlanner);
+    let mut calls = Vec::new();
+    for poll in 0..2 {
+        calls.push(readiness());
+        for step in 0..4 {
+            let github = f.github.clone();
+            calls.push(Box::new(move |_, req, budget| {
+                if step == 3 {
+                    github
+                        .0
+                        .lock()
+                        .unwrap()
+                        .comments
+                        .insert(11, vec![comment(format!("Changed during poll {poll}"))]);
+                }
+                budget.record_invocation(req.stage, Some(0.25));
+                Ok(ok_stage_result(
+                    StageOutput::Decomposition(draft(None)),
+                    0.25,
+                ))
+            }));
+        }
+    }
+    let stages = FakeStageRunner::new(calls);
+    f.runner.ports.stage_runner = stages.clone();
+    for _ in 0..2 {
+        assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(f.github.0.lock().unwrap().posted_comments, []);
+    }
+    assert_eq!(
+        f.runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 11,
+            reason_code: "budget_exceeded".into(),
+        }
+    );
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 10);
+    let events = f.telemetry.events();
+    let stop = events
+        .iter()
+        .find(|e| e.event == events::BUDGET_EXCEEDED)
+        .unwrap();
+    assert_eq!(stop.fields["credits_used"], 3.0);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event == events::DECOMPOSITION_PROPOSED)
+    );
+}
+
+#[tokio::test]
+async fn stale_manual_decomposition_cannot_retry_with_unknown_issue_usage() {
+    let mut f = fixture(DecompositionMode::Manual, true, vec![]);
+    f.runner.config.limits.max_credits_per_issue = Some(4.0);
+    let github = f.github.clone();
+    f.respond(move |snapshot, budget| {
+        budget.record_invocation(ReasoningStage::Decomposition, None);
+        github
+            .0
+            .lock()
+            .unwrap()
+            .comments
+            .insert(11, vec![comment("Changed".into())]);
+        Ok(approved(snapshot))
+    });
+    assert_eq!(f.runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(f.github.0.lock().unwrap().posted_comments, []);
+    assert!(matches!(
+        f.runner.run_once().await.unwrap(),
+        CycleOutcome::Escalated { .. }
+    ));
+    assert_reason(&f, events::DECOMPOSITION_FAILED, "credit_exceeded");
+    let state = f.github.0.lock().unwrap();
+    assert_eq!(state.posted_comments.len(), 1);
+    assert!(state.posted_comments[0].1.contains("usage unavailable"));
+    assert!(!state.posted_comments[0].1.contains("fabrica:decomposition"));
 }
 
 #[tokio::test]

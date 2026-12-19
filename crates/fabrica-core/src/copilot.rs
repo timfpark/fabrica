@@ -775,19 +775,18 @@ pub fn classify_nonzero_exit(
 pub struct IssueCreditBudget {
     limit: Option<f64>,
     spent: f64,
+    issue_usage_complete: bool,
     // A missing measurement makes the run total unknown, not zero.
     decomposition_spent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanningCreditError {
-    #[error(
-        "credit_exceeded: decomposition credit usage unavailable; cannot determine remaining allowance"
-    )]
+    #[error("credit_exceeded: credit usage unavailable; cannot determine remaining allowance")]
     Unavailable,
-    #[error("credit_exceeded: decomposition credit budget exhausted")]
+    #[error("credit_exceeded: credit budget exhausted")]
     Exhausted,
-    #[error("credit_exceeded: decomposition credit budget exceeded")]
+    #[error("credit_exceeded: credit budget exceeded")]
     Exceeded,
 }
 
@@ -807,8 +806,13 @@ impl IssueCreditBudget {
         Self {
             limit,
             spent: prior_spent.max(0.0),
+            issue_usage_complete: prior_spent.is_finite() && prior_spent >= 0.0,
             decomposition_spent: Some(0.0),
         }
+    }
+
+    pub const fn set_limit(&mut self, limit: Option<f64>) {
+        self.limit = limit;
     }
 
     pub const fn limit(&self) -> Option<f64> {
@@ -834,6 +838,8 @@ impl IssueCreditBudget {
         let measured = credits.filter(|c| c.is_finite() && *c >= 0.0);
         if let Some(cost) = measured {
             self.record_spend(cost);
+        } else {
+            self.issue_usage_complete = false;
         }
         if !matches!(stage, ReasoningStage::Delivery(_)) {
             self.decomposition_spent = self
@@ -843,15 +849,20 @@ impl IssueCreditBudget {
         }
     }
 
-    /// Planning calls must fit both the issue and the current decomposition run.
+    /// Readiness shares the issue allowance but is outside the decomposition run.
     pub fn planning_credits(
         &self,
         stage: ReasoningStage,
         run_limit: Option<f64>,
     ) -> Result<Option<f64>, PlanningCreditError> {
-        if matches!(stage, ReasoningStage::Delivery(_)) {
-            return Ok(None);
+        if self.limit.is_some() && !self.issue_usage_complete {
+            return Err(PlanningCreditError::Unavailable);
         }
+        let run_limit = match stage {
+            ReasoningStage::Delivery(Stage::Readiness) => None,
+            ReasoningStage::Delivery(_) => return Ok(None),
+            ReasoningStage::Decomposition | ReasoningStage::DecompositionCritique => run_limit,
+        };
         let mut remaining = self.issue_credits_remaining();
         if let Some(limit) = run_limit {
             let spent = self
@@ -1448,6 +1459,40 @@ mod tests {
                 run.planning_credits(stage, Some(limit - 1e-9)),
                 Err(PlanningCreditError::Exceeded)
             );
+        }
+    }
+
+    #[test]
+    fn readiness_and_repairs_use_the_remaining_issue_allowance_only() {
+        let readiness = ReasoningStage::Delivery(Stage::Readiness);
+        let mut budget = IssueCreditBudget::new(Some(2.0), 1.0);
+        budget.record_invocation(ReasoningStage::Decomposition, Some(0.25));
+        assert_eq!(
+            budget.planning_credits(readiness, Some(0.25)),
+            Ok(Some(0.75))
+        );
+        budget.record_invocation(readiness, Some(0.75));
+        assert_eq!(
+            budget.planning_credits(readiness, None),
+            Err(PlanningCreditError::Exhausted)
+        );
+    }
+
+    #[test]
+    fn missing_issue_usage_blocks_readiness_and_planning_across_runs() {
+        let readiness = ReasoningStage::Delivery(Stage::Readiness);
+        let draft = ReasoningStage::Decomposition;
+        for stage in [readiness, draft, ReasoningStage::DecompositionCritique] {
+            let mut budget = IssueCreditBudget::new(Some(3.0), 1.0);
+            budget.record_invocation(stage, None);
+            budget.record_invocation(stage, Some(0.5));
+            budget.start_decomposition();
+            for next in [readiness, draft] {
+                assert_eq!(
+                    budget.planning_credits(next, None),
+                    Err(PlanningCreditError::Unavailable)
+                );
+            }
         }
     }
 

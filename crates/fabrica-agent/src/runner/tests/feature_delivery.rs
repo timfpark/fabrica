@@ -9,7 +9,7 @@ async fn run_unpublished_issue(
 ) -> CycleOutcome {
     let git = FakeGitWorkspace::new();
     let issue = base_issue(11, &["agent-alpha"], &[]);
-    let runner = make_runner(
+    let mut runner = make_runner(
         config,
         FakeGitHub::new(FakeGitHubState {
             issues: HashMap::from([(11, issue.clone())]),
