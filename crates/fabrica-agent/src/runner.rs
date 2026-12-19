@@ -3203,6 +3203,28 @@ impl IssueAgentRunner {
             }
         };
 
+        match self.check_adr_publication(feature_wt.path(), None).await {
+            Ok(paths) => {
+                if !paths.is_empty() && !self.issue_allows_work(issue.number).await? {
+                    return Ok(CycleOutcome::Idle);
+                }
+            }
+            Err(detail) => {
+                let _ = feature_wt.cleanup();
+                return self
+                    .escalate_to_human(
+                        issue.number,
+                        Stage::Implementation,
+                        "adr_allocation",
+                        &detail,
+                        local_fix_attempts,
+                        &issue_budget,
+                        Some(push),
+                        None,
+                    )
+                    .await;
+            }
+        }
         let push_token = self.resolve_git_push_token().await?;
         if let Err(err) =
             self.ports
@@ -3370,6 +3392,43 @@ impl IssueAgentRunner {
             branch,
             local_fix_attempts,
         })
+    }
+
+    pub(crate) async fn adr_plan(
+        &self,
+        workdir: &Path,
+        current: Option<u64>,
+    ) -> Result<(Vec<String>, Vec<fabrica_core::adr::Repair>), String> {
+        let paths = self.ports.git.new_adrs(workdir).map_err(|e| {
+            format!(
+                "Cannot identify new ADRs. Verify the origin default branch and merge base: {e}"
+            )
+        })?;
+        if paths.is_empty() {
+            return Ok((paths, Vec::new()));
+        }
+        let live = self
+            .ports
+            .github
+            .adr_allocations(&self.ctx.repo, &self.ctx.default_branch, current)
+            .await
+            .map_err(|e| {
+                format!("Cannot verify ADR allocations. Check GitHub access and rerun `fabrica adr-number`: {e}")
+            })?;
+        let repairs = live.repairs(&paths, current)?;
+        Ok((paths, repairs))
+    }
+
+    pub(crate) async fn check_adr_publication(
+        &self,
+        workdir: &Path,
+        current: Option<u64>,
+    ) -> Result<Vec<String>, String> {
+        let (paths, repairs) = self.adr_plan(workdir, current).await?;
+        if let Some(repair) = repairs.first() {
+            return Err(repair.instruction());
+        }
+        Ok(paths)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11778,9 +11837,8 @@ mod tests {
         let sha_1 = "e".repeat(40);
         let sha_2 = "f".repeat(40);
 
-        // Case A: behind/conflicted PR resolves conflicts, passes local check, pushes, posts sync marker,
-        // loops back to 5b with green CI and a fresh approval.
-        {
+        // Both a conflicting merge and a lower-numbered open PR require fresh CI and approval.
+        for clean in [false, true] {
             let mut gh_state = FakeGitHubState::default();
             gh_state
                 .issues
@@ -11797,8 +11855,8 @@ mod tests {
             gh_state.pr_mergeable.insert(
                 90,
                 (
-                    Some(false),
-                    Some("dirty".to_string()),
+                    Some(clean),
+                    Some(if clean { "clean" } else { "dirty" }.to_string()),
                     Some("APPROVED".to_string()),
                 ),
             );
@@ -11823,13 +11881,29 @@ mod tests {
                 vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
             );
             // After push, GitHub sees sha_2 and clean mergeable state.
+            let mut live = fabrica_core::adr::Allocations::default();
+            if clean {
+                live.merged.insert(11);
+                live.open.push((12, 89));
+            } else {
+                live.merged.insert(12);
+            }
+            gh_state.adr_allocations = VecDeque::from([live.clone(), live.clone(), live]);
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
-            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true, true]);
-            *git.merge_results.lock().unwrap() =
-                VecDeque::from([MergeOriginMainResult::Conflicts {
+            *git.new_adrs.lock().unwrap() = VecDeque::from([
+                vec!["docs/adrs/0012-proposal.md".into()],
+                vec!["docs/adrs/0013-proposal.md".into()],
+                vec!["docs/adrs/0013-proposal.md".into()],
+            ]);
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([clean, true, true]);
+            *git.merge_results.lock().unwrap() = VecDeque::from([if clean {
+                MergeOriginMainResult::AlreadyUpToDate
+            } else {
+                MergeOriginMainResult::Conflicts {
                     conflict_files: vec!["docs/adrs/README.md".to_string()],
-                }]);
+                }
+            }]);
             *git.head_shas.lock().unwrap() =
                 VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), sha_2.clone()]);
 
@@ -11839,6 +11913,10 @@ mod tests {
                 Box::new(move |_, req, _| {
                     assert_eq!(req.stage, Stage::ConflictResolution);
                     assert!(req.rendered_prompt.contains("feat(adr): add ADR 0012"));
+                    assert!(
+                        req.rendered_prompt
+                            .contains("renumber the proposal to 0013")
+                    );
                     assert!(req.rendered_prompt.contains("- Document ADR 0012"));
                     let mut g = gh_for_cb.0.lock().unwrap();
                     let reviews = g.pr_reviews.get_mut(&90).unwrap();
@@ -11927,6 +12005,7 @@ mod tests {
             );
             assert_eq!(git.live_worktree_count(), 0);
             let g = github.0.lock().unwrap();
+            assert_eq!(g.adr_allocations.len(), 0);
             assert_eq!(g.draft_transitions, [(90, true), (90, false)]);
             assert!(
                 g.check_runs_calls.contains(&sha_2),

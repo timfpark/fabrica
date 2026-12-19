@@ -15,6 +15,7 @@ You are working inside a dedicated feature branch worktree created from `origin/
 
 * Follow all conventions in the repository agent guide, subdirectory `AGENTS.md` files, `.github/instructions/`, and applicable ADRs.
 * Keep changes cohesive, surgical, and well-tested; avoid unrelated edits.
+* Only when adding a numbered ADR, follow the repository's ADR checklist: check live default-branch and open PR allocations before selecting the number and again on the committed head. If discovery is incomplete or references are ambiguous, report `blocked` rather than guessing.
 * Run the repository's local verification and test commands and verify they pass before finishing.
 * Commit all intended changes using Conventional Commits so `git status --porcelain` is completely clean and at least one commit exists ahead of the worktree base commit.
 * Do **not** run `git push`, `git remote`, or mutating `gh` commands; the outer runner verifies local checks, pushes the branch, and opens the pull request.

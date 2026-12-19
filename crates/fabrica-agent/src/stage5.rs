@@ -883,6 +883,23 @@ impl IssueAgentRunner {
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
                 let checks = if actual_commits_created {
+                    if let Err(detail) = self
+                        .check_adr_publication(worktree.path(), Some(pr_number))
+                        .await
+                    {
+                        let _ = worktree.cleanup();
+                        drop(publication);
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                &live_detail.pr,
+                                Stage::Feedback,
+                                "adr_allocation",
+                                &detail,
+                                &issue_budget,
+                            )
+                            .await;
+                    }
                     let Some(current) =
                         self.live_rework_head(&live_detail.pr, issue.number).await?
                     else {
@@ -1738,6 +1755,24 @@ impl IssueAgentRunner {
                         };
 
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+                        if let Err(detail) = self
+                            .check_adr_publication(worktree.path(), Some(pr_number))
+                            .await
+                        {
+                            let _ = worktree.cleanup();
+                            drop(push);
+                            return self
+                                .escalate_pr_with_checks(
+                                    issue.number,
+                                    &live_detail.pr,
+                                    Stage::CiFix,
+                                    "adr_allocation",
+                                    &detail,
+                                    &issue_budget,
+                                    &failed_checks,
+                                )
+                                .await;
+                        }
                         let Some(current) =
                             self.live_rework_head(&live_detail.pr, issue.number).await?
                         else {
@@ -2186,7 +2221,25 @@ impl IssueAgentRunner {
                         .await;
                 }
             };
-            if plan == Stage5cSync::Skip {
+            // Before merging, HEAD still identifies the proposal even for add/add conflicts.
+            let repairs = match self.adr_plan(worktree.path(), Some(pr_number)).await {
+                Ok((_, repairs)) => repairs,
+                Err(detail) => {
+                    let _ = worktree.cleanup();
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "adr_allocation",
+                            &detail,
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            };
+            if plan == Stage5cSync::Skip && repairs.is_empty() {
                 let merge_race_retries = merge_race_retries_by_head
                     .get(&current_head_sha)
                     .copied()
@@ -2238,6 +2291,31 @@ impl IssueAgentRunner {
                 }
             }
 
+            // A competing open PR need not cause a Git conflict. Use the same bounded,
+            // author-only repair path, never a background edit or an approval shortcut.
+            if !repairs.is_empty() {
+                let Some(current) = self
+                    .live_rework_head(&merge_detail.pr, issue.number)
+                    .await?
+                else {
+                    return Ok(CycleOutcome::Idle);
+                };
+                merge_detail = current;
+                if counts.sync_attempts >= max_syncs {
+                    let _ = worktree.cleanup();
+                    drop(convergence);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "max_sync_attempts_exceeded",
+                            "ADR collision requires repair but limits.max_sync_attempts is exhausted.",
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            }
             drop(convergence);
             let mut sync = self.stage_phase(&sync_corr, "setup");
             let next_sync = counts.sync_attempts.saturating_add(1);
@@ -2248,11 +2326,22 @@ impl IssueAgentRunner {
             }
             let credits_before = issue_budget.spent();
 
-            let conflict_output = match self
+            let mut merged = self
                 .ports
                 .git
-                .merge_sync_target(worktree.path(), &target.sha)?
+                .merge_sync_target(worktree.path(), &target.sha)?;
+            if !repairs.is_empty()
+                && matches!(
+                    merged,
+                    MergeOriginMainResult::MergedCleanly { .. }
+                        | MergeOriginMainResult::AlreadyUpToDate
+                )
             {
+                merged = MergeOriginMainResult::Conflicts {
+                    conflict_files: repairs.iter().map(|r| r.path.clone()).collect(),
+                };
+            }
+            let conflict_output = match merged {
                 MergeOriginMainResult::AlreadyUpToDate
                     if stage6_base_sync_required
                         && !is_pr_github_behind_or_conflicted(&merge_detail) =>
@@ -2301,6 +2390,11 @@ impl IssueAgentRunner {
                     self.emit_stage_transition(&sync_corr, prev_stage, Stage::ConflictResolution);
                     prev_stage = Some(Stage::ConflictResolution);
 
+                    let mut guide = agents_guide.clone();
+                    for repair in &repairs {
+                        guide.push_str("\n\n");
+                        guide.push_str(&repair.instruction());
+                    }
                     let conflict_prompt_ctx = PromptContext {
                         repo: self.ctx.repo.clone(),
                         issue_number: issue.number,
@@ -2309,7 +2403,7 @@ impl IssueAgentRunner {
                         issue_comments: issue_comment_entries.clone(),
                         adr_index: adr_index.clone(),
                         relevant_adrs: relevant_adrs.clone(),
-                        agents_guide: agents_guide.clone(),
+                        agents_guide: guide,
                         pr_number: Some(pr_number),
                         pr_title: Some(merge_detail.pr.title.clone()),
                         pr_body: Some(merge_detail.pr.body.clone()),
@@ -2535,6 +2629,26 @@ impl IssueAgentRunner {
             };
 
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+            let paths = match self
+                .check_adr_publication(worktree.path(), Some(pr_number))
+                .await
+            {
+                Ok(paths) => paths,
+                Err(detail) => {
+                    let _ = worktree.cleanup();
+                    drop(push);
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            &merge_detail.pr,
+                            Stage::ConflictResolution,
+                            "adr_allocation",
+                            &detail,
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            };
             let Some(current) = self
                 .live_rework_head(&merge_detail.pr, issue.number)
                 .await?
@@ -2548,11 +2662,45 @@ impl IssueAgentRunner {
                     requirement,
                     &self.config,
                     counts.sync_attempts,
-                ) != Stage5cSync::Local
+                ) != plan
             {
                 return Ok(CycleOutcome::Idle);
             }
             merge_detail = current;
+            let title = conflict_output.as_ref().and_then(|o| o.pr_title.as_deref());
+            let summary = conflict_output
+                .as_ref()
+                .and_then(|o| o.pr_summary_bullets.as_deref());
+            if !repairs.is_empty() {
+                let (updated_title, updated_body) =
+                    self.pr_metadata(&merge_detail.pr, title, summary);
+                let diff = self.ports.git.compute_pr_diff(
+                    worktree.path(),
+                    &self.ctx.default_branch,
+                    &new_head_sha,
+                )?;
+                for repair in &repairs {
+                    if let Err(detail) = repair.verify(
+                        &paths,
+                        updated_title.as_deref().unwrap_or(&merge_detail.pr.title),
+                        updated_body.as_deref().unwrap_or(&merge_detail.pr.body),
+                        &diff.unified_diff,
+                    ) {
+                        let _ = worktree.cleanup();
+                        drop(push);
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                &merge_detail.pr,
+                                Stage::ConflictResolution,
+                                "adr_allocation",
+                                &detail,
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                }
+            }
             let push_token = self.resolve_git_push_token().await?;
             self.change_draft_state(&mut merge_detail.pr, DraftChange::Stage5Rework, &sync_corr)
                 .await?;
@@ -2584,15 +2732,8 @@ impl IssueAgentRunner {
                     local.as_ref(),
                 )
                 .await?;
-            self.apply_pr_metadata(
-                &mut merge_detail.pr,
-                conflict_output.as_ref().and_then(|o| o.pr_title.as_deref()),
-                conflict_output
-                    .as_ref()
-                    .and_then(|o| o.pr_summary_bullets.as_deref()),
-                checks.validation(),
-            )
-            .await?;
+            self.apply_pr_metadata(&mut merge_detail.pr, title, summary, checks.validation())
+                .await?;
 
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
@@ -2692,6 +2833,24 @@ impl IssueAgentRunner {
         }
     }
 
+    fn pr_metadata(
+        &self,
+        pr: &AgentPullRequest,
+        title: Option<&str>,
+        summary_bullets: Option<&[String]>,
+    ) -> (Option<String>, Option<String>) {
+        let updated_title = title
+            .and_then(|s| clean_pr_title(&self.redact(s)))
+            .map(|s| self.redact(&s));
+        let updated_body = summary_bullets
+            .and_then(|bullets| {
+                let redacted: Vec<String> = bullets.iter().map(|b| self.redact(b)).collect();
+                refresh_pr_body_summary(&pr.body, &redacted)
+            })
+            .map(|body| self.redact(&body));
+        (updated_title, updated_body)
+    }
+
     async fn apply_pr_metadata(
         &self,
         pr: &mut AgentPullRequest,
@@ -2699,15 +2858,7 @@ impl IssueAgentRunner {
         summary_bullets: Option<&[String]>,
         validation: Option<&str>,
     ) -> Result<(bool, bool), AgentError> {
-        let updated_title = title
-            .and_then(|s| clean_pr_title(&self.redact(s)))
-            .map(|s| self.redact(&s));
-        let mut updated_body = summary_bullets
-            .and_then(|bullets| {
-                let redacted: Vec<String> = bullets.iter().map(|b| self.redact(b)).collect();
-                refresh_pr_body_summary(&pr.body, &redacted)
-            })
-            .map(|body| self.redact(&body));
+        let (updated_title, mut updated_body) = self.pr_metadata(pr, title, summary_bullets);
         if let Some(line) = validation {
             updated_body = Some(refresh_pr_validation(
                 updated_body.as_deref().unwrap_or(&pr.body),

@@ -1909,6 +1909,15 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
     ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
 
+    fn adr_allocations<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: &'a str,
+        _current: Option<u64>,
+    ) -> BoxFuture<'a, Result<crate::adr::Allocations, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::GitHub("ADR discovery unavailable".into())) })
+    }
+
     /// Fresh, unfiltered open issues and PRs (including drafts). Never return a partial list.
     fn followup_open_work<'a>(
         &'a self,
@@ -2360,6 +2369,8 @@ pub trait GitWorkspacePort: Send + Sync {
     ) -> Result<PromptOverrides, AgentPortError>;
 
     fn origin_adr_blobs(&self) -> Result<BTreeMap<String, String>, AgentPortError>;
+
+    fn new_adrs(&self, workdir: &Path) -> Result<Vec<String>, AgentPortError>;
 
     fn load_scoped_guides(
         &self,

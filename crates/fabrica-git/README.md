@@ -19,6 +19,7 @@ estimated_reading_time: 1
 
 `fabrica-git` encapsulates local Git repository and worktree side effects per ADRs 0002, 0003, and 0005:
 
+* `agent_adapter::new_adrs` compares the committed head to the default-branch merge base, excluding edits to existing ADRs.
 * Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config, `.fabrica/prompts/` overrides, and Stage 4 `scoped_guides` loading (`origin_main`).
 * `worktree::resolve_onboarding_origin` requires one matching GitHub.com fetch and push destination without disclosing raw remote URLs.
 * `preview`: Read-only worktree guides and ADRs for `render-prompt --fixture` and `render-prompt --source worktree`. Only the latter loads local prompt overrides and appends. Shares ancestor guide discovery with `origin_main` but does not implement the production `OriginMainReader` port.

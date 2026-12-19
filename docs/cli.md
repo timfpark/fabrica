@@ -135,6 +135,19 @@ Planning overrides use the same precedence:
 
 ## Subcommands
 
+### `fabrica adr-number`
+
+From the target checkout, run `fabrica adr-number [--repo OWNER/NAME] [--pr NUMBER]`
+before choosing a new ADR number. It prints the next four-digit number after
+the last merged decision, skipping open allocations and local committed additions.
+The repository defaults to `gh repo view`. Keep `origin/HEAD` aligned with the
+live default branch. Pass the current PR number during repair, not an issue number.
+
+Add `--check` to verify committed additions since the merge base instead.
+No new `docs/adrs/NNNN-slug.md` means no GitHub reads. The command exits `1`
+on collision, incomplete evidence or exhaustion. It never edits files or
+GitHub and does not reserve a number. See [collision recovery](./operations.md#adr-number-collisions).
+
 ### `fabrica run`
 
 After preflight, `fabrica run` acquires a same-host advisory lock and a cross-host GitHub lease for `(repo, agent)` before reaping stale worktrees or starting the Stages 1–7 loop. A local duplicate or a confirmed live remote holder exits `78`. An unchanged remote lease can expire during startup, allowing automatic [crash recovery](./operations.md#5-multi-agent-container-deployment-and-egress-sandboxing).

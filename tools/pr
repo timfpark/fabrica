@@ -411,6 +411,28 @@ main() {
     return 0
   fi
 
+  local adr_base adr_paths
+  local adr_pattern=':(glob)docs/adrs/[0-9][0-9][0-9][0-9]-*.md'
+  if adr_base="$(resolve_base_ref "$default_branch")"; then
+    adr_paths="$(git -C "$REPO_ROOT" diff --merge-base --no-renames --diff-filter=A --name-only \
+      "$adr_base" HEAD -- "$adr_pattern")"
+  else
+    adr_paths="$(git -C "$REPO_ROOT" ls-tree -r --name-only HEAD -- docs/adrs/)"
+  fi
+  if [[ -n "$adr_paths" ]]; then
+    (
+      cd "$REPO_ROOT"
+      local current_pr
+      current_pr="$(gh pr list --head "$branch" --base "$BASE_BRANCH" --state open --limit 2 \
+        --json number,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .number')"
+      local args=(adr-number --check)
+      if [[ -n "$current_pr" ]]; then
+        args+=(--pr "$current_pr")
+      fi
+      cargo run --quiet --locked -p fabrica-runner -- "${args[@]}"
+    )
+  fi
+
   log "Pushing branch '${branch}' to '${REMOTE}'..."
   git -C "$REPO_ROOT" push -u "$REMOTE" "$branch"
 

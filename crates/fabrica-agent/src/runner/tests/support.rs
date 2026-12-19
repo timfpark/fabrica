@@ -180,6 +180,7 @@ type CreatedIssueRecord = (u64, String, String, Vec<String>, Vec<String>);
 
 #[derive(Default)]
 pub(super) struct FakeGitHubState {
+    pub(super) adr_allocations: VecDeque<fabrica_core::adr::Allocations>,
     pub(super) triage_reads: Vec<u64>,
     pub(super) triage: VecDeque<Result<Option<TriageObservation>, AgentPortError>>,
     pub(super) triage_delay: Duration,
@@ -326,6 +327,22 @@ impl FakeGitHub {
 }
 
 impl GitHubAgentPort for FakeGitHub {
+    fn adr_allocations<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: &'a str,
+        _current: Option<u64>,
+    ) -> BoxFuture<'a, Result<fabrica_core::adr::Allocations, AgentPortError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .adr_allocations
+                .pop_front()
+                .ok_or_else(|| AgentPortError::GitHub("missing allocation fixture".into()))
+        })
+    }
+
     fn delivery_pr<'a>(
         &'a self,
         _: &'a str,
@@ -1846,6 +1863,7 @@ pub(super) struct FakeGitWorkspace {
     current_head: Mutex<String>,
     pub(super) head_shas: Mutex<VecDeque<String>>,
     pub(super) pr_diff: Mutex<PrDiffSnapshot>,
+    pub(super) new_adrs: Mutex<VecDeque<Vec<String>>>,
     pub(super) origin_main_ancestors: Mutex<VecDeque<bool>>,
     pub(super) origin_main_shas: Mutex<VecDeque<Result<Option<String>, String>>>,
     pub(super) merge_results: Mutex<VecDeque<MergeOriginMainResult>>,
@@ -1875,6 +1893,7 @@ impl FakeGitWorkspace {
             remote: Mutex::new(None),
             current_head: Mutex::new(String::new()),
             head_shas: Mutex::new(VecDeque::new()),
+            new_adrs: Mutex::new(VecDeque::new()),
             pr_diff: Mutex::new(PrDiffSnapshot {
                 unified_diff: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n".to_string(),
                 diff_stat: " src/lib.rs | 1 +\n".to_string(),
@@ -1901,6 +1920,15 @@ impl FakeGitWorkspace {
 }
 
 impl GitWorkspacePort for FakeGitWorkspace {
+    fn new_adrs(&self, _workdir: &Path) -> Result<Vec<String>, AgentPortError> {
+        Ok(self
+            .new_adrs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default())
+    }
+
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
         self.refresh_config_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.refreshed_config_yaml.lock().unwrap().clone())
