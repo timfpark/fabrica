@@ -23,7 +23,7 @@ This runbook documents how to onboard a repository onto Fabrica, deploy a decoup
 
 Start with [`fabrica onboard`](./cli.md#fabrica-onboard) in the target checkout. Check the displayed operator and default branch before confirming the preview. Review the proposed differences and GitHub actions before the separate apply prompt. Use a human account with Issues, contents and pull request write access and permission to pin issues. The GitHub setup branch excludes local edits and the local index. If interrupted, correct any permission errors and rerun to resume setup. Review and merge the linked PR separately, then rerun `fabrica onboard` to verify merged owner access and active policy.
 
-Alternatively, use noninteractive `init` to provision ADR 0002 coordination labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and a starter `.fabrica/config.yml` idempotently:
+For a noninteractive preview, run [`fabrica init --dry-run`](./cli.md#fabrica-init) in the matching checkout. Unlike the retired shell bootstrap, `init` also scaffolds local files. Check the configured backlog and local file plan before applying. Without an installed binary, [run the CLI from source](../tools/README.md#repository-provisioning).
 
 ```bash
 # Preview GitHub and local starter-file actions without making changes
@@ -37,7 +37,7 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 
 ### Pending PR index
 
-New installations include `fabrica:pending`. To upgrade an existing repository, rerun `fabrica onboard` in its checkout. Review the preview and confirm the missing label before applying. Existing labels keep their spelling, color and description. Rerun to verify that the label no longer appears in the creation plan. The `init` commands above and the [shell fallback](../tools/README.md#toolssetup) use the same label definition. Provisioning does not enable server-side branch updates, auto-merge or Merge Queue. The runner still syncs locally and merges directly.
+New installations include `fabrica:pending`. To upgrade an existing repository, rerun `fabrica onboard` in its checkout. Review the preview and confirm the missing label before applying. Existing labels keep their spelling, color and description. Rerun to verify that the label no longer appears in the creation plan. `onboard` and `init` use the same label definition. Provisioning does not enable server-side branch updates, auto-merge or Merge Queue. The runner still syncs locally and merges directly.
 
 The label only helps locate PRs. [ADR 0023](./adrs/0023-native-merge-and-branch-updates.md) checkpoints live in standalone `fabrica:idempotency` comments from the PR author. A label alone cannot authorize work. If a write or read-back fails, inspect the PR conversation and GitHub's actual operation state before intervening. Never resubmit because a response or label is missing. Trusted intent can restore the index; remove it only after durable retirement or `done`. Check `marker.rejected` for the reason a checkpoint was ignored, without logging comment bodies.
 

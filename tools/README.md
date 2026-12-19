@@ -6,7 +6,7 @@ ms.date: 2026-12-18
 ms.topic: reference
 keywords:
   - tools
-  - setup
+  - onboarding
   - check
   - pr
   - cli
@@ -33,17 +33,22 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
-| Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
 | Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            |
 
-## `tools/setup`
+## Repository provisioning
 
-`tools/setup` is the zero-binary shell fallback to [`fabrica init`](../docs/cli.md#fabrica-init). It idempotently provisions a GitHub repository resolved from the `origin` Git remote when the `fabrica` binary is unavailable:
+The standalone shell bootstrap has been retired. It looked only for `fabrica:backlog` and could create a second backlog. From the target checkout, use [`fabrica onboard`](../docs/cli.md#fabrica-onboard) for guided setup and upgrades. Review the GitHub default branch and proposed changes before confirming writes. Merge any setup PR separately, then rerun to verify.
 
-1. Ensures the [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels and [ADR 0023](../docs/adrs/0023-native-merge-and-branch-updates.md) pending PR index exist without overwriting existing labels. Creating `fabrica:pending` does not enable delegated delivery, and creating `needs-decomposition` does not enable [split proposals](../docs/operations.md#approve-a-proposed-split).
-2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md), [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
+For a noninteractive preview, run [`fabrica init --dry-run`](../docs/cli.md#fabrica-init). **Do not substitute `fabrica init` in GitHub-only automation.** Applying it also creates missing local `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files. Check that the checkout's `origin` matches the target: `init` uses defaults if the checkout doesn't match or has no config.
 
-If a single open `fabrica:backlog` issue already exists, the script leaves its contents untouched and pins it if needed. If multiple open `fabrica:backlog` issues exist, the script exits with an error instead of creating another duplicate. Repository-tracked configuration lives in [.fabrica/config.yml](../.fabrica/config.yml) and human-filed issue templates live in [.github/ISSUE_TEMPLATE/](../.github/ISSUE_TEMPLATE/).
+Without an installed binary, use [`./tools/cli`](#toolscli) from a Fabrica checkout. For another repository, stay in its checkout and call the wrapper by path:
+
+```bash
+/path/to/fabrica/tools/cli onboard
+/path/to/fabrica/tools/cli init --dry-run
+```
+
+For an existing Backlog Issue, check `backlog.issue` first, then `backlog.label`. Correct a missing or ambiguous target before proceeding. Only default discovery with no open `fabrica:backlog` match can create a new issue. With `backlog.backend: project_v2`, `init` skips the Markdown issue and `onboard` stops rather than switching backends.
 
 ### Coordination labels
 
@@ -58,26 +63,6 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 | `needs-triage`        | `#5319e7` | New or follow-up issue awaiting human triage before entering backlog |
 | `require-human-merge` | `#e99695` | Forces Stage 6 to stop at the human merge gate before merging        |
 | `blocked`             | `#6e7781` | Issue is blocked and excluded from autonomous agent claiming         |
-
-### Prerequisites
-
-* `git` (when resolving the repository from a Git remote)
-* `gh` authenticated against the target GitHub host with repository issue and label permissions
-* `jq`
-
-### Usage
-
-```bash
-# Preview changes against the repository configured on 'origin'
-./tools/setup --dry-run
-
-# Provision the repository configured on 'origin'
-./tools/setup
-
-# Provision a different Git remote or explicit owner/repo
-./tools/setup --remote upstream
-./tools/setup --repo owner/name
-```
 
 ## `tools/agent-pool` (deprecated)
 
