@@ -208,7 +208,7 @@ If another writer changes the pool during registration, Fabrica preserves unrela
 
 If installation is pending, finish the browser steps, rerun `fabrica onboard` and select the same pool and names. Fabrica reuses saved registrations and rechecks the authenticated bot identities and installation grants, including strict read-only access. [Configure Copilot authentication separately](./operations.md#decoupled-copilot-cli-authentication) before the final pass. Use absolute App key paths and an absolute, dedicated `COPILOT_HOME` or a separate `COPILOT_GITHUB_TOKEN`.
 
-After selection, Fabrica rechecks merged ownership, active protections and the Backlog pin. It reads the pinned issue and checks the table with the [runner's Backlog parser](./adrs/0004-backlog-schema-parser-and-lock-protocol.md). An empty starter table or an isolated malformed row does not block launch. If the issue is unreadable or its table schema is invalid, restore access or repair the table under the [Backlog lock](../tools/README.md#toolsbacklog-lock). Onboarding never rewrites the issue body.
+After selection, Fabrica rechecks merged ownership, active protections and the Backlog pin. It reads the pinned issue and checks the table with the [runner's Backlog parser](./adrs/0004-backlog-schema-parser-and-lock-protocol.md). An empty starter table or an isolated malformed row does not block launch. If the issue is unreadable or its table schema is invalid, restore access or repair the table under the [Backlog lock](#fabrica-backlog-lock). Onboarding never rewrites the issue body.
 
 Fabrica then runs online `doctor` for each selected write App with the merged config, shared read-only App and only the other selected peers. A required failure withholds **all** launch blocks. Fix the reported check and rerun with the same selection. Warnings alone do not block launch.
 
@@ -368,7 +368,32 @@ FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080 \
 
 ### `fabrica backlog`
 
-Backlog inspection and [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) native GitHub work-graph migration helpers.
+Manual Backlog Issue leases and [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) native GitHub work-graph migration helpers.
+
+#### `fabrica backlog lock`
+
+Manage the [ADR 0004](./adrs/0004-backlog-schema-parser-and-lock-protocol.md) `refs/fabrica/locks/backlog` lease, **not** the issue body. Replace `./tools/backlog-lock` with `fabrica backlog lock` or `./tools/cli backlog lock` in source checkouts. The old action aliases still work.
+
+```bash
+fabrica backlog lock status -R example/demo --gh-user operator --json
+fabrica backlog lock acquire -R example/demo --gh-user operator --purpose groom --issue 42 --dry-run
+fabrica backlog lock exec -R example/demo --gh-user operator --purpose decompose -- ./reviewed-edit-script
+```
+
+* `status` reads the current state (`unlocked`, `locked`, `expired`) and reports the holder, SHA and server-clock time remaining for a held lease.
+* `acquire` (alias `lock`) creates an orphan commit and atomically creates the ref. Live contention uses jittered backoff; expired leases are rechecked by SHA after jitter before deletion. Save the returned SHA for this edit.
+* `verify` checks the authenticated holder, live SHA and remaining TTL immediately before a write. GitHub's `Date` and `committer.date` govern expiry, not local state or wall time. Missing clock evidence, insufficient time or changed ownership means **do not write**.
+* `release` (alias `unlock`) deletes only the matching owned ref and removes matching local state. An already absent ref is a no-op.
+* `exec -- <command> [args...]` (alias `with-lock`) acquires, verifies before launch, runs a trusted command directly and attempts SHA-checked release on success, failure, `SIGINT` or `SIGTERM`. It passes the selected `gh` identity and repository, `FABRICA_BACKLOG_LOCK_SHA`, `FABRICA_BACKLOG_LOCK_ID`, `FABRICA_BACKLOG_REPO` and `FABRICA_BACKLOG_STATE_FILE`. Child output is redacted and sent to stderr. The child exit code is propagated; cleanup failure also fails an otherwise successful command. There is no renewal. The child must still [verify immediately before writing and re-read afterward](./operations.md#manual-backlog-edits).
+
+Options:
+
+* `-R, --repo [HOST/]OWNER/REPO` overrides `-r, --remote NAME` (default `origin` in the caller's checkout). Use `--repo` outside Git.
+* `-u, --gh-user LOGIN` or `FABRICA_BACKLOG_GH_USER` selects a stored `gh` profile, overriding ambient tokens. Without a named user, `--use-keyring` selects the active stored profile; otherwise the host's environment token takes precedence over the active profile. Use an account with `Contents: write` and `Issues: write`.
+* `-p, --purpose` accepts `claim`, `outcome`, `release`, `complete` (default), `decompose` (splits) and `groom` (queue maintenance). `-i, --issue N` records a positive issue number. Both appear in the preview and lock commit.
+* `-t, --ttl SECONDS` defaults to 60 (10–300, within the default runner's effective bounds). `--max-attempts N` defaults to 5 on live contention. `--min-remaining-ttl SECONDS` defaults to 10 (0–300). The five-second stale takeover grace is not extra write time.
+* `--state-file PATH` defaults to `<git-common-dir>/fabrica-backlog-lock.json`. Use a dedicated path per concurrent operation and specify it outside a checkout. `-s, --sha SHA` overrides saved state for `verify` and `release`; use the full 40-hex SHA from your acquisition, never one copied from `status`. Existing helper state with matching host, repository and ref is accepted.
+* `-n, --dry-run` previews mutations without modifying GitHub, saving or removing state, or starting the child. `--json` prints one result on stdout; check the exit status before relying on it.
 
 #### `fabrica backlog sync-dependencies`
 
@@ -419,6 +444,7 @@ Each installation must map to one owner and vice versa. Repository IDs and names
 | Variable                           | Description                                                                                                     |
 |------------------------------------|-----------------------------------------------------------------------------------------------------------------|
 | `FABRICA_REPO`                     | Target GitHub repository in `<owner>/<name>` form                                                               |
+| `FABRICA_BACKLOG_GH_USER`          | Stored `gh` profile for manual Backlog leases (overridden by `--gh-user`)                                       |
 | `FABRICA_MODEL`                    | Global Copilot model override across all stages                                                                 |
 | `FABRICA_MODEL_<STAGE>`            | Per-stage Copilot model override (overrides `FABRICA_MODEL` and YAML)                                           |
 | `FABRICA_REASONING_EFFORT`         | Global reasoning-effort override across all stages                                                              |
