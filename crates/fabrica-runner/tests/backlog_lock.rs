@@ -52,6 +52,7 @@ case "$4 $5" in
     respond 200 "{\"sha\":\"$(cat ref)\",\"committer\":{\"date\":\"2026-12-18T00:00:00Z\"},${payload#\{}" ;;
   "DELETE /repos/example/demo/git/refs/fabrica/locks/backlog")
     rm ref
+    if [[ -f delete-race ]]; then respond 422 '{"message":"Reference does not exist"}'; fi
     respond 204 '' ;;
   *) exit 2 ;;
 esac
@@ -242,6 +243,28 @@ fn stale_takeover_waits_until_after_grace_and_uses_a_fresh_commit() {
         fs::read_to_string(f.0.path().join("ref")).unwrap().trim(),
         OTHER
     );
+}
+
+#[test]
+fn missing_ref_on_delete_does_not_abort_stale_takeover_or_release() {
+    let f = Fixture::new();
+    f.run("acquire", &[]);
+    fs::write(f.0.path().join("delete-race"), "").unwrap();
+    let takeover = f
+        .command("acquire")
+        .env("CLOCK", "00:01:06")
+        .env("SHA", OTHER)
+        .args(["--max-attempts", "1"])
+        .output()
+        .unwrap();
+    assert!(takeover.status.success(), "{takeover:?}");
+    assert_eq!(
+        fs::read_to_string(f.0.path().join("ref")).unwrap().trim(),
+        OTHER
+    );
+    assert_eq!(f.run("release", &[])["released"], true);
+    assert!(!f.0.path().join("ref").exists());
+    assert!(!f.0.path().join("state").exists());
 }
 
 #[test]

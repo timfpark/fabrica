@@ -228,7 +228,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
                 .write_git_ref_once("DELETE", &endpoint, None)
                 .await?
             {
-                204 | 404 => {}
+                204 | 404 | 422 => {}
                 status_code => {
                     return Err(GhError::ApiStatus {
                         status_code,
