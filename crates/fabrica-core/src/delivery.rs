@@ -109,6 +109,7 @@ pub struct DeliveryMerge {
 pub struct DeliveryPr {
     pub repo: String,
     pub pr: AgentPullRequest,
+    pub created_at: DateTime<Utc>,
     pub head_repo: Option<String>,
     pub base_sha: String,
     /// Only `merged` plus GitHub's `mergedAt` and `mergeCommit`, never a queue candidate.

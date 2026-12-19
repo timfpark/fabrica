@@ -1916,7 +1916,7 @@ impl<E: GhExecutor> GhClient<E> {
         )))
     }
 
-    pub(crate) async fn list_decomposition_candidates(
+    pub(crate) async fn list_issues_updated_since(
         &self,
         repo: &str,
         posted: DateTime<Utc>,
@@ -5874,6 +5874,32 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn delegated_followup_does_not_retry_an_ambiguous_issue_creation() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let client = Arc::new(check_client(vec![pr_rejected(502, "lost response")]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        assert!(
+            adapter
+                .create_issue_once(
+                    "example/demo",
+                    "Follow-up",
+                    "Evidence",
+                    &["needs-triage".into()],
+                    &["owner".into()]
+                )
+                .await
+                .is_err()
+        );
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body = check_body(&calls[0]);
+        assert_eq!(body["assignees"], serde_json::json!(["owner"]));
+        assert_eq!(body["labels"], serde_json::json!(["needs-triage"]));
+    }
+
+    #[tokio::test]
     async fn decomposition_scans_all_issue_pages_and_never_replays_ambiguous_creates() {
         use crate::agent_adapter::GitHubAgentAdapter;
         use fabrica_core::agent::GitHubAgentPort;
@@ -5892,7 +5918,7 @@ X-RateLimit-Remaining: 4990\r\n\
         ]));
         let adapter = GitHubAgentAdapter::new(client.clone());
         let issues = adapter
-            .list_decomposition_candidates("example/demo", DateTime::UNIX_EPOCH)
+            .list_issues_updated_since("example/demo", DateTime::UNIX_EPOCH)
             .await
             .unwrap();
         assert_eq!(issues.len(), 1);

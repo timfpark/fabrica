@@ -138,6 +138,12 @@ impl<'a> StageRuntime<'a> {
 }
 
 impl StageAttempts<'_> {
+    pub async fn run_once(mut self) -> StageAttemptOutcome {
+        self.transient = MAX_TRANSIENT_STAGE_RETRIES;
+        self.timeout = MAX_READONLY_TIMEOUT_RETRIES;
+        self.run().await
+    }
+
     pub async fn run(mut self) -> StageAttemptOutcome {
         loop {
             match self.attempt().await {

@@ -189,7 +189,7 @@ impl IssueAgentRunner {
         let candidates = self
             .ports
             .github
-            .list_decomposition_candidates(repo, split.posted)
+            .list_issues_updated_since(repo, split.posted)
             .await?;
         let mut numbers = BTreeMap::new();
         let mut children = Vec::new();

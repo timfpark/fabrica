@@ -174,7 +174,7 @@ pub(super) fn pr() -> Value {
         "assignees":{"totalCount":0,"nodes":[]},
         "closingIssuesReferences":{"totalCount":1,"pageInfo":{"hasNextPage":false},
             "nodes":[{"number":22,"repository":{"nameWithOwner":REPO}}]},
-        "merged":false,"mergedAt":null,"mergeCommit":null,
+        "createdAt":AT,"merged":false,"mergedAt":null,"mergeCommit":null,
         "autoMergeRequest":null,"mergeQueueEntry":null,
         "timelineItems":{"updatedAt":AT,"pageCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}
     })

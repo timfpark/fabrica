@@ -187,6 +187,7 @@ pub(super) struct FakeGitHubState {
     pub(super) triage: VecDeque<Result<Option<TriageObservation>, AgentPortError>>,
     pub(super) triage_delay: Duration,
     pub(super) followup_work: Option<Result<Vec<AgentIssue>, AgentPortError>>,
+    pub(super) interrupt_followup_post: bool,
     pub(super) delivery_pr: Option<fabrica_core::delivery::DeliveryPr>,
     pub(super) last_reopen: Option<fabrica_core::delivery::IssueReopen>,
     pub(super) ignore_close: bool,
@@ -408,6 +409,7 @@ impl GitHubAgentPort for FakeGitHub {
                 .cloned()
                 .unwrap_or_else(|| DeliveryPr {
                     repo: repo.into(),
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap(),
                     head_repo: Some(repo.into()),
                     pr: pr.clone(),
                     base_sha: "b".repeat(40),
@@ -1612,6 +1614,7 @@ impl GitHubAgentPort for FakeGitHub {
                 pr_number,
                 DeliveryPr {
                     repo: repo.into(),
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap(),
                     head_repo: Some(repo.into()),
                     pr,
                     base_sha: "b".repeat(40),
@@ -1663,7 +1666,7 @@ impl GitHubAgentPort for FakeGitHub {
         })
     }
 
-    fn list_decomposition_candidates<'a>(
+    fn list_issues_updated_since<'a>(
         &'a self,
         _: &'a str,
         _: DateTime<Utc>,
@@ -1699,6 +1702,33 @@ impl GitHubAgentPort for FakeGitHub {
             }
             state.links.push(link);
             Ok(())
+        })
+    }
+
+    fn create_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+        Box::pin(async move {
+            let created = self
+                .create_issue(repo, title, body, labels, assignees)
+                .await?;
+            let mut issue = base_issue(created.number, &[], &[]);
+            issue.author = Some(Actor::human("agent-alpha"));
+            issue.body = body.into();
+            let interrupted = {
+                let mut state = self.0.lock().unwrap();
+                state.issues.insert(created.number, issue);
+                state.interrupt_followup_post
+            };
+            if interrupted {
+                std::future::pending::<()>().await;
+            }
+            Ok(created)
         })
     }
 
@@ -2028,6 +2058,7 @@ pub(super) struct FakeGitWorkspace {
     pub(super) prompt_overrides: Mutex<PromptOverrides>,
     pub(super) live_worktrees: Arc<AtomicUsize>,
     pub(super) fail_detached_cleanup: AtomicBool,
+    pub(super) fail_readiness: AtomicBool,
     pub(super) branch_probes: Mutex<Vec<String>>,
     pub(super) deleted_branches: Mutex<Vec<(String, String)>>,
     pub(super) delete_failure_tips: Mutex<VecDeque<Option<String>>>,
@@ -2060,6 +2091,7 @@ impl FakeGitWorkspace {
             prompt_overrides: Mutex::new(PromptOverrides::default()),
             live_worktrees: Arc::new(AtomicUsize::new(0)),
             fail_detached_cleanup: AtomicBool::new(false),
+            fail_readiness: AtomicBool::new(false),
             branch_probes: Mutex::new(Vec::new()),
             deleted_branches: Mutex::new(Vec::new()),
             delete_failure_tips: Mutex::new(VecDeque::new()),
@@ -2168,6 +2200,9 @@ impl GitWorkspacePort for FakeGitWorkspace {
         &self,
         label: &str,
     ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+        if self.fail_readiness.load(Ordering::SeqCst) {
+            return Err(AgentPortError::Git("checkout failed".into()));
+        }
         let mut lease = FakeWorktreeLease::new(
             PathBuf::from(format!("/tmp/fake-wt/{label}")),
             "a".repeat(40),
@@ -2257,6 +2292,15 @@ impl GitWorkspacePort for FakeGitWorkspace {
             Some(remote_branch.to_string()),
             self.live_worktrees.clone(),
         )))
+    }
+
+    fn recover_pr_diff(
+        &self,
+        _pr_number: u64,
+        _target_sha: &str,
+        _head_sha: &str,
+    ) -> Result<PrDiffSnapshot, AgentPortError> {
+        Ok(self.pr_diff.lock().unwrap().clone())
     }
 
     fn compute_pr_diff(

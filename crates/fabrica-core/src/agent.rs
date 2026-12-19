@@ -2246,8 +2246,8 @@ pub trait GitHubAgentPort: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
-    /// Uncached issues (including closed issues) updated since the proposal was posted.
-    fn list_decomposition_candidates<'a>(
+    /// Uncached issues (including closed issues) updated since the given time.
+    fn list_issues_updated_since<'a>(
         &'a self,
         repo: &'a str,
         posted: DateTime<Utc>,
@@ -2271,6 +2271,16 @@ pub trait GitHubAgentPort: Send + Sync {
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
     fn create_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
+
+    /// Do not retry a potentially successful POST after an ambiguous response.
+    fn create_issue_once<'a>(
         &'a self,
         repo: &'a str,
         title: &'a str,
@@ -2490,6 +2500,14 @@ pub trait GitWorkspacePort: Send + Sync {
         &self,
         workdir: &Path,
         base_branch: &str,
+        head_sha: &str,
+    ) -> Result<PrDiffSnapshot, AgentPortError>;
+
+    /// Full original PR evidence from the verified delivery SHAs, independent of live refs.
+    fn recover_pr_diff(
+        &self,
+        pr_number: u64,
+        target_sha: &str,
         head_sha: &str,
     ) -> Result<PrDiffSnapshot, AgentPortError>;
 

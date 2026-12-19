@@ -49,7 +49,13 @@ Check `delivery.recovery` in the author's logs against the PR timeline. `update`
 
 `completion` means the author verified the merged PR, target, original head and actual merge commit, then confirmed the issue and Backlog state. No feature checkout or Backlog row is required. Compare `pr.merged` with GitHub's merge time and commit, not a queue group SHA. Repeated observations share an event ID and the original issue trace. With `merge.delete_branch` enabled, an absent branch needs no action. The runner leaves changed heads and branches in use by another PR alone.
 
-Stage 6 requires a unique closing reference. It closes an open issue only after checking for a reopening and verifies `CLOSED` with `COMPLETED` or a legacy null reason. Inspect conflicting dispositions before releasing a `needs-human` hold. On `backlog_unverified`, check the diagnostic on the issue and the remaining prerequisites. Tier 3 can repair the table without consuming the author's checkpoint. Recovered merges stop before Stage 7 and retain `fabrica:pending`; neither a repaired row nor a synthetic telemetry event means follow-up ran.
+Stage 6 requires a unique closing reference. It closes an open issue only after checking for a reopening and verifies `CLOSED` with `COMPLETED` or a legacy null reason. Inspect conflicting dispositions before releasing a `needs-human` hold. On `backlog_unverified`, check the diagnostic on the issue and the remaining prerequisites. Neither Tier 3 table repair nor synthetic telemetry milestones start or suppress Stage 7.
+
+After a confirmed delegated merge, the author records and verifies `followup` before starting a fresh read-only session. The diff uses the original target and PR head, not the current default branch or a queue group. The author restores the issue discussion, reviews, threads, PR conversation and credit history even if the feature branch and Backlog row are gone. Direct merges keep their normal follow-up flow.
+
+If recovery finds `followup` without `done`, **do not rerun discovery**. Check the closed parent and `followup.failed` for possible partial filings. Compare issues by the PR author, including closed issues, against the parent, PR and actual merge SHA in **Follow-up Metadata**. Verify manually if the lookup was incomplete. Interrupted discovery, unavailable evidence and failed sessions produce `completed_followup_skipped`, not a measured zero.
+
+Verify `issue.completed` after the outcome, then `done` in the PR conversation before `fabrica:pending` disappears. After `done` the author only finishes index cleanup. A crash before `done` can repeat the completion event with the same UUID for that repository, PR, merge SHA and event name. Telemetry is best effort, not a receipt. No new provisioning is required.
 
 ### Upgrade an existing repository
 

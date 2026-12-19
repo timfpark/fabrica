@@ -58,7 +58,7 @@ const QUEUE: &str = "mergeQueueEntry {
 }";
 
 pub(super) const PR_FIELDS: &str = "
-    id number state title body isDraft author { __typename login }
+    id number state title body createdAt isDraft author { __typename login }
     headRepository { nameWithOwner } headRefName headRefOid baseRefName baseRefOid
     labels(first: 100) { totalCount nodes { name } }
     assignees(first: 100) { totalCount nodes { login } }
@@ -554,6 +554,7 @@ pub(super) fn parse_pr(
     }
     Ok(DeliveryPr {
         repo: repo.to_owned(),
+        created_at: time(&pr["createdAt"])?,
         pr: AgentPullRequest {
             number,
             node_id: Some(text(&pr["id"])?),

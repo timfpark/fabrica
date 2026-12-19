@@ -360,6 +360,21 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
+    fn recover_pr_diff(
+        &self,
+        pr_number: u64,
+        target_sha: &str,
+        head_sha: &str,
+    ) -> Result<PrDiffSnapshot, AgentPortError> {
+        let token = self.resolve_token()?;
+        for sha in [head_sha, target_sha] {
+            ensure_pr_commit(&self.repo_root, pr_number, sha, "", token.as_ref())
+                .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        }
+        crate::worktree::diff_against(&self.repo_root, target_sha, head_sha)
+            .map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
     fn current_head_sha(&self, workdir: &Path) -> Result<String, AgentPortError> {
         current_head_sha(workdir).map_err(|e| AgentPortError::Git(e.to_string()))
     }
@@ -662,6 +677,30 @@ mod tests {
         git(&repo, &["add", "README.md"]);
         assert!(!adapter.is_working_tree_clean(&repo).unwrap());
         assert!(adapter.is_working_tree_clean(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn recovered_diff_uses_original_pr_even_after_an_unrelated_landing() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "trunk");
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let seed = tmp.path().join("target-seed");
+        std::fs::write(seed.join("change"), "original\n").unwrap();
+        git(&seed, &["add", "change"]);
+        git(&seed, &["commit", "-m", "feat: original"]);
+        let head = git(&seed, &["rev-parse", "HEAD"]);
+        git(&seed, &["push", "origin", "HEAD:refs/pull/12/head"]);
+        std::fs::write(seed.join("unrelated"), "other PR\n").unwrap();
+        git(&seed, &["add", "unrelated"]);
+        git(&seed, &["commit", "-m", "feat: other PR"]);
+        git(&seed, &["push", "origin", "trunk"]);
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager).with_default_branch("trunk");
+        let diff = adapter.recover_pr_diff(12, &base, &head).unwrap();
+        assert_eq!(diff.changed_files, ["change"]);
+        assert!(diff.unified_diff.contains("+original"));
+        assert!(!diff.unified_diff.contains("other PR"));
+        assert!(adapter.recover_pr_diff(12, &base, &"f".repeat(40)).is_err());
     }
 
     #[test]
