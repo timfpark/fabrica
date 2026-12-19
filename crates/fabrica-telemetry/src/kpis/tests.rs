@@ -94,6 +94,7 @@ impl LifecycleSpy {
             range: range.clone(),
             statuses: vec![IssueLifecycleStatus::Merged],
             role,
+            ..Default::default()
         };
         let live = IssuesQuery {
             range: TimeRangeQuery {
@@ -108,6 +109,7 @@ impl LifecycleSpy {
                 IssueLifecycleStatus::Escalated,
             ],
             role,
+            ..Default::default()
         };
         let mut capacity = live.clone();
         capacity.range.agent = None;

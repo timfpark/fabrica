@@ -5,6 +5,7 @@ use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{
     DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId,
 };
+pub use fabrica_core::telemetry_api::IssuesCursor;
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, ExecutionBaselineRecord,
@@ -45,28 +46,6 @@ impl EventsCursor {
             .map_err(|e| TelemetryStoreError::Validation(format!("invalid events cursor: {e}")))?;
         serde_json::from_slice(&bytes)
             .map_err(|e| TelemetryStoreError::Validation(format!("invalid events cursor: {e}")))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssuesCursor {
-    pub updated_at: DateTime<Utc>,
-    pub repo: String,
-    pub issue_number: i64,
-}
-
-impl IssuesCursor {
-    pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).unwrap_or_default();
-        URL_SAFE_NO_PAD.encode(json)
-    }
-
-    pub fn decode(raw: &str) -> Result<Self, TelemetryStoreError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(raw.trim())
-            .map_err(|e| TelemetryStoreError::Validation(format!("invalid issues cursor: {e}")))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| TelemetryStoreError::Validation(format!("invalid issues cursor: {e}")))
     }
 }
 
@@ -1179,18 +1158,6 @@ pub fn decode_events_cursor(
         .transpose()
 }
 
-/// Decodes an optional issues cursor from [`PaginationQuery`].
-pub fn decode_issues_cursor(
-    pagination: &PaginationQuery,
-) -> Result<Option<IssuesCursor>, TelemetryStoreError> {
-    pagination
-        .cursor
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(IssuesCursor::decode)
-        .transpose()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,8 +1186,22 @@ mod tests {
             repo: "octo/demo".to_string(),
             issue_number: 49,
         };
-        let encoded_issue = issue_cur.encode();
-        assert_eq!(IssuesCursor::decode(&encoded_issue).unwrap(), issue_cur);
+        let legacy = URL_SAFE_NO_PAD.encode(
+            br#"{"updated_at":"2026-12-11T12:34:56Z","repo":"octo/demo","issue_number":49}"#,
+        );
+        let pagination = PaginationQuery {
+            cursor: Some(legacy),
+            limit: None,
+        };
+        assert_eq!(
+            IssuesQuery::default()
+                .decode_cursor(
+                    &pagination,
+                    fabrica_core::telemetry_api::LegacyIssuesCursor::Base64Json
+                )
+                .unwrap(),
+            Some(issue_cur)
+        );
     }
 
     #[test]
@@ -1252,6 +1233,7 @@ mod tests {
             },
             statuses: vec![IssueLifecycleStatus::Merged],
             role: Some(AgentRoleFilter::Reviewer),
+            ..Default::default()
         };
         let cursor = IssuesCursor {
             updated_at: dt("2026-12-10T00:00:00Z"),
@@ -1281,8 +1263,8 @@ mod tests {
                 agent: Some("fabrica-agent-1".to_string()),
                 ..Default::default()
             },
-            statuses: Vec::new(),
             role: Some(AgentRoleFilter::Author),
+            ..Default::default()
         };
         let author_qb = build_list_issue_lifecycles_query(&author_query, None, 50, None);
         let author_sql = author_qb.sql();
@@ -1299,8 +1281,8 @@ mod tests {
                     agent: Some("fabrica-agent-1".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role,
+                ..Default::default()
             };
             let any_qb = build_list_issue_lifecycles_query(&any_query, None, 25, None);
             let any_sql = any_qb.sql();

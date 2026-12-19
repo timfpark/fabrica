@@ -41,3 +41,4 @@ estimated_reading_time: 1
   * `list_events_for_work_items` pairs each PR, issue trace, or issue lookup with its repository. Migration `0009` adds partial PR and issue indexes alongside the existing trace index.
   * `list_github_work_events` uses `json_each` to batch original issue and PR numbers in one repository, including PR merges recorded on issue timelines, for [work-level escalations](../fabrica-telemetry/README.md#work-level-escalations).
   * `list_issue_lifecycles_scoped` binds outstanding `(repo, issue_number)` pairs as one JSON array to filter before pagination without a parameter per issue.
+  * [Issue pagination](../fabrica-telemetry/README.md#issue-pagination) converts the shared cursor timestamp back to fixed-width UTC text for the indexed nanosecond comparison.

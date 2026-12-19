@@ -3262,6 +3262,55 @@ describe("KpisPage (/kpis)", () => {
     expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
   });
 
+  it("updates completion metrics without replacing capacity while a live read is in flight", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", StubEventSource);
+    let resolveLive!: (response: Response) => void;
+    let summaries = 0;
+    stubKpisFetch({
+      kpis: () => {
+        summaries += 1;
+        return Response.json(
+          makeKpisSummary({
+            merged_prs: summaries,
+            conwip_capacity: aggregateCapacity(summaries === 1 ? 4 : 2),
+          }),
+        );
+      },
+      conwip: () =>
+        new Promise<Response>((resolve) => {
+          resolveLive = resolve;
+        }),
+    });
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      const stream = StubEventSource.instances[0]!;
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "45",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      stream.emitNamedEvent(SSE_EVENT_TELEMETRY_EVENT, {
+        seq: 1,
+        record: { event: "issue.completed", repo: "timfpark/fabrica" },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("2");
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+    await act(async () => {
+      resolveLive(Response.json(aggregateCapacity(6)));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("6 / 8");
+  });
+
   it("does not restore capacity from a late completion summary after a live 404", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("EventSource", StubEventSource);

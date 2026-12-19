@@ -49,6 +49,8 @@ use uuid::Uuid;
 mod active_throughput;
 #[path = "store_conformance/activity_spend.rs"]
 mod activity_spend;
+#[path = "store_conformance/issues_cursor.rs"]
+mod issues_cursor;
 #[path = "store_conformance/merge_ci.rs"]
 mod merge_ci;
 #[path = "store_conformance/requirement_cost.rs"]
@@ -1018,8 +1020,8 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1046,8 +1048,8 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Author),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1064,8 +1066,8 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Reviewer),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -2191,7 +2193,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     ..Default::default()
                 },
                 statuses: vec![IssueLifecycleStatus::Escalated],
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -2217,7 +2219,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
             IssueLifecycleStatus::AwaitingReview,
             IssueLifecycleStatus::InProgress,
         ],
-        role: None,
+        ..Default::default()
     };
     let mut in_flight_nums = Vec::new();
     let mut sf_cursor = None;
@@ -2255,6 +2257,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     IssueLifecycleStatus::Escalated,
                 ],
                 role: Some(AgentRoleFilter::Reviewer),
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -3316,7 +3319,7 @@ async fn run_option_a_phase_rework_conformance_suite<S: TelemetryStore + 'static
                     ..Default::default()
                 },
                 statuses: vec![IssueLifecycleStatus::Merged],
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -4289,8 +4292,8 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
                         from: Some(from),
                         to: Some(to),
                     },
-                    statuses: Vec::new(),
                     role,
+                    ..Default::default()
                 },
                 &PaginationQuery::default(),
             )
@@ -4797,6 +4800,7 @@ async fn escalation_conformance(store: Arc<dyn TelemetryStore>) -> EscalationSna
         },
         statuses: vec![IssueLifecycleStatus::InProgress, IssueLifecycleStatus::Open],
         role: Some(AgentRoleFilter::Reviewer),
+        ..Default::default()
     };
     let reviewed = service
         .list_issues_with_escalation(&scoped, &page, outstanding)

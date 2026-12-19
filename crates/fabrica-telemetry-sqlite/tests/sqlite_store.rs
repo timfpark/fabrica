@@ -1599,8 +1599,7 @@ async fn migration_0004_phase_rework_subtotals_upgrades_v3_lifecycle_rows() {
                     repo: Some("octo/alpha".to_string()),
                     ..Default::default()
                 },
-                statuses: Vec::new(),
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )
@@ -1699,7 +1698,7 @@ async fn migration_0005_issue_lifecycle_recency_indexes_upgrades_v4_db() {
                     ..Default::default()
                 },
                 statuses: vec![IssueLifecycleStatus::Merged],
-                role: None,
+                ..Default::default()
             },
             &PaginationQuery::default(),
         )

@@ -32,6 +32,7 @@ estimated_reading_time: 1
   * `GET /v1/fleet/escalations` pages confirmed outstanding summaries for one repository and triggering agent without enlarging Fleet frames.
 * Hosts `tests/store_conformance.rs`, including ADR 0017 topology and [work-level escalation](../fabrica-telemetry/README.md#work-level-escalations) parity checks against the in-memory reference, SQLite, and PostgreSQL (when `FABRICA_TEST_POSTGRES_URL` is set), plus SQLite restart, fresh-schema and upgrade tests.
   * Topology backfill checks cover mixed issue and run pages, empty projections, repository isolation, stale writes and resuming after a SQLite restart.
+  * [Issue pagination](../fabrica-telemetry/README.md#issue-pagination) checks cover filtered traversal across timestamp ties and repositories, cursor parity, legacy continuation and invalid input.
   * [Delivery cost](../fabrica-telemetry/README.md#delivery-costs) checks cover cross-window work, human merges, peer models, nested retries, replay, incomplete usage and late evidence.
   * [Activity spend](../fabrica-telemetry/README.md#activity-spend) checks reconcile completion charges to period spend and cover cancellation, superseded parents, retries, handoffs, late merges and post-merge work.
   * `store_conformance/webhooks.rs` checks ADR 0024 receipt races, retries and retention across the same stores, plus SQL upgrade, rollback, stored fields and worker restart after commit, fact writes and lifecycle publication.

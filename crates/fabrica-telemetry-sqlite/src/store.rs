@@ -1,9 +1,8 @@
 use crate::convert::{
-    agent_role_to_str, decode_lifecycle_cursor, encode_lifecycle_cursor, format_ts, i64_to_u32,
-    i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u32,
-    opt_i64_to_u64, opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role,
-    str_to_lifecycle_status, str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow,
-    u64_to_i64,
+    agent_role_to_str, format_ts, i64_to_u32, i64_to_u64, lifecycle_status_to_str,
+    log_level_to_str, metric_kind_to_str, opt_i64_to_u32, opt_i64_to_u64, opt_u64_to_i64,
+    parse_opt_ts, parse_ts, str_to_agent_role, str_to_lifecycle_status, str_to_log_level,
+    str_to_runner_state, str_to_stage, str_to_workflow, u64_to_i64,
 };
 use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
@@ -20,11 +19,12 @@ use fabrica_core::telemetry_api::{
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
     ExecutionBaselineRecord, GitHubSweepCheckpoint, GitHubTimelineBatch, GitHubTimelineTarget,
     IngestEventsOutcome, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineRepairKey,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyProjectionPage, TopologyQuery, TopologyWrite,
-    UnitTopologyProjection, derive_issue_participant, normalize_issue_lifecycle_statuses,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesCursor, IssuesListResponse, IssuesQuery,
+    LegacyIssuesCursor, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, TimelineRepairKey, TopologyBackfillUnit, TopologyEventUnit,
+    TopologyProjectionPage, TopologyQuery, TopologyWrite, UnitTopologyProjection,
+    derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use fabrica_core::webhook::{
     MAX_PENDING_WEBHOOKS, PendingWebhook, WebhookDelivery, WebhookDeliveryKey, WebhookInsert,
@@ -784,7 +784,7 @@ fn build_list_events_for_work_items_sql(
 /// Extracted so unit tests can inspect the exact production query via `EXPLAIN QUERY PLAN`.
 fn build_list_issue_lifecycles_sql(
     query: &IssuesQuery,
-    cursor: Option<&(String, String, i64)>,
+    cursor: Option<&IssuesCursor>,
     fetch_limit: i64,
     keys_json: Option<String>,
 ) -> (String, Vec<SqlValue>) {
@@ -884,12 +884,12 @@ fn build_list_issue_lifecycles_sql(
             }
         }
     }
-    if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
-        values.push(SqlValue::Text(cur_ts.clone()));
+    if let Some(cursor) = cursor {
+        values.push(SqlValue::Text(format_ts(cursor.updated_at)));
         let ts_idx = values.len();
-        values.push(SqlValue::Text(cur_repo.clone()));
+        values.push(SqlValue::Text(cursor.repo.clone()));
         let repo_idx = values.len();
-        values.push(SqlValue::Integer(*cur_issue));
+        values.push(SqlValue::Integer(cursor.issue_number));
         let issue_idx = values.len();
         let _ = write!(
             sql,
@@ -2322,14 +2322,10 @@ impl TelemetryStore for SqliteTelemetryStore {
         let query = query.clone();
         let pagination = pagination.clone();
         Box::pin(async move {
+            let cursor = query.decode_cursor(&pagination, LegacyIssuesCursor::Delimited)?;
             if pagination.limit == Some(0) {
                 return Ok(IssuesListResponse::default());
             }
-            let cursor = pagination
-                .cursor
-                .as_deref()
-                .map(decode_lifecycle_cursor)
-                .transpose()?;
             let limit = effective_page_limit(pagination.limit);
             let keys_json = keys
                 .map(serde_json::to_string)
@@ -2365,22 +2361,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     issues.push(decode_issue_lifecycle_row(row)?);
                 }
 
-                let has_more = issues.len() > limit;
-                if has_more {
-                    issues.truncate(limit);
-                }
-                let next_cursor = if has_more {
-                    issues.last().map(|i| {
-                        encode_lifecycle_cursor(i.effective_recency_at(), &i.repo, i.issue_number)
-                    })
-                } else {
-                    None
-                };
-
-                Ok(IssuesListResponse {
-                    issues,
-                    next_cursor,
-                })
+                query.finish_page(issues, limit)
             })
             .await
         })
@@ -3515,7 +3496,7 @@ mod tests {
         struct PlanCase<'a> {
             label: &'a str,
             query: IssuesQuery,
-            cursor: Option<&'a (String, String, i64)>,
+            cursor: Option<&'a IssuesCursor>,
             expected_indexes: &'a [&'a str],
             allow_temp_sort: bool,
         }
@@ -3530,15 +3511,13 @@ mod tests {
         let to = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
             .expect("to")
             .to_utc();
-        let cursor = (
-            format_ts(
-                DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
-                    .expect("cursor")
-                    .to_utc(),
-            ),
-            "octo/alpha".to_string(),
-            20i64,
-        );
+        let cursor = IssuesCursor {
+            updated_at: DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
+                .expect("cursor")
+                .to_utc(),
+            repo: "octo/alpha".to_string(),
+            issue_number: 20,
+        };
 
         let cases = vec![
             PlanCase {
