@@ -226,7 +226,18 @@ impl<E: GhExecutor> GhClient<E> {
         &self,
         repo: &str,
         query: &str,
+        variables: Value,
+    ) -> Result<Value, GhError> {
+        self.repository_query_with_optional_issues(repo, query, variables, &[])
+            .await
+    }
+
+    pub(super) async fn repository_query_with_optional_issues(
+        &self,
+        repo: &str,
+        query: &str,
         mut variables: Value,
+        issue_aliases: &[&str],
     ) -> Result<Value, GhError> {
         let (owner, name) = repo.split_once('/').ok_or_else(incomplete)?;
         variables["owner"] = json!(owner);
@@ -249,6 +260,14 @@ impl<E: GhExecutor> GhClient<E> {
                 message: "delivery read rate limited".into(),
             });
         }
+        response.errors.retain(|error| {
+            !error.missing_repository_alias().is_some_and(|alias| {
+                issue_aliases.contains(&alias)
+                    && response.data["repository"]
+                        .get(alias)
+                        .is_some_and(Value::is_null)
+            })
+        });
         if !response.errors.is_empty() {
             return Err(self.graphql_error(&response.errors, "delivery read"));
         }

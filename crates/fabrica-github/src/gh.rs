@@ -57,6 +57,11 @@ pub const DEFAULT_MAX_PAGINATION_PAGES: usize = 50;
 /// Maximum number of issue/PR aliases requested in a single GraphQL batch query.
 pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
 
+fn queryable_issue_number(number: u64) -> bool {
+    // GitHub's GraphQL Int is signed 32-bit, and issue numbers start at one.
+    number > 0 && i32::try_from(number).is_ok()
+}
+
 const CLOSING_ISSUES_BATCH_SIZE: usize = 20;
 const CLOSING_ISSUES_FIELD: &str = "closingIssuesReferences(first: 100) {
     totalCount pageInfo { hasNextPage } nodes { number repository { nameWithOwner } }
@@ -761,6 +766,14 @@ struct GraphqlErrorItem {
 }
 
 impl GraphqlErrorItem {
+    fn missing_repository_alias(&self) -> Option<&str> {
+        if self.error_type.as_deref() == Some("NOT_FOUND") && self.path.len() == 2 {
+            self.repository_alias()
+        } else {
+            None
+        }
+    }
+
     fn repository_alias(&self) -> Option<&str> {
         match self.path.as_slice() {
             [root, alias, ..] if root == "repository" => alias.as_str(),
@@ -1992,9 +2005,9 @@ impl<E: GhExecutor> GhClient<E> {
         let mut results = HashMap::with_capacity(unique.len());
         let mut queryable = Vec::with_capacity(unique.len());
         for num in unique {
-            // GitHub GraphQL `Int` is a signed 32-bit positive issue number; out-of-range
-            // numbers cannot exist and would cause a GraphQL input validation error.
-            if num == 0 || i32::try_from(num).is_err() {
+            if queryable_issue_number(num) {
+                queryable.push(num);
+            } else {
                 results.insert(
                     num,
                     HydratedIssueState {
@@ -2002,8 +2015,6 @@ impl<E: GhExecutor> GhClient<E> {
                         blocked_by: None,
                     },
                 );
-            } else {
-                queryable.push(num);
             }
         }
 
@@ -2049,13 +2060,8 @@ impl<E: GhExecutor> GhClient<E> {
                 .errors
                 .iter()
                 .filter(|err| {
-                    let is_item_not_found = err.error_type.as_deref() == Some("NOT_FOUND")
-                        && err.path.len() == 2
-                        && err.path[0].as_str() == Some("repository")
-                        && err.path[1]
-                            .as_str()
-                            .is_some_and(|alias| alias_set.contains(alias));
-                    !is_item_not_found
+                    !err.missing_repository_alias()
+                        .is_some_and(|alias| alias_set.contains(alias))
                 })
                 .collect();
 

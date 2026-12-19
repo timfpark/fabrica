@@ -18,9 +18,16 @@ fn backlog(rows: &str) -> GhCommandOutput {
 }
 
 fn repository(fields: Value) -> GhCommandOutput {
+    repository_with_errors(fields, &[])
+}
+
+fn repository_with_errors(fields: Value, errors: &[Value]) -> GhCommandOutput {
     let mut data = fields;
     data["nameWithOwner"] = json!(REPO);
-    http_200_with_headers("", &json!({"data":{"repository":data}}).to_string())
+    http_200_with_headers(
+        "",
+        &json!({"data":{"repository":data},"errors":errors}).to_string(),
+    )
 }
 
 fn inventory(prs: &[Value]) -> GhCommandOutput {
@@ -144,6 +151,69 @@ async fn merge_releases_only_direct_otherwise_eligible_rows_in_a_diamond() {
             }));
             assert!(reason.contains(&"a".repeat(40)));
         }
+    }
+}
+
+#[tokio::test]
+async fn missing_issues_preserve_live_siblings_and_skip_out_of_range_prerequisites() {
+    let rows = "\
+| 2 | #2 Work | | | | None |
+| 5 | #5 Work | | | | #6, #2147483648 |
+| 6 | #6 Work | | | | None |
+| 2147483648 | #2147483648 Work | | | | #2, #2147483649 |
+";
+    let client = check_client(vec![
+        backlog(rows),
+        inventory(&[]),
+        repository_with_errors(
+            json!({"i2":issue(2,&[]),"i5":issue(5,&[]),"i6":null}),
+            &[json!({"type":"NOT_FOUND","path":["repository","i6"],
+                "message":"Could not resolve to an issue or pull request with the number of 6."})],
+        ),
+    ]);
+    let result = report(&client, 4).await;
+    assert_eq!(result["eligible"], json!([2]));
+    assert_eq!(result["first_eligible_rank"], 1);
+    assert!(result["eligible_count"].is_null());
+    assert_eq!(
+        result["rows"][1]["reasons"],
+        json!(["#6: missing_issue", "#2147483648: missing_issue"])
+    );
+    assert!(result["rows"][2].to_string().contains("missing"));
+    assert_eq!(result["rows"][3]["open_prerequisites"], json!([2]));
+    let calls = client.executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(!calls[2].input_body.as_ref().unwrap().contains("2147483648"));
+}
+
+#[tokio::test]
+async fn capacity_rejects_errors_outside_missing_batch_items() {
+    for error in [
+        json!({"type":"NOT_FOUND","path":["repository","i2"]}),
+        json!({"type":"NOT_FOUND","path":["repository","i7"]}),
+        json!({"type":"NOT_FOUND","path":["repository","i6","labels"]}),
+        json!({"type":"FORBIDDEN","path":["repository","i6"]}),
+        json!({"type":"RATE_LIMITED","path":["repository","i6"]}),
+    ] {
+        let client = check_client(vec![
+            backlog("| 2 | #2 Work | | | | None |\n| 6 | #6 Work | | | | None |\n"),
+            inventory(&[]),
+            repository_with_errors(
+                json!({"i2":issue(2,&[]),"i6":null,"i7":null}),
+                &[
+                    json!({"type":"NOT_FOUND","path":["repository","i6"]}),
+                    error,
+                ],
+            ),
+        ]);
+        let result = report(&client, 2).await;
+        assert_eq!(result["eligible"], json!([]));
+        assert!(
+            result["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("evidence incomplete")
+        );
     }
 }
 

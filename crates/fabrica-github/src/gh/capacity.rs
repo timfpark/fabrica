@@ -1,7 +1,10 @@
 //! Bounded, one-shot evidence for the Markdown backlog capacity report.
 
 use super::pending::{PR_FIELDS, issue_state, nodes, parse_pr, text};
-use super::{CLOSING_ISSUES_FIELD, GhClient, GhError, GhExecutor, ISSUE_STATE_BATCH_CHUNK_SIZE};
+use super::{
+    CLOSING_ISSUES_FIELD, GhClient, GhError, GhExecutor, ISSUE_STATE_BATCH_CHUNK_SIZE,
+    queryable_issue_number,
+};
 use fabrica_core::agent::{AgentIssue, AgentPullRequest, extract_pr_linked_issues};
 use fabrica_core::backlog::{
     BacklogDocument, DependencySource, LiveIssueState, parse_backlog_document,
@@ -211,28 +214,39 @@ impl<E: GhExecutor> GhClient<E> {
             let batch: Vec<_> = pending
                 .iter()
                 .take(ISSUE_STATE_BATCH_CHUNK_SIZE)
-                .copied()
+                .map(|&n| (n, queryable_issue_number(n).then(|| format!("i{n}"))))
                 .collect();
             let mut query = String::from(
                 "query CapacityIssues($owner: String!, $name: String!) {
                 repository(owner: $owner, name: $name) { nameWithOwner\n",
             );
-            for n in &batch {
+            let mut aliases = Vec::new();
+            for (n, alias) in &batch {
+                let Some(alias) = alias else { continue };
+                aliases.push(alias.as_str());
                 let _ = writeln!(
                     query,
-                    "i{n}: issueOrPullRequest(number: {n}) {{
+                    "{alias}: issueOrPullRequest(number: {n}) {{
                     __typename ... on Issue {{ number state stateReason
                     labels(first: 100) {{ totalCount nodes {{ name }} }}
                     assignees(first: 100) {{ totalCount nodes {{ login }} }} {native} }} }}"
                 );
             }
             query.push_str("} }");
-            let data = self.repository_query(repo, &query, json!({})).await?;
-            for n in batch {
+            let data = if aliases.is_empty() {
+                Value::Null
+            } else {
+                self.repository_query_with_optional_issues(repo, &query, json!({}), &aliases)
+                    .await?
+            };
+            for (n, alias) in batch {
                 pending.remove(&n);
-                let node = data
-                    .get(format!("i{n}"))
-                    .ok_or_else(|| GhError::Json(format!("missing alias for #{n}")))?;
+                let node = match alias {
+                    None => &Value::Null,
+                    Some(alias) => data
+                        .get(alias)
+                        .ok_or_else(|| GhError::Json(format!("missing alias for #{n}")))?,
+                };
                 let mut deps: BTreeSet<_> = table.get(&n).into_iter().flatten().copied().collect();
                 let state = match node["__typename"].as_str() {
                     _ if node.is_null() => LiveIssueState::Missing,
