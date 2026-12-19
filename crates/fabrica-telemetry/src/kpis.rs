@@ -104,11 +104,12 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             match rec.event.as_str() {
                 events::COPILOT_COMPLETED => {
                     copilot_event_count = copilot_event_count.saturating_add(1);
-                    total_ai_credits += extract_ai_credits(&rec.fields);
-                    if let Some(inp) = rec.fields.get("input_tokens").and_then(Value::as_u64) {
+                    let usage = crate::copilot_usage::decode(&rec.fields);
+                    total_ai_credits += usage.ai_credits.unwrap_or(0.0);
+                    if let Some(inp) = usage.input_tokens {
                         total_tokens = total_tokens.saturating_add(inp);
                     }
-                    if let Some(out) = rec.fields.get("output_tokens").and_then(Value::as_u64) {
+                    if let Some(out) = usage.output_tokens {
                         total_tokens = total_tokens.saturating_add(out);
                     }
                 }
@@ -1000,15 +1001,6 @@ fn timestamp_in_range(
         return false;
     }
     true
-}
-
-fn extract_ai_credits(fields: &serde_json::Map<String, Value>) -> f64 {
-    fields
-        .get("ai_credits")
-        .or_else(|| fields.get("credits"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.0)
 }
 
 fn extract_escalation_reason(fields: &serde_json::Map<String, Value>) -> String {

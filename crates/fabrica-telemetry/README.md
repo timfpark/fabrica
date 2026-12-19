@@ -126,6 +126,12 @@ Each subscribed repository has a bounded broadcast channel in the same process (
 
 ## Analytical Query Strategy and Performance Revisit Trigger
 
+Change the aliases and validation rules for stored `copilot.completed` usage in [copilot_usage::decode](./src/copilot_usage.rs).
+Agent analytics, KPI summaries, issue stage breakdowns and lifecycle reconciliation share this decoder.
+Only an absent `ai_credits` key permits legacy `credits`. Credits must be finite and non-negative.
+Input and output tokens are independent unsigned integers. Each measurement preserves explicit zero separately from missing or invalid data.
+Services own event selection and presentation. KPI spend falls back to merged lifecycle totals only when the window contains no matching completions.
+
 Analytical query services in `fabrica-telemetry` compute aggregations in memory over time-bounded, event-name-filtered, and work-item-scoped reads (`TelemetryStore::list_events_by_names`, `TelemetryStore::list_events_for_work_items`, `TelemetryStore::get_issue_lifecycle`, `TelemetryStore::get_issue_lifecycles_batch`, `TelemetryStore::list_known_repos`, and related primitives) rather than pushing dialect-specific aggregation SQL down into both `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`. This keeps `TelemetryStore` compact, avoids duplicating aggregation SQL across SQLite and PostgreSQL, and keeps domain math directly testable against in-memory contract doubles.
 
 **Performance revisit trigger:** Migrate hot analytical aggregations from in-memory filtered reads to SQL pushdown if p95 analytical query latency becomes a bottleneck on large PostgreSQL deployments.

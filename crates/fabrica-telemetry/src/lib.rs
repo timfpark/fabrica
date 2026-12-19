@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod baselines;
+mod copilot_usage;
 pub mod escalations;
 pub mod fleet;
 mod followups;

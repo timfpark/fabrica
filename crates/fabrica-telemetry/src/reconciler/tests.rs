@@ -437,6 +437,108 @@ fn make_runner_event(
 }
 
 #[tokio::test]
+async fn copilot_usage_matches_across_services_and_falls_back_only_without_completions() {
+    let store = Arc::new(InMemoryTelemetryStore::new());
+    let start = dt("2026-12-11T10:00:00Z");
+    let missing = start + ChronoDuration::minutes(1);
+    let merged = missing + ChronoDuration::minutes(1);
+    let record = |event, ts, fields: Value| {
+        make_runner_event(
+            event,
+            "agent",
+            Some(Stage::Implementation),
+            45,
+            Some(90),
+            ts,
+            fields.as_object().unwrap().clone(),
+        )
+    };
+    let completed = events::COPILOT_COMPLETED;
+    let records = [
+        record(
+            completed,
+            start,
+            json!({"credits": 0.25, "input_tokens": 7}),
+        ),
+        record(
+            completed,
+            start,
+            json!({"ai_credits": 1.5, "credits": 9, "output_tokens": 3}),
+        ),
+        record(
+            completed,
+            start,
+            json!({"ai_credits": 0, "input_tokens": 0}),
+        ),
+        record(
+            completed,
+            start,
+            json!({"ai_credits": -1, "credits": 8, "output_tokens": -2}),
+        ),
+        record(completed, missing, json!({})),
+        record(events::PR_MERGED, merged, json!({"credits": 20})),
+    ];
+    let (lifecycle, _) = materialize_issue_projection(
+        "octo/demo",
+        45,
+        &compute_issue_trace_id("octo/demo", 45),
+        &records,
+        &[],
+        None,
+        None,
+        None,
+        merged,
+    );
+    assert!((lifecycle.total_ai_credits - 1.75).abs() < f64::EPSILON);
+    assert_eq!(lifecycle.total_input_tokens, 7);
+    assert_eq!(lifecycle.total_output_tokens, 3);
+    let stages = crate::build_stage_breakdown(&records);
+    let stage = &stages[0];
+    assert_eq!(stage.invocations, 5);
+    assert_eq!(stage.measured_ai_credits, 3);
+    assert_eq!(stage.measured_input_tokens, 2);
+    assert_eq!(stage.measured_output_tokens, 1);
+    assert!((stage.total_ai_credits - lifecycle.total_ai_credits).abs() < f64::EPSILON);
+    assert_eq!(stage.total_input_tokens, lifecycle.total_input_tokens);
+    assert_eq!(stage.total_output_tokens, lifecycle.total_output_tokens);
+
+    store.ingest_events(&records).await.unwrap();
+    store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+    let agents = crate::AgentAnalyticsService::new(store.clone());
+    let all = TimeRangeQuery::default();
+    let roster = agents.list_agents(&all, merged).await.unwrap();
+    let activity = agents
+        .get_agent_activity("agent", &all, &PaginationQuery::default(), merged)
+        .await
+        .unwrap();
+    assert!((roster.agents[0].total_ai_credits - lifecycle.total_ai_credits).abs() < f64::EPSILON);
+    assert!((activity.totals.total_ai_credits - lifecycle.total_ai_credits).abs() < f64::EPSILON);
+    assert_eq!(
+        activity.totals.total_input_tokens,
+        lifecycle.total_input_tokens
+    );
+    assert_eq!(
+        activity.totals.total_output_tokens,
+        lifecycle.total_output_tokens
+    );
+
+    let kpis = crate::KpisQueryService::new(store);
+    for (from, credits, tokens) in [
+        (start, 1.75, 10.0),
+        (missing, 0.0, 0.0),
+        (merged, 1.75, 10.0),
+    ] {
+        let query = TimeRangeQuery {
+            from: Some(from),
+            ..Default::default()
+        };
+        let summary = kpis.get_kpis_summary(&query, merged).await.unwrap();
+        assert!((summary.total_ai_credits - credits).abs() < f64::EPSILON);
+        assert_eq!(summary.tokens_per_merge, Some(tokens));
+    }
+}
+
+#[tokio::test]
 async fn human_merge_close_out_transitions_awaiting_human_merge_and_deduplicates() {
     let store = Arc::new(InMemoryTelemetryStore::new());
     let client = Arc::new(MockGitHubTimelineClient::default());
