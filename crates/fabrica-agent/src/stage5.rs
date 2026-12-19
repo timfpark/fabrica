@@ -2432,7 +2432,7 @@ impl IssueAgentRunner {
                 }
             };
 
-            // Verify `origin/<default_branch>` is an ancestor of HEAD before running local checks and pushing.
+            // Reject a bad merge before spending local repair attempts.
             if !self
                 .ports
                 .git
@@ -2457,7 +2457,7 @@ impl IssueAgentRunner {
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
             drop(sync);
-            let local = match self
+            let (local, local_fix_attempts) = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -2474,8 +2474,10 @@ impl IssueAgentRunner {
                 .await?
             {
                 LocalGateOutcome::Passed {
-                    last_gate_result, ..
-                } => last_gate_result,
+                    last_gate_result,
+                    local_fix_attempts,
+                    ..
+                } => (last_gate_result, local_fix_attempts),
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -2501,6 +2503,29 @@ impl IssueAgentRunner {
 
             let mut push = self.stage_phase(&sync_corr, "push");
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+            // A local ci_fix can replace the merge rather than build on it.
+            if local_fix_attempts > 0
+                && !self
+                    .ports
+                    .git
+                    .is_sync_target_ancestor(worktree.path(), &target.sha)?
+            {
+                let _ = worktree.cleanup();
+                drop(push);
+                return self
+                    .escalate_pr_to_human(
+                        issue.number,
+                        &merge_detail.pr,
+                        Stage::ConflictResolution,
+                        "contract_violation",
+                        &format!(
+                            "Repaired HEAD `{new_head_sha}` does not contain the pinned origin/{} commit `{}` after Stage 5c local checks.",
+                            self.ctx.default_branch, target.sha
+                        ),
+                        &issue_budget,
+                    )
+                    .await;
+            }
             // Validate and format the attempt marker before pushing so a marker
             // formatting failure escalates cleanly without pushing unrecorded commits.
             let delta_credits = (issue_budget.spent() - credits_before).max(0.0);

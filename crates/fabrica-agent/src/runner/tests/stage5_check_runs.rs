@@ -217,7 +217,11 @@ fn ci_fix_fixture() -> (FakeGitHubState, Arc<FakeStageRunner>) {
         vec![make_check(2, "CI", "completed", Some("success"), Some(900))],
     );
     state.failed_run_logs.insert(901, "assertion failed".into());
-    let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+    (state, fixed_ci_stage())
+}
+
+fn fixed_ci_stage() -> Arc<FakeStageRunner> {
+    FakeStageRunner::new(vec![Box::new(|_, req, budget| {
         assert_eq!(req.stage, Stage::CiFix);
         budget.record_spend(0.5);
         Ok(ok_stage_result(
@@ -234,8 +238,7 @@ fn ci_fix_fixture() -> (FakeGitHubState, Arc<FakeStageRunner>) {
             }),
             0.5,
         ))
-    })]);
-    (state, stages)
+    })])
 }
 
 #[tokio::test]
@@ -349,6 +352,77 @@ fn sync_fixture() -> (FakeGitHubState, Arc<FakeGitWorkspace>) {
             new_head_sha: "c".repeat(40),
         });
     (state, git)
+}
+
+#[tokio::test]
+async fn stage5c_publishes_local_repair_only_if_it_preserves_the_pinned_target() {
+    for preserves_target in [true, false] {
+        let (state, git) = sync_fixture();
+        let github = FakeGitHub::new(state);
+        let merged = "c".repeat(40);
+        let repaired = "d".repeat(40);
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            "b".repeat(40),
+            merged.clone(),
+            merged,
+            repaired.clone(),
+            repaired.clone(),
+            repaired.clone(),
+        ]);
+        git.origin_main_ancestors
+            .lock()
+            .unwrap()
+            .extend([true, preserves_target]);
+        let checks = FakeLocalChecks::new(vec![
+            gate_result(false, 1, "assertion failed"),
+            gate_result(true, 0, "ok"),
+        ]);
+        let mut runner = suggestion_runner(
+            github.clone(),
+            git.clone(),
+            fixed_ci_stage(),
+            checks.clone(),
+            RecordingTelemetry::new(),
+        )
+        .with_checks_write(true);
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(checks.calls.lock().unwrap().len(), 2);
+        assert_eq!(git.live_worktree_count(), 0);
+        let state = github.0.lock().unwrap();
+        let markers: Vec<_> = state.pr_conversation_comments[&70]
+            .iter()
+            .flat_map(|c| parse_attempt_markers(&c.body))
+            .collect();
+        if preserves_target {
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 70,
+                    head_sha: repaired.clone(),
+                }
+            );
+            assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
+            assert_eq!(state.open_prs[0].head_sha, repaired);
+            assert_eq!(state.published[0]["head_sha"], repaired);
+            assert_eq!(markers.len(), 1);
+            assert_eq!(markers[0].attempt_type, AttemptType::Sync);
+            assert_eq!(markers[0].head, repaired);
+        } else {
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "contract_violation".into(),
+                }
+            );
+            assert_eq!(state.draft_transitions, []);
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert_eq!(state.published, Vec::<serde_json::Value>::new());
+            assert_eq!(markers, []);
+        }
+    }
 }
 
 #[tokio::test]
