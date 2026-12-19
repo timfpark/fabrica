@@ -240,6 +240,7 @@ fn build_router_with_warning_sink(
             get(issues::get_issue_timeline_handler),
         )
         .route("/kpis/summary", get(kpis::get_kpis_summary_handler))
+        .route("/kpis/conwip", get(kpis::get_kpis_conwip_handler))
         .route("/kpis/throughput", get(kpis::get_kpis_throughput_handler))
         .route(
             "/kpis/active-throughput",

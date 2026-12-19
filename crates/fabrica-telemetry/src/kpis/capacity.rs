@@ -1,4 +1,4 @@
-use super::KpisQueryService;
+use super::{KpisQueryService, normalize_filter};
 use crate::lifecycle_queries;
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry_api::{
@@ -15,6 +15,18 @@ pub(super) struct LiveCapacity {
 }
 
 impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
+    /// Returns the summary's repository-wide capacity without reconstructing active work phases.
+    pub async fn get_kpis_conwip(
+        &self,
+        repo: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ConwipCapacitySummary, TelemetryStoreError> {
+        let repo = normalize_filter(repo);
+        let live = lifecycle_queries::live(&*self.store, repo, None).await?;
+        let fleet = self.store.list_fleet_agents(repo, None).await?;
+        Ok(compute_conwip_capacity(&live, &fleet, now))
+    }
+
     pub(super) async fn live_capacity(
         &self,
         repo: Option<&str>,
