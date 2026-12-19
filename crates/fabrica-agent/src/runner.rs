@@ -1309,7 +1309,7 @@ impl IssueAgentRunner {
                 }
                 if (decision == AuthoredPrDecision::Foreground(ForegroundReason::BaseSync)
                     && !needs_sync)
-                    || (needs_sync && discovery_read!(self.review_in_progress(&live_detail.pr)))
+                    || discovery_read!(self.review_in_progress(&live_detail.pr))
                 {
                     continue;
                 }

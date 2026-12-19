@@ -52,6 +52,23 @@ fn latest_nonfuture_trigger_wins_with_review_first_on_ties() {
     );
 }
 
+fn review_claim(login: &str, head: &str) -> PrConversationComment {
+    PrConversationComment {
+        id: "claim".into(),
+        author_login: login.into(),
+        author_user_type: None,
+        author_association: AuthorAssociation::Member,
+        created_at: before_claim(120),
+        body: ReviewClaimMarker {
+            agent: login.into(),
+            sha: head.into(),
+            state: ReviewClaimState::Claimed,
+        }
+        .format_comment_line()
+        .unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn interrupted_reviews_reuse_routing_reviews_for_both_identities() {
     let head = "a".repeat(40);
@@ -59,23 +76,9 @@ async fn interrupted_reviews_reuse_routing_reviews_for_both_identities() {
         let mut state = stage4_final_check_state();
         state.final_publish_error = None;
         if is_bot_login(login) {
-            state.pr_conversation_comments.insert(
-                60,
-                vec![PrConversationComment {
-                    id: "claim".into(),
-                    author_login: login.into(),
-                    author_user_type: None,
-                    author_association: AuthorAssociation::Member,
-                    created_at: before_claim(120),
-                    body: ReviewClaimMarker {
-                        agent: login.into(),
-                        sha: head.clone(),
-                        state: ReviewClaimState::Claimed,
-                    }
-                    .format_comment_line()
-                    .unwrap(),
-                }],
-            );
+            state
+                .pr_conversation_comments
+                .insert(60, vec![review_claim(login, &head)]);
         } else {
             state.open_prs[0].assignees.push(login.into());
         }
@@ -147,11 +150,95 @@ async fn reclaim_authored(state: FakeGitHubState, expected: Option<(&str, u64)>)
     ));
     assert_reclaim(&telemetry, expected);
     let calls = github.0.lock().unwrap();
-    // Initial Stage 5 setup and one live convergence iteration.
-    assert_eq!(calls.pr_conversation_calls, 2);
+    // Tier 1c claim check, initial Stage 5 setup and one live convergence iteration.
+    assert_eq!(calls.pr_conversation_calls, 3);
     assert_eq!(calls.needs_human_unlabel_calls, 2);
     assert_eq!(calls.pr_reviews_calls, 1);
     assert_eq!(calls.check_runs_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn tier1c_skips_claimed_failing_pr_until_review_claim_expires() {
+    for reviewer in ["agent-beta", "agent-beta[bot]"] {
+        let mut state = authored_state();
+        state.human_owner = Some("owner".into());
+        let pr = &mut state.open_prs[0];
+        pr.labels.push(LABEL_NEEDS_REVIEW.into());
+        state.check_runs.insert(
+            pr.head_sha.clone(),
+            vec![make_check(1, "CI", "completed", Some("failure"), None)],
+        );
+        if is_bot_login(reviewer) {
+            state
+                .pr_conversation_comments
+                .insert(95, vec![review_claim(reviewer, &pr.head_sha)]);
+        } else {
+            pr.assignees.push(reviewer.into());
+            state.timelines.insert(
+                95,
+                vec![IssueAssignmentEvent {
+                    event_type: AssignmentEventType::Assigned,
+                    assignee: reviewer.into(),
+                    created_at: Some(before_claim(120)),
+                }],
+            );
+        }
+        let claimed = pr.clone();
+        let comments = state.pr_conversation_comments.get(&95).cloned();
+        state.issues.insert(13, base_issue(13, &[], &[]));
+        state
+            .open_prs
+            .push(make_pr(96, 13, "agent-alpha", &"b".repeat(40), &[], &[]));
+        state.check_runs.insert("b".repeat(40), green_ci());
+        let github = FakeGitHub::new(state);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = author_runner(&github, &telemetry);
+        let clock = FakeRuntime::new();
+        runner.ports.runtime = clock.clone();
+        runner.config.agents.trusted_logins.push(reviewer.into());
+        runner.config.polling.review_claim_timeout_seconds = 300;
+
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 13,
+                pr_number: 96,
+                head_sha: "b".repeat(40),
+            }
+        );
+        assert_reclaim(&telemetry, Some(("ci_completed", 60_000)));
+        {
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.open_prs[0], claimed);
+            assert_eq!(state.pr_conversation_comments.get(&95), comments.as_ref());
+        }
+
+        *clock.now.lock().unwrap() += TimeDelta::seconds(181);
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "ci_failure_unknown".into(),
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage5_rechecks_review_claims_acquired_after_tier1c_selection() {
+    let mut state = authored_state();
+    state.after_pr_conversation_read = Some(|state| {
+        state.open_prs[0].assignees.push("agent-beta".into());
+    });
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = author_runner(&github, &telemetry);
+
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_reclaim(&telemetry, None);
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.open_prs[0].assignees, ["agent-beta"]);
+    assert_eq!(state.added_labels, []);
 }
 
 #[tokio::test]
@@ -847,7 +934,7 @@ async fn only_early_polls_defer_failed_review_claim_reads_before_sync() {
 #[tokio::test]
 async fn failed_initial_lookup_keeps_the_claim_and_propagates_the_error() {
     let mut state = authored_state();
-    state.pr_conversation_error_on_call = Some((1, "comments unavailable".into()));
+    state.pr_conversation_error_on_call = Some((2, "comments unavailable".into()));
     state.check_runs.insert(
         "a".repeat(40),
         vec![make_check(1, "Build", "completed", Some("success"), None)],
@@ -859,7 +946,7 @@ async fn failed_initial_lookup_keeps_the_claim_and_propagates_the_error() {
         Err(AgentError::Port(AgentPortError::GitHub(message))) if message == "comments unavailable"));
     assert_reclaim(&telemetry, Some(("ci_completed", 60_000)));
     let calls = github.0.lock().unwrap();
-    assert_eq!(calls.pr_conversation_calls, 1);
+    assert_eq!(calls.pr_conversation_calls, 2);
     assert_eq!(calls.needs_human_unlabel_calls, 0);
 }
 
