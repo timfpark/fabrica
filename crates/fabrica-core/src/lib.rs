@@ -27,6 +27,7 @@ pub mod requirement_cost;
 pub mod routing;
 pub mod runner_lease;
 pub mod secret;
+pub mod security_review;
 pub mod stage;
 pub mod telemetry;
 pub mod telemetry_api;

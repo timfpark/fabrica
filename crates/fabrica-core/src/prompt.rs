@@ -2754,6 +2754,7 @@ mod tests {
             pr_diff_bytes: 300,
             ci_logs_bytes: 140,
             total_prompt_bytes: 196_608,
+            ..Default::default()
         };
 
         let ci_rendered =

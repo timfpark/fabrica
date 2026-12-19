@@ -67,7 +67,7 @@ pub struct CheckAnnotation {
     pub message: String,
 }
 
-fn normalized_path(raw: &str) -> Option<String> {
+pub(crate) fn normalized_path(raw: &str) -> Option<String> {
     let path = raw.trim().replace('\\', "/");
     if path.starts_with('/')
         || path.ends_with('/')

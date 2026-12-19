@@ -2580,6 +2580,63 @@ fn verify_lineage_marker(
     Ok(())
 }
 
+/// Canonical ADR 0015 footer, including the companion operation key.
+pub fn format_finding_markers(
+    fp: &str,
+    category: &str,
+    severity: crate::config::SecuritySeverity,
+) -> Result<String, MarkerFormatError> {
+    for (key, value, valid) in [
+        ("fp", fp, is_valid_lower_hex(fp, 16)),
+        ("category", category, is_valid_snake_slug(category)),
+    ] {
+        if !valid {
+            return Err(MarkerFormatError::InvalidValue {
+                key: key.into(),
+                value: value.into(),
+            });
+        }
+    }
+    let finding = format_kv_marker(
+        "security-finding",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("fp", fp),
+            ("category", category),
+            ("severity", severity.as_str()),
+            ("workflow", crate::topology::SECURITY_REVIEW_WORKFLOW),
+        ],
+    )?;
+    let operation = format_kv_marker(
+        "idempotency",
+        CANONICAL_MARKER_VERSION,
+        &[("key", &format!("security-finding:{fp}"))],
+    )?;
+    Ok(format!("{finding}\n{operation}"))
+}
+
+/// Supply a runner-derived fingerprint, not a value read from `body`.
+pub fn verify_finding_markers(
+    body: &str,
+    surface: MarkerSurface,
+    ctx: MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+    expected_fp: &str,
+) -> MarkerExtractionResult {
+    let key = format!("security-finding:{expected_fp}");
+    let ctx = ctx
+        .with_expected_finding_fp(expected_fp)
+        .with_expected_idempotency_key(&key);
+    let mut result = extract_verified_markers(body, surface, &ctx, policy);
+    result.markers.retain(|marker| {
+        matches!(
+            marker.known_kind,
+            KnownMarkerKind::SecurityFinding | KnownMarkerKind::Idempotency
+        )
+    });
+    result
+}
+
 fn verify_security_finding_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
@@ -2629,6 +2686,13 @@ fn verify_security_finding_marker(
         }
     }
 
+    if marker.field("workflow") != Some(crate::topology::SECURITY_REVIEW_WORKFLOW) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:security-finding workflow does not match security_review",
+        ));
+    }
     let severity = marker.field("severity").ok_or_else(|| {
         rejection_for(
             marker,
@@ -3332,7 +3396,7 @@ fn is_valid_sha40(s: &str) -> bool {
     is_valid_lower_hex(s, 40)
 }
 
-fn is_valid_snake_slug(s: &str) -> bool {
+pub(crate) fn is_valid_snake_slug(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return false;
