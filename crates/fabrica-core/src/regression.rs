@@ -87,12 +87,7 @@ pub fn parse_command(body: &str, merge: &VerifiedMerge) -> Command {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coverage {
-    Immature,
-    Missing,
-    Covered,
-}
+pub use crate::merge_ci::Coverage;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegressionEvidence {

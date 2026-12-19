@@ -139,6 +139,7 @@ PR snapshot ETags are per repository, issue and PR. New or restored links requir
 Corrected blocker or merge evidence on an escalation PR refreshes linked terminal issues from stored timelines. Failed refreshes stay pending across `304` responses and recorded merges.
 The separate [merge CI pass](../../docs/operations.md#default-branch-ci-evidence) revisits closed deliveries from a durable queue.
 The same worker reconciles [maintainer-confirmed regressions](../../docs/operations.md#maintainer-confirmed-regressions) on an independent schedule, including corrections after CI polling ends.
+It also checkpoints [default-branch reversal scans](../../docs/operations.md#seven-day-default-branch-reversals) independently of both CI and regression evidence.
 
 ### Evidence and publication order
 

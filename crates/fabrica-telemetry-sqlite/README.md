@@ -38,6 +38,7 @@ estimated_reading_time: 1
   * Migration `0014` stores the pinned REST lookback and last completed sweep per repository in `github_sweeps`, independent of receipt retention.
   * Migration `0016` backfills `merge_ci` from feature delivery merge events and merged issue lifecycles. Both write paths queue subsequent merges transactionally. A newer read replaces the JSON evidence and retry schedule together, once per repository and PR.
   * Migration `0020` indexes verified deliveries for [regression reconciliation](../../docs/operations.md#maintainer-confirmed-regressions). Only a newer read matching the current delivery can replace its evidence and schedule.
+  * Migration `0021` stores the [reversal scan](../../docs/operations.md#seven-day-default-branch-reversals), evidence and independent retry schedule on each verified delivery.
   * Migration `0017` indexes verified GitHub snapshots and backfills execution boundaries from delivery events. `active` reads [active throughput](../../docs/operations.md#active-throughput) candidates and overlapping execution in one read transaction with a shared row budget.
   * `list_pr_issue_candidates` combines runner and verified GitHub links, including issues not yet materialized. The issue timeline joins PR reviews and transitions but shows only the issue copy of a merge snapshot, not its retained PR source.
   * `list_events_for_work_items` pairs each PR, issue trace, or issue lookup with its repository. Migration `0009` adds partial PR and issue indexes alongside the existing trace index.
