@@ -1,3 +1,5 @@
+mod recovered;
+
 use crate::draft::DraftChange;
 use crate::review_requests::HumanReviewRequest;
 use crate::runner::paired_hold::HoldKind;
@@ -24,8 +26,8 @@ use fabrica_core::completion::{
 };
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel};
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrReview, PrReviewThread,
-    are_required_approvals_met, build_stage7_followup_review_entries,
+    AgentPullRequestDetail, CiCheckKind, CiCheckStatus, CiReadMode, PrDiffSnapshot, PrReview,
+    PrReviewThread, are_required_approvals_met, build_stage7_followup_review_entries,
     count_distinct_peer_approvals, has_active_changes_requested, is_check_completed,
     is_check_passing_conclusion, is_pr_mergeability_unknown, latest_check_runs_by_name,
     needs_pre_review_sync,
@@ -86,6 +88,26 @@ pub struct VerifiedCompletion {
     pub backlog_updated: bool,
 }
 
+impl VerifiedCompletion {
+    pub(crate) fn new(
+        live: &DeliveryPr,
+        merged: &DeliveryMerge,
+        issue: u64,
+        backlog_updated: bool,
+    ) -> Self {
+        Self {
+            repo: live.repo.clone(),
+            pr: live.pr.number,
+            issue,
+            issue_trace_id: fabrica_core::telemetry::compute_issue_trace_id(&live.repo, issue),
+            head_sha: live.pr.head_sha.clone(),
+            sha: merged.sha.clone(),
+            at: merged.at,
+            backlog_updated,
+        }
+    }
+}
+
 pub(crate) struct CompletionContext<'a> {
     pub issue: u64,
     pub first_claimed_at: Option<DateTime<Utc>>,
@@ -120,6 +142,7 @@ impl FollowupReport {
 
     fn filing_outcome(&self) -> &'static str {
         match self.proposal_count {
+            None if !self.filed_numbers.is_empty() => "partial",
             None => "not_attempted",
             Some(0) => "not_needed",
             Some(_) if self.filed_numbers.is_empty() => "failed",
@@ -808,37 +831,24 @@ impl IssueAgentRunner {
         let followup = self
             .execute_stage7_followup(
                 &live_issue,
-                pr_number,
+                &verified,
                 &s6.merge_detail.pr.title,
-                &verified.sha,
-                &diff_snapshot.unified_diff,
-                &diff_snapshot.diff_stat,
-                &diff_snapshot.changed_files,
+                diff_snapshot,
                 &s6.issue_comment_entries,
                 &evidence.reviews,
                 &s6.threads,
                 &s6.pr_comments,
                 &mut s6.issue_budget,
                 &s7_corr,
+                false,
             )
             .await;
 
-        let completion = self.stage_phase(&s7_corr, "completion");
-        let triaged_at = self
-            .ports
-            .github
-            .get_issue_triage_timestamp(&self.ctx.repo, live_issue.number)
-            .await
-            .ok()
-            .flatten();
-        let completed_at = completion.finish();
         let timestamps = LifecycleTimestamps {
             issue_created_at: live_issue.created_at,
-            triaged_at,
             first_claimed_at,
             pr_opened_at: s6.merge_detail.created_at,
-            merged_at: Some(verified.at),
-            completed_at: Some(completed_at),
+            ..Default::default()
         };
         let fields = Map::from_iter([
             ("review_rounds".into(), json!(s6.review_rounds)),
@@ -846,14 +856,8 @@ impl IssueAgentRunner {
             ("sync_attempts".into(), json!(s6.sync_attempts)),
             ("total_ai_credits".into(), json!(s6.issue_budget.spent())),
         ]);
-        self.emit_completion(
-            &s7_corr,
-            &verified,
-            &timestamps,
-            completed_at,
-            &followup,
-            fields,
-        );
+        self.emit_completion(&s7_corr, &verified, timestamps, &followup, fields)
+            .await;
         Ok(Stage6Outcome::Completed(
             CycleOutcome::PrMergedAndCompleted {
                 issue_number: verified.issue,
@@ -1076,16 +1080,12 @@ impl IssueAgentRunner {
             }
         };
 
-        Ok(Some(VerifiedCompletion {
-            repo: repo.clone(),
-            pr: pr_number,
+        Ok(Some(VerifiedCompletion::new(
+            live,
+            merged,
             issue,
-            issue_trace_id: fabrica_core::telemetry::compute_issue_trace_id(repo, issue),
-            head_sha: pr.head_sha.clone(),
-            sha: merged.sha.clone(),
-            at: merged.at,
             backlog_updated,
-        }))
+        )))
     }
 
     async fn confirm_delivery_issue(
@@ -1154,16 +1154,26 @@ impl IssueAgentRunner {
         Ok(true)
     }
 
-    fn emit_completion(
+    async fn emit_completion(
         &self,
         s7_corr: &CorrelationContext,
         verified: &VerifiedCompletion,
-        timestamps: &LifecycleTimestamps,
-        completed_at: DateTime<Utc>,
+        mut timestamps: LifecycleTimestamps,
         followup: &FollowupReport,
         mut completed_fields: Map<String, serde_json::Value>,
     ) {
-        let durations = compute_lifecycle_durations(timestamps);
+        let completion = self.stage_phase(s7_corr, "completion");
+        timestamps.triaged_at = self
+            .ports
+            .github
+            .get_issue_triage_timestamp(&verified.repo, verified.issue)
+            .await
+            .ok()
+            .flatten();
+        let completed_at = completion.finish();
+        timestamps.merged_at = Some(verified.at);
+        timestamps.completed_at = Some(completed_at);
+        let durations = compute_lifecycle_durations(&timestamps);
         let stage7_outcome = if followup.proposal_count.is_some() {
             "completed"
         } else {
@@ -1248,29 +1258,18 @@ impl IssueAgentRunner {
         );
         self.ports.telemetry.emit(event);
 
-        if let Some(lead_ms) = durations.lead_time_ms {
+        for (name, duration) in [
+            (METRIC_ISSUE_LEAD_TIME_MS, durations.lead_time_ms),
+            (METRIC_ISSUE_CYCLE_TIME_MS, durations.cycle_time_ms),
+        ] {
+            let Some(ms) = duration else { continue };
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), self.ctx.repo.clone());
             labels.insert("agent".to_string(), self.ctx.agent_login.clone());
             #[allow(clippy::cast_precision_loss)]
-            self.ports.metrics.record(MetricRecord::histogram(
-                METRIC_ISSUE_LEAD_TIME_MS,
-                lead_ms as f64,
-                labels,
-                completed_at,
-            ));
-        }
-        if let Some(cycle_ms) = durations.cycle_time_ms {
-            let mut labels = BTreeMap::new();
-            labels.insert("repo".to_string(), self.ctx.repo.clone());
-            labels.insert("agent".to_string(), self.ctx.agent_login.clone());
-            #[allow(clippy::cast_precision_loss)]
-            self.ports.metrics.record(MetricRecord::histogram(
-                METRIC_ISSUE_CYCLE_TIME_MS,
-                cycle_ms as f64,
-                labels,
-                completed_at,
-            ));
+            let mut metric = MetricRecord::histogram(name, ms as f64, labels, completed_at);
+            metric.event_id = completion_event_id(&verified.repo, verified.pr, &verified.sha, name);
+            self.ports.metrics.record(metric);
         }
     }
 
@@ -1278,23 +1277,22 @@ impl IssueAgentRunner {
     async fn execute_stage7_followup(
         &self,
         issue: &AgentIssue,
-        pr_number: u64,
+        verified: &VerifiedCompletion,
         pr_title: &str,
-        merge_commit_sha: &str,
-        pr_diff: &str,
-        pr_diff_stat: &str,
-        changed_files: &[String],
+        diff: PrDiffSnapshot,
         issue_comment_entries: &[CommentEntry],
         reviews: &[PrReview],
         threads: &[PrReviewThread],
         pr_comments: &[PrConversationComment],
         issue_budget: &mut IssueCreditBudget,
         s7_corr: &CorrelationContext,
+        delegated: bool,
     ) -> FollowupReport {
         if self.ports.runtime.is_shutdown() {
             return FollowupReport::SKIPPED;
         }
 
+        let pr_number = verified.pr;
         let setup = self.stage_phase(s7_corr, "setup");
         let lookup = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -1350,7 +1348,7 @@ impl IssueAgentRunner {
 
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
         let (agents_guide, adr_index, relevant_adrs) =
-            self.load_origin_main_guides(&subsystems, changed_files, s7_corr);
+            self.load_origin_main_guides(&subsystems, &diff.changed_files, s7_corr);
 
         let review_entries = build_stage7_followup_review_entries(threads, reviews, pr_comments);
 
@@ -1365,16 +1363,29 @@ impl IssueAgentRunner {
             agents_guide,
             pr_number: Some(pr_number),
             pr_title: Some(pr_title.to_string()),
-            pr_diff: Some(pr_diff.to_string()),
-            pr_diff_stat: Some(pr_diff_stat.to_string()),
-            changed_files: changed_files.to_vec(),
+            pr_diff: Some(diff.unified_diff),
+            pr_diff_stat: Some(diff.diff_stat),
+            changed_files: diff.changed_files,
             base_branch: Some(self.ctx.default_branch.clone()),
-            merge_commit_sha: Some(merge_commit_sha.to_string()),
+            merge_commit_sha: Some(verified.sha.clone()),
             open_work: Some(open_work),
             review_threads: review_entries,
             ..Default::default()
         };
 
+        let cleanup = async move |wt: Box<dyn WorktreeLease>| {
+            if let Err(err) = wt.cleanup() {
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    "followup_cleanup_failed",
+                    &err.to_string(),
+                    false,
+                )
+                .await;
+            }
+        };
         let rendered = match self.stages().render_prompt(
             Stage::Followup.into(),
             &prompt_ctx,
@@ -1383,7 +1394,7 @@ impl IssueAgentRunner {
         ) {
             Ok(p) => p,
             Err(err) => {
-                let _ = followup_wt.cleanup();
+                cleanup(followup_wt).await;
                 let incomplete = matches!(
                     err,
                     PromptError::OpenWorkTooLarge { .. } | PromptError::MissingOpenWork
@@ -1418,14 +1429,19 @@ impl IssueAgentRunner {
         };
 
         drop(setup);
-        let attempt = self.stages().attempts(&req, issue_budget).run().await;
+        let attempts = self.stages().attempts(&req, issue_budget);
+        let attempt = if delegated {
+            attempts.run_once().await
+        } else {
+            attempts.run().await
+        };
         let _post_run = self.stage_phase(s7_corr, "post_run");
+        cleanup(followup_wt).await;
         let followup_output = match attempt {
             StageAttemptOutcome::Completed(res) => {
                 if let Some(StageOutput::Followup(out)) = res.parsed_output.map(|p| p.output) {
                     out
                 } else {
-                    let _ = followup_wt.cleanup();
                     self.log_stage7_error(
                         s7_corr,
                         issue.number,
@@ -1438,12 +1454,8 @@ impl IssueAgentRunner {
                     return FollowupReport::SKIPPED;
                 }
             }
-            StageAttemptOutcome::Cancelled => {
-                let _ = followup_wt.cleanup();
-                return FollowupReport::SKIPPED;
-            }
+            StageAttemptOutcome::Cancelled => return FollowupReport::SKIPPED,
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                let _ = followup_wt.cleanup();
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,
@@ -1459,7 +1471,6 @@ impl IssueAgentRunner {
                 reason_code,
                 detail,
             } => {
-                let _ = followup_wt.cleanup();
                 self.log_stage7_error(
                     s7_corr,
                     issue.number,
@@ -1472,9 +1483,6 @@ impl IssueAgentRunner {
                 return FollowupReport::SKIPPED;
             }
         };
-
-        // Always clean up detached Stage 7 worktree unconditionally.
-        let _ = followup_wt.cleanup();
 
         let mut fields = Map::new();
         fields.insert("open_issues".into(), json!(issues));
@@ -1537,14 +1545,15 @@ impl IssueAgentRunner {
                     proposal,
                     issue.number,
                     pr_number,
-                    merge_commit_sha,
+                    &verified.sha,
                 ));
-                match self
-                    .ports
-                    .github
-                    .create_issue(&self.ctx.repo, &title, &body, &labels, &assignees)
-                    .await
-                {
+                let gh = &self.ports.github;
+                let create = if delegated {
+                    gh.create_issue_once(&self.ctx.repo, &title, &body, &labels, &assignees)
+                } else {
+                    gh.create_issue(&self.ctx.repo, &title, &body, &labels, &assignees)
+                };
+                match create.await {
                     Ok(created) => filed_numbers.push(created.number),
                     Err(err) => {
                         self.log_stage7_error(

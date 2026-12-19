@@ -35,6 +35,7 @@ fn fixture() -> (Arc<FakeGitHub>, IssueAgentRunner, DeliveryPr) {
     );
     let prior = DeliveryPr {
         repo: t.repo.clone(),
+        created_at: at,
         pr: s.open_prs[0].clone(),
         head_repo: Some(t.repo.clone()),
         base_sha: t.target_sha.clone(),

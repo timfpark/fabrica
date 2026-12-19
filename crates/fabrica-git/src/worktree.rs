@@ -383,13 +383,24 @@ pub fn compute_pr_diff(
     base_branch: &str,
     head_sha: &str,
 ) -> Result<PrDiffSnapshot, WorktreeError> {
+    diff_against(
+        workdir,
+        &format!("refs/remotes/origin/{base_branch}"),
+        head_sha,
+    )
+}
+
+pub(crate) fn diff_against(
+    workdir: &Path,
+    base_ref: &str,
+    head_sha: &str,
+) -> Result<PrDiffSnapshot, WorktreeError> {
     if !fabrica_core::attempt::is_valid_sha40(head_sha) {
         return Err(WorktreeError::InvariantViolation(
             "PR diff requires a full head SHA".into(),
         ));
     }
-    let base_ref = format!("refs/remotes/origin/{base_branch}");
-    let base = run_git(workdir, &["merge-base", "--all", &base_ref, head_sha])?;
+    let base = run_git(workdir, &["merge-base", "--all", base_ref, head_sha])?;
     if !fabrica_core::attempt::is_valid_sha40(&base) {
         return Err(WorktreeError::InvariantViolation(
             "PR diff requires a unique merge base".into(),

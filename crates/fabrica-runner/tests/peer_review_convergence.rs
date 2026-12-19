@@ -392,6 +392,7 @@ impl GhExecutor for MultiAgentMockGh {
                         "closingIssuesReferences":pr.closing_issues(),
                         "labels":{"totalCount":pr.labels.len(),"nodes":pr.labels.iter().map(|l|json!({"name":l})).collect::<Vec<_>>()},
                         "assignees":{"totalCount":pr.assignees.len(),"nodes":pr.assignees.iter().map(|l|json!({"login":l})).collect::<Vec<_>>()},
+                        "createdAt":"2026-12-10T14:00:00Z",
                         "merged":merged.is_some(),"mergedAt":merged.map(|_|"2026-12-10T20:59:59Z"),
                         "mergeCommit":merged.map(|m|json!({"oid":m.2})),"autoMergeRequest":null,"mergeQueueEntry":null,
                         "timelineItems":{"updatedAt":"2026-12-10T15:00:00Z","pageCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}

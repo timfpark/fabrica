@@ -419,6 +419,12 @@ pub fn format_human_merge_handoff_comment(
     out
 }
 
+pub fn followup_origin(issue: u64, pr: u64, merge_sha: &str) -> String {
+    format!(
+        "- **Origin:** Follow-up discovered in Stage 7 after closing #{issue} via PR #{pr} (`{merge_sha}`)"
+    )
+}
+
 /// Formats the GitHub Issue body for a Stage 7 follow-up proposal filed with `needs-triage`.
 pub fn format_followup_issue_body(
     proposal: &FollowupProposal,
@@ -458,10 +464,8 @@ pub fn format_followup_issue_body(
     if !proposal.rationale.trim().is_empty() {
         let _ = writeln!(out, "- **Rationale:** {}", proposal.rationale.trim());
     }
-    let _ = writeln!(
-        out,
-        "- **Origin:** Follow-up discovered in Stage 7 after closing #{parent_issue_number} via PR #{merged_pr_number} (`{merge_commit_sha}`)"
-    );
+    let origin = followup_origin(parent_issue_number, merged_pr_number, merge_commit_sha);
+    let _ = writeln!(out, "{origin}");
     if !proposal.source_refs.is_empty() {
         let _ = writeln!(out, "- **Source references:**");
         for src in &proposal.source_refs {

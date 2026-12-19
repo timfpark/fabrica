@@ -6332,12 +6332,12 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             self.inner.close_superseded_issue(repo, issue_number)
         }
-        fn list_decomposition_candidates<'a>(
+        fn list_issues_updated_since<'a>(
             &'a self,
             repo: &'a str,
             posted: DateTime<Utc>,
         ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>> {
-            self.inner.list_decomposition_candidates(repo, posted)
+            self.inner.list_issues_updated_since(repo, posted)
         }
         fn create_decomposition_child<'a>(
             &'a self,
@@ -6356,6 +6356,17 @@ mod tests {
             link: IssueLinkMutation,
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             self.inner.apply_issue_link(repo, link)
+        }
+        fn create_issue_once<'a>(
+            &'a self,
+            r: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+            assignees: &'a [String],
+        ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.inner
+                .create_issue_once(r, title, body, labels, assignees)
         }
         fn create_issue<'a>(
             &'a self,

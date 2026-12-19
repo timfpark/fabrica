@@ -1,6 +1,6 @@
 //! Reconcile the author's request, never submit or assume that an absent request succeeded.
 
-use super::{AgentError, IssueAgentRunner};
+use super::{AgentError, DeliveryWrite, IssueAgentRunner};
 use crate::stage6_7::{CompletionContext, VerifiedCompletion};
 use fabrica_core::agent::{
     LABEL_NEEDS_HUMAN, LABEL_PENDING, extract_pr_linked_issues_without_trace, has_any_label_ci,
@@ -168,7 +168,7 @@ impl IssueAgentRunner {
     }
 
     async fn confirmed_merge(
-        &self,
+        &mut self,
         live: &DeliveryPr,
         record: &DeliveryRecord,
     ) -> Result<Continuation, AgentError> {
@@ -198,25 +198,49 @@ impl IssueAgentRunner {
             else {
                 return Ok(Continuation::Human("lineage_unverified"));
             };
-            let completion = self
-                .complete_merge(
-                    live,
-                    merge,
-                    CompletionContext {
-                        issue: t.issue,
-                        first_claimed_at: Some(trace.claimed_at),
-                        pr_opened_at: None,
-                        approver: None,
-                        intent_at: Some(record.intent_at),
-                        base_sha: &t.target_sha,
-                    },
-                )
+            if !has_any_label_ci(&live.pr.labels, &[LABEL_PENDING]) {
+                self.reconcile_delivery_index(t).await?;
+            }
+            let verified = if record.checkpoint.phase == DeliveryPhase::Followup {
+                if !self.unique_link(&live.pr, t.issue) {
+                    return Ok(Continuation::Human("lineage_unverified"));
+                }
+                // The checkpoint follows verified issue and Backlog completion.
+                VerifiedCompletion::new(live, merge, t.issue, true)
+            } else {
+                let completion = self
+                    .complete_merge(
+                        live,
+                        merge,
+                        CompletionContext {
+                            issue: t.issue,
+                            first_claimed_at: Some(trace.claimed_at),
+                            pr_opened_at: Some(live.created_at),
+                            approver: None,
+                            intent_at: Some(record.intent_at),
+                            base_sha: &t.target_sha,
+                        },
+                    )
+                    .await?;
+                match completion {
+                    Some(verified) if verified.backlog_updated => verified,
+                    Some(_) => return Ok(Continuation::Human("backlog_unverified")),
+                    None => return Ok(Continuation::Human("completion_unverified")),
+                }
+            };
+            let launch = record.checkpoint.phase != DeliveryPhase::Followup
+                && matches!(
+                    self.record_delivery(&t.checkpoint(DeliveryPhase::Followup))
+                        .await?,
+                    DeliveryWrite::Recorded(_)
+                );
+            self.finish_recovered_followup(live, &verified, t, trace.claimed_at, launch)
+                .await;
+            let _ = self
+                .record_delivery(&t.checkpoint(DeliveryPhase::Done))
                 .await?;
-            return Ok(match completion {
-                Some(verified) if verified.backlog_updated => Continuation::Completion(verified),
-                Some(_) => Continuation::Human("backlog_unverified"),
-                None => Continuation::Human("completion_unverified"),
-            });
+            self.reconcile_delivery_index(t).await?;
+            return Ok(Continuation::Completion(verified));
         }
         Ok(Continuation::Human("merge_unverified"))
     }
@@ -272,8 +296,18 @@ impl IssueAgentRunner {
         };
         let target = &record.checkpoint.target;
         if record.checkpoint.phase == DeliveryPhase::Done {
-            return Ok((indexed || !inactive(&live) || live.merged.is_none())
-                .then_some(Continuation::Human("cleanup_pending")));
+            if !inactive(&live)
+                || live
+                    .merge_for(&self.ctx.default_branch, &target.head_sha)
+                    .is_none()
+                || !self.unique_link(pr, target.issue)
+            {
+                return Ok(Some(Continuation::Human("cleanup_pending")));
+            }
+            if indexed {
+                self.reconcile_delivery_index(target).await?;
+            }
+            return Ok(None);
         }
         if live.merged.is_some() || pr.state.eq_ignore_ascii_case("merged") {
             return self.confirmed_merge(&live, &record).await.map(Some);
@@ -323,7 +357,7 @@ impl IssueAgentRunner {
     }
 
     async fn recover_open(
-        &self,
+        &mut self,
         live: &DeliveryPr,
         record: &DeliveryRecord,
         comments: &[PrConversationComment],
@@ -376,7 +410,7 @@ impl IssueAgentRunner {
     }
 
     async fn after_removal(
-        &self,
+        &mut self,
         live: &DeliveryPr,
         record: &DeliveryRecord,
         outcome: Continuation,
@@ -507,7 +541,7 @@ impl IssueAgentRunner {
     }
 
     async fn withdraw(
-        &self,
+        &mut self,
         live: &DeliveryPr,
         record: &DeliveryRecord,
         action: Withdrawal,

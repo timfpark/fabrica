@@ -1027,7 +1027,7 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
-    fn list_decomposition_candidates<'a>(
+    fn list_issues_updated_since<'a>(
         &'a self,
         repo: &'a str,
         posted: DateTime<Utc>,
@@ -1035,7 +1035,7 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             let issues = self
                 .gh
-                .list_decomposition_candidates(repo, posted)
+                .list_issues_updated_since(repo, posted)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
             Ok(issues.into_iter().map(map_issue).collect())
@@ -1086,6 +1086,31 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
             }
             .map(|_| ())
             .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn create_issue_once<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .create_issue_with_options(
+                    repo,
+                    title,
+                    body,
+                    labels,
+                    IssueCreation {
+                        assignees,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 

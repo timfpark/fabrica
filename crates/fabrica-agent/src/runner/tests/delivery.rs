@@ -92,7 +92,7 @@ async fn landed() -> Arc<FakeGitHub> {
 }
 
 #[tokio::test]
-async fn recovered_merge_after_tier3_replays_the_same_github_event_without_a_checkout() {
+async fn recovered_merge_after_tier3_resumes_before_checkpoint_and_runs_once() {
     let gh = landed().await;
     let telemetry = RecordingTelemetry::new();
     let git = FakeGitWorkspace::new();
@@ -107,6 +107,13 @@ async fn recovered_merge_after_tier3_replays_the_same_github_event_without_a_che
     );
     let mut other = runner(&gh, telemetry.clone());
     other.ports.backlog = backlog.clone();
+    telemetry.emit(LogRecord::new(
+        fabrica_core::config::LogLevel::Info,
+        events::ISSUE_COMPLETED_RECONCILED,
+        &other.pr_corr(Some(17), 23, None),
+        other.ports.runtime.now_utc(),
+        Map::new(),
+    ));
     other
         .reconcile_closed_backlog_rows(&[ClosedBacklogItem {
             issue_number: 17,
@@ -121,15 +128,109 @@ async fn recovered_merge_after_tier3_replays_the_same_github_event_without_a_che
             .iter()
             .any(|e| e.event == events::PR_MERGED)
     );
-    for _ in 0..2 {
+    {
+        let mut state = gh.0.lock().unwrap();
+        state.human_owner = Some("maintainer-alice".into());
+        state
+            .get_pr_errors
+            .push_back(Some("restart before followup".into()));
+        state.comments.insert(
+            17,
+            vec![AgentIssueComment {
+                id: "1".into(),
+                author: "maintainer-alice".into(),
+                author_user_type: None,
+                body: "Original issue discussion".into(),
+                created_at: None,
+            }],
+        );
+        state.pr_reviews.insert(
+            23,
+            vec![PrReview {
+                id: 1,
+                author: "peer".into(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".into(),
+                commit_id: Some(target().head_sha),
+                body: "Original review body".into(),
+                submitted_at: None,
+            }],
+        );
+        state.pr_review_threads.insert(
+            23,
+            vec![PrReviewThread {
+                id: "thread".into(),
+                is_resolved: true,
+                is_outdated: false,
+                path: Some("src/lib.rs".into()),
+                line: Some(2),
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "inline".into(),
+                    database_id: Some(7),
+                    commit_id: Some(target().head_sha),
+                    author: "peer".into(),
+                    author_association: AuthorAssociation::Member,
+                    body: "Original inline thread".into(),
+                    created_at: None,
+                }],
+            }],
+        );
+        let comments = state.pr_conversation_comments.get_mut(&23).unwrap();
+        comments.push(PrConversationComment {
+            id: "9".into(),
+            body: format!("Original PR discussion\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={} credits=1.5 -->", target().head_sha),
+            ..comments[0].clone()
+        });
+    }
+    let witness = gh.clone();
+    let stages = FakeStageRunner::new(vec![Box::new(move |_, req, budget| {
+        assert_eq!(req.stage, Stage::Followup);
+        assert_eq!(
+            req.stage.workspace_mode(),
+            fabrica_core::stage::WorkspaceMode::ReadOnly
+        );
+        assert!(
+            witness
+                .0
+                .lock()
+                .unwrap()
+                .posted_comments
+                .last()
+                .unwrap()
+                .1
+                .contains(":followup ")
+        );
+        for text in [
+            "Original issue discussion",
+            "Original review body",
+            "Original inline thread",
+            "Original PR discussion",
+            "+fn b() {}",
+        ] {
+            assert!(req.rendered_prompt.contains(text), "{text}");
+        }
+        assert!((budget.spent() - 1.5).abs() < 0.001);
+        budget.record_spend(0.25);
+        Ok(followup_result())
+    })]);
+    for pass in 0..3 {
         let mut author = runner(&gh, telemetry.clone());
         author.ports.backlog = backlog.clone();
         author.ports.git = git.clone();
+        author.ports.stage_runner = stages.clone();
         author.run_once().await.unwrap();
-        assert!(matches!(
-            author.pending_continuation(23),
-            Some(Continuation::Completion(_))
-        ));
+        if pass == 0 {
+            assert!(stages.invoked_stages.lock().unwrap().is_empty());
+            assert!(
+                !telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::ISSUE_COMPLETED)
+            );
+        }
     }
     assert_eq!(
         *backlog.recorded_mutations.lock().unwrap(),
@@ -157,13 +258,212 @@ async fn recovered_merge_after_tier3_replays_the_same_github_event_without_a_che
     );
     assert_eq!(merged[0].head_sha, Some(target().head_sha));
     assert_eq!(merged[0].merge_commit_sha, Some("c".repeat(40)));
-    assert!(!records.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+    let completed = recovered_completion(&records);
+    assert_eq!(completed.fields["outcome"], "completed");
+    assert_eq!(completed.fields["ci_fix_attempts"], 1);
+    assert_eq!(completed.fields["total_ai_credits"], 1.75);
+    assert_eq!(completed.fields["cycle_time_ms"], 3_660_000);
+    assert_eq!(completed.fields["first_claimed_at"], "2026-12-10T14:00:00Z");
+    assert_eq!(completed.fields["pr_opened_at"], "2026-12-10T14:00:00Z");
+    assert_eq!(completed.issue_trace_id, merged[0].issue_trace_id);
+    assert_ne!(completed.event_id, merged[0].event_id);
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
     let state = gh.0.lock().unwrap();
     assert_eq!(state.merge_pr_attempts, 0);
-    assert!(state.closed_issues.is_empty() && state.created_issues.is_empty());
-    assert_eq!(state.posted_comments.len(), 1);
-    assert_eq!(state.removed_labels, []);
+    assert_eq!(state.closed_issues, [] as [u64; 0]);
+    assert_eq!(state.created_issues.len(), 1);
+    assert_eq!(state.created_issues[0].3, [LABEL_NEEDS_TRIAGE]);
+    assert_eq!(state.created_issues[0].4, ["maintainer-alice"]);
+    assert!(state.posted_comments.last().unwrap().1.contains(":done "));
+    assert_eq!(state.removed_labels, [(23, LABEL_PENDING.into())]);
     assert_eq!(git.live_worktree_count(), 0);
+}
+
+fn recovered_completion(events: &[LogRecord]) -> &LogRecord {
+    let mut completions = events.iter().filter(|e| e.event == events::ISSUE_COMPLETED);
+    let completed = completions.next().unwrap();
+    assert!(completions.next().is_none());
+    assert_eq!(completed.issue_number, Some(17));
+    assert_eq!(completed.pr_number, Some(23));
+    completed
+}
+
+fn followup_result() -> StageRunResult {
+    ok_stage_result(
+        StageOutput::Followup(FollowupOutput {
+            schema_version: 1,
+            stage: Stage::Followup,
+            summary: "One uncovered case.".into(),
+            proposals: vec![FollowupProposal {
+                open_work_check: fabrica_core::output::OpenWorkCheck::Distinct,
+                category: FollowupCategory::Bug,
+                title: "Recover lost updates".into(),
+                rationale: "Concurrent writes can lose changes.".into(),
+                subsystems: vec!["agent".into()],
+                body_markdown: "Guard concurrent updates.".into(),
+                source_refs: vec!["PR #23".into()],
+            }],
+        }),
+        0.1,
+    )
+}
+
+#[tokio::test]
+async fn recovered_merge_never_replays_interrupted_discovery_or_filing() {
+    for partial in [false, true] {
+        let gh = landed().await;
+        let telemetry = RecordingTelemetry::new();
+        let mut first = runner(&gh, telemetry.clone());
+        if partial {
+            first.ports.stage_runner =
+                FakeStageRunner::new(vec![Box::new(|_, _, _| Ok(followup_result()))]);
+            gh.0.lock().unwrap().interrupt_followup_post = true;
+            // Drop the runner while GitHub has the new issue but the POST has not returned.
+            tokio::select! {
+                biased;
+                _ = first.reconcile_pending(&[]) => panic!("expected a pending POST"),
+                () = std::future::ready(()) => {}
+            }
+        } else {
+            gh.0.lock().unwrap().missing_comment_ids.insert(23);
+            first.reconcile_pending(&[]).await.unwrap();
+        }
+        drop(first);
+        {
+            let mut state = gh.0.lock().unwrap();
+            assert!(
+                state
+                    .posted_comments
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains(":followup ")
+            );
+            assert_eq!(state.created_issues.len(), usize::from(partial));
+            state.missing_comment_ids.clear();
+            if partial {
+                state.issues.get_mut(&500).unwrap().state = "closed".into();
+                let mut unrelated = base_issue(501, &[], &[]);
+                unrelated.body.clone_from(&state.issues[&500].body);
+                state.issues.insert(501, unrelated);
+            }
+        }
+        let mut resumed = runner(&gh, telemetry.clone());
+        resumed.ports.stage_runner = FakeStageRunner::new(vec![]);
+        resumed.reconcile_pending(&[]).await.unwrap();
+        let records = telemetry.events();
+        let completed = recovered_completion(&records);
+        assert_eq!(completed.fields["outcome"], "completed_followup_skipped");
+        let state = gh.0.lock().unwrap();
+        assert_eq!(state.created_issues.len(), usize::from(partial));
+        if partial {
+            assert_eq!(completed.fields["followup_issue_numbers"], json!([500]));
+            assert!(
+                state
+                    .posted_comments
+                    .iter()
+                    .any(|(n, body)| *n == 17 && body.contains("#500"))
+            );
+        }
+        assert_eq!(state.removed_labels, [(23, LABEL_PENDING.into())]);
+    }
+}
+
+#[tokio::test]
+async fn recovered_merge_reuses_event_id_then_only_cleans_up_after_done() {
+    let gh = landed().await;
+    let telemetry = RecordingTelemetry::new();
+    let mut first = runner(&gh, telemetry.clone());
+    let witness = gh.clone();
+    first.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+        witness
+            .0
+            .lock()
+            .unwrap()
+            .get_pr_errors
+            .push_back(Some("restart before done".into()));
+        Ok(followup_result())
+    })]);
+    first.reconcile_pending(&[]).await.unwrap();
+    let records = telemetry.events();
+    let first_event = recovered_completion(&records);
+    assert_eq!(first_event.fields["outcome"], "completed");
+    uuid::Uuid::parse_str(&first_event.event_id).unwrap();
+    gh.0.lock()
+        .unwrap()
+        .remove_label_error
+        .insert(23, "restart after done".into());
+    let mut next = runner(&gh, telemetry.clone());
+    next.ports.stage_runner = FakeStageRunner::new(vec![]);
+    next.reconcile_pending(&[]).await.unwrap();
+    let records = telemetry.events();
+    let replay = records
+        .iter()
+        .filter(|e| e.event == events::ISSUE_COMPLETED)
+        .collect::<Vec<_>>();
+    assert_eq!(replay.len(), 2);
+    assert_eq!(replay[1].event_id, first_event.event_id);
+    assert_eq!(replay[1].fields["outcome"], "completed_followup_skipped");
+    assert_eq!(replay[1].fields["followup_issue_numbers"], json!([500]));
+    gh.0.lock().unwrap().remove_label_error.clear();
+    let cleanup = RecordingTelemetry::new();
+    let mut last = runner(&gh, cleanup.clone());
+    last.reconcile_pending(&[]).await.unwrap();
+    assert!(!cleanup.events().iter().any(|e| matches!(
+        e.event.as_str(),
+        events::PR_MERGED | events::ISSUE_COMPLETED
+    )));
+    let state = gh.0.lock().unwrap();
+    assert_eq!(state.created_issues.len(), 1);
+    assert_eq!(state.removed_labels, [(23, LABEL_PENDING.into())]);
+}
+
+#[tokio::test]
+async fn recovered_merge_skips_unavailable_evidence_failed_sessions_and_spent_budgets() {
+    for case in ["diff", "worktree", "session", "budget"] {
+        let gh = landed().await;
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let mut author = runner(&gh, telemetry.clone());
+        let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(stage_result(StageOutcome::Timeout, 0.1))
+        })]);
+        match case {
+            "diff" => git.pr_diff.lock().unwrap().unified_diff.clear(),
+            "worktree" => git.fail_readiness.store(true, Ordering::SeqCst),
+            "budget" => {
+                author.config.limits.max_credits_per_issue = Some(1.0);
+                let mut state = gh.0.lock().unwrap();
+                let comments = state.pr_conversation_comments.get_mut(&23).unwrap();
+                comments.push(PrConversationComment {
+                    id: "3".into(),
+                    body: format!(
+                        "<!-- fabrica:attempt v=1 type=sync count=1 head={} credits=1.0 -->",
+                        target().head_sha
+                    ),
+                    ..comments[0].clone()
+                });
+            }
+            _ => {}
+        }
+        author.ports.stage_runner = stages.clone();
+        author.ports.git = git.clone();
+        author.reconcile_pending(&[]).await.unwrap();
+        let records = telemetry.events();
+        let completed = recovered_completion(&records);
+        assert_eq!(
+            completed.fields["outcome"], "completed_followup_skipped",
+            "{case}"
+        );
+        assert_eq!(
+            stages.invoked_stages.lock().unwrap().len(),
+            usize::from(case == "session")
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        let state = gh.0.lock().unwrap();
+        assert_eq!(state.created_issues.len(), 0);
+        assert_eq!(state.removed_labels, [(23, LABEL_PENDING.into())]);
+    }
 }
 
 #[tokio::test]
@@ -278,14 +578,14 @@ async fn recovered_merge_closes_only_a_still_open_issue_and_requires_readback() 
         );
         if matches!(case, "reopened" | "not_closed") {
             assert!(state.issues[&17].has_any_label(&[LABEL_NEEDS_HUMAN]));
-        } else {
+        } else if case != "open" {
             assert_eq!(state.posted_comments.len(), 1);
         }
         assert_eq!(state.merge_pr_attempts, 0);
-        assert!(has_any_label_ci(
-            &state.open_prs[0].labels,
-            &[LABEL_PENDING]
-        ));
+        assert_eq!(
+            has_any_label_ci(&state.open_prs[0].labels, &[LABEL_PENDING]),
+            case != "open"
+        );
     }
 }
 
@@ -527,9 +827,13 @@ async fn pending_disabled_policy_records_once_and_observes_cancellation_races_ac
                     _ => {}
                 }
             }
-            for _ in 0..2 {
+            for pass in 0..2 {
                 let mut resumed = runner(&gh, RecordingTelemetry::new());
                 assert_eq!(resumed.run_once().await.unwrap(), CycleOutcome::Idle);
+                if case == "merge" && pass == 1 {
+                    assert!(resumed.pending_continuation(23).is_none());
+                    continue;
+                }
                 let outcome = resumed.pending_continuation(23).unwrap();
                 match case {
                     "merge" => assert!(
@@ -549,8 +853,14 @@ async fn pending_disabled_policy_records_once_and_observes_cancellation_races_ac
                 }
             );
             assert_eq!(state.added_labels.len(), 2);
-            assert_eq!(state.posted_comments.len(), 2);
-            assert!(state.removed_labels.is_empty() && state.closed_issues.is_empty());
+            if case == "merge" {
+                assert_eq!(state.posted_comments.len(), 4);
+                assert_eq!(state.removed_labels, [(23, LABEL_PENDING.into())]);
+            } else {
+                assert_eq!(state.posted_comments.len(), 2);
+                assert_eq!(state.removed_labels, []);
+            }
+            assert_eq!(state.closed_issues, [] as [u64; 0]);
             assert_eq!(state.merge_pr_attempts, 0);
         }
     }
@@ -994,7 +1304,18 @@ fn runner_at(
         gh.clone(),
         FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
         git,
-        FakeStageRunner::new(vec![]),
+        FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups.".into(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]),
         FakeLocalChecks::new(vec![]),
         FakeRuntime::new(),
         telemetry,
