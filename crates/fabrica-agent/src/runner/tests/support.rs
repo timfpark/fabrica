@@ -180,6 +180,9 @@ type CreatedIssueRecord = (u64, String, String, Vec<String>, Vec<String>);
 
 #[derive(Default)]
 pub(super) struct FakeGitHubState {
+    pub(super) workflow_push: WorkflowPushCapability,
+    pub(super) workflow_probes: Vec<String>,
+    pub(super) reject_push: bool,
     pub(super) triage_reads: Vec<u64>,
     pub(super) triage: VecDeque<Result<Option<TriageObservation>, AgentPortError>>,
     pub(super) triage_delay: Duration,
@@ -335,6 +338,17 @@ impl FakeGitHub {
 }
 
 impl GitHubAgentPort for FakeGitHub {
+    fn workflow_push_capability<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, WorkflowPushCapability> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state.workflow_probes.push(repo.into());
+            state.workflow_push
+        })
+    }
+
     fn delivery_retry_after(&self) -> Duration {
         self.0.lock().unwrap().delivery_backoff
     }
@@ -2036,6 +2050,10 @@ impl FakeGitWorkspace {
 }
 
 impl GitWorkspacePort for FakeGitWorkspace {
+    fn uses_push_token_for(&self, repo: &str) -> bool {
+        repo == "example-org/example-repo"
+    }
+
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
         self.refresh_config_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.refreshed_config_yaml.lock().unwrap().clone())
@@ -2288,6 +2306,9 @@ impl GitWorkspacePort for FakeGitWorkspace {
             .push(branch.to_string());
         if let Some(remote) = self.remote.lock().unwrap().as_ref() {
             let mut state = remote.0.lock().unwrap();
+            if state.reject_push {
+                return Err(AgentPortError::Git("workflow push rejected".into()));
+            }
             if let Some(pr) = state.open_prs.iter_mut().find(|pr| pr.head_ref == branch) {
                 let number = pr.number;
                 pr.head_sha.clone_from(&self.current_head.lock().unwrap());

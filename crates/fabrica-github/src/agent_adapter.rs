@@ -11,6 +11,7 @@ use fabrica_core::agent::{
     EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent, IssueLinkMutation,
     LabelApplication, LabeledBacklogItem, MergePullRequestResult, NeedsHumanEvent,
     ReviewRequestOutcome, ReviewWaitHistory, Tier1Backlog, TriageObservation,
+    WorkflowPushCapability,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
@@ -1111,6 +1112,13 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
+    }
+
+    fn workflow_push_capability<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, WorkflowPushCapability> {
+        Box::pin(self.gh.workflow_push_capability(repo))
     }
 
     fn current_git_push_token(

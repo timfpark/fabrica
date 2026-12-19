@@ -65,6 +65,10 @@ Repeated `--trusted-agent-login` flags > comma-separated `FABRICA_TRUSTED_AGENT_
 * **Human-only actions:** The runner and pool peers cannot be human owners or requested human reviewers, provide Stage 6a human approval, issue Tier 2 human commands or reset the retry window by removing `needs-human`.
 * **Suggestions:** Only an explicitly listed peer other than the runner and PR author can supply a verified `fabrica:suggestion` eligible for Stage 5a auto-application. Human suggestions remain hints.
 
+### Required workflow edits
+
+`agents.workflow_edit_issues` is a list of positive issue numbers in the target repository (default `[]`). Only `origin/<default>` or an explicit operator `--config` file can supply it. For example, `workflow_edit_issues: [217, 250]` under `agents` requires [verified workflow push access](./operations.md#publishing-workflow-edits) after readiness for those two issues. It grants no permissions and has no effect on merge policy.
+
 ### External CI before review
 
 With `review.wait_for_ci: true` (default), Draft promotion and peer review require external evidence on the exact PR head. Omitting `reconciliation.ci` requires at least one external result, all external names in the reviewed `# Fabrica required CI contexts:` onboarding note and all contexts already seen on this head by the runner. It cannot detect a job that has never appeared and was not declared. To cover staggered jobs, list every expected context in the trusted version 1 configuration:

@@ -21,6 +21,7 @@ estimated_reading_time: 1
 
 * Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config, `.fabrica/prompts/` overrides, and Stage 4 `scoped_guides` loading (`origin_main`).
 * `worktree::resolve_onboarding_origin` requires one matching GitHub.com fetch and push destination without disclosing raw remote URLs.
+* `GitWorkspacePort::uses_push_token_for` checks the effective origin push URL and HTTP header overrides before relying on the publisher's HTTPS token for a workflow edit.
 * `preview`: Read-only worktree guides and ADRs for `render-prompt --fixture` and `render-prompt --source worktree`. Only the latter loads local prompt overrides and appends. Shares ancestor guide discovery with `origin_main` but does not implement the production `OriginMainReader` port.
 * Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions. The existing porcelain status read supplies a bounded, redacted summary with both status columns intact.
 * `GitWorkspacePort::is_working_tree_clean` checks porcelain status for staged, unstaged and untracked changes, propagating Git errors.
