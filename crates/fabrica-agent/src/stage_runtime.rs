@@ -233,11 +233,13 @@ impl StageAttempts<'_> {
 
     // Finishing exactly at the cap is valid, starting another process is not.
     fn check_allowance(&self) -> ControlFlow<StageAttemptOutcome> {
+        if matches!(self.request.stage, ReasoningStage::Delivery(_))
+            && self.budget.is_at_or_over_limit()
+        {
+            return Break(self.budget_exceeded(false));
+        }
         if let Err(error) = self.planning_credits() {
             return Break(Self::planning_failure(error));
-        }
-        if self.budget.is_at_or_over_limit() {
-            return Break(self.budget_exceeded(false));
         }
         Continue(())
     }

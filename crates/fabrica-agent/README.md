@@ -2,7 +2,7 @@
 title: fabrica-agent
 description: Implementation crate owning the deterministic Issue Agent polling loop, Stages 1-7 state machine, peer code review, PR convergence loop, merge/human reserved-path gate, follow-up discovery, and pre-push local verification gate
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - rust
@@ -40,7 +40,7 @@ estimated_reading_time: 1
   * On approval, only the proposing agent runs `materialize_decomposition`, without Copilot. It creates children in dependency order, reuses only its own issues with a matching key and verified parent lineage, and submits one `Decompose` mutation. Only a verified write permits the completion comment, parent cleanup and `decomposition.materialized`. Replaced parents close as `not_planned`; retained parents get only the approved additional blockers.
   * [Native split links](../../docs/operations.md#approve-a-proposed-split) use the same resolved prerequisites as the backlog mutation. The runner retries links for recovered children before publishing rows, writes replacement dependencies before removing superseded ones, and never derives blockers from containment.
   * Stage 1 can finish one interrupted decomposition handoff per poll. The proposing agent checks its trusted comment and payload against the live issue before resuming an owned claim or removing a leftover manual trigger from a released row. It preserves other assignees and newer trigger applications without rerunning Copilot or posting another proposal.
-  * Drafts, critiques, revisions, retries and output repairs share one `decomposition.max_credits` allowance. If the remaining allowance is exhausted or unknown, the runner reports `credit_exceeded` instead of launching another call.
+  * Drafts, critiques, revisions, retries and output repairs share one `decomposition.max_credits` allowance per planning run. When evidence goes stale, the runner keeps their spend and readiness spend in memory across polls for the same outstanding claim. Only the run allowance resets. The runner applies the current `limits.max_credits_per_issue` on resume and blocks further calls if a required balance is exhausted or unknown.
   * Stages 1, 4 and 5a treat `[bot]` accounts, the current agent and `agents.trusted_logins` as automated reviewers. Their active change requests keep `needs-review` available for re-review even after approval quorum. Unlisted human blockers still escalate to `needs-human` when Stage 5a makes no new commits and quorum is met.
   * `runner::paired_hold` records new PR and issue label pairs for Stages 4–6. The foreground author checks the receipt, live timelines, linkage and human authority before releasing the matching issue hold in Tier 1c. See [operator recovery](../../docs/operations.md#releasing-a-paired-hold).
   * `runner::handoff` rotates over held author PRs in foreground discovery. It verifies Stage 6 receipts, reports lost mergeability once and fences backlog corrections without releasing a hold. [Authorized repair](../../docs/operations.md#repairing-a-stale-human-handoff) uses ordinary Stage 5c.

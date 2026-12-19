@@ -311,6 +311,7 @@ pub struct IssueAgentRunner {
     startup_reap_done: bool,
     poll_marker_rejection_dedup: Mutex<MarkerRejectionDeduplicator>,
     poll_write_permission_cache: Mutex<BTreeMap<String, bool>>,
+    outstanding_issue_budgets: BTreeMap<u64, IssueCreditBudget>,
     observed_split_approvals: BTreeMap<u64, String>,
     observed_ci: Arc<Mutex<BTreeMap<String, BTreeSet<CiContext>>>>,
     ci_waits: BTreeMap<u64, (String, DateTime<Utc>)>,
@@ -335,6 +336,7 @@ impl IssueAgentRunner {
             startup_reap_done: false,
             poll_marker_rejection_dedup: Mutex::new(MarkerRejectionDeduplicator::new()),
             poll_write_permission_cache: Mutex::new(BTreeMap::new()),
+            outstanding_issue_budgets: BTreeMap::new(),
             observed_split_approvals: BTreeMap::new(),
             observed_ci: Arc::default(),
             ci_waits: BTreeMap::new(),
@@ -961,6 +963,13 @@ impl IssueAgentRunner {
         // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
         let (owned_issues, backlog_priority) = if is_bot {
             let backlog = discovery_read!(self.tier1_backlog());
+            // A failed issue read below does not end a bot's backlog claim.
+            self.outstanding_issue_budgets.retain(|number, _| {
+                backlog
+                    .owned
+                    .iter()
+                    .any(|item| item.issue_number == *number)
+            });
             let mut fetched = Vec::with_capacity(backlog.owned.len());
             for item in backlog.owned {
                 let read = self
@@ -980,6 +989,8 @@ impl IssueAgentRunner {
                     .github
                     .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
             );
+            self.outstanding_issue_budgets
+                .retain(|number, _| assigned.iter().any(|issue| issue.number == *number));
             (assigned, None)
         };
         let active_count = u32::try_from(owned_issues.len()).unwrap_or(u32::MAX);
@@ -2696,19 +2707,42 @@ impl IssueAgentRunner {
     }
 
     async fn execute_claimed_issue(
-        &self,
+        &mut self,
         issue: AgentIssue,
         subsystems: Vec<String>,
         claimed_at: DateTime<Utc>,
     ) -> Result<CycleOutcome, AgentError> {
-        let mut issue_budget =
-            IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0);
+        let number = issue.number;
+        let mut budget = self
+            .outstanding_issue_budgets
+            .remove(&number)
+            .unwrap_or_else(|| IssueCreditBudget::new(None, 0.0));
+        budget.set_limit(self.config.limits.max_credits_per_issue);
+        let result = self
+            .execute_with_budget(issue, subsystems, claimed_at, &mut budget)
+            .await;
+        // Stale evidence and interrupted handoffs can leave the same claim outstanding.
+        if matches!(
+            result,
+            Ok(CycleOutcome::Idle | CycleOutcome::Shutdown) | Err(_)
+        ) {
+            self.outstanding_issue_budgets.insert(number, budget);
+        }
+        result
+    }
 
+    async fn execute_with_budget(
+        &self,
+        issue: AgentIssue,
+        subsystems: Vec<String>,
+        claimed_at: DateTime<Utc>,
+        issue_budget: &mut IssueCreditBudget,
+    ) -> Result<CycleOutcome, AgentError> {
         if self.config.decomposition.mode != fabrica_core::config::DecompositionMode::Off
             && issue.has_any_label(&[decomposition::LABEL])
         {
             return self
-                .decompose_issue(&issue, &subsystems, None, &mut issue_budget)
+                .decompose_issue(&issue, &subsystems, None, issue_budget)
                 .await;
         }
 
@@ -2731,7 +2765,7 @@ impl IssueAgentRunner {
                         "worktree_setup_failed",
                         &err.to_string(),
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(setup),
                         None,
                     )
@@ -2787,7 +2821,7 @@ impl IssueAgentRunner {
         drop(setup);
         let readiness_attempt = self
             .stages()
-            .attempts(&readiness_req, &mut issue_budget)
+            .attempts(&readiness_req, issue_budget)
             .run()
             .await;
         let post_run = self.stage_phase(&readiness_req.correlation, "post_run");
@@ -2807,7 +2841,7 @@ impl IssueAgentRunner {
                             "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(post_run),
                         None,
                     )
@@ -2824,7 +2858,7 @@ impl IssueAgentRunner {
                         &reason_code,
                         &detail,
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(post_run),
                         None,
                     )
@@ -2840,7 +2874,7 @@ impl IssueAgentRunner {
                             "schema_error",
                             "Readiness stage did not return a valid ReadinessOutput payload.",
                             0,
-                            &issue_budget,
+                            issue_budget,
                             Some(post_run),
                             None,
                         )
@@ -2894,12 +2928,7 @@ impl IssueAgentRunner {
                 if self.config.decomposition.mode == fabrica_core::config::DecompositionMode::Auto {
                     drop(post_run);
                     return self
-                        .decompose_issue(
-                            &issue,
-                            &subsystems,
-                            Some(&readiness_output),
-                            &mut issue_budget,
-                        )
+                        .decompose_issue(&issue, &subsystems, Some(&readiness_output), issue_budget)
                         .await;
                 }
                 let comment = self.redact(&format_readiness_too_complex_comment(&readiness_output));
@@ -2951,7 +2980,7 @@ impl IssueAgentRunner {
                     reason,
                     &detail,
                     0,
-                    &issue_budget,
+                    issue_budget,
                     Some(setup),
                     None,
                 )
@@ -2979,7 +3008,7 @@ impl IssueAgentRunner {
                         "worktree_setup_failed",
                         &err.to_string(),
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(setup),
                         None,
                     )
@@ -3028,11 +3057,7 @@ impl IssueAgentRunner {
 
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
         drop(setup);
-        let impl_attempt = self
-            .stages()
-            .attempts(&impl_req, &mut issue_budget)
-            .run()
-            .await;
+        let impl_attempt = self.stages().attempts(&impl_req, issue_budget).run().await;
         let post_run = self.stage_phase(&impl_req.correlation, "post_run");
         let impl_output: ImplementationOutput = match impl_attempt {
             StageAttemptOutcome::Cancelled => {
@@ -3050,7 +3075,7 @@ impl IssueAgentRunner {
                             "Cumulative issue AI credit budget reached ({spent:.2} / {limit:.2})."
                         ),
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(post_run),
                         None,
                     )
@@ -3068,7 +3093,7 @@ impl IssueAgentRunner {
                         &reason_code,
                         &detail,
                         0,
-                        &issue_budget,
+                        issue_budget,
                         Some(post_run),
                         None,
                     )
@@ -3088,7 +3113,7 @@ impl IssueAgentRunner {
                             "schema_error",
                             "Implementation stage did not return a valid ImplementationOutput payload.",
                             0,
-                            &issue_budget,
+                            issue_budget,
                             Some(post_run),
                             None,
                         )
@@ -3110,7 +3135,7 @@ impl IssueAgentRunner {
                     "implementation_blocked",
                     reason,
                     0,
-                    &issue_budget,
+                    issue_budget,
                     Some(post_run),
                     None,
                 )
@@ -3131,7 +3156,7 @@ impl IssueAgentRunner {
                 &agents_guide,
                 &adr_index,
                 &relevant_adrs,
-                &mut issue_budget,
+                issue_budget,
             )
             .await?
         {
@@ -3160,7 +3185,7 @@ impl IssueAgentRunner {
                         &reason_code,
                         &detail,
                         self.config.limits.max_local_fix_attempts,
-                        &issue_budget,
+                        issue_budget,
                         None,
                         None,
                     )
@@ -3212,7 +3237,7 @@ impl IssueAgentRunner {
                         TRACE_ANCHOR_FORMAT_FAILED_REASON,
                         &detail,
                         local_fix_attempts,
-                        &issue_budget,
+                        issue_budget,
                         Some(push),
                         None,
                     )
@@ -3234,7 +3259,7 @@ impl IssueAgentRunner {
                     "git_push_failed",
                     &err.to_string(),
                     local_fix_attempts,
-                    &issue_budget,
+                    issue_budget,
                     Some(push),
                     None,
                 )
@@ -3268,7 +3293,7 @@ impl IssueAgentRunner {
                             "Pushed branch `{branch}` at `{head_sha}`. PR creation was not attempted.\n\n{detail}"
                         ),
                         local_fix_attempts,
-                        &issue_budget,
+                        issue_budget,
                         Some(push),
                         Some((&head_sha, &published_checks)),
                     )
@@ -3305,7 +3330,7 @@ impl IssueAgentRunner {
                             "Pushed branch `{branch}` at `{head_sha}`. A PR may have been created despite the error.\n\n{err}"
                         ),
                         local_fix_attempts,
-                        &issue_budget,
+                        issue_budget,
                         Some(pr_open),
                         Some((&head_sha, &published_checks)),
                     )
