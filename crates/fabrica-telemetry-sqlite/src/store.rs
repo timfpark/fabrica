@@ -99,6 +99,7 @@ const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
     "backward_loop_cycles",
     "intra_phase_loop_cycles",
     "loop_summary_json",
+    "rework_unavailable",
 ];
 
 static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
@@ -591,6 +592,7 @@ pub(crate) fn decode_issue_lifecycle_row(
         human_wait_ms: get_u64("human_wait_ms")?,
         unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
         rework_ms: get_u64("rework_ms")?,
+        rework_unavailable: get_col(row, "rework_unavailable")?,
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
@@ -1026,7 +1028,7 @@ pub(crate) fn upsert_lifecycle(
             escalation_count, total_ai_credits, total_input_tokens,
             total_output_tokens, updated_at, workflow, has_runner_telemetry,
             pre_claim_human_wait_ms, first_pass_ms, backward_loop_ms, intra_phase_loop_ms,
-            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json
+            backward_loop_cycles, intra_phase_loop_cycles, loop_summary_json, rework_unavailable
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
@@ -1037,7 +1039,7 @@ pub(crate) fn upsert_lifecycle(
             ?21, ?22, ?23,
             ?24, ?25, ?26, ?27,
             ?28, ?29, ?30,
-            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43
+            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44
         )
         ON CONFLICT(repo, issue_number) DO UPDATE SET
             issue_trace_id = excluded.issue_trace_id,
@@ -1080,7 +1082,8 @@ pub(crate) fn upsert_lifecycle(
             intra_phase_loop_ms = excluded.intra_phase_loop_ms,
             backward_loop_cycles = excluded.backward_loop_cycles,
             intra_phase_loop_cycles = excluded.intra_phase_loop_cycles,
-            loop_summary_json = excluded.loop_summary_json",
+            loop_summary_json = excluded.loop_summary_json,
+            rework_unavailable = excluded.rework_unavailable",
         params![
             s.repo,
             issue_i64,
@@ -1133,6 +1136,7 @@ pub(crate) fn upsert_lifecycle(
             serde_json::to_string(&s.loop_breakdown).map_err(|e| {
                 TelemetryStoreError::Validation(format!("invalid loop breakdown: {e}"))
             })?,
+            s.rework_unavailable,
         ],
     )
     .map_err(|err| {

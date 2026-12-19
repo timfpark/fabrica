@@ -44,7 +44,28 @@ pub(crate) fn replace(
     let tx = conn.transaction().map_err(db_error)?;
     let workflow = unit.workflow.as_str();
     let issue = opt_u64_to_i64(unit.issue_number, "issue_number")?;
-    let sql = match mode {
+    let sql = match &mode {
+        TopologyWrite::ReworkOnly(previous) => {
+            let Some(summary) = lifecycle else {
+                return Err(TelemetryStoreError::Validation("missing rework lifecycle".into()));
+            };
+            if !previous.needs_rework_backfill()
+                || crate::store::read_lifecycle(&tx, &summary.repo, summary.issue_number)?.as_ref()
+                    != Some(previous.as_ref())
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE issue_lifecycles SET rework_active_agent_execution_ms = ?3,
+                 rework_remote_ci_wait_ms = ?4, rework_peer_review_queue_wait_ms = ?5,
+                 rework_unavailable = ?6 WHERE repo = ?1 AND issue_number = ?2",
+                params![summary.repo, issue, summary.rework_active_agent_execution_ms,
+                    summary.rework_remote_ci_wait_ms, summary.rework_peer_review_queue_wait_ms,
+                    summary.rework_unavailable],
+            ).map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            return Ok(true);
+        }
         TopologyWrite::Live => "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
@@ -132,10 +153,24 @@ pub(crate) fn backfill(
 ) -> Result<Vec<TopologyBackfillUnit>, TelemetryStoreError> {
     let mut stmt = conn
         .prepare(
-            "SELECT repo, workflow, unit_key, issue_number FROM workflow_units
-         WHERE has_runner_telemetry IS NULL AND (?1 = '[]' OR repo IN (SELECT value FROM json_each(?1)))
-           AND (workflow, repo, unit_key) > (?2, ?3, ?4)
-         ORDER BY workflow, repo, unit_key LIMIT ?5",
+            "WITH pending AS (
+                SELECT repo, workflow, unit_key, issue_number, 0 AS rework_only FROM workflow_units
+                WHERE has_runner_telemetry IS NULL AND (?1 = '[]' OR repo IN (SELECT value FROM json_each(?1)))
+                  AND (workflow, repo, unit_key) > (?2, ?3, ?4)
+                ORDER BY workflow, repo, unit_key LIMIT ?5
+             ), repairs AS (
+                SELECT repo, workflow, issue_trace_id AS unit_key, issue_number, 1 AS rework_only
+                FROM issue_lifecycles
+                WHERE NOT rework_unavailable AND rework_ms > 0 AND rework_active_agent_execution_ms = 0
+                  AND rework_remote_ci_wait_ms = 0 AND rework_peer_review_queue_wait_ms = 0
+                  AND (?1 = '[]' OR repo IN (SELECT value FROM json_each(?1)))
+                  AND (workflow, repo, issue_trace_id) > (?2, ?3, ?4)
+                ORDER BY workflow, repo, issue_trace_id LIMIT ?5
+             )
+             SELECT repo, workflow, unit_key, issue_number, MIN(rework_only) AS rework_only
+             FROM (SELECT * FROM pending UNION ALL SELECT * FROM repairs)
+             GROUP BY workflow, repo, unit_key, issue_number
+             ORDER BY workflow, repo, unit_key LIMIT ?5",
         )
         .map_err(db_error)?;
     let mut rows = stmt
@@ -154,6 +189,7 @@ pub(crate) fn backfill(
             workflow: str_to_workflow(&row.get::<_, String>("workflow").map_err(db_error)?)?,
             unit_key: row.get("unit_key").map_err(db_error)?,
             issue_number: row.get("issue_number").map_err(db_error)?,
+            rework_only: row.get("rework_only").map_err(db_error)?,
         });
     }
     Ok(result)

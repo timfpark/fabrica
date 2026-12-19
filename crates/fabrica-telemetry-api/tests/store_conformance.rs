@@ -20,12 +20,12 @@ use fabrica_core::telemetry_api::{
     EventWorkItemFilter, ExecutionBaselineRecord, IngestEventsRequest, IssueEscalationFilter,
     IssueLifecycleStatus, IssueLifecycleSummary, IssueLoopSummary, IssueParticipantRecord,
     IssuesListResponse, IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS,
-    RepoConwipCapacity, SpanPassKind, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyEdgeKind, TopologyLoopKind,
-    TopologyQuery, TopologyStatus, UNKNOWN_RUNNER_VERSION, UnitTopologyProjection,
-    WorkflowLoopCycleItem, WorkflowStageExecutionRecord, WorkflowTransitionItem,
-    compute_host_profile_hash, project_execution_baselines, project_fleet_states,
-    unknown_host_profile,
+    RepoConwipCapacity, SpanPassKind, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery, TopologyEdgeKind,
+    TopologyLoopKind, TopologyQuery, TopologyStatus, UNKNOWN_RUNNER_VERSION,
+    UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
+    WorkflowTransitionItem, compute_host_profile_hash, project_execution_baselines,
+    project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
@@ -190,6 +190,7 @@ fn make_lifecycle(
         human_wait_ms: 0,
         unattributed_gap_ms: 200_000,
         rework_ms: 0,
+        rework_unavailable: false,
         rework_active_agent_execution_ms: 0,
         rework_remote_ci_wait_ms: 0,
         rework_peer_review_queue_wait_ms: 0,
@@ -3481,7 +3482,7 @@ async fn run_option_a_phase_rework_conformance_suite<S: TelemetryStore + 'static
         .await
         .unwrap();
 
-    let kpis = KpisQueryService::new(store);
+    let kpis = KpisQueryService::new(store.clone());
     let summary = kpis
         .get_kpis_summary(&TimeRangeQuery::default(), now)
         .await
@@ -3524,6 +3525,85 @@ async fn run_option_a_phase_rework_conformance_suite<S: TelemetryStore + 'static
         + pb.human_wait_ms.mean_ms.unwrap()
         + pb.unattributed_gap_ms.mean_ms.unwrap();
     assert!((eight_bucket_mean_sum - summary.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
+
+    // Simulate an upgrade after the topology projection was already completed.
+    let mut completed = topology_unit(372, now);
+    completed.repo.clone_from(&lc_premigration.repo);
+    completed
+        .unit_key
+        .clone_from(&lc_premigration.issue_trace_id);
+    store
+        .replace_unit_topology_projection(&completed, None)
+        .await
+        .unwrap();
+    let (client, server) = serve_timeline(axum::Router::new()).await;
+    let reconciler = fabrica_telemetry::GitHubTimelineReconciler::new(
+        store.clone(),
+        client,
+        fabrica_telemetry::ReconcilerConfig::default(),
+    );
+    reconciler.backfill_topology(now, None).await.unwrap();
+    server.abort();
+    let stale =
+        fabrica_core::telemetry_api::TopologyWrite::ReworkOnly(Box::new(lc_premigration.clone()));
+    let mut unavailable = lc_premigration.clone();
+    unavailable.rework_unavailable = true;
+    assert!(
+        !store
+            .write_unit_topology_projection(&completed, Some(&unavailable), stale)
+            .await
+            .unwrap()
+    );
+    lc_premigration.rework_active_agent_execution_ms = 180_000;
+    lc_premigration.rework_remote_ci_wait_ms = 120_000;
+    lc_premigration.rework_peer_review_queue_wait_ms = 60_000;
+    assert_eq!(
+        store.get_issue_lifecycle("octo/alpha", 372).await.unwrap(),
+        Some(lc_premigration)
+    );
+    let page = store
+        .query_topology_projections(&TopologyQuery::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(page.units, [completed]);
+    assert_eq!(
+        store.list_topology_backfill_units(None, 10).await.unwrap(),
+        Vec::new()
+    );
+
+    let guarded = Arc::new(NoIssueReplay(store));
+    let kpis = KpisQueryService::new(guarded);
+    for _ in 0..2 {
+        let after = kpis
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(after.phase_breakdown, *pb);
+    }
+}
+
+struct NoIssueReplay<S: ?Sized>(Arc<S>);
+
+impl<S: TelemetryStore + ?Sized> TelemetryStore for NoIssueReplay<S> {
+    fabrica_core::delegate_telemetry_store!(
+        self => self.0, except: [get_issue_events, get_issue_github_timeline]
+    );
+
+    fn get_issue_events<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        panic!("unexpected runner replay after backfill")
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        panic!("unexpected GitHub timeline replay after backfill")
+    }
 }
 
 struct ProjectionCountingStore<S> {
@@ -6276,6 +6356,7 @@ async fn topology_backfill_store_conformance() {
         let summary = store.get_issue_lifecycle(repo, 1).await.unwrap().unwrap();
         historical.has_runner_telemetry = true;
         historical.first_pass_ms = 600_000;
+        historical.rework_unavailable = true;
         assert_eq!(summary, historical);
         empty.pre_claim_human_wait_ms = 60_000;
         assert_eq!(
@@ -6294,6 +6375,14 @@ async fn topology_backfill_store_conformance() {
 
         let store = open();
         let reconciler = GitHubTimelineReconciler::new(store.clone(), client.clone(), config);
+        let kpis = KpisQueryService::new(Arc::new(NoIssueReplay(store.clone())));
+        let phases = kpis
+            .get_kpis_summary(&TimeRangeQuery::default(), at)
+            .await
+            .unwrap()
+            .phase_breakdown;
+        assert_eq!(phases.rework_ms.mean_ms, Some(0.0));
+        assert_eq!(phases.active_agent_execution_ms.mean_ms, Some(1_500_000.0));
         let query = TopologyQuery {
             workflow: run.workflow,
             ..Default::default()
@@ -6851,6 +6940,12 @@ async fn init_postgres_schema(pool: &PgPool, version: u32) {
 #[tokio::test]
 async fn fleet_escalation_upgrade() {
     const LEGACY: &str = "
+        INSERT INTO issue_lifecycles (repo, issue_number, issue_trace_id, status, updated_at,
+            pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, remote_ci_wait_ms,
+            peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, rework_ms, rework_rounds,
+            review_rounds, escalation_count, total_ai_credits, total_input_tokens, total_output_tokens)
+        VALUES ('test/legacy', 1, 'trace-1', 'escalated', '2026-12-14T12:01:00.000000000Z',
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
         INSERT INTO telemetry_events (event_id, telemetry_schema_version, ts, level, event, agent,
             repo, run_id, workflow, issue_number, pr_number, fields_json)
         VALUES ('older', 1, '2026-12-14T12:00:00.000000000Z', 'info', 'escalation.triggered',

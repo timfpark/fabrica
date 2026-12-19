@@ -207,6 +207,7 @@ const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
     "backward_loop_cycles",
     "intra_phase_loop_cycles",
     "loop_summary_json",
+    "rework_unavailable",
 ];
 
 pub static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
@@ -1075,6 +1076,9 @@ pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, Tele
         human_wait_ms: get_u64("human_wait_ms")?,
         unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
         rework_ms: get_u64("rework_ms")?,
+        rework_unavailable: row
+            .try_get("rework_unavailable")
+            .map_err(|e| map_row_err("rework_unavailable", &e))?,
         rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
         rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
         rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,

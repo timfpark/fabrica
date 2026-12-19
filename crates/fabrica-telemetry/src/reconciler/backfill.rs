@@ -7,8 +7,26 @@ use crate::issues::stored_issue_breakdown;
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry_api::{
     GitHubTimelineClient, IssueLifecycleSummary, TelemetryStore, TelemetryStoreError,
-    TopologyBackfillUnit, TopologyEventUnit, TopologyWrite,
+    TimelinePhaseBreakdown, TopologyBackfillUnit, TopologyEventUnit, TopologyWrite,
 };
+
+fn repair_rework(summary: &mut IssueLifecycleSummary, phases: &TimelinePhaseBreakdown) {
+    if !summary.needs_rework_backfill() {
+        return;
+    }
+    // Partial retention can leave a nonzero split that no longer fits the stored partition.
+    if phases.rework_ms != summary.rework_ms
+        || phases.rework_active_agent_execution_ms > summary.active_agent_execution_ms
+        || phases.rework_remote_ci_wait_ms > summary.remote_ci_wait_ms
+        || phases.rework_peer_review_queue_wait_ms > summary.peer_review_queue_wait_ms
+    {
+        summary.rework_unavailable = true;
+        return;
+    }
+    summary.rework_active_agent_execution_ms = phases.rework_active_agent_execution_ms;
+    summary.rework_remote_ci_wait_ms = phases.rework_remote_ci_wait_ms;
+    summary.rework_peer_review_queue_wait_ms = phases.rework_peer_review_queue_wait_ms;
+}
 
 impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelineReconciler<S, C> {
     /// Replay one pending page from local evidence only. Resume after the returned
@@ -63,6 +81,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         let _guard = self.webhooks.lock_repo(repo).await;
         let previous = self.store.get_issue_lifecycle(repo, number).await?;
+        // A superseded trace may still have pending rows, but must not take
+        // ownership of the current issue's lifecycle.
+        let current = previous
+            .as_ref()
+            .filter(|lc| lc.issue_trace_id == *key && lc.workflow == unit.workflow);
+        if unit.rework_only && !current.is_some_and(IssueLifecycleSummary::needs_rework_backfill) {
+            return Ok(());
+        }
         let mut runner: Vec<_> = self
             .store
             .get_issue_events(repo, key)
@@ -77,26 +103,22 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             })
             .collect();
         let github = self.store.get_issue_github_timeline(repo, number).await?;
-        // A superseded trace may still have pending rows, but must not take
-        // ownership of the current issue's lifecycle.
-        let current = previous
-            .as_ref()
-            .filter(|lc| lc.issue_trace_id == *key && lc.workflow == unit.workflow);
         let (mut summary, mut projection) = if let Some(lc) = current {
             runner.sort_by(runner_replay_order);
             let tracked = !runner.is_empty();
             let mut breakdown = stored_issue_breakdown(lc, runner, github, now);
-            let summary = IssueLifecycleSummary {
-                has_runner_telemetry: tracked,
-                pre_claim_human_wait_ms: breakdown.pre_claim_human_wait_ms,
-                first_pass_ms: breakdown.first_pass_ms,
-                backward_loop_ms: breakdown.backward_loop_ms,
-                intra_phase_loop_ms: breakdown.intra_phase_loop_ms,
-                backward_loop_cycles: breakdown.backward_loop_cycles,
-                intra_phase_loop_cycles: breakdown.intra_phase_loop_cycles,
-                loop_breakdown: std::mem::take(&mut breakdown.loop_breakdown),
-                ..lc.clone()
-            };
+            let mut summary = lc.clone();
+            repair_rework(&mut summary, &breakdown);
+            if !unit.rework_only {
+                summary.has_runner_telemetry = tracked;
+                summary.pre_claim_human_wait_ms = breakdown.pre_claim_human_wait_ms;
+                summary.first_pass_ms = breakdown.first_pass_ms;
+                summary.backward_loop_ms = breakdown.backward_loop_ms;
+                summary.intra_phase_loop_ms = breakdown.intra_phase_loop_ms;
+                summary.backward_loop_cycles = breakdown.backward_loop_cycles;
+                summary.intra_phase_loop_cycles = breakdown.intra_phase_loop_cycles;
+                summary.loop_breakdown = std::mem::take(&mut breakdown.loop_breakdown);
+            }
             let projection = issue_topology(&summary, breakdown);
             (summary, projection)
         } else {
@@ -115,13 +137,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         projection.workflow.clone_from(&unit.workflow);
         summary.workflow.clone_from(&unit.workflow);
         let lifecycle = (previous.is_none() || current.is_some()).then_some(&summary);
+        let mode = match previous {
+            Some(lc) if unit.rework_only => TopologyWrite::ReworkOnly(Box::new(lc)),
+            other => TopologyWrite::Backfill(other.map(Box::new)),
+        };
         let applied = self
             .store
-            .write_unit_topology_projection(
-                &projection,
-                lifecycle,
-                TopologyWrite::Backfill(previous.map(Box::new)),
-            )
+            .write_unit_topology_projection(&projection, lifecycle, mode)
             .await?;
         if applied
             && lifecycle.is_some()

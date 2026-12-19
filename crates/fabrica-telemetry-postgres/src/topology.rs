@@ -49,7 +49,43 @@ pub(crate) async fn replace(
         .map(|n| u64_to_i64(n, "issue_number"))
         .transpose()?;
     // Lock the unit before deleting any children, including for concurrent first writes.
-    let sql = match mode {
+    let sql = match &mode {
+        TopologyWrite::ReworkOnly(previous) => {
+            let Some(summary) = lifecycle else {
+                return Err(TelemetryStoreError::Validation("missing rework lifecycle".into()));
+            };
+            let row = query(&format!(
+                "{} WHERE repo = $1 AND issue_number = $2 FOR UPDATE",
+                ISSUE_LIFECYCLE_SELECT.as_str()
+            ))
+            .bind(&summary.repo)
+            .bind(issue)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if !previous.needs_rework_backfill()
+                || row.as_ref().map(row_to_issue_lifecycle).transpose()?.as_ref()
+                    != Some(previous.as_ref())
+            {
+                return Ok(false);
+            }
+            query(
+                "UPDATE issue_lifecycles SET rework_active_agent_execution_ms = $3,
+                 rework_remote_ci_wait_ms = $4, rework_peer_review_queue_wait_ms = $5,
+                 rework_unavailable = $6 WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(&summary.repo)
+            .bind(issue)
+            .bind(u64_to_i64(summary.rework_active_agent_execution_ms, "rework_active_agent_execution_ms")?)
+            .bind(u64_to_i64(summary.rework_remote_ci_wait_ms, "rework_remote_ci_wait_ms")?)
+            .bind(u64_to_i64(summary.rework_peer_review_queue_wait_ms, "rework_peer_review_queue_wait_ms")?)
+            .bind(summary.rework_unavailable)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            tx.commit().await.map_err(db_error)?;
+            return Ok(true);
+        }
         TopologyWrite::Live => "INSERT INTO workflow_units (repo, workflow, unit_key, issue_number, has_runner_telemetry, has_rows)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (repo, workflow, unit_key) DO UPDATE SET issue_number = excluded.issue_number,
@@ -165,9 +201,23 @@ pub(crate) async fn backfill(
     limit: usize,
 ) -> Result<Vec<TopologyBackfillUnit>, TelemetryStoreError> {
     let rows = query(
-        "SELECT repo, workflow, unit_key, issue_number FROM workflow_units
-         WHERE has_runner_telemetry IS NULL AND (cardinality($1::text[]) = 0 OR repo = ANY($1))
-           AND (workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\") > ($2, $3, $4)
+        "WITH pending AS (
+            SELECT repo, workflow, unit_key, issue_number, FALSE AS rework_only FROM workflow_units
+            WHERE has_runner_telemetry IS NULL AND (cardinality($1::text[]) = 0 OR repo = ANY($1))
+              AND (workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\") > ($2, $3, $4)
+            ORDER BY workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\" LIMIT $5
+         ), repairs AS (
+            SELECT repo, workflow, issue_trace_id AS unit_key, issue_number, TRUE AS rework_only
+            FROM issue_lifecycles
+            WHERE NOT rework_unavailable AND rework_ms > 0 AND rework_active_agent_execution_ms = 0
+              AND rework_remote_ci_wait_ms = 0 AND rework_peer_review_queue_wait_ms = 0
+              AND (cardinality($1::text[]) = 0 OR repo = ANY($1))
+              AND (workflow COLLATE \"C\", repo COLLATE \"C\", issue_trace_id COLLATE \"C\") > ($2, $3, $4)
+            ORDER BY workflow COLLATE \"C\", repo COLLATE \"C\", issue_trace_id COLLATE \"C\" LIMIT $5
+         )
+         SELECT repo, workflow, unit_key, issue_number, BOOL_AND(rework_only) AS rework_only
+         FROM (SELECT * FROM pending UNION ALL SELECT * FROM repairs) AS units
+         GROUP BY workflow, repo, unit_key, issue_number
          ORDER BY workflow COLLATE \"C\", repo COLLATE \"C\", unit_key COLLATE \"C\" LIMIT $5",
     )
     .bind(repos)
@@ -184,6 +234,7 @@ pub(crate) async fn backfill(
                 repo: row.try_get("repo").map_err(db_error)?,
                 workflow: workflow(row)?,
                 unit_key: row.try_get("unit_key").map_err(db_error)?,
+                rework_only: row.try_get("rework_only").map_err(db_error)?,
                 issue_number: row
                     .try_get::<Option<i64>, _>("issue_number")
                     .map_err(db_error)?
