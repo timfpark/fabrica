@@ -40,27 +40,23 @@ export function buildAgentPath(
   if (!searchParams) {
     return basePath;
   }
-  const carried = new URLSearchParams();
-  for (const key of ["repo", "window", "from", "to"]) {
-    const value = searchParams.get(key);
-    if (value !== null && value.length > 0) {
-      carried.set(key, value);
-    }
-  }
-  const query = carried.toString();
+  const query = tabParams("/agents", searchParams).toString();
   return query.length > 0 ? `${basePath}?${query}` : basePath;
 }
 
 export function buildIssuePath(
   issueNumber: number,
   repo?: string | null,
+  searchParams?: URLSearchParams,
 ): string {
   if (!isPositiveInteger(issueNumber)) {
     return "/issues";
   }
   const basePath = `/issues/${issueNumber}`;
   if (repo && isValidRepoSlug(repo)) {
-    const params = new URLSearchParams();
+    const params = searchParams
+      ? tabParams("/issues", searchParams)
+      : new URLSearchParams();
     params.set("repo", repo);
     return `${basePath}?${params.toString()}`;
   }
@@ -90,7 +86,7 @@ function tabParams(
     ? ["repo", "agent", "window", "from", "to"]
     : ["repo", "window", "from", "to"];
 
-  for (const key of keysToCarry) {
+  for (const key of [...keysToCarry, "bucket", "rolling", "model"]) {
     const value = currentSearchParams.get(key);
     if (value !== null && value.length > 0) {
       carried.set(key, value);

@@ -1070,6 +1070,18 @@ export function seedFixtureDatabase(
       JSON.stringify({ merged_by: AGENT_BEATRIZ }),
     );
 
+    // Direct SQL fixtures bypass the ingest-time delivery projections.
+    db.exec(`
+      INSERT INTO delivery_snapshots (repo, pr_number, merged_at, actor, sha)
+      SELECT repo, pr_number, occurred_at, actor, merge_commit_sha
+      FROM github_timeline_events WHERE entity_type = 'pr' AND event_type = 'merged';
+      INSERT INTO merge_ci (repo, pr_number) SELECT repo, pr_number FROM delivery_snapshots;
+      INSERT INTO delivery_execution (seq, repo, agent, start_ms, end_ms, reviewer)
+      SELECT seq, repo, agent, unixepoch(ts) * 1000 - json_extract(fields_json, '$.duration_ms'),
+             unixepoch(ts) * 1000, stage = 'review'
+      FROM telemetry_events WHERE event = 'copilot.completed';
+    `);
+
     // Lock health and backlog diagnostics events across both repos
     insertEvent.run(
       "evt-alpha-lock-acquired",

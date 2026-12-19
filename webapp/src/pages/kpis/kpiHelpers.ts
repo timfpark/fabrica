@@ -1,6 +1,5 @@
 import type { components } from "../../api/client";
 import type { SparklineInputSample } from "../../charts/sparklineGeometry";
-import type { ThroughputBucketUnit } from "../../charts/throughputGeometry";
 import { formatDurationMs } from "../../lib/format";
 
 export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
@@ -40,20 +39,6 @@ export function buildKpisScopeKey(filters: KpisScopeFilters): string {
     filters.window,
     filters.from,
     filters.to,
-  ]);
-}
-
-export function buildThroughputScopeKey(
-  filters: KpisScopeFilters,
-  bucket: ThroughputBucketUnit,
-): string {
-  return JSON.stringify([
-    filters.repo,
-    filters.agent,
-    filters.window,
-    filters.from,
-    filters.to,
-    bucket,
   ]);
 }
 

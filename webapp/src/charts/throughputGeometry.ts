@@ -114,7 +114,7 @@ export function countUtcBuckets(
 /**
  * Deterministic default bucket unit per ADR 0018 §3.2:
  * - `24h` -> `hour`
- * - `7d` / `30d` -> `day`
+ * - `7d` / `30d` -> `day`, `90d` -> `week`
  * - custom `<= 48h` -> `hour`, `<= 45d` -> `day`, `> 45d` -> `week`
  */
 export function getDefaultThroughputBucket(
@@ -125,6 +125,9 @@ export function getDefaultThroughputBucket(
   }
   if (filters.window === "7d" || filters.window === "30d") {
     return "day";
+  }
+  if (filters.window === "90d") {
+    return "week";
   }
 
   if (
@@ -159,7 +162,7 @@ export function isThroughputBucketAllowed(
   if (filters.window === "24h" || filters.window === "7d") {
     return true;
   }
-  if (filters.window === "30d") {
+  if (filters.window === "30d" || filters.window === "90d") {
     return unit !== "hour";
   }
   if (filters.from !== null && filters.to !== null) {
@@ -230,14 +233,8 @@ export function formatThroughputRate(
 export function formatWindowScopeBadge(
   filters: Pick<FilterState, "window" | "from" | "to">,
 ): string {
-  if (filters.window === "24h") {
-    return "Window · Last 24h";
-  }
-  if (filters.window === "7d") {
-    return "Window · Last 7d";
-  }
-  if (filters.window === "30d") {
-    return "Window · Last 30d";
+  if (filters.window !== "custom") {
+    return `Window · Last ${filters.window}`;
   }
   return "Window · Custom range";
 }
