@@ -2,7 +2,7 @@
 title: fabrica-github
 description: Implementation crate providing the deterministic gh CLI wrapper, GitHub App read-only verification, and GitHub-backed routing
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - rust
@@ -57,6 +57,8 @@ estimated_reading_time: 1
 * `prerequisites`: Read-only, per-poll-cycle memoized live GitHub prerequisite evaluator across `merged`, `table`, and `native` dependency sources (ADR 0004 & ADR 0019), enforcing strict `CLOSED (COMPLETED | null)` satisfaction, fail-closed cross-repo redaction guards, and unified hybrid three-color DFS cycle detection.
   * Stage 1 and merged edit checks follow same-repository native blockers beyond the table in deduplicated batches, including closed issues. Each graph is limited to 1,000 distinct issues and 32 rounds including the initial rows and applicable Markdown prerequisites. Exceeding either limit or failing to read a local native blocker aborts the scan or edit before a claim or write. Cross-repository blockers affect direct eligibility only.
 * `backlog_lock`: Atomic `refs/fabrica/locks/backlog` Git-ref lease client with fresh orphan commits, `422` contention equal-jitter backoff, server-clock stale takeover, pre-write ownership/TTL fencing, and safe SHA-checked release.
+  * `BacklogLockClient::for_workflow` selects `refs/fabrica/locks/<workflow>` and its own TTL. Call `renew` on the active lease to advance its SHA and server timestamp by non-force fast-forward. Stop work on lease loss. The caller owns scheduling, not the runner singleton adapter.
+  * `GitRefWorkflowWatermarkStore` reads neutral v1 cursors from `refs/fabrica/watermarks/<workflow>` without a lease. Writes require the matching lease and recheck ownership and TTL immediately before publishing. `None` creates an orphan; updates use the expected tip as sole parent and reject conflicting versions.
   * `verify_pre_write_fencing_with_date` exposes the raw GitHub `Date` from the ownership check, including `None` when the ordinary TTL calculation used a local fallback.
   * `backlog_lock::manual` shares the lease client with the runner, resolves the operator's `gh` profile, persists local lease state and runs a fenced child with interruption cleanup. It does not edit issues.
 * `runner_lease`: `GitHubRunnerLeaseAdapter` provides uncached version probes and holder details on contention. It rechecks the SHA before reclaiming expired or proven dead-local leases, renews by non-force fast-forward, and checks the last acquired or renewed SHA before release. The caller owns scheduling and shutdown.

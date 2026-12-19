@@ -67,6 +67,8 @@ pub enum WatermarkError {
     Conflict,
     #[error("invalid workflow watermark")]
     Invalid,
+    #[error("workflow lease lost before watermark write")]
+    LeaseLost,
     #[error("workflow watermark store unavailable: {0}")]
     Unavailable(String),
 }
