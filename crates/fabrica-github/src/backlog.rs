@@ -8,8 +8,8 @@ use fabrica_core::agent::{
     check_issue_eligible_for_in_lock_claim, extract_pr_linked_issues_without_trace, pr_links_issue,
 };
 use fabrica_core::backlog::{
-    BacklogDocument, BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit,
-    CompletePatchOptions, ConflictPrecondition, DependencySource, LiveIssueState,
+    BacklogDocument, BacklogMutation, BacklogPatchError, BacklogSchemaError, BacklogTarget,
+    ClaimConwipLimit, CompletePatchOptions, ConflictPrecondition, DependencySource, LiveIssueState,
     ParentDisposition, PatchedBacklog, PrerequisiteStateEvaluation, RowMalformedReason,
     SyncDependenciesReport, SyncDependenciesSummary, SyncDependencyEdgeReport,
     SyncDependencyStatus, VerificationOutcome, evaluate_live_prerequisite_state,
@@ -422,16 +422,22 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         // Scope the Stage 1 cache to this candidate: both rows and blockers can change on retry.
         let doc = parse_backlog_document(&candidate.body, Some(&self.repo))
             .map_err(BacklogPatchError::SchemaError)?;
-        let mut resolver = PrerequisiteResolver::new(
-            self.gh,
-            &self.repo,
-            self.backlog_issue_number,
-            self.telemetry,
-            self.corr_for(Some(mutation.issue_number())),
-        )
-        .with_dependency_source(self.dependency_source);
+        let mut resolver = self.prerequisite_resolver(mutation.issue_number());
         let native_edges = resolver.hydrate_cycle_edges(&doc).await?;
         Ok(doc.verify_acyclic(&native_edges).err())
+    }
+
+    fn prerequisite_resolver(&self, issue_number: u64) -> PrerequisiteResolver<'a, E> {
+        PrerequisiteResolver::new(
+            self.gh,
+            &self.repo,
+            &BacklogTarget::Issue {
+                issue_number: self.backlog_issue_number,
+            },
+            self.telemetry,
+            self.corr_for(Some(issue_number)),
+        )
+        .with_dependency_source(self.dependency_source)
     }
 
     async fn acquire_with_stage_recovery(
@@ -503,14 +509,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     Ok(doc) => doc,
                     Err(err) => return Ok(abort_schema_error(err)),
                 };
-                let resolver = PrerequisiteResolver::new(
-                    self.gh,
-                    &self.repo,
-                    self.backlog_issue_number,
-                    self.telemetry,
-                    self.corr_for(Some(mutation.issue_number())),
-                )
-                .with_dependency_source(self.dependency_source);
+                let resolver = self.prerequisite_resolver(mutation.issue_number());
                 let scan = crate::agent_adapter::scan_document(resolver, &doc).await?;
                 let Some(limit) = guard
                     .revalidate(&scan, &BacklogOwners::from_document(&doc))
@@ -1009,14 +1008,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 ));
                             }
                         };
-                        let mut resolver = PrerequisiteResolver::new(
-                            self.gh,
-                            &self.repo,
-                            self.backlog_issue_number,
-                            self.telemetry,
-                            self.corr_for(Some(*issue_number)),
-                        )
-                        .with_dependency_source(self.dependency_source);
+                        let mut resolver = self.prerequisite_resolver(*issue_number);
                         let status = match resolver
                             .evaluate_claim_retry_for_issue(&doc, *issue_number, &prerequisites)
                             .await
@@ -1124,7 +1116,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         issue_number: u64,
     ) -> Option<&'b AgentPullRequest> {
         let mut write_perm_cache: HashMap<String, bool> = HashMap::new();
-        let backlog_issue = (self.backlog_issue_number > 0).then_some(self.backlog_issue_number);
+        let backlog_issue = Some(self.backlog_issue_number);
 
         for pr in open_prs {
             if !pr.state.eq_ignore_ascii_case("open") {

@@ -1115,13 +1115,13 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 1b: Resume owned open issue without an open PR ----------
-        let backlog_issue_number_u64 = self.ctx.backlog_target.issue_number().unwrap_or(0);
+        let backlog_issue_number = self.ctx.backlog_target.issue_number();
         let mut resumable = None;
         for issue in &owned_issues {
             if is_issue_eligible_for_tier1_resume(
                 issue,
                 &self.ctx.agent_login,
-                backlog_issue_number_u64,
+                backlog_issue_number,
             ) && self
                 .find_open_linked_pr_verified(&open_prs, issue.number)
                 .await
@@ -1154,7 +1154,6 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 1c: Advance actionable authored PR (Stage 5) ----------
-        let backlog_issue_number = self.ctx.backlog_target.issue_number();
         let mut authored_candidates: Vec<u64> = owned_issues
             .iter()
             .filter(|issue| {
@@ -4442,7 +4441,7 @@ impl IssueAgentRunner {
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
+                self.ctx.backlog_target.issue_number(),
                 &agent_logins,
             )
             .await
@@ -6047,7 +6046,7 @@ mod tests {
             &'a self,
             r: &'a str,
             n: u64,
-            bn: u64,
+            bn: Option<u64>,
             al: &'a [String],
         ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
             self.inner.resolve_human_owner(r, n, bn, al)

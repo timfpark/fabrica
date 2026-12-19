@@ -898,7 +898,7 @@ impl GitHubAgentPort for FakeGitHub {
         &'a self,
         _repo: &'a str,
         issue_number: u64,
-        backlog_issue_number: u64,
+        backlog_issue_number: Option<u64>,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
         Box::pin(async move {
@@ -908,9 +908,8 @@ impl GitHubAgentPort for FakeGitHub {
                 return Ok(fabrica_core::routing::resolve_human_owner(
                     state.issues[&issue_number].author.as_ref(),
                     events,
-                    state
-                        .issues
-                        .get(&backlog_issue_number)
+                    backlog_issue_number
+                        .and_then(|number| state.issues.get(&number))
                         .and_then(|i| i.author.as_ref()),
                     agent_logins,
                 ));

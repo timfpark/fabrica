@@ -8,7 +8,7 @@ pub async fn resolve_issue_human_owner<E: GhExecutor>(
     gh: &GhClient<E>,
     repo: &str,
     issue_number: u64,
-    backlog_issue_number: u64,
+    backlog_issue_number: Option<u64>,
     agent_logins: &[String],
 ) -> Result<HumanOwnerResolution, GhError> {
     let issue = gh.get_issue(repo, issue_number).await?;
@@ -33,9 +33,9 @@ pub async fn resolve_issue_human_owner<E: GhExecutor>(
         return Ok(preliminary);
     }
 
-    if backlog_issue_number == 0 {
+    let Some(backlog_issue_number) = backlog_issue_number else {
         return Ok(preliminary);
-    }
+    };
 
     let backlog_issue = gh.get_issue(repo, backlog_issue_number).await?;
     let backlog_creator = backlog_issue.author();
@@ -81,6 +81,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skips_backlog_fetch_when_no_backlog_issue_exists() {
+        let executor = QueueExecutor(Mutex::new(VecDeque::from([
+            http_json(
+                r#"{"number":42,"title":"Followup","state":"open","user":{"login":"agent-alpha[bot]","type":"Bot"},"labels":[],"assignees":[]}"#,
+            ),
+            http_json("[]"),
+        ])));
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+
+        let res = resolve_issue_human_owner(&gh, "example-org/example-repo", 42, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(res.assignee, None);
+        assert_eq!(res.source, HumanOwnerSource::UnassignedFallback);
+    }
+
+    #[tokio::test]
     async fn resolves_via_timeline_and_backlog_creator_over_gh_client() {
         let executor = QueueExecutor(Mutex::new(VecDeque::from([
             // Issue #42 authored by synthetic agent-alpha
@@ -99,7 +116,7 @@ mod tests {
         let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
         let agents = vec!["agent-alpha".to_string(), "agent-beta".to_string()];
 
-        let res = resolve_issue_human_owner(&gh, "example-org/example-repo", 42, 1, &agents)
+        let res = resolve_issue_human_owner(&gh, "example-org/example-repo", 42, Some(1), &agents)
             .await
             .unwrap();
         assert_eq!(res.assignee.as_deref(), Some("maintainer-carol"));
