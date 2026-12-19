@@ -1,5 +1,5 @@
 ---
-title: "ADR 0036: Repository Provisioning Through the Fabrica CLI"
+title: "ADR 0037: Repository Provisioning Through the Fabrica CLI"
 description: Retire the standalone shell bootstrap in favor of the configuration-aware native provisioning commands.
 ms.date: 2026-12-19
 ms.topic: concept
