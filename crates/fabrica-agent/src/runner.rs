@@ -11943,10 +11943,16 @@ mod tests {
                 VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), sha_2.clone()]);
 
             let gh_for_cb = github.clone();
+            let original_head = sha_1.clone();
             let sha_2_cb = sha_2.clone();
             let stages = FakeStageRunner::new(vec![
                 Box::new(move |_, req, _| {
                     assert_eq!(req.stage, Stage::ConflictResolution);
+                    assert_eq!(req.base_sha, original_head);
+                    assert_eq!(
+                        req.validation_ctx.expected_sync_target_sha,
+                        Some("a".repeat(40))
+                    );
                     assert!(req.rendered_prompt.contains("feat(adr): add ADR 0012"));
                     assert!(req.rendered_prompt.contains("- Document ADR 0012"));
                     let mut g = gh_for_cb.0.lock().unwrap();

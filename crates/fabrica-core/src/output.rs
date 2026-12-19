@@ -46,6 +46,8 @@ impl StageOutputError {
 pub struct OutputValidationContext {
     pub review: Option<ReviewVerificationScope>,
     pub expected_unresolved_thread_ids: Vec<String>,
+    /// Stage 5c merge target, independent of the pre-merge PR head used to count new commits.
+    pub expected_sync_target_sha: Option<String>,
     pub decomposition: Option<crate::decomposition::DecompositionRequest>,
     pub critique_targets: BTreeSet<String>,
 }

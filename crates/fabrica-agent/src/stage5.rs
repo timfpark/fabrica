@@ -2316,6 +2316,7 @@ impl IssueAgentRunner {
                         base_branch: Some(self.ctx.default_branch.clone()),
                         head_branch: Some(pr_branch.clone()),
                         head_sha: Some(from_sha.clone()),
+                        sync_target_sha: Some(target.sha.clone()),
                         conflict_files,
                         attempt_number: Some(next_sync),
                         max_attempts: Some(max_syncs),
@@ -2332,7 +2333,10 @@ impl IssueAgentRunner {
                         base_sha: from_sha.clone(),
                         rendered_prompt: rendered,
                         correlation: sync_corr.clone(),
-                        validation_ctx: OutputValidationContext::default(),
+                        validation_ctx: OutputValidationContext {
+                            expected_sync_target_sha: Some(target.sha.clone()),
+                            ..Default::default()
+                        },
                         host_profile: self.ctx.host_profile.clone(),
                         copilot_home: self.ctx.copilot_home.clone(),
                         timeout_override: None,
@@ -2432,7 +2436,7 @@ impl IssueAgentRunner {
                 }
             };
 
-            // Verify `origin/<default_branch>` is an ancestor of HEAD before running local checks and pushing.
+            // The remote-tracking ref may have advanced since planning.
             if !self
                 .ports
                 .git
@@ -2447,8 +2451,8 @@ impl IssueAgentRunner {
                         Stage::ConflictResolution,
                         "contract_violation",
                         &format!(
-                            "Merged HEAD does not contain origin/{} as an ancestor after Stage 5c sync.",
-                            self.ctx.default_branch
+                            "Merged HEAD does not contain pinned target {} after Stage 5c sync.",
+                            target.sha
                         ),
                         &issue_budget,
                     )

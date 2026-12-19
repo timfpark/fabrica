@@ -9,12 +9,12 @@ schema_version: 1
 
 You are executing Stage 5c (`{{stage}}`) for repository `{{repo}}` on Pull Request #{{pr_number}} (branch `{{head_branch}}`, head `{{head_sha}}`, base `{{base_branch}}`, attempt {{attempt_number}} of {{max_attempts}}) for GitHub Issue #{{issue_number}}.
 
-Resolve all merge conflicts with `origin/{{base_branch}}` while preserving both the upstream changes on `{{base_branch}}` and the intent of Issue #{{issue_number}}.
+Resolve the in-progress merge of pinned commit `{{sync_target_sha}}` from `origin/{{base_branch}}` into the PR head. Preserve both the upstream changes and the intent of Issue #{{issue_number}}. Do not retarget the merge if the branch has advanced.
 
 ## Execution rules
 
 * Resolve every conflicted file listed below and verify zero unmerged paths remain (`git diff --name-only --diff-filter=U` empty).
-* Complete the merge commit cleanly so `.git/MERGE_HEAD` does not remain, `git status --porcelain` is empty, and `origin/{{base_branch}}` is an ancestor of `HEAD`.
+* Complete the merge with a new commit so `.git/MERGE_HEAD` does not remain, `git status --porcelain` is empty, and `git merge-base --is-ancestor {{sync_target_sha}} HEAD` succeeds.
 * Re-run local build, lint, and test checks after resolving conflicts.
 * If resolving conflicts changes an identifier in the PR title or summary (for example, an ADR number), return the corrected `pr_title` and/or the full replacement `pr_summary_bullets`. Leave unchanged fields `null`.
 * Do **not** run `git push`, force-push, rebase onto `{{base_branch}}`, or run mutating `gh` commands; the outer runner pushes the merge commit, updates PR metadata, and posts the `sync` attempt marker.

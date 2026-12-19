@@ -62,6 +62,9 @@ pub enum PromptError {
     #[error("cannot fit complete decomposition inputs in total_prompt_bytes ({budget})")]
     PlanningInputsTooLarge { budget: usize },
 
+    #[error("Stage 5c requires a full pinned sync target SHA")]
+    InvalidSyncTarget,
+
     #[error("Stage 7 requires an open issue and PR lookup")]
     MissingOpenWork,
 
@@ -226,6 +229,7 @@ pub struct PromptContext {
     pub base_branch: Option<String>,
     pub head_branch: Option<String>,
     pub head_sha: Option<String>,
+    pub sync_target_sha: Option<String>,
     pub merge_commit_sha: Option<String>,
     /// `None` means no lookup, not a successful empty repository scan.
     pub open_work: Option<Vec<crate::agent::AgentIssue>>,
@@ -845,6 +849,14 @@ pub fn render_stage_prompt(
     let mut truncations = Vec::new();
     let mut selection = PromptSelection::default();
     let mut vars = build_stage_variables(stage, ctx, budgets, &mut truncations, &mut selection);
+    if stage == Delivery(Stage::ConflictResolution) {
+        let target = ctx
+            .sync_target_sha
+            .as_deref()
+            .filter(|sha| crate::attempt::is_valid_sha40(sha))
+            .ok_or(PromptError::InvalidSyncTarget)?;
+        vars.insert("sync_target_sha".to_string(), target.to_string());
+    }
     if verifying {
         let required = vars["review_threads"].len() + vars["review_targets"].len();
         if required > budgets.comments_bytes {
@@ -2175,6 +2187,7 @@ mod tests {
             base_branch: Some("main".to_string()),
             head_branch: Some("issue/10-harness".to_string()),
             head_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            sync_target_sha: Some("b".repeat(40)),
             merge_commit_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_string()),
             open_work: Some(vec![]),
             scoped_guide_sources: Some(ScopedGuideSources {
@@ -2863,6 +2876,24 @@ mod tests {
                     stage.as_str()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn conflict_resolution_rejects_a_missing_or_mutable_target() {
+        let mut ctx = sample_context();
+        for target in [None, Some("origin/main".to_string())] {
+            ctx.sync_target_sha = target;
+            assert_eq!(
+                render_stage_prompt(
+                    Stage::ConflictResolution,
+                    &ctx,
+                    &PromptOverrides::default(),
+                    &PromptBudgetsConfig::default(),
+                )
+                .unwrap_err(),
+                PromptError::InvalidSyncTarget
+            );
         }
     }
 

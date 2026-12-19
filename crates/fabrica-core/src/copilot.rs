@@ -944,7 +944,8 @@ pub struct GitWorktreeState {
     pub commits_ahead_of_base: u64,
     pub has_unmerged_paths: bool,
     pub has_merge_head: bool,
-    pub origin_main_is_ancestor: bool,
+    /// `None` when the stage did not supply a pinned sync target.
+    pub sync_target_is_ancestor: Option<bool>,
 }
 
 const MAX_GIT_DIAGNOSTIC_BYTES: usize = 2 * 1024;
@@ -1019,6 +1020,7 @@ pub trait GitPostConditionVerifier: Send + Sync {
         &self,
         workdir: &Path,
         base_sha: &str,
+        sync_target_sha: Option<&str>,
         redactor: &SecretRedactor,
     ) -> Result<GitWorktreeState, GitVerifyError>;
 }
@@ -1114,9 +1116,9 @@ pub fn check_git_post_conditions(
                 if worktree.has_merge_head {
                     return Err("conflict_resolution left .git/MERGE_HEAD present".to_string());
                 }
-                if !worktree.origin_main_is_ancestor {
+                if worktree.sync_target_is_ancestor != Some(true) {
                     return Err(
-                        "conflict_resolution HEAD does not contain the remote default branch as an ancestor"
+                        "conflict_resolution could not verify the pinned sync target as an ancestor of HEAD"
                             .to_string(),
                     );
                 }
@@ -1519,7 +1521,7 @@ mod tests {
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
             has_merge_head: false,
-            origin_main_is_ancestor: true,
+            sync_target_is_ancestor: None,
         };
         let detail = check_git_post_conditions(
             Stage::ConflictResolution,
@@ -1552,7 +1554,7 @@ mod tests {
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
             has_merge_head: false,
-            origin_main_is_ancestor: true,
+            sync_target_is_ancestor: None,
         };
         for stage in Stage::ALL {
             let check = |expectation| {
@@ -1579,7 +1581,7 @@ mod tests {
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
             has_merge_head: false,
-            origin_main_is_ancestor: true,
+            sync_target_is_ancestor: None,
         };
         assert!(
             check_git_post_conditions(

@@ -1,5 +1,5 @@
 use crate::worktree::{
-    DEFAULT_BRANCH_NAME, WorktreeError, normalize_default_branch, origin_branch_ref,
+    DEFAULT_BRANCH_NAME, WorktreeError, is_ancestor, normalize_default_branch, origin_branch_ref,
     read_file_from_origin_branch, scrubbed_git_command,
 };
 use fabrica_core::copilot::{
@@ -27,11 +27,6 @@ fn run_git_capture(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end_matches(['\r', '\n'])
         .to_string())
-}
-
-fn run_git_status_ok(dir: &Path, args: &[&str]) -> Result<bool, std::io::Error> {
-    let status = scrubbed_git_command(dir).args(args).status()?;
-    Ok(status.success())
 }
 
 /// Lists tracked files on `origin/<default_branch>` under `path_prefix` (or the whole tree when empty).
@@ -172,35 +167,15 @@ pub(crate) fn candidate_agent_paths(changed_files: &[String]) -> BTreeSet<String
 }
 
 /// Inspects Git post-exit invariants for read-only and mutating stages (ADR 0003).
-#[derive(Debug, Clone)]
-pub struct GitWorktreeVerifier {
-    default_branch: String,
-}
-
-impl Default for GitWorktreeVerifier {
-    fn default() -> Self {
-        Self::new(DEFAULT_BRANCH_NAME)
-    }
-}
-
-impl GitWorktreeVerifier {
-    pub fn new(default_branch: impl Into<String>) -> Self {
-        let raw = default_branch.into();
-        Self {
-            default_branch: normalize_default_branch(Some(&raw)).to_string(),
-        }
-    }
-
-    pub fn default_branch(&self) -> &str {
-        &self.default_branch
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct GitWorktreeVerifier;
 
 impl GitPostConditionVerifier for GitWorktreeVerifier {
     fn inspect_worktree(
         &self,
         workdir: &Path,
         base_sha: &str,
+        sync_target_sha: Option<&str>,
         redactor: &SecretRedactor,
     ) -> Result<GitWorktreeState, GitVerifyError> {
         let status = run_git_capture(workdir, &["status", "--porcelain"])
@@ -229,12 +204,10 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
         };
         let has_merge_head = merge_head_path.exists();
 
-        let remote_ref = origin_branch_ref(&self.default_branch);
-        let origin_main_is_ancestor = run_git_status_ok(
-            workdir,
-            &["merge-base", "--is-ancestor", &remote_ref, "HEAD"],
-        )
-        .unwrap_or(false);
+        let sync_target_is_ancestor = sync_target_sha
+            .map(|target| is_ancestor(workdir, target, &head_sha))
+            .transpose()
+            .map_err(|e| GitVerifyError::Command(e.to_string()))?;
 
         Ok(GitWorktreeState {
             clean,
@@ -243,7 +216,7 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
             commits_ahead_of_base,
             has_unmerged_paths,
             has_merge_head,
-            origin_main_is_ancestor,
+            sync_target_is_ancestor,
         })
     }
 }
@@ -371,17 +344,17 @@ mod tests {
     #[test]
     fn verifies_git_post_conditions_for_readonly_and_mutating_stages() {
         let (_tmp, clone, main_sha) = setup_repo_with_origin_main();
-        let verifier = GitWorktreeVerifier::default();
+        let verifier = GitWorktreeVerifier;
 
         // Feature branch has 1 commit ahead of main_sha and clean tree -> Implementation passes
         let redactor = SecretRedactor::new();
         let state = verifier
-            .inspect_worktree(&clone, &main_sha, &redactor)
+            .inspect_worktree(&clone, &main_sha, None, &redactor)
             .unwrap();
         assert!(state.clean);
         assert_eq!(state.status_summary, "");
         assert_eq!(state.commits_ahead_of_base, 1);
-        assert!(state.origin_main_is_ancestor);
+        assert_eq!(state.sync_target_is_ancestor, None);
         assert!(
             check_git_post_conditions(
                 Stage::Implementation,
@@ -406,7 +379,7 @@ mod tests {
         // Untracked file makes worktree dirty -> fails both read-only and mutating checks
         std::fs::write(clone.join("dirty.txt"), "untracked").unwrap();
         let dirty_state = verifier
-            .inspect_worktree(&clone, &main_sha, &redactor)
+            .inspect_worktree(&clone, &main_sha, None, &redactor)
             .unwrap();
         assert!(!dirty_state.clean);
         assert!(
@@ -421,6 +394,43 @@ mod tests {
     }
 
     #[test]
+    fn conflict_resolution_requires_the_pinned_target_even_after_origin_advances() {
+        let (_tmp, clone, main) = setup_repo_with_origin_main();
+        let pr_head = git(&clone, &["rev-parse", "HEAD"]);
+        git(&clone, &["switch", "main"]);
+        git(&clone, &["commit", "--allow-empty", "-m", "chore: target"]);
+        let target = git(&clone, &["rev-parse", "HEAD"]);
+        git(
+            &clone,
+            &["update-ref", "refs/remotes/origin/main", &target, &main],
+        );
+        git(&clone, &["commit", "--allow-empty", "-m", "chore: advance"]);
+        git(
+            &clone,
+            &["update-ref", "refs/remotes/origin/main", "HEAD", &target],
+        );
+        git(&clone, &["switch", "--detach", &pr_head]);
+
+        let verify = |pin: Option<&str>| {
+            let state = GitWorktreeVerifier
+                .inspect_worktree(&clone, &pr_head, pin, &SecretRedactor::new())
+                .unwrap();
+            check_git_post_conditions(
+                Stage::ConflictResolution,
+                &pr_head,
+                &state,
+                GitCommitExpectation::RequireNewCommits,
+            )
+        };
+        git(&clone, &["commit", "--allow-empty", "-m", "fix: no merge"]);
+        assert!(verify(Some(&target)).unwrap_err().contains("pinned"));
+
+        git(&clone, &["merge", "--no-edit", &target]);
+        verify(Some(&target)).unwrap();
+        assert!(verify(None).is_err());
+    }
+
+    #[test]
     fn dirty_worktree_reports_porcelain_columns_and_omitted_count() {
         let (_tmp, clone, base) = setup_repo_with_origin_main();
         std::fs::write(clone.join("crates/core/src/lib.rs"), "not diagnostic text").unwrap();
@@ -430,8 +440,8 @@ mod tests {
             std::fs::write(clone.join(format!("scratch-{index:02}")), "").unwrap();
         }
 
-        let state = GitWorktreeVerifier::default()
-            .inspect_worktree(&clone, &base, &SecretRedactor::new())
+        let state = GitWorktreeVerifier
+            .inspect_worktree(&clone, &base, None, &SecretRedactor::new())
             .unwrap();
         let detail = check_git_post_conditions(
             Stage::Implementation,
@@ -520,14 +530,17 @@ mod tests {
         assert_eq!(guides.subdir_agents.len(), 1);
         assert_eq!(guides.subdir_agents[0].1, "Core AGENTS from master.");
 
-        // GitWorktreeVerifier configured for "master" sees origin/master as ancestor.
-        let verifier = GitWorktreeVerifier::new("master");
-        let state = verifier
-            .inspect_worktree(&clone, &master_sha, &SecretRedactor::new())
+        let state = GitWorktreeVerifier
+            .inspect_worktree(
+                &clone,
+                &master_sha,
+                Some(&master_sha),
+                &SecretRedactor::new(),
+            )
             .unwrap();
         assert!(state.clean);
         assert_eq!(state.commits_ahead_of_base, 1);
-        assert!(state.origin_main_is_ancestor);
+        assert_eq!(state.sync_target_is_ancestor, Some(true));
         assert!(
             check_git_post_conditions(
                 Stage::ConflictResolution,

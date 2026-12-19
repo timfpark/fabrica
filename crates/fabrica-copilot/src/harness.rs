@@ -429,9 +429,16 @@ impl CopilotStageHarness {
             && let Some(ref parsed) = parsed_output
         {
             let commit_expectation = output_commit_expectation(&parsed.output);
+            let sync_target = match commit_expectation {
+                GitCommitExpectation::RequireNewCommits => {
+                    req.validation_ctx.expected_sync_target_sha.as_deref()
+                }
+                _ => None,
+            };
             match self.git_verifier.inspect_worktree(
                 &req.workdir,
                 &req.base_sha,
+                sync_target,
                 &self.redactor_snapshot(),
             ) {
                 Ok(wt_state) => {
@@ -1455,6 +1462,7 @@ mod tests {
             &self,
             _workdir: &Path,
             _base_sha: &str,
+            _sync_target_sha: Option<&str>,
             _redactor: &SecretRedactor,
         ) -> Result<GitWorktreeState, GitVerifyError> {
             Ok(self.0.clone())
@@ -1561,7 +1569,7 @@ exit 0
             commits_ahead_of_base: 0,
             has_unmerged_paths: false,
             has_merge_head: false,
-            origin_main_is_ancestor: true,
+            sync_target_is_ancestor: None,
         }));
 
         let credentials = Arc::new(MockCredentialProvider {
@@ -1757,7 +1765,7 @@ esac
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake.display().to_string(), "gh");
@@ -1990,7 +1998,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -2062,7 +2070,7 @@ sleep 30
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh")
@@ -2122,7 +2130,7 @@ sleep 30
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(binary.display().to_string(), "gh")
@@ -2323,7 +2331,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -2398,7 +2406,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -2501,7 +2509,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -2556,7 +2564,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             }))
         };
         let cfg = FabricaConfig::default();
@@ -2872,7 +2880,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: false,
                 has_merge_head: false,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -2944,7 +2952,7 @@ exit 0
                 commits_ahead_of_base: 0,
                 has_unmerged_paths: stage == Stage::ConflictResolution,
                 has_merge_head: stage == Stage::ConflictResolution,
-                origin_main_is_ancestor: true,
+                sync_target_is_ancestor: None,
             })),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -3076,7 +3084,7 @@ exit 0
                     commits_ahead_of_base: 0,
                     has_unmerged_paths: false,
                     has_merge_head: false,
-                    origin_main_is_ancestor: true,
+                    sync_target_is_ancestor: None,
                 })),
             )
             .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -3108,7 +3116,7 @@ exit 0
                     commits_ahead_of_base: 1,
                     has_unmerged_paths: false,
                     has_merge_head: false,
-                    origin_main_is_ancestor: true,
+                    sync_target_is_ancestor: None,
                 })),
             )
             .with_binaries(fake_copilot.display().to_string(), "gh");
@@ -3136,7 +3144,7 @@ exit 0
                     commits_ahead_of_base: 0,
                     has_unmerged_paths: false,
                     has_merge_head: false,
-                    origin_main_is_ancestor: true,
+                    sync_target_is_ancestor: None,
                 })),
             )
             .with_binaries(fake_copilot.display().to_string(), "gh");

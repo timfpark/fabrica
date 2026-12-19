@@ -832,7 +832,7 @@ async fn run_session(session: RunSession) -> ExitCode {
         logger.clone(),
         metrics.clone(),
         cred_provider,
-        Arc::new(GitWorktreeVerifier::new(&default_branch)),
+        Arc::new(GitWorktreeVerifier),
     ));
 
     let copilot_home = resolve_copilot_home();
