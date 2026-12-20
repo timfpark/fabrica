@@ -2,7 +2,7 @@
 title: fabrica-telemetry
 description: Where to change and test telemetry ingestion, reconciliation, analytics, HTTP and live updates
 author: Tim Park
-ms.date: 2026-12-18
+ms.date: 2026-12-19
 ms.topic: reference
 keywords:
   - rust
@@ -179,7 +179,7 @@ Each active tick visits up to 32 durable repair targets within the REST allowlis
 Repairs bypass validators. A `304`, incomplete history or failed lifecycle write keeps the target pending.
 Complete REST coverage atomically replaces earlier provisional facts but preserves simultaneous and later evidence.
 Retire the target only after rebuilding affected lifecycles and checking for remaining provisional facts.
-Only runner evidence or verified connections link PRs to issues. Conflicting simultaneous links wait for complete REST repair.
+Only runner evidence or verified connections link PRs to issues. When simultaneous links conflict, polling and REST repair keep a deterministic PR number for display but do not join new PR evidence or emit synthetic milestones until the link is unambiguous.
 Delayed linkage preserves one merge snapshot per linked issue. The central Backlog has no lifecycle, but complete reads still retire provisional transitions.
 
 ## Work-level escalations
