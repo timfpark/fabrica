@@ -693,9 +693,38 @@ impl IssueAgentRunner {
             )
             .await;
         merge.finish();
-        let merge_result = match merge_result {
-            Ok(res) => res,
-            Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
+        // A lost PUT response is not permission to resubmit. Use the same single
+        // uncached GitHub read as a successful submission, never the response Date.
+        let snapshot = match &merge_result {
+            Ok(_) | Err(AgentPortError::AmbiguousMerge(_)) => Some(
+                self.ports
+                    .github
+                    .delivery_pr(&self.ctx.repo, pr_number, NativeFields::None)
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        let confirmed = if let Some(Ok(live)) = &snapshot
+            && self.own_delivery(live, pr_number)
+            && live_pr
+                .node_id
+                .as_ref()
+                .is_none_or(|id| live.pr.node_id.as_ref() == Some(id))
+            && live.pr.head_ref == live_pr.head_ref
+            && live.pr.state.eq_ignore_ascii_case("merged")
+            && let Some(merged) = live.merge_for(&self.ctx.default_branch, &head_sha)
+            && fabrica_core::attempt::is_valid_sha40(&merged.sha)
+        {
+            Some((live, merged))
+        } else {
+            None
+        };
+        let merge_commit_sha = match (merge_result, confirmed) {
+            (Ok(res), _) => res.merge_commit_sha,
+            (Err(AgentPortError::AmbiguousMerge(_)), Some((_, merged))) => merged.sha.clone(),
+            (Err(AgentPortError::GitHub(detail)), _)
+                if is_missing_workflows_permission_error(&detail) =>
+            {
                 let mut reason = String::from(
                     "GitHub rejected automated merge due to missing `workflows` \
                      permission on the agent token; manual merge is required.",
@@ -721,8 +750,11 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
-            Err(err) => {
-                let failure_kind = classify_pr_merge_failure(&err.to_string());
+            (Err(err), _) => {
+                let failure_kind = match &err {
+                    AgentPortError::GitHub(detail) => classify_pr_merge_failure(detail),
+                    _ => PrMergeFailureKind::Permanent,
+                };
                 if failure_kind != PrMergeFailureKind::Permanent {
                     let exceeded = s6.merge_race_retries >= s6.max_merge_race_retries;
                     let mut retry_corr = self.pr_corr(
@@ -762,13 +794,22 @@ impl IssueAgentRunner {
                     }
                 }
                 let _ = s6.feature_worktree.cleanup();
+                let detail = match snapshot {
+                    Some(Err(read_err)) => format!(
+                        "Could not confirm the merge of PR #{pr_number} at `{head_sha}`: {err}. GitHub verification failed: {read_err}"
+                    ),
+                    Some(Ok(_)) => format!(
+                        "GitHub did not confirm the merge of PR #{pr_number} at `{head_sha}` after: {err}"
+                    ),
+                    None => format!("Failed to merge PR #{pr_number}: {err}"),
+                };
                 return self
                     .escalate_pr_to_human(
                         live_issue.number,
                         live_pr,
                         StageId::merge(),
                         "pr_merge_failed",
-                        &format!("Failed to merge PR #{pr_number}: {err}"),
+                        &detail,
                         &s6.issue_budget,
                     )
                     .await
@@ -776,24 +817,8 @@ impl IssueAgentRunner {
             }
         };
 
-        // A successful PUT ends submission. Even a failed confirmation must never re-enter
-        // the merge race retry loop or use the response Date as the time of delivery.
-        let snapshot = self
-            .ports
-            .github
-            .delivery_pr(&self.ctx.repo, pr_number, NativeFields::None)
-            .await;
-        let completion = if let Ok(live) = &snapshot
-            && self.own_delivery(live, pr_number)
-            && live_pr
-                .node_id
-                .as_ref()
-                .is_none_or(|id| live.pr.node_id.as_ref() == Some(id))
-            && live.pr.head_ref == live_pr.head_ref
-            && live.pr.state.eq_ignore_ascii_case("merged")
-            && let Some(merged) = live.merge_for(&self.ctx.default_branch, &head_sha)
-            && merged.sha == merge_result.merge_commit_sha
-            && fabrica_core::attempt::is_valid_sha40(&merged.sha)
+        let completion = if let Some((live, merged)) = confirmed
+            && merged.sha == merge_commit_sha
         {
             self.complete_merge(
                 live,
@@ -814,7 +839,7 @@ impl IssueAgentRunner {
         };
         let mut s7_corr = merge_corr;
         s7_corr.stage = Some(Stage::Followup.into());
-        s7_corr.merge_commit_sha = Some(merge_result.merge_commit_sha);
+        s7_corr.merge_commit_sha = Some(merge_commit_sha);
         let cleanup = self.stage_phase(&s7_corr, "cleanup");
         let _ = s6.feature_worktree.cleanup();
         drop(cleanup);
@@ -960,20 +985,25 @@ impl IssueAgentRunner {
         merge_corr.merge_commit_sha = Some(merged.sha.clone());
         let claim_to_merge_ms = non_negative_duration_ms(ctx.first_claimed_at, Some(merged_at));
         let pr_open_to_merge_ms = non_negative_duration_ms(ctx.pr_opened_at, Some(merged_at));
-        let branch_deleted = self.cleanup_merged_branch(pr, issue).await;
-        // Recovery can retry before publishing the replay-stable merge event.
-        if ctx.intent_at.is_some()
-            && let Err(err) = branch_deleted
-        {
-            return Err(err);
-        }
+        let branch_deleted = match self.cleanup_merged_branch(pr, issue).await {
+            Ok(deleted) => deleted,
+            // Pending recovery can retry before publishing the replay-stable merge event.
+            Err(err) if ctx.intent_at.is_some() => return Err(err),
+            Err(err) => {
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Warn,
+                    events::PR_BRANCH_CLEANUP_FAILED,
+                    &merge_corr,
+                    self.ports.runtime.now_utc(),
+                    Map::from_iter([("error".into(), json!(self.redact(&err.to_string())))]),
+                ));
+                false
+            }
+        };
 
         let mut merged_fields = Map::new();
         merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));
-        merged_fields.insert(
-            "branch_deleted".to_string(),
-            json!(matches!(branch_deleted, Ok(true))),
-        );
+        merged_fields.insert("branch_deleted".to_string(), json!(branch_deleted));
         merged_fields.insert("claim_to_merge_ms".to_string(), json!(claim_to_merge_ms));
         merged_fields.insert(
             "pr_open_to_merge_ms".to_string(),
@@ -1009,11 +1039,6 @@ impl IssueAgentRunner {
             MetricRecord::counter(METRIC_PR_MERGED_COUNT, 1.0, merge_metric_labels, merged_at);
         count.event_id = event_id(METRIC_PR_MERGED_COUNT);
         self.ports.metrics.record(count);
-        if branch_deleted.is_err() {
-            return self
-                .hold_completion(pr, issue, "branch_cleanup_unverified")
-                .await;
-        }
 
         let mut s7_corr = merge_corr.clone();
         s7_corr.stage = Some(Stage::Followup.into());

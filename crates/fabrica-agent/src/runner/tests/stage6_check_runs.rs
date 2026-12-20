@@ -508,23 +508,203 @@ async fn stage5b_missing_merge_ci_times_out_only_on_the_approved_head() {
     }
 }
 
-#[tokio::test]
-async fn stage6_direct_mismatched_github_merge_never_retries_deletes_or_completes() {
-    let head = "d".repeat(40);
-    let mut state = approved_pr(&head);
+fn direct_merge_state(head: &str) -> FakeGitHubState {
+    let mut state = approved_pr(head);
     state.open_prs[0].head_ref = "issue/13-work".into();
-    state.check_runs.insert(head.clone(), green_ci());
-    let github = FakeGitHub::new(state);
+    state.check_runs.insert(head.into(), green_ci());
+    state
+}
+
+async fn merged_snapshot(github: &FakeGitHub, sha: String) -> DeliveryPr {
     let mut proof = github
-        .delivery_pr(&test_ctx().repo, 110, NativeFields::All)
+        .delivery_pr(&test_ctx().repo, 110, NativeFields::None)
         .await
         .unwrap();
     proof.pr.state = "MERGED".into();
     proof.merged = Some(fabrica_core::delivery::DeliveryMerge {
         at: FakeRuntime::new().now_utc(),
-        sha: "e".repeat(40),
+        sha,
     });
-    github.0.lock().unwrap().delivery_pr = Some(proof);
+    proof
+}
+
+async fn assert_direct_completion(
+    github: &Arc<FakeGitHub>,
+    git: &Arc<FakeGitWorkspace>,
+    sha: String,
+) -> Arc<RecordingTelemetry> {
+    let telemetry = RecordingTelemetry::new();
+    let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+    let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+        assert_eq!(req.stage, Stage::Followup);
+        Ok(ok_stage_result(
+            StageOutput::Followup(FollowupOutput {
+                schema_version: 1,
+                stage: Stage::Followup,
+                summary: "No follow-ups".into(),
+                proposals: vec![],
+            }),
+            0.0,
+        ))
+    })]);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        backlog.clone(),
+        git.clone(),
+        stages.clone(),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        telemetry.clone(),
+    );
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrMergedAndCompleted {
+            issue_number: 13,
+            pr_number: 110,
+            merge_commit_sha: sha.clone(),
+            backlog_updated: true,
+            followup_issues_filed: 0,
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.merge_pr_attempts, 1);
+    assert_eq!(state.closed_issues, [13]);
+    assert_eq!(
+        *backlog.recorded_mutations.lock().unwrap(),
+        [BacklogMutation::complete(13)]
+    );
+    assert_eq!(stages.invoked_stages.lock().unwrap().len(), 1);
+    assert_eq!(git.live_worktree_count(), 0);
+    let events = telemetry.events();
+    for name in [events::PR_MERGED, events::ISSUE_COMPLETED] {
+        let mut matches = events.iter().filter(|e| e.event == name);
+        assert_eq!(
+            matches.next().unwrap().merge_commit_sha.as_ref(),
+            Some(&sha)
+        );
+        assert!(matches.next().is_none());
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event == events::ESCALATION_TRIGGERED)
+    );
+    telemetry
+}
+
+#[tokio::test]
+async fn stage6_direct_confirmed_http_500_completes_once() {
+    let mut state = direct_merge_state(&"d".repeat(40));
+    state.merge_pr_error = Some(AgentPortError::AmbiguousMerge(
+        "GitHub API returned HTTP 500".into(),
+    ));
+    let github = FakeGitHub::new(state);
+    let sha = "e".repeat(40);
+    let proof = merged_snapshot(&github, sha.clone()).await;
+    github.0.lock().unwrap().post_merge_read = Some(Ok(proof));
+    assert_direct_completion(&github, &FakeGitWorkspace::new(), sha).await;
+}
+
+#[tokio::test]
+async fn stage6_direct_branch_deletion_failure_warns_and_completes_once() {
+    let head = "d".repeat(40);
+    let github = FakeGitHub::new(direct_merge_state(&head));
+    let git = FakeGitWorkspace::new();
+    *git.remote_branch.lock().unwrap() = Ok(Some(head.clone()));
+    git.delete_failure_tips
+        .lock()
+        .unwrap()
+        .push_back(Some(head));
+    let telemetry = assert_direct_completion(&github, &git, "9".repeat(40)).await;
+    let events = telemetry.events();
+    let warning = events
+        .iter()
+        .find(|e| e.event == events::PR_BRANCH_CLEANUP_FAILED)
+        .unwrap();
+    assert_eq!(warning.level, LogLevel::Warn);
+    assert!(
+        warning.fields["error"]
+            .as_str()
+            .unwrap()
+            .contains("remote delete failed")
+    );
+    let merged = events
+        .iter()
+        .find(|e| e.event == events::PR_MERGED)
+        .unwrap();
+    assert_eq!(merged.fields["branch_deleted"], false);
+    assert_eq!(warning.merge_commit_sha, merged.merge_commit_sha);
+}
+
+#[tokio::test]
+async fn stage6_direct_unconfirmed_http_500_escalates_without_resubmission() {
+    for case in ["open", "different head", "invalid sha", "read failed"] {
+        let mut state = direct_merge_state(&"d".repeat(40));
+        state.human_owner = Some("operator".into());
+        state.merge_pr_error = Some(AgentPortError::AmbiguousMerge(
+            "GitHub API returned HTTP 500".into(),
+        ));
+        let github = FakeGitHub::new(state);
+        if case == "read failed" {
+            github.0.lock().unwrap().post_merge_read = Some(Err(AgentPortError::GitHub(
+                "verification unavailable".into(),
+            )));
+        } else if case != "open" {
+            let sha = if case == "invalid sha" {
+                "not-a-sha".into()
+            } else {
+                "e".repeat(40)
+            };
+            let mut proof = merged_snapshot(&github, sha).await;
+            if case == "different head" {
+                proof.pr.head_sha = "f".repeat(40);
+            }
+            github.0.lock().unwrap().post_merge_read = Some(Ok(proof));
+        }
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 13,
+                reason_code: "pr_merge_failed".into(),
+            },
+            "{case}"
+        );
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.merge_pr_attempts, 1);
+        assert_eq!(state.post_merge_reads, 1);
+        assert_eq!(state.closed_issues, [] as [u64; 0]);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains("HTTP 500")
+                    && (case != "read failed" || body.contains("verification unavailable")))
+        );
+        assert!(!telemetry.events().iter().any(|e| matches!(
+            e.event.as_str(),
+            events::PR_MERGED | events::ISSUE_COMPLETED
+        )));
+    }
+}
+
+#[tokio::test]
+async fn stage6_direct_mismatched_github_merge_never_retries_deletes_or_completes() {
+    let head = "d".repeat(40);
+    let github = FakeGitHub::new(direct_merge_state(&head));
+    let proof = merged_snapshot(&github, "e".repeat(40)).await;
+    github.0.lock().unwrap().post_merge_read = Some(Ok(proof));
     let git = FakeGitWorkspace::new();
     *git.remote_branch.lock().unwrap() = Ok(Some(head));
     let telemetry = RecordingTelemetry::new();
@@ -894,7 +1074,9 @@ async fn stage6_gate_failure_escalates_before_merge_and_resumes_polling() {
 async fn stage6_gate_update_failure_preserves_manual_handoff_and_resumes_polling() {
     let (github, _) = run_gate_failure(
         FakeGitHubState {
-            merge_pr_error: Some("HTTP 403: cannot merge without `workflows` permission".into()),
+            merge_pr_error: Some(AgentPortError::GitHub(
+                "HTTP 403: cannot merge without `workflows` permission".into(),
+            )),
             publish_errors: VecDeque::from([None, Some(503)]),
             ..Default::default()
         },
