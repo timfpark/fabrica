@@ -803,40 +803,139 @@ async fn conflicting_handoffs(r: &Reconciler) {
     }
 }
 
+fn closed_snapshot() -> GitHubIssueSnapshot {
+    GitHubIssueSnapshot {
+        state: "closed".into(),
+        closed_at: Some(at(62)),
+        updated_at: at(62),
+        ..open_snapshot(5)
+    }
+}
+
+fn set_merged_pr(r: &Reconciler, number: u64) {
+    r.client.set_pr_snapshot(
+        REPO,
+        GitHubPrSnapshot {
+            number,
+            ..merged_pr_snapshot()
+        },
+        "merged",
+    );
+}
+
 #[tokio::test]
 async fn complete_issue_repair_uses_poll_tie_break_for_simultaneous_links() {
     let r = reconciler();
     conflicting_handoffs(&r).await;
     r.store.insert_webhook(close()).await.unwrap();
     r.drain_batch(at(71)).await.unwrap();
-    r.client.set_issue_snapshot(REPO, open_snapshot(5), "issue");
+    r.client
+        .set_issue_snapshot(REPO, closed_snapshot(), "issue");
     r.client.set_timeline(REPO, 5, vec![], "timeline");
     r.repair_batch(at(72), None).await.unwrap();
     assert!(r.webhook_status(REPO).failed);
 
     r.client.state.lock().unwrap().covered_before = Some(at(73));
-    r.client.set_pr_snapshot(
-        REPO,
-        GitHubPrSnapshot {
-            number: 224,
-            ..merged_pr_snapshot()
-        },
-        "pr",
-    );
+    set_merged_pr(&r, 224);
     r.repair_batch(at(74), None).await.unwrap();
     let lc = r.store.get_issue_lifecycle(REPO, 5).await.unwrap().unwrap();
     assert_eq!(lc.pr_number, Some(224));
+    assert_eq!(lc.closed_at, Some(at(62)));
+    assert_eq!(lc.merged_at, None);
+    assert_eq!(r.store.stored_events().len(), 2);
     assert_eq!(r.store.timeline_repair_batch(None, 10).await.unwrap(), []);
     assert!(!r.webhook_status(REPO).failed);
 }
 
 #[tokio::test]
-async fn simultaneous_conflicting_links_and_state_changes_wait_for_repair() {
+async fn conflicting_handoffs_do_not_complete_an_issue_from_a_cached_merge() {
+    let r = reconciler();
+    r.store
+        .ingest_events(&[make_runner_event(
+            events::PR_OPENED,
+            "agent",
+            None,
+            5,
+            Some(224),
+            at(10),
+            Map::new(),
+        )])
+        .await
+        .unwrap();
+    set_merged_pr(&r, 224);
+    let cached = r
+        .reconcile_issue(REPO, 5, Some(&open_snapshot(5)), at(70))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.lifecycle.merged_at, Some(at(60)));
+    conflicting_handoffs(&r).await;
+    let polled = r
+        .reconcile_issue(REPO, 5, Some(&closed_snapshot()), at(71))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(polled.lifecycle.closed_at, Some(at(62)));
+    assert_eq!(polled.emitted_reconciled_events, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn conflicting_handoffs_defer_merge_through_repair_until_a_later_handoff() {
+    use GitHubTimelineTarget::{Issue, Pr};
     let r = reconciler();
     conflicting_handoffs(&r).await;
     let result = r.project_webhook(&merge(), at(70)).await.unwrap();
     assert_eq!(result.issues, []);
-    assert!(result.repairs.contains(&GitHubTimelineTarget::Pr(223)));
+    assert_eq!(result.repairs, [Issue(5), Pr(223)].into());
+    r.client.set_issue_snapshot(REPO, open_snapshot(5), "issue");
+    set_merged_pr(&r, 223);
+    set_merged_pr(&r, 224);
+    for target in result.repairs {
+        r.repair_timeline(REPO, target, at(71)).await.unwrap();
+    }
+    assert_eq!(r.store.stored_events().len(), 2);
+    assert!(
+        r.store
+            .get_issue_github_timeline(REPO, 5)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.entity_type != "issue" || e.event_type != "merged")
+    );
+
+    r.store
+        .ingest_events(&[make_runner_event(
+            events::PR_HANDOFF_HUMAN_MERGE,
+            "agent",
+            None,
+            5,
+            Some(223),
+            at(41),
+            Map::new(),
+        )])
+        .await
+        .unwrap();
+    let repaired = r.repair_timeline(REPO, Issue(5), at(72)).await.unwrap();
+    assert_eq!(
+        repaired[0].emitted_reconciled_events,
+        [events::PR_MERGED_RECONCILED]
+    );
+    let polled = r
+        .reconcile_issue(REPO, 5, None, at(73))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(polled.lifecycle.pr_number, Some(223));
+    assert_eq!(polled.lifecycle.merged_at, Some(at(60)));
+    assert_eq!(polled.emitted_reconciled_events, Vec::<String>::new());
+    let records = r.store.stored_events();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[3].record.pr_number, Some(223));
+    assert_eq!(records[3].record.ts, at(60));
+}
+
+#[tokio::test]
+async fn simultaneous_conflicting_state_changes_wait_for_repair() {
     let r = reconciler();
     handoff(&r).await;
     let reopened = delivery(

@@ -176,7 +176,9 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .await?;
 
         runner_events.sort_by(runner_replay_order);
-        let (pr_number, ambiguous_link) = resolve_pr_link(&runner_events, &github_events);
+        let (candidate, ambiguous_link) = resolve_pr_link(&runner_events, &github_events);
+        // The lifecycle keeps polling's tie-break, but it cannot authorize a PR join.
+        let pr_number = candidate.filter(|_| !ambiguous_link);
         if let IssueRead::Project(target, _) = read {
             if ambiguous_link
                 || matches!(target, GitHubTimelineTarget::Pr(pr) if pr_number != Some(pr))
@@ -249,7 +251,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                         continue;
                     }
                     if event.github_event_id == id {
-                        if !ambiguous_link && !has_snapshot && pr_snapshot.is_none() {
+                        if !has_snapshot && pr_snapshot.is_none() {
                             merge = Some(event);
                         }
                     } else {
@@ -290,12 +292,17 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         let (mut lifecycle, mut topology) = materialize(&runner_events);
 
         // 6. Emit synthetic reconciled milestones for Stage 6 human-merge close-out
-        let synthetic = build_human_merge_reconciled_events(
-            &self.config.reconciler_agent,
-            &lifecycle,
-            &runner_events,
-            &github_events,
-        );
+        // An earlier, unambiguous read may already have cached a merge.
+        let synthetic = if ambiguous_link {
+            Vec::new()
+        } else {
+            build_human_merge_reconciled_events(
+                &self.config.reconciler_agent,
+                &lifecycle,
+                &runner_events,
+                &github_events,
+            )
+        };
 
         let mut emitted_reconciled_events = Vec::new();
         let mut max_synthetic_seq: Option<i64> = None;
