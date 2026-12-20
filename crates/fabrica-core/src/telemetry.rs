@@ -341,6 +341,7 @@ impl CommandCategory {
 pub enum CommandSource {
     CopilotTool,
     RunnerGate,
+    TestValidity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1060,6 +1061,9 @@ pub mod events {
     pub const COPILOT_THRASHING_DETECTED: &str = "copilot.thrashing_detected";
     pub const GITHUB_READ: &str = "github.read";
     pub const COMMAND_COMPLETED: &str = "command.completed";
+    pub const TEST_VALIDITY_STARTED: &str = "test_validity.started";
+    pub const TEST_VALIDITY_COMPLETED: &str = "test_validity.completed";
+    pub const TEST_VALIDITY_INTEGRITY_VIOLATION: &str = "test_validity.integrity_violation";
     pub const COPILOT_COMPLETED: &str = "copilot.completed";
     pub const COPILOT_USAGE_UNAVAILABLE: &str = "copilot.usage_unavailable";
     pub const STAGE_OUTPUT_FALLBACK_USED: &str = "stage.output_fallback_used";

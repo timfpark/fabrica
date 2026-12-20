@@ -499,6 +499,7 @@ impl IssueAgentRunner {
 
                 let mut fb_corr =
                     self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+                let mut declarations = fabrica_core::test_validity::Declarations::default();
                 fb_corr.head_sha = Some(current_head_sha.clone());
 
                 let max_rounds = self.config.limits.max_review_rounds;
@@ -738,7 +739,10 @@ impl IssueAgentRunner {
                             }
                             StageAttemptOutcome::Completed(res) => {
                                 if let Some(StageOutput::Feedback(out)) =
-                                    res.parsed_output.map(|p| p.output)
+                                    res.parsed_output.map(|p| {
+                                        declarations.extend(p.test_declarations);
+                                        p.output
+                                    })
                                 {
                                     out
                                 } else {
@@ -795,6 +799,7 @@ impl IssueAgentRunner {
                                     &agents_guide,
                                     &adr_index,
                                     &relevant_adrs,
+                                    &mut declarations,
                                     &mut issue_budget,
                                 )
                                 .await?
@@ -882,7 +887,14 @@ impl IssueAgentRunner {
                 };
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
+                let mut validity = None;
                 let checks = if actual_commits_created {
+                    validity = self
+                        .verify_advisory(&issue, worktree.path(), &fb_corr, &declarations)
+                        .await?;
+                    if self.ports.runtime.is_shutdown() {
+                        return Ok(CycleOutcome::Shutdown);
+                    }
                     let Some(current) =
                         self.live_rework_head(&live_detail.pr, issue.number).await?
                     else {
@@ -936,6 +948,7 @@ impl IssueAgentRunner {
                         fb_output.pr_title.as_deref(),
                         fb_output.pr_summary_bullets.as_deref(),
                         checks.validation(),
+                        validity.as_deref(),
                     )
                     .await?;
 
@@ -1150,6 +1163,7 @@ impl IssueAgentRunner {
 
             // ---------- Sub-phase 5b: Watch, Attribute, and Fix CI ----------
             let mut ci_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::CiFix));
+            let mut declarations = fabrica_core::test_validity::Declarations::default();
             ci_corr.head_sha = Some(current_head_sha.clone());
             let awaiting_review = has_needs_review
                 || !are_required_approvals_met(
@@ -1563,9 +1577,10 @@ impl IssueAgentRunner {
                                     .await;
                             }
                             StageAttemptOutcome::Completed(res) => {
-                                if let Some(StageOutput::CiFix(out)) =
-                                    res.parsed_output.map(|p| p.output)
-                                {
+                                if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| {
+                                    declarations.extend(p.test_declarations);
+                                    p.output
+                                }) {
                                     out
                                 } else {
                                     let _ = worktree.cleanup();
@@ -1656,6 +1671,7 @@ impl IssueAgentRunner {
                                 &agents_guide,
                                 &adr_index,
                                 &relevant_adrs,
+                                &mut declarations,
                                 &mut issue_budget,
                             )
                             .await?
@@ -1737,6 +1753,12 @@ impl IssueAgentRunner {
                             }
                         };
 
+                        let validity = self
+                            .verify_advisory(&issue, worktree.path(), &ci_corr, &declarations)
+                            .await?;
+                        if self.ports.runtime.is_shutdown() {
+                            return Ok(CycleOutcome::Shutdown);
+                        }
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
                         let Some(current) =
                             self.live_rework_head(&live_detail.pr, issue.number).await?
@@ -1785,6 +1807,7 @@ impl IssueAgentRunner {
                             None,
                             None,
                             checks.validation(),
+                            validity.as_deref(),
                         )
                         .await?;
 
@@ -2250,6 +2273,7 @@ impl IssueAgentRunner {
             }
             let credits_before = issue_budget.spent();
 
+            let mut declarations = fabrica_core::test_validity::Declarations::default();
             let conflict_output = match self
                 .ports
                 .git
@@ -2390,7 +2414,10 @@ impl IssueAgentRunner {
                         }
                         StageAttemptOutcome::Completed(res) => {
                             if let Some(StageOutput::ConflictResolution(out)) =
-                                res.parsed_output.map(|p| p.output)
+                                res.parsed_output.map(|p| {
+                                    declarations.extend(p.test_declarations);
+                                    p.output
+                                })
                             {
                                 out
                             } else {
@@ -2471,6 +2498,7 @@ impl IssueAgentRunner {
                     &agents_guide,
                     &adr_index,
                     &relevant_adrs,
+                    &mut declarations,
                     &mut issue_budget,
                 )
                 .await?
@@ -2561,6 +2589,12 @@ impl IssueAgentRunner {
                 }
             };
 
+            let validity = self
+                .verify_advisory(&issue, worktree.path(), &sync_corr, &declarations)
+                .await?;
+            if self.ports.runtime.is_shutdown() {
+                return Ok(CycleOutcome::Shutdown);
+            }
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
             let Some(current) = self
                 .live_rework_head(&merge_detail.pr, issue.number)
@@ -2618,6 +2652,7 @@ impl IssueAgentRunner {
                     .as_ref()
                     .and_then(|o| o.pr_summary_bullets.as_deref()),
                 checks.validation(),
+                validity.as_deref(),
             )
             .await?;
 
@@ -2725,6 +2760,7 @@ impl IssueAgentRunner {
         title: Option<&str>,
         summary_bullets: Option<&[String]>,
         validation: Option<&str>,
+        validity: Option<&str>,
     ) -> Result<(bool, bool), AgentError> {
         let updated_title = title
             .and_then(|s| clean_pr_title(&self.redact(s)))
@@ -2742,6 +2778,12 @@ impl IssueAgentRunner {
             ));
         }
 
+        if let Some(evidence) = validity {
+            updated_body = Some(fabrica_core::test_validity::refresh_evidence(
+                updated_body.as_deref().unwrap_or(&pr.body),
+                evidence,
+            ));
+        }
         let updates = (updated_title.is_some(), updated_body.is_some());
         if updates == (false, false) {
             return Ok(updates);

@@ -202,6 +202,7 @@ pub struct ScopedGuideSources {
 /// Inputs for delivery and auxiliary reasoning prompts.
 #[derive(Debug, Clone, Default)]
 pub struct PromptContext {
+    pub test_suite: Option<crate::config::RustTestSuite>,
     pub repo: String,
     pub issue_number: u64,
     pub issue_title: String,
@@ -864,7 +865,23 @@ pub fn render_stage_prompt(
     }
 
     let preamble = immutable_preamble(stage);
-    let output_contract = immutable_output_contract(stage);
+    let mut output_contract = immutable_output_contract(stage);
+    if let Some(suite) = &ctx.test_suite {
+        let guidance = match stage {
+            Delivery(Stage::Readiness) => {
+                "For a bug fix, also return `\"change_class\": \"bug_fix\"`.\n\n".into()
+            }
+            Delivery(
+                Stage::Implementation | Stage::CiFix | Stage::Feedback | Stage::ConflictResolution,
+            ) => format!(
+                "For bug fixes, include `\"change_class\":\"bug_fix\"` and declare all regression tests on the final branch, including earlier commits. Only `{}` is supported. Use `\"regression_tests\":[{{\"suite\":\"rust-nextest\",\"test_id\":\"{}/module::test_name\",\"kind\":\"regression\"}}]` with actual test names. Declare intentional removals in `intentional_test_removals` with `suite`, `test_id` and nonempty `reason`. Use empty arrays when none apply.\n\n",
+                suite.test_path,
+                suite.binary_id()
+            ),
+            _ => String::new(),
+        };
+        output_contract.insert_str(0, &guidance);
+    }
     let envelope_overhead = preamble.len() + output_contract.len() + 4; // two "\n\n" separators
 
     if !verifying && budgets.total_prompt_bytes < envelope_overhead {

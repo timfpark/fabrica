@@ -2879,6 +2879,7 @@ impl IssueAgentRunner {
         // Always clean up detached readiness worktree immediately after Stage 2 exits.
         let _ = readiness_wt.cleanup();
 
+        let mut declarations = fabrica_core::test_validity::Declarations::default();
         let readiness_output = match readiness_attempt {
             StageAttemptOutcome::Cancelled => return Ok(CycleOutcome::Shutdown),
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
@@ -2914,7 +2915,10 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
-            StageAttemptOutcome::Completed(res) => match res.parsed_output.map(|p| p.output) {
+            StageAttemptOutcome::Completed(res) => match res.parsed_output.map(|p| {
+                declarations.change_class = p.test_declarations.change_class;
+                p.output
+            }) {
                 Some(StageOutput::Readiness(out)) => out,
                 _ => {
                     return self
@@ -3177,8 +3181,10 @@ impl IssueAgentRunner {
             }
             StageAttemptOutcome::Completed(res) => {
                 observed_commands.extend(res.observed_commands);
-                if let Some(StageOutput::Implementation(out)) = res.parsed_output.map(|p| p.output)
-                {
+                if let Some(StageOutput::Implementation(out)) = res.parsed_output.map(|p| {
+                    declarations.extend(p.test_declarations);
+                    p.output
+                }) {
                     out
                 } else {
                     let _ = feature_wt.cleanup();
@@ -3232,6 +3238,7 @@ impl IssueAgentRunner {
                 &agents_guide,
                 &adr_index,
                 &relevant_adrs,
+                &mut declarations,
                 issue_budget,
             )
             .await?
@@ -3273,6 +3280,12 @@ impl IssueAgentRunner {
         let mut push = self.stage_phase(&impl_req.correlation, "push");
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
         push.corr.head_sha = Some(head_sha.clone());
+        let validity = self
+            .verify_advisory(&issue, feature_wt.path(), &push.corr, &declarations)
+            .await?;
+        if self.ports.runtime.is_shutdown() {
+            return Ok(CycleOutcome::Shutdown);
+        }
         let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
         let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
         let mut pr_body = match format_pr_body(
@@ -3321,6 +3334,9 @@ impl IssueAgentRunner {
             }
         };
 
+        if let Some(evidence) = validity {
+            pr_body = fabrica_core::test_validity::refresh_evidence(&pr_body, &evidence);
+        }
         let push_token = self.resolve_git_push_token().await?;
         if let Err(err) =
             self.ports
@@ -3503,6 +3519,7 @@ impl IssueAgentRunner {
         agents_guide: &str,
         adr_index: &str,
         relevant_adrs: &[AdrSummaryEntry],
+        declarations: &mut fabrica_core::test_validity::Declarations,
         issue_budget: &mut IssueCreditBudget,
     ) -> Result<LocalGateOutcome, AgentError> {
         let mut local_fix_attempts: u32 = 0;
@@ -3673,7 +3690,10 @@ impl IssueAgentRunner {
                 }
                 StageAttemptOutcome::Completed(res) => {
                     observed_commands.extend(res.observed_commands);
-                    if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| p.output) {
+                    if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| {
+                        declarations.extend(p.test_declarations);
+                        p.output
+                    }) {
                         match out.status {
                             CiFixStatus::Fixed => {
                                 let post_fix_head = match self.ports.git.current_head_sha(workdir) {
@@ -4691,6 +4711,7 @@ mod tests {
     mod stage6_check_runs;
     mod stage7_open_work;
     mod support;
+    mod test_validity;
     mod tier1_reclaim;
     mod wakeup;
 

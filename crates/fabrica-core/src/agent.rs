@@ -2435,6 +2435,20 @@ pub trait BacklogPort: Send + Sync {
 
 /// Outbound port for `origin/main` reads, worktrees, and branch push (implemented by `fabrica-git`).
 pub trait GitWorkspacePort: Send + Sync {
+    fn verification_base(&self, _head: &str) -> Result<String, AgentPortError> {
+        Err(AgentPortError::Git("verification base unavailable".into()))
+    }
+
+    fn verification_checkout(
+        &self,
+        _sha: &str,
+        _overlay: Option<(&str, &str)>,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+        Err(AgentPortError::Git(
+            "verification checkout unavailable".into(),
+        ))
+    }
+
     /// Refreshes `origin/main` and returns raw `.fabrica/config.yml` contents if present on `origin/main`.
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError>;
 
@@ -2566,6 +2580,16 @@ pub trait StageRunnerPort: Send + Sync {
 
 /// Outbound port for executing the deterministic pre-push `checks.local_command` gate.
 pub trait LocalCheckRunnerPort: Send + Sync {
+    fn run_nextest<'a>(
+        &'a self,
+        _workdir: &'a Path,
+        _suite: &'a crate::config::RustTestSuite,
+        _list: bool,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<crate::test_validity::CommandOutput, AgentPortError>> {
+        Box::pin(async { Err(AgentPortError::LocalCheck("nextest unavailable".into())) })
+    }
+
     fn run_local_check<'a>(
         &'a self,
         workdir: &'a Path,

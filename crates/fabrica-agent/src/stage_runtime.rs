@@ -88,6 +88,15 @@ impl<'a> StageRuntime<'a> {
         corr: &CorrelationContext,
         overrides: &PromptOverrides,
     ) -> Result<String, PromptError> {
+        let mut advisory;
+        let validity = &self.config.checks.test_validity;
+        let ctx = if validity.mode == fabrica_core::config::TestValidityMode::Advisory {
+            advisory = ctx.clone();
+            advisory.test_suite = validity.suites.first().cloned();
+            &advisory
+        } else {
+            ctx
+        };
         let rendered = render_stage_prompt(stage, ctx, overrides, &self.config.prompts.budgets)?;
         let now = self.clock.now_utc();
         for trunc in &rendered.truncations {

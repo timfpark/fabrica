@@ -866,10 +866,89 @@ pub enum TestValidityMode {
     Enforce,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustTestSuite {
+    pub id: String,
+    pub package: String,
+    pub test_path: String,
+}
+
+impl RustTestSuite {
+    pub fn target(&self) -> &str {
+        self.test_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .strip_suffix(".rs")
+            .unwrap_or_default()
+    }
+
+    pub fn binary_id(&self) -> String {
+        format!("{}::{}", self.package, self.target())
+    }
+
+    fn supported(&self) -> bool {
+        let name = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        self.id == "rust-nextest"
+            && name(&self.package)
+            && name(self.target())
+            && self.test_path.rsplit('/').nth(1) == Some("tests")
+            && self.test_path.split('/').rev().skip(2).all(name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TestValidityConfig {
-    #[serde(default)]
     pub mode: TestValidityMode,
+    pub timeout_seconds: u64,
+    pub flake_reruns: u8,
+    pub suites: Vec<RustTestSuite>,
+}
+
+impl Default for TestValidityConfig {
+    fn default() -> Self {
+        Self {
+            mode: TestValidityMode::Off,
+            timeout_seconds: 300,
+            flake_reruns: 1,
+            suites: Vec::new(),
+        }
+    }
+}
+
+impl TestValidityConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |key, message: &str| ConfigError::InvalidValue {
+            field: format!("checks.test_validity.{key}"),
+            message: message.into(),
+        };
+        if self.mode == TestValidityMode::Enforce {
+            return Err(invalid(
+                "mode",
+                "enforce is unsupported; use advisory or off",
+            ));
+        }
+        if self.flake_reruns > 5 {
+            return Err(invalid("flake_reruns", "must be in 0..=5"));
+        }
+        require_positive_u64("checks.test_validity.timeout_seconds", self.timeout_seconds)?;
+        if !(matches!(&self.suites[..], [suite] if suite.supported())
+            || self.mode == TestValidityMode::Off && self.suites.is_empty())
+        {
+            return Err(invalid(
+                "suites",
+                "only one rust-nextest suite with package and dedicated tests/<target>.rs path is supported; otherwise use off",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2675,12 +2754,7 @@ impl FabricaConfig {
         self.checks.github_check_runs.validate()?;
         self.reconciliation
             .validate(self.checks.include_commit_statuses)?;
-        if self.checks.test_validity.mode != TestValidityMode::Off {
-            return Err(ConfigError::InvalidValue {
-                field: "checks.test_validity.mode".into(),
-                message: "this runner cannot perform pre-push test validity verification".into(),
-            });
-        }
+        self.checks.test_validity.validate()?;
 
         if !(1..=2).contains(&self.review.required_approvals) {
             return Err(ConfigError::InvalidValue {
@@ -3262,7 +3336,7 @@ prompts: {budgets: {security_diff_bytes: 4096}}";
 
     #[test]
     fn stage5c_unsupported_verification_cannot_be_silently_disabled() {
-        let load = |mode| {
+        let load = |mode: &str| {
             FabricaConfig::load_from_yaml_str(
                 Some(&format!(
                     "version: 1\nchecks:\n  local_command: null\n  test_validity: {{mode: {mode}}}"
@@ -3274,6 +3348,19 @@ prompts: {budgets: {security_diff_bytes: 4096}}";
         assert!(load("off").is_ok());
         for mode in ["advisory", "enforce", "invalid"] {
             assert!(load(mode).is_err());
+        }
+        let suite = "suites: [{id: rust-nextest, package: sample, test_path: tests/regression.rs}]";
+        assert!(load(&format!("advisory, {suite}")).is_ok());
+        for invalid in [
+            format!("enforce, {suite}"),
+            format!("advisory, {suite}, flake_reruns: 6"),
+            format!("advisory, {suite}, timeout_seconds: 0"),
+            format!("advisory, {}", suite.replace("rust-nextest", "other")),
+            format!("advisory, {}", suite.replace("tests/", "../tests/")),
+            format!("advisory, {}", suite.replace("tests/", "src/")),
+            format!("advisory, {suite}, run_command: [sh]"),
+        ] {
+            assert!(load(&invalid).is_err(), "{invalid}");
         }
     }
 

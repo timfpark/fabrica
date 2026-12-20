@@ -145,6 +145,55 @@ impl GitWorkspaceAdapter {
 }
 
 impl GitWorkspacePort for GitWorkspaceAdapter {
+    fn verification_base(&self, head: &str) -> Result<String, AgentPortError> {
+        if !fabrica_core::attempt::is_valid_sha40(head) {
+            return Err(AgentPortError::Git("invalid verification head".into()));
+        }
+        let remote = format!("refs/remotes/origin/{}", self.default_branch);
+        let base =
+            crate::worktree::run_git(&self.repo_root, &["merge-base", "--all", &remote, head])
+                .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        if !fabrica_core::attempt::is_valid_sha40(&base) {
+            return Err(AgentPortError::Git(
+                "expected a unique verification base".into(),
+            ));
+        }
+        Ok(base)
+    }
+
+    fn verification_checkout(
+        &self,
+        sha: &str,
+        overlay: Option<(&str, &str)>,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+        if !fabrica_core::attempt::is_valid_sha40(sha) {
+            return Err(AgentPortError::Git("invalid verification revision".into()));
+        }
+        let guard = self
+            .worktree_manager
+            .create_detached_at_commit(sha, "verify")
+            .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        if let Some((head, path)) = overlay {
+            if !fabrica_core::attempt::is_valid_sha40(head) {
+                return Err(AgentPortError::Git("invalid overlay revision".into()));
+            }
+            crate::worktree::run_git(
+                guard.path(),
+                &[
+                    "--literal-pathspecs",
+                    "restore",
+                    "--source",
+                    head,
+                    "--worktree",
+                    "--",
+                    path,
+                ],
+            )
+            .map_err(|e| AgentPortError::Git(e.to_string()))?;
+        }
+        Ok(Box::new(WorktreeGuardLease(guard)))
+    }
+
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
         let token = self.resolve_token()?;
         refresh_origin_branch_with_token(&self.repo_root, &self.default_branch, token.as_ref())
@@ -522,6 +571,44 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn verification_uses_merge_base_and_only_restores_the_committed_test() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "trunk");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager).with_default_branch("trunk");
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::create_dir(repo.join("tests")).unwrap();
+        let path = "tests/check.rs";
+        std::fs::write(repo.join(path), "regression").unwrap();
+        std::fs::write(repo.join("README.md"), "fixed").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "fix: synthetic regression"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join(path), "not committed").unwrap();
+        assert_eq!(adapter.verification_base(&head).unwrap(), base);
+        let lease = adapter
+            .verification_checkout(&base, Some((&head, path)))
+            .unwrap();
+        let dir = lease.path().to_owned();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).unwrap(),
+            "regression"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "branch=trunk\n"
+        );
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), base);
+        drop(lease);
+        assert!(!dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join(path)).unwrap(),
+            "not committed"
+        );
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
     }
 
     #[test]

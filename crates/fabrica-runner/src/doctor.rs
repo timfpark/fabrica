@@ -324,6 +324,7 @@ where
         .read()
         .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
     if opts.offline {
+        check_test_validity_tool(&mut checks, loaded_config.as_ref()).await;
         return DoctorOutcome {
             report: DoctorReport {
                 ok: checks.iter().all(|c| c.status != CheckStatus::Fail),
@@ -603,6 +604,7 @@ where
         }
     }
 
+    check_test_validity_tool(&mut checks, loaded_config.as_ref()).await;
     // 6. Check both App roles against the final default-branch configuration.
     if let Some((slug, capabilities)) = &verified_app {
         checks.push(
@@ -1219,6 +1221,21 @@ fn evaluate_trusted_agent_logins_check(actor_login: &str, config: &FabricaConfig
                 "@{actor_login} has no configured peers; this is valid for a single agent. In a multi-agent GH_TOKEN pool, list all automated peers (not human reviewers) in agents.trusted_logins, FABRICA_TRUSTED_AGENT_LOGINS or repeated --trusted-agent-login flags for re-review and human-only routing"
             ),
         }
+    }
+}
+
+async fn check_test_validity_tool(checks: &mut Vec<CheckResult>, config: Option<&FabricaConfig>) {
+    if config.is_some_and(|c| {
+        c.checks.test_validity.mode == fabrica_core::config::TestValidityMode::Advisory
+    }) {
+        checks.push(
+            check_cli_version(
+                "cargo-nextest",
+                &["nextest", "--version"],
+                Version::new(0, 9, 100),
+            )
+            .await,
+        );
     }
 }
 
