@@ -3360,6 +3360,26 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(events)
     }
 
+    pub(crate) async fn open_prs_for_head_uncached(
+        &self,
+        repo: &str,
+        head: &str,
+    ) -> Result<Vec<GhPullRequest>, GhError> {
+        let (owner, _) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+        // Two results already disprove uniqueness. Never infer it from a partial page.
+        let head = url_encode_query_component(&format!("{owner}:{head}"));
+        let endpoint = format!("/repos/{repo}/pulls?state=open&head={head}&per_page=2");
+        let response = self
+            .request("GET", &endpoint, None, false, RequestPolicy::SingleAttempt)
+            .await?;
+        if response.status_code != 200 || response.link.is_some() {
+            return Err(GhError::Pagination("incomplete PR head lookup".into()));
+        }
+        serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
     /// Opens a pull request via `POST /repos/{owner}/{repo}/pulls` with redacted title and body.
     pub async fn create_pull_request(
         &self,
@@ -3379,7 +3399,13 @@ impl<E: GhExecutor> GhClient<E> {
             "draft": draft,
         });
         let resp = match self
-            .api_request("POST", &endpoint, Some(&body), false)
+            .request(
+                "POST",
+                &endpoint,
+                Some(&body),
+                false,
+                RequestPolicy::SingleAttempt,
+            )
             .await
         {
             Err(GhError::ApiStatus {
@@ -3387,8 +3413,14 @@ impl<E: GhExecutor> GhClient<E> {
                 message,
             }) if draft && is_draft_creation_unsupported(status_code, &message) => {
                 body["draft"] = false.into();
-                self.api_request("POST", &endpoint, Some(&body), false)
-                    .await?
+                self.request(
+                    "POST",
+                    &endpoint,
+                    Some(&body),
+                    false,
+                    RequestPolicy::SingleAttempt,
+                )
+                .await?
             }
             result => result?,
         };
@@ -6129,6 +6161,82 @@ X-RateLimit-Remaining: 4990\r\n\
             assert_eq!(calls.len(), 2);
             assert_eq!(check_body(&calls[0])["draft"], true);
             assert_eq!(check_body(&calls[1])["draft"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage3_head_lookup_is_uncached_and_rejects_partial_or_foreign_evidence() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        let mut pr = serde_json::json!({
+            "number": 73, "state": "open", "title": "Example",
+            "head": {"ref": "issue/11", "sha": "abc", "repo": {"full_name":"Example/Demo"}},
+            "base": {"ref": "main", "sha": "def", "repo": {"full_name":"example/demo"}}
+        });
+        let page =
+            |pr: &serde_json::Value| http_200_with_headers("ETag: \"v1\"\r\n", &format!("[{pr}]"));
+        let local = page(&pr);
+        pr["head"]["repo"] = serde_json::Value::Null;
+        let missing = page(&pr);
+        pr["head"]["repo"] = serde_json::json!({"full_name":"other/demo"});
+        pr["base"]["repo"] = pr["head"]["repo"].clone();
+        let client = Arc::new(check_client(vec![
+            local,
+            missing,
+            page(&pr),
+            http_200_with_headers(
+                "Link: <https://api.github.com/repos/example/demo/pulls?page=2>; rel=\"next\"\r\n",
+                "[]",
+            ),
+            pr_rejected(503, "unavailable"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let lookup = || adapter.open_prs_for_head_uncached("example/demo", "issue/11");
+        assert!(!lookup().await.unwrap()[0].is_fork);
+        assert!(lookup().await.unwrap()[0].is_fork);
+        assert!(lookup().await.unwrap()[0].is_fork);
+        assert!(lookup().await.is_err());
+        assert!(lookup().await.is_err());
+        for call in client.executor.calls.lock().unwrap().iter() {
+            assert_eq!(call.args[3], "GET");
+            assert_eq!(
+                call.args[4],
+                "/repos/example/demo/pulls?state=open&head=example%3Aissue%2F11&per_page=2"
+            );
+            assert!(
+                !call
+                    .args
+                    .iter()
+                    .any(|arg| arg.starts_with("If-None-Match:"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage3_never_replays_ambiguous_pr_creation_even_after_draft_fallback() {
+        for fallback in [false, true] {
+            let mut responses = Vec::new();
+            if fallback {
+                responses.push(pr_rejected(422, "Draft pull requests are not supported"));
+            }
+            responses.push(pr_rejected(503, "response lost"));
+            responses.push(pr_rejected(422, "A pull request already exists"));
+            let client = check_client(responses);
+            let result = client
+                .create_pull_request("example/demo", "title", "body", "topic", "main", true)
+                .await;
+            assert!(matches!(
+                result,
+                Err(GhError::ApiStatus {
+                    status_code: 503,
+                    ..
+                })
+            ));
+            assert_eq!(
+                client.executor.calls.lock().unwrap().len(),
+                1 + usize::from(fallback)
+            );
         }
     }
 

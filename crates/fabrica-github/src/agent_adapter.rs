@@ -99,14 +99,26 @@ pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
     }
 }
 
-fn map_pr_detail(raw: GhPullRequest) -> AgentPullRequestDetail {
+fn map_pr_for_repo(raw: GhPullRequest, repo: &str) -> AgentPullRequest {
+    let same_repo = [&raw.head, &raw.base].iter().all(|reference| {
+        reference
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+    });
+    let mut pr = map_pr(raw);
+    pr.is_fork = !same_repo;
+    pr
+}
+
+fn map_pr_detail(raw: GhPullRequest, repo: &str) -> AgentPullRequestDetail {
     let mergeable = raw.mergeable;
     let mergeable_state = raw.mergeable_state.clone();
     let review_decision = raw.review_decision.clone();
     let created_at = raw.created_at;
     AgentPullRequestDetail {
         base_sha: raw.base.sha.clone(),
-        pr: map_pr(raw),
+        pr: map_pr_for_repo(raw, repo),
         mergeable,
         mergeable_state,
         review_decision,
@@ -629,6 +641,24 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn open_prs_for_head_uncached<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
+        Box::pin(async move {
+            let prs = self
+                .gh
+                .open_prs_for_head_uncached(repo, head)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            Ok(prs
+                .into_iter()
+                .map(|pr| map_pr_for_repo(pr, repo))
+                .collect())
+        })
+    }
+
     fn create_pull_request<'a>(
         &'a self,
         repo: &'a str,
@@ -738,15 +768,7 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .get_pr_uncached(repo, pr_number)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
-            let same_repo = [&raw.head, &raw.base].iter().all(|reference| {
-                reference
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
-            });
-            let mut detail = map_pr_detail(raw);
-            detail.pr.is_fork = !same_repo;
-            Ok(detail)
+            Ok(map_pr_detail(raw, repo))
         })
     }
 

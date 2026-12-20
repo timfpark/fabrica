@@ -242,6 +242,164 @@ async fn stage3_collision_and_probe_failure_stop_before_implementation_and_check
 }
 
 #[tokio::test]
+async fn stage3_reconciles_lost_creation_response_and_duplicate_pr_without_republishing() {
+    for duplicate in [false, true] {
+        let mut state = FakeGitHubState {
+            issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
+            human_owner: Some("maintainer-alice".into()),
+            ..Default::default()
+        };
+        let number = if duplicate {
+            state.create_pr_error = Some("HTTP 422: A pull request already exists".into());
+            let mut pr = make_pr(73, 11, "agent-alpha", &"b".repeat(40), &[], &[]);
+            pr.head_ref = BRANCH.into();
+            state.newly_opened.push(pr);
+            73
+        } else {
+            state.create_pr_response_error = Some("HTTP 503: response lost".into());
+            100
+        };
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            ready_and_impl_stage_runner(),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PrOpened {
+                issue_number: 11,
+                pr_number: number,
+                branch: BRANCH.into(),
+                local_fix_attempts: 0,
+            }
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), [BRANCH]);
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            [BacklogMutation::pr_opened(11, "agent-alpha", number)]
+        );
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.create_draft_requests, [true]);
+        assert_eq!(
+            state.added_labels,
+            [(number, vec![LABEL_NEEDS_REVIEW.to_string()])]
+        );
+        assert_eq!(state.posted_comments, []);
+        let events = telemetry.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event == events::PR_OPENED)
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.event == events::PR_DRAFT_UNSUPPORTED)
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage3_escalates_conflicting_ambiguous_or_unreadable_pr_creation_evidence() {
+    type Change = fn(&mut FakeGitHubState);
+    let mut candidate = make_pr(73, 11, "agent-alpha", &"b".repeat(40), &[], &[]);
+    candidate.head_ref = BRANCH.into();
+    let cases: &[(&str, Change)] = &[
+        ("wrong head", |s| {
+            s.newly_opened[0].head_sha = "c".repeat(40);
+        }),
+        ("wrong base", |s| {
+            s.newly_opened[0].base_ref = "release".into();
+        }),
+        ("wrong author", |s| {
+            s.newly_opened[0].author = Some("someone-else".into());
+        }),
+        ("fork", |s| s.newly_opened[0].is_fork = true),
+        ("closed", |s| s.newly_opened[0].state = "closed".into()),
+        ("branch only", |s| s.newly_opened[0].body.clear()),
+        ("wrong linkage", |s| {
+            s.newly_opened[0].body = "Closes #12".into();
+        }),
+        ("conflicting linkage", |s| {
+            s.newly_opened[0].closing_issues = Some(vec![11, 12]);
+        }),
+        ("multiple", |s| {
+            s.newly_opened.push(AgentPullRequest {
+                number: 74,
+                ..s.newly_opened[0].clone()
+            });
+        }),
+        ("author missing on refresh", |s| {
+            s.pr_author_on_get.insert(73, None);
+        }),
+        ("read error", |s| {
+            s.pr_get_error = Some("live read failed".into());
+        }),
+    ];
+    for &(case, change) in cases {
+        let mut state = FakeGitHubState {
+            issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
+            human_owner: Some("maintainer-alice".into()),
+            create_pr_error: Some("response lost".into()),
+            newly_opened: vec![candidate.clone()],
+            ..Default::default()
+        };
+        change(&mut state);
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            ready_and_impl_stage_runner(),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 11,
+                reason_code: "pr_create_failed".into(),
+            },
+            "{case}"
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), [BRANCH]);
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            [BacklogMutation::escalate_needs_human(11, "agent-alpha")]
+        );
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.create_draft_requests.len(), 1);
+        assert_eq!(
+            state.added_labels,
+            [(11, vec![LABEL_NEEDS_HUMAN.to_string()])]
+        );
+        let comment = &state.posted_comments[0].1;
+        assert!(comment.contains("Reconciliation failed"));
+        if case == "read error" {
+            assert!(comment.contains("live read failed"));
+        }
+        assert_recovery(comment);
+    }
+}
+
+#[tokio::test]
 async fn stage3_ambiguous_pr_create_failure_preserves_pushed_head_for_recovery() {
     let github = FakeGitHub::new(FakeGitHubState {
         issues: HashMap::from([(11, base_issue(11, &["agent-alpha"], &[]))]),
