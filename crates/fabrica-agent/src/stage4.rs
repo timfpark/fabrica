@@ -874,26 +874,39 @@ impl IssueAgentRunner {
             .publish_peer_review(corr, pr, Some(conclusion), &summary)
             .await;
 
-        // 7. Update `needs-review` per ADR 0002 & ADR 0003.
+        // Keep known approval counts even if queue cleanup fails after submission.
         let required_approvals = self.config.review.required_approvals;
-        let (approvals_count, needs_review_removed) = match review_output.verdict {
-            ReviewVerdict::RequestChanges => (0, self.remove_needs_review_if_current(pr).await?),
-            ReviewVerdict::Approve if let Some(result) = substitution => result?,
-            ReviewVerdict::Approve => {
-                let reviews = self
-                    .ports
-                    .github
-                    .get_pr_reviews(&self.ctx.repo, pr.number)
-                    .await?;
-                let (count, met) = evaluate_post_approval_needs_review(
-                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
-                    &pr_author,
-                    &reviewed_head_sha,
-                    required_approvals,
-                    &reviews,
-                );
-                (count, met && self.remove_needs_review_if_current(pr).await?)
+        let (approvals_count, cleanup) = match review_output.verdict {
+            ReviewVerdict::RequestChanges => {
+                (Some(0), self.remove_needs_review_if_current(pr).await)
             }
+            ReviewVerdict::Approve if let Some(result) = substitution => match result {
+                Ok((count, removed)) => (Some(count), Ok(removed)),
+                Err(err) => (None, Err(err)),
+            },
+            ReviewVerdict::Approve => match self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr.number)
+                .await
+            {
+                Ok(reviews) => {
+                    let (count, met) = evaluate_post_approval_needs_review(
+                        &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                        &pr_author,
+                        &reviewed_head_sha,
+                        required_approvals,
+                        &reviews,
+                    );
+                    let removal = if met {
+                        self.remove_needs_review_if_current(pr).await
+                    } else {
+                        Ok(false)
+                    };
+                    (Some(count), removal)
+                }
+                Err(err) => (None, Err(err.into())),
+            },
         };
 
         // 8. Emit `review.submitted` event and `fabrica.review.findings.count` metric.
@@ -938,9 +951,18 @@ impl IssueAgentRunner {
             Ok(_) => Ok(CycleOutcome::PeerReviewSubmitted {
                 pr_number: pr.number,
                 verdict: review_output.verdict,
-                needs_review_removed,
+                needs_review_removed: cleanup?,
             }),
             Err(err) => {
+                if let Err(error) = cleanup {
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Warn,
+                        "review.queue_cleanup_failed",
+                        corr,
+                        now,
+                        Map::from_iter([("error".into(), json!(self.redact(&error.to_string())))]),
+                    ));
+                }
                 self.handle_peer_check_failure(
                     pr,
                     corr,
