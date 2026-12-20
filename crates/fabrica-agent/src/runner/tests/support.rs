@@ -271,6 +271,7 @@ pub(super) struct FakeGitHubState {
     pub(super) remove_label_error: HashMap<u64, String>,
     pub(super) created_prs: Vec<(String, String, String, String, u64)>,
     pub(super) create_pr_error: Option<String>,
+    pub(super) create_pr_response_error: Option<String>,
     pub(super) create_draft_requests: Vec<bool>,
     pub(super) draft_unsupported: bool,
     pub(super) draft_transitions: Vec<(u64, bool)>,
@@ -950,6 +951,22 @@ impl GitHubAgentPort for FakeGitHub {
         })
     }
 
+    fn open_prs_for_head_uncached<'a>(
+        &'a self,
+        _repo: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
+        Box::pin(async move {
+            let state = self.0.lock().unwrap();
+            Ok(state
+                .newly_opened
+                .iter()
+                .filter(|pr| pr.head_ref == head)
+                .cloned()
+                .collect())
+        })
+    }
+
     fn create_pull_request<'a>(
         &'a self,
         _repo: &'a str,
@@ -979,6 +996,9 @@ impl GitHubAgentPort for FakeGitHub {
             opened.base_ref = base.into();
             opened.is_draft = draft && !guard.draft_unsupported;
             guard.newly_opened.push(opened);
+            if let Some(error) = guard.create_pr_response_error.take() {
+                return Err(AgentPortError::GitHub(error));
+            }
             Ok(CreatedPullRequest {
                 number: pr_number,
                 node_id: None,

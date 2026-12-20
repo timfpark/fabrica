@@ -1951,6 +1951,14 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
     ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
 
+    /// Fresh candidates for a pushed branch across all bases. Reject partial results
+    /// and flag missing or foreign repository evidence as a fork.
+    fn open_prs_for_head_uncached<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
+
     /// Fresh, unfiltered open issues and PRs (including drafts). Never return a partial list.
     fn followup_open_work<'a>(
         &'a self,

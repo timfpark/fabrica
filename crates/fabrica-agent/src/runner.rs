@@ -23,14 +23,14 @@ use fabrica_core::config::{
     GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
-    ActiveReviewClaim, AuthoredPrDecision, CheckRunInfo, CiCheckKind, CiChecksSummary, CiReadMode,
-    ForegroundReason, PeerReviewRoutingDecision, PrReview, ReviewClaimMarker, ReviewClaimState,
-    active_bot_changes_requested_reviews, authored_pr_hold, evaluate_active_review_claims,
-    evaluate_authored_pr, evaluate_peer_review_routing, filter_external_ci_checks,
-    find_timed_out_pr_assignees, is_check_completed, is_current_peer_pr_candidate,
-    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2, latest_check_runs_by_name,
-    needs_pre_review_sync, offline_blocking_bot_review_wait_since, review_ci_ready,
-    summarize_check_runs, summarize_head_ci,
+    ActiveReviewClaim, AgentPullRequestDetail, AuthoredPrDecision, CheckRunInfo, CiCheckKind,
+    CiChecksSummary, CiReadMode, ForegroundReason, PeerReviewRoutingDecision, PrReview,
+    ReviewClaimMarker, ReviewClaimState, active_bot_changes_requested_reviews, authored_pr_hold,
+    evaluate_active_review_claims, evaluate_authored_pr, evaluate_peer_review_routing,
+    filter_external_ci_checks, find_timed_out_pr_assignees, is_check_completed,
+    is_current_peer_pr_candidate, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
+    latest_check_runs_by_name, needs_pre_review_sync, offline_blocking_bot_review_wait_since,
+    review_ci_ready, summarize_check_runs, summarize_head_ci,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent};
 use fabrica_core::delivery::DeliveryEvidence;
@@ -3397,7 +3397,7 @@ impl IssueAgentRunner {
         let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
         pr_open.corr.head_sha = Some(head_sha.clone());
         let draft = self.config.review.wait_for_ci && self.draft_lifecycle_enabled();
-        let pr = match self
+        let (pr_number, live) = match self
             .ports
             .github
             .create_pull_request(
@@ -3410,46 +3410,60 @@ impl IssueAgentRunner {
             )
             .await
         {
-            Ok(created) => created,
+            Ok(created) => {
+                self.reserve_published_pr(created.number).await;
+                pr_open.corr.pr_number = Some(created.number);
+                if draft && !created.is_draft {
+                    self.record_draft_unsupported(
+                        &pr_open.corr,
+                        "create_draft",
+                        Some(422),
+                        "GitHub rejected Draft creation; opened a Ready pull request instead.",
+                    );
+                }
+                let live = self
+                    .review_head(created.number, &head_sha, &branch, issue.number, true)
+                    .await?;
+                (created.number, live)
+            }
             Err(err) => {
-                let _ = feature_wt.cleanup();
-                return self
-                    .escalate_to_human(
-                        issue.number,
-                        Stage::Implementation,
-                        "pr_create_failed",
-                        &format!(
-                            "Pushed branch `{branch}` at `{head_sha}`. A PR may have been created despite the error.\n\n{err}"
-                        ),
-                        local_fix_attempts,
-                        issue_budget,
-                        Some(pr_open),
-                        Some((&head_sha, &published_checks)),
-                    )
-                    .await;
+                match self
+                    .reconcile_pr_creation(&branch, &head_sha, issue.number)
+                    .await
+                {
+                    Ok(live) => {
+                        pr_open.corr.pr_number = Some(live.pr.number);
+                        (live.pr.number, Some(live))
+                    }
+                    Err(verification) => {
+                        let _ = feature_wt.cleanup();
+                        return self
+                            .escalate_to_human(
+                                issue.number,
+                                Stage::Implementation,
+                                "pr_create_failed",
+                                &format!(
+                                    "Pushed branch `{branch}` at `{head_sha}`. A PR may have been created despite the error.\n\n{err}\n\nReconciliation failed: {verification}"
+                                ),
+                                local_fix_attempts,
+                                issue_budget,
+                                Some(pr_open),
+                                Some((&head_sha, &published_checks)),
+                            )
+                            .await;
+                    }
+                }
             }
         };
 
-        self.reserve_published_pr(pr.number).await;
-        pr_open.corr.pr_number = Some(pr.number);
         let pr_corr = pr_open.corr.clone();
-        if draft && !pr.is_draft {
-            self.record_draft_unsupported(
-                &pr_corr,
-                "create_draft",
-                Some(422),
-                "GitHub rejected Draft creation; opened a Ready pull request instead.",
-            );
-        }
-        if let Some(live) = self
-            .review_head(pr.number, &head_sha, &branch, issue.number, true)
-            .await?
+        if let Some(live) = live
             && !needs_pre_review_sync(&live, self.config.merge.mode)
             && self.issue_allows_work(issue.number).await?
         {
             self.ports
                 .github
-                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
+                .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_REVIEW.to_string()])
                 .await?;
         }
         let pr_opened_at = pr_open.finish();
@@ -3459,7 +3473,7 @@ impl IssueAgentRunner {
         // still emitting `pr.opened` if the backlog mutation errors.
         let backlog_phase = self.stage_phase(&pr_corr, "backlog_update");
         let backlog_update =
-            BacklogMutation::pr_opened(issue.number, &self.ctx.agent_login, pr.number);
+            BacklogMutation::pr_opened(issue.number, &self.ctx.agent_login, pr_number);
         let backlog_result = self
             .ports
             .backlog
@@ -3500,10 +3514,54 @@ impl IssueAgentRunner {
 
         Ok(CycleOutcome::PrOpened {
             issue_number: issue.number,
-            pr_number: pr.number,
+            pr_number,
             branch,
             local_fix_attempts,
         })
+    }
+
+    async fn reconcile_pr_creation(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        issue: u64,
+    ) -> Result<AgentPullRequestDetail, AgentError> {
+        let candidates = self
+            .ports
+            .github
+            .open_prs_for_head_uncached(&self.ctx.repo, branch)
+            .await?;
+        let [pr] = candidates.as_slice() else {
+            return Err(AgentPortError::GitHub(format!(
+                "Expected one open PR for the pushed branch, found {}.",
+                candidates.len()
+            ))
+            .into());
+        };
+        // The issue number in the branch name alone cannot establish linkage.
+        if pr.number == 0
+            || pr.head_ref != branch
+            || !pr.head_sha.eq_ignore_ascii_case(head_sha)
+            || !self.can_advance_owned_pr(pr)
+            || !self.unique_link(pr, issue)
+        {
+            return Err(AgentPortError::GitHub(format!(
+                "PR #{} does not match the pushed branch, author, base or issue.",
+                pr.number
+            ))
+            .into());
+        }
+        self.reserve_published_pr(pr.number).await;
+        self.review_head(pr.number, head_sha, branch, issue, true)
+            .await?
+            .filter(|live| live.pr.number == pr.number && self.unique_link(&live.pr, issue))
+            .ok_or_else(|| {
+                AgentPortError::GitHub(format!(
+                    "Could not verify the live head and issue linkage of PR #{}.",
+                    pr.number
+                ))
+                .into()
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6076,6 +6134,13 @@ mod tests {
             r: &'a str,
         ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
             self.inner.list_open_prs(r)
+        }
+        fn open_prs_for_head_uncached<'a>(
+            &'a self,
+            repo: &'a str,
+            head: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>> {
+            self.inner.open_prs_for_head_uncached(repo, head)
         }
         fn followup_open_work<'a>(
             &'a self,
