@@ -1,6 +1,7 @@
 use super::extract::{ApiQuery, ApiResult, checked_range};
 use super::{ApiErrorResponse, ApiState};
 use crate::kpis::active::{ActiveThroughputQuery, ActiveThroughputSeries};
+use crate::kpis::quality::{QualityQuery, QualitySeries};
 use axum::extract::State;
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::WorkflowId;
@@ -184,4 +185,26 @@ pub(super) async fn get_active_throughput_handler(
     ApiQuery(query): ApiQuery<ActiveThroughputQuery>,
 ) -> ApiResult<ActiveThroughputSeries> {
     state.json(state.kpis.active_throughput(&query, Utc::now()).await)
+}
+
+/// Independent default-branch CI, confirmed regression and seven-day revert
+/// rates per 100 measured original PRs in [from,to). No live GitHub reads.
+#[utoipa::path(
+    get,
+    path = "/v1/kpis/quality",
+    tag = "kpis",
+    security(("bearer_auth" = [])),
+    params(QualityQuery),
+    responses(
+        (status = 200, description = "Merge-time rates, coverage and paged evidence", body = QualitySeries),
+        (status = 400, description = "Invalid scope, stale revision or cursor, or more than 90 days / 366 buckets", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(super) async fn get_quality_handler(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<QualityQuery>,
+) -> ApiResult<QualitySeries> {
+    state.json(state.kpis.quality(&query, Utc::now()).await)
 }

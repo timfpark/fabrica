@@ -20,6 +20,7 @@ use crate::watermark::acquire_ingest_seq_lock;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
+use fabrica_core::quality::{QualityContributor, QualityEvidence};
 use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
 use fabrica_core::reversal::{REVERSAL_BATCH, ReversalEvidence, ReversalUpdate};
 use fabrica_core::secret::SecretRedactor;
@@ -657,6 +658,67 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<fabrica_core::active_throughput::ActiveEvidence, TelemetryStoreError>>
     {
         Box::pin(crate::active::read(&self.pool, scope))
+    }
+
+    fn quality_evidence<'a>(
+        &'a self,
+        scope: &'a fabrica_core::active_throughput::ActiveScope,
+        model: Option<&'a str>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<QualityContributor>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let limit = i64::try_from(fabrica_core::telemetry_api::MAX_TOPOLOGY_UNITS + 1)
+                .map_err(merge_ci_error)?;
+            query(
+                "SELECT * FROM quality_deliveries
+                 WHERE (merged_at IS NULL OR (merged_at >= $1 AND merged_at < $2))
+                   AND ($3::text IS NULL OR repo = $3) AND ($4::text IS NULL OR author = $4)
+                   AND ($5::text IS NULL OR model = $5) LIMIT $6",
+            )
+            .bind(scope.from)
+            .bind(scope.to)
+            .bind(&scope.repo)
+            .bind(&scope.agent)
+            .bind(model)
+            .bind(limit)
+            .try_map(move |row| {
+                let number = |v: i64| {
+                    u64::try_from(v).map_err(|e| sqlx_core::error::Error::Decode(Box::new(e)))
+                };
+                let delivery = QualityEvidence {
+                    key: MergeKey {
+                        repo: row.try_get("repo")?,
+                        pr_number: number(row.try_get("pr_number")?)?,
+                    },
+                    issue_number: row
+                        .try_get::<Option<i64>, _>("issue_number")?
+                        .map(number)
+                        .transpose()?,
+                    author: row.try_get("author")?,
+                    model: row.try_get("model")?,
+                    untracked: row.try_get("untracked")?,
+                    merged_at: row.try_get("merged_at")?,
+                    sha: row.try_get("sha")?,
+                    shared_sha: row.try_get("shared_sha")?,
+                    ci: row
+                        .try_get::<Option<Json<MergeCi>>, _>("evidence")?
+                        .map(|v| v.0),
+                    parent: row
+                        .try_get::<Option<Json<MergeCi>>, _>("parent")?
+                        .map(|v| v.0),
+                    regression: row
+                        .try_get::<Option<Json<RegressionEvidence>>, _>("regression_evidence")?
+                        .map(|v| v.0),
+                    reversal: row
+                        .try_get::<Option<Json<ReversalEvidence>>, _>("reversal_evidence")?
+                        .map(|v| v.0),
+                };
+                Ok(delivery.observe(now))
+            })
+            .fetch_all(&self.pool)
+            .await
+            .map_err(merge_ci_error)
+        })
     }
 
     fn due_merge_ci<'a>(

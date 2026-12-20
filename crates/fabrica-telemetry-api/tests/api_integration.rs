@@ -3873,8 +3873,7 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     let client = reqwest::Client::new();
     let base_url = format!("http://{addr}");
 
-    // 1. Auth enforcement on both endpoints
-    for path in ["/v1/kpis/summary", "/v1/locks/health"] {
+    for path in ["/v1/kpis/summary", "/v1/kpis/quality", "/v1/locks/health"] {
         assert_eq!(
             client
                 .get(format!("{base_url}{path}"))
@@ -3895,6 +3894,48 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
             reqwest::StatusCode::UNAUTHORIZED
         );
     }
+
+    for params in [
+        "bucket=hour&window=30d",
+        "from=2026-01-01T00:00:00Z&to=2026-04-02T00:00:00Z",
+        "rolling=1d",
+        "limit=101",
+        "model=%20",
+        "workflow=security_review",
+    ] {
+        let res = client
+            .get(format!("{base_url}/v1/kpis/quality?{params}"))
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "{params}");
+    }
+    let quality: serde_json::Value = client
+        .get(format!(
+            "{base_url}/v1/kpis/quality?repo=sample/empty&bucket=month&from=2024-02-29T23:00:00Z&to=2024-04-01T00:00:00Z"
+        ))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quality["summary"]["sample_size"], 0);
+    assert_eq!(
+        quality["summary"]["ci_failure"]["per_100"],
+        serde_json::Value::Null
+    );
+    assert_eq!(quality["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(quality["buckets"][0]["is_partial"], true);
+    assert_eq!(quality["buckets"][1]["is_partial"], false);
+    assert_eq!(
+        quality["buckets"][1]["sample"]["from"],
+        "2024-03-01T00:00:00Z"
+    );
 
     // 2. GET /v1/kpis/summary — all repos
     let all_kpis: KpisSummaryResponse = client

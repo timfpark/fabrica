@@ -53,6 +53,8 @@ mod activity_spend;
 mod issues_cursor;
 #[path = "store_conformance/merge_ci.rs"]
 mod merge_ci;
+#[path = "store_conformance/quality.rs"]
+mod quality;
 #[path = "store_conformance/requirement_cost.rs"]
 mod requirement_cost;
 #[path = "store_conformance/webhook_api.rs"]

@@ -23,6 +23,7 @@ pub mod merge_ci;
 pub mod output;
 pub mod pool;
 pub mod prompt;
+pub mod quality;
 pub mod regression;
 pub mod requirement_cost;
 pub mod reversal;

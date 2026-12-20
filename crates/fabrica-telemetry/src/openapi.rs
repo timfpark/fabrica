@@ -6,6 +6,9 @@ use crate::kpis::active::{
     ActiveBucketUnit, ActiveContributor, ActiveSamples, ActiveThroughputBucket,
     ActiveThroughputSample, ActiveThroughputSeries,
 };
+use crate::kpis::quality::{
+    QualityBucket, QualityRate, QualitySample, QualitySamples, QualitySeries, QualitySignal,
+};
 use crate::stream::{
     FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
     TelemetryStreamEvent,
@@ -14,6 +17,7 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::escalations::{
     FleetEscalationPage, FleetEscalationState, FleetEscalationSummary,
 };
+use fabrica_core::quality::{FailureOrigin, QualityContributor, QualityObservation, QualityState};
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{
     HostProfile, LogRecord, MetricKind, MetricRecord, RevisionStatus, RunnerRevision, UpdateMode,
@@ -90,6 +94,7 @@ impl Modify for SecurityAddon {
         kpis::get_kpis_conwip_handler,
         kpis::get_kpis_throughput_handler,
         kpis::get_active_throughput_handler,
+        kpis::get_quality_handler,
         health::get_locks_health_handler,
         reviews::get_reviews_effectiveness_handler,
         baselines::get_command_baselines_handler,
@@ -99,6 +104,16 @@ impl Modify for SecurityAddon {
     components(
         schemas(
             ActiveBucketUnit,
+            QualityBucket,
+            QualityRate,
+            QualitySample,
+            QualitySamples,
+            QualitySeries,
+            QualitySignal,
+            QualityContributor,
+            QualityObservation,
+            QualityState,
+            FailureOrigin,
             ActiveContributor,
             ActiveSamples,
             ActiveThroughputBucket,

@@ -246,6 +246,7 @@ fn build_router_with_warning_sink(
             "/kpis/active-throughput",
             get(kpis::get_active_throughput_handler),
         )
+        .route("/kpis/quality", get(kpis::get_quality_handler))
         .route("/locks/health", get(health::get_locks_health_handler))
         .route(
             "/reviews/effectiveness",

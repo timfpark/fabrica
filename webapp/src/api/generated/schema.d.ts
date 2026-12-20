@@ -264,6 +264,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/kpis/quality": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Independent default-branch CI, confirmed regression and seven-day revert
+         *     rates per 100 measured original PRs in [from,to). No live GitHub reads.
+         */
+        get: operations["get_quality_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/kpis/summary": {
         parameters: {
             query?: never;
@@ -708,6 +728,8 @@ export interface components {
             workflow_run_id?: number | null;
         };
         /** @enum {string} */
+        FailureOrigin: "new" | "inherited" | "unknown";
+        /** @enum {string} */
         FleetAgentStatus: "active" | "idle" | "stale" | "offline" | "unmonitored";
         /** @description Query view returned by `GET /v1/fleet/agents`. */
         FleetAgentView: {
@@ -1140,6 +1162,157 @@ export interface components {
             /** Format: date-time */
             start_at: string;
         };
+        QualityBucket: {
+            is_partial: boolean;
+            rolling?: null | components["schemas"]["QualitySample"];
+            sample: components["schemas"]["QualitySample"];
+        };
+        /** @description One scoped PR with bounded witnesses, not the raw job lists or maintainer reports. */
+        QualityContributor: {
+            author?: string | null;
+            ci_failure: components["schemas"]["QualityObservation"];
+            /** Format: int64 */
+            confirmation_id?: number | null;
+            /** Format: date-time */
+            confirmed_at?: string | null;
+            confirmed_regression: components["schemas"]["QualityObservation"];
+            /** Format: date-time */
+            failed_at?: string | null;
+            /** Format: int64 */
+            failed_job_id?: number | null;
+            first_parent?: string | null;
+            /** Format: int64 */
+            issue_number?: number | null;
+            /** Format: date-time */
+            merged_at?: string | null;
+            model?: string | null;
+            origin?: null | components["schemas"]["FailureOrigin"];
+            /** Format: int64 */
+            pr_number: number;
+            recovered: boolean;
+            repo: string;
+            /** Format: int64 */
+            reversal_pr?: number | null;
+            reversal_sha?: string | null;
+            /** Format: date-time */
+            reverted_at?: string | null;
+            /** Format: int64 */
+            run_id?: number | null;
+            seven_day_revert: components["schemas"]["QualityObservation"];
+            sha?: string | null;
+            /** @description A batch revision cannot uniquely attribute its CI outcome to this PR. */
+            shared_sha: boolean;
+            untracked: boolean;
+        };
+        QualityObservation: {
+            /** Format: date-time */
+            source_through?: string | null;
+            state: components["schemas"]["QualityState"];
+        };
+        QualityRate: {
+            /** Format: int32 */
+            affected: number;
+            /**
+             * Format: double
+             * @description Measured share of all dated candidates, including immature deliveries.
+             */
+            coverage?: number | null;
+            /** Format: date-time */
+            earliest_source_through?: string | null;
+            /**
+             * Format: int32
+             * @description Mature candidates, including gaps.
+             */
+            eligible: number;
+            /** Format: int32 */
+            incomplete: number;
+            /**
+             * Format: int32
+             * @description Mature candidates with complete observation. The rate denominator.
+             */
+            measured: number;
+            partial: boolean;
+            /** Format: int32 */
+            pending: number;
+            /**
+             * Format: int32
+             * @description Subset of pending, never included in affected.
+             */
+            pending_hits: number;
+            /** Format: double */
+            per_100?: number | null;
+            /** Format: int32 */
+            stale: number;
+            /** Format: int32 */
+            unknown: number;
+        };
+        QualitySample: {
+            ci_failure: components["schemas"]["QualityRate"];
+            /** Format: int32 */
+            ci_inherited: number;
+            /**
+             * Format: int32
+             * @description Partition of measured red revisions by exact first-parent comparison.
+             */
+            ci_new: number;
+            /** Format: int32 */
+            ci_origin_unknown: number;
+            /**
+             * Format: int32
+             * @description Overlaps the origin partition.
+             */
+            ci_recovered: number;
+            /**
+             * Format: int32
+             * @description PRs excluded from CI for a non-unique revision.
+             */
+            ci_shared_sha: number;
+            confirmed_regression: components["schemas"]["QualityRate"];
+            /** Format: date-time */
+            from: string;
+            /** Format: int32 */
+            sample_size: number;
+            seven_day_revert: components["schemas"]["QualityRate"];
+            /** Format: date-time */
+            to: string;
+            /** Format: int32 */
+            unknown_author: number;
+            /** Format: int32 */
+            unknown_model: number;
+            /** Format: int32 */
+            untracked: number;
+        };
+        /** @enum {string} */
+        QualitySamples: "affected" | "measured" | "exclusions";
+        QualitySeries: {
+            agent?: string | null;
+            /**
+             * Format: date-time
+             * @description Single observation cutoff for the summary, buckets and contributor page.
+             */
+            as_of: string;
+            bucket: components["schemas"]["ActiveBucketUnit"];
+            buckets: components["schemas"]["QualityBucket"][];
+            contributors: components["schemas"]["QualityContributor"][];
+            evaluated: number;
+            /** Format: date-time */
+            from: string;
+            model?: string | null;
+            next_cursor?: string | null;
+            repo?: string | null;
+            revision?: string | null;
+            rolling?: string | null;
+            summary?: null | components["schemas"]["QualitySample"];
+            /** Format: date-time */
+            to: string;
+            /** @description Narrow the window on overflow. No partial aggregates are returned. */
+            truncated: boolean;
+            unverified_merge_time?: number | null;
+        };
+        /** @enum {string} */
+        QualitySignal: "ci_failure" | "confirmed_regression" | "seven_day_revert";
+        /** @enum {string} */
+        QualityState: "affected" | "covered_negative" | "pending" | "pending_hit" | "unknown" | "stale" | "incomplete";
         /** @description Per-repository live CONWIP capacity rollup reported on `GET /v1/kpis/summary` (ADR 0018 §3.1). */
         RepoConwipCapacity: {
             /** Format: int64 */
@@ -2356,6 +2529,81 @@ export interface operations {
                 };
             };
             /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_quality_handler: {
+        parameters: {
+            query?: {
+                /** @description One owner/name, or omit for all repositories. */
+                repo?: string;
+                /** @description Original author, not the merger or observer. */
+                agent?: string;
+                /** @description First linked implementation invocation's model. */
+                model?: string;
+                /** @description Inclusive original merge time, instead of window. */
+                from?: string;
+                /** @description Exclusive original merge time. Pin for subsequent pages. */
+                to?: string;
+                /** @description 24h, 7d (default), 30d or 90d. */
+                window?: string;
+                /** @description UTC calendar unit, default day. */
+                bucket?: components["schemas"]["ActiveBucketUnit"];
+                /** @description 7d or 30d, unavailable until the entire interval fits. */
+                rolling?: string;
+                /** @description Restrict the contributor page, not the series, to this signal and population. */
+                signal?: components["schemas"]["QualitySignal"];
+                samples?: components["schemas"]["QualitySamples"];
+                /** @description Narrow the contributor page to a bucket or rolling interval. */
+                sample_from?: string;
+                sample_to?: string;
+                /** @description Reject changed evidence or maturity since the original read. */
+                revision?: string;
+                cursor?: string;
+                /** @description Contributor page size (default 25, maximum 100). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Merge-time rates, coverage and paged evidence */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualitySeries"];
+                };
+            };
+            /** @description Invalid scope, stale revision or cursor, or more than 90 days / 366 buckets */
             400: {
                 headers: {
                     [name: string]: unknown;

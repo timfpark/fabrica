@@ -11,6 +11,7 @@ use fabrica_core::escalations::{
     affects_escalations, derive_escalations,
 };
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
+use fabrica_core::quality::{QualityContributor, QualityEvidence};
 use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
 use fabrica_core::requirement_cost::{
     RequirementCostQuery, RequirementCostSnapshot, RequirementRead,
@@ -161,10 +162,13 @@ impl StoreState {
             .filter(move |e| e.agent == agent)
     }
 
-    fn active_evidence(&self, scope: &ActiveScope) -> ActiveEvidence {
+    fn completions<'a>(
+        &'a self,
+        scope: &ActiveScope,
+        terminals: &mut BTreeMap<(&'a String, u64), DateTime<Utc>>,
+    ) -> Vec<Completion> {
         use fabrica_core::telemetry::events;
-        let mut evidence = ActiveEvidence::default();
-        let mut terminals = BTreeMap::new();
+        let mut merges = Vec::new();
         for (key, update) in &self.merge_ci {
             if scope.repo.as_ref().is_some_and(|r| r != &key.repo) {
                 continue;
@@ -258,8 +262,18 @@ impl StoreState {
                 })
                 .map(|e| e.agent.clone())
                 .min();
-            evidence.merges.push(completion);
+            merges.push(completion);
         }
+        merges
+    }
+
+    fn active_evidence(&self, scope: &ActiveScope) -> ActiveEvidence {
+        use fabrica_core::telemetry::events;
+        let mut terminals = BTreeMap::new();
+        let mut evidence = ActiveEvidence {
+            merges: self.completions(scope, &mut terminals),
+            activity: vec![],
+        };
         for stored in &self.events {
             let e = &stored.record;
             let Some(mut x) = Execution::project(e) else {
@@ -311,6 +325,90 @@ impl StoreState {
             evidence.activity.push(x.before_merge(terminal));
         }
         evidence
+    }
+
+    fn quality(
+        &self,
+        scope: &ActiveScope,
+        filter: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Vec<QualityContributor> {
+        let mut revisions = BTreeMap::new();
+        for update in self.merge_ci.values().flatten() {
+            if let Some(d) = &update.evidence.delivery {
+                revisions
+                    .entry((&d.key.repo, &d.sha))
+                    .and_modify(|prev| *prev = None)
+                    .or_insert(Some(&update.evidence));
+            }
+        }
+        self.completions(scope, &mut BTreeMap::new())
+            .into_iter()
+            .filter_map(|m| {
+                let trace = m
+                    .issue_number
+                    .and_then(|n| self.lifecycles.get(&(m.repo.clone(), n)));
+                let model = self
+                    .events
+                    .iter()
+                    .filter(|stored| {
+                        let e = &stored.record;
+                        e.repo == m.repo
+                            && e.workflow.as_str() == DEFAULT_WORKFLOW
+                            && e.event == fabrica_core::telemetry::events::COPILOT_INVOKED
+                            && e.stage
+                                .as_ref()
+                                .is_some_and(|s| s.as_str() == "implementation")
+                            && m.merged_at.is_some_and(|at| e.ts <= at)
+                            && match e.pr_number {
+                                Some(pr) => pr == m.pr_number,
+                                None => trace.is_some_and(|l| {
+                                    e.issue_trace_id.as_ref() == Some(&l.issue_trace_id)
+                                }),
+                            }
+                    })
+                    .min_by_key(|s| (s.record.ts, s.seq))
+                    .and_then(|s| s.record.fields.get("model")?.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if filter.is_some() && filter != model {
+                    return None;
+                }
+                let key = MergeKey {
+                    repo: m.repo,
+                    pr_number: m.pr_number,
+                };
+                let ci = self.merge_ci.get(&key)?.as_ref().map(|u| &u.evidence);
+                let parent = ci
+                    .and_then(|c| c.delivery.as_ref())
+                    .and_then(|d| revisions.get(&(&key.repo, &d.first_parent)))
+                    .copied()
+                    .flatten()
+                    .cloned();
+                let shared_sha = m
+                    .sha
+                    .as_ref()
+                    .is_some_and(|sha| revisions.get(&(&key.repo, sha)) == Some(&None));
+                Some(
+                    QualityEvidence {
+                        regression: self.regressions.get(&key).map(|r| r.evidence.clone()),
+                        reversal: self.reversals.get(&key).map(|r| r.evidence.clone()),
+                        ci: ci.cloned(),
+                        parent,
+                        shared_sha,
+                        key,
+                        model: model.map(str::to_owned),
+                        issue_number: m.issue_number,
+                        author: m.owner,
+                        merged_at: m.merged_at,
+                        sha: m.sha,
+                        untracked: m.untracked,
+                    }
+                    .observe(now),
+                )
+            })
+            .take(MAX_TOPOLOGY_UNITS + 1)
+            .collect()
     }
 
     fn index_event(&mut self, record: &LogRecord) {
@@ -421,6 +519,15 @@ impl InMemoryTelemetryStore {
 }
 
 impl TelemetryStore for InMemoryTelemetryStore {
+    fn quality_evidence<'a>(
+        &'a self,
+        scope: &'a ActiveScope,
+        model: Option<&'a str>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<QualityContributor>, TelemetryStoreError>> {
+        Box::pin(async move { Ok(self.inner.lock().unwrap().quality(scope, model, now)) })
+    }
+
     fn active_evidence<'a>(
         &'a self,
         scope: &'a ActiveScope,

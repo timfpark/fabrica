@@ -1489,6 +1489,201 @@
         ]
       }
     },
+    "/v1/kpis/quality": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Independent default-branch CI, confirmed regression and seven-day revert\nrates per 100 measured original PRs in [from,to). No live GitHub reads.",
+        "operationId": "get_quality_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "One owner/name, or omit for all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Original author, not the merger or observer.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "First linked implementation invocation's model.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive original merge time, instead of window.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive original merge time. Pin for subsequent pages.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "window",
+            "in": "query",
+            "description": "24h, 7d (default), 30d or 90d.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "UTC calendar unit, default day.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActiveBucketUnit"
+            }
+          },
+          {
+            "name": "rolling",
+            "in": "query",
+            "description": "7d or 30d, unavailable until the entire interval fits.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signal",
+            "in": "query",
+            "description": "Restrict the contributor page, not the series, to this signal and population.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/QualitySignal"
+            }
+          },
+          {
+            "name": "samples",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/QualitySamples"
+            }
+          },
+          {
+            "name": "sample_from",
+            "in": "query",
+            "description": "Narrow the contributor page to a bucket or rolling interval.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sample_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Reject changed evidence or maturity since the original read.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Contributor page size (default 25, maximum 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Merge-time rates, coverage and paged evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualitySeries"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid scope, stale revision or cursor, or more than 90 days / 366 buckets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/kpis/summary": {
       "get": {
         "tags": [
@@ -3228,6 +3423,14 @@
           }
         }
       },
+      "FailureOrigin": {
+        "type": "string",
+        "enum": [
+          "new",
+          "inherited",
+          "unknown"
+        ]
+      },
       "FleetAgentStatus": {
         "type": "string",
         "enum": [
@@ -4681,6 +4884,502 @@
             "format": "date-time"
           }
         }
+      },
+      "QualityBucket": {
+        "type": "object",
+        "required": [
+          "is_partial",
+          "sample"
+        ],
+        "properties": {
+          "is_partial": {
+            "type": "boolean"
+          },
+          "rolling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QualitySample"
+              }
+            ]
+          },
+          "sample": {
+            "$ref": "#/components/schemas/QualitySample"
+          }
+        }
+      },
+      "QualityContributor": {
+        "type": "object",
+        "description": "One scoped PR with bounded witnesses, not the raw job lists or maintainer reports.",
+        "required": [
+          "repo",
+          "pr_number",
+          "untracked",
+          "shared_sha",
+          "ci_failure",
+          "recovered",
+          "confirmed_regression",
+          "seven_day_revert"
+        ],
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ci_failure": {
+            "$ref": "#/components/schemas/QualityObservation"
+          },
+          "confirmation_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "confirmed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "confirmed_regression": {
+            "$ref": "#/components/schemas/QualityObservation"
+          },
+          "failed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "failed_job_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "first_parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FailureOrigin"
+              }
+            ]
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "recovered": {
+            "type": "boolean"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "reversal_pr": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reversal_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reverted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "run_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "seven_day_revert": {
+            "$ref": "#/components/schemas/QualityObservation"
+          },
+          "sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shared_sha": {
+            "type": "boolean",
+            "description": "A batch revision cannot uniquely attribute its CI outcome to this PR."
+          },
+          "untracked": {
+            "type": "boolean"
+          }
+        }
+      },
+      "QualityObservation": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "source_through": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QualityState"
+          }
+        }
+      },
+      "QualityRate": {
+        "type": "object",
+        "required": [
+          "affected",
+          "eligible",
+          "measured",
+          "pending",
+          "pending_hits",
+          "unknown",
+          "stale",
+          "incomplete",
+          "partial"
+        ],
+        "properties": {
+          "affected": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "coverage": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Measured share of all dated candidates, including immature deliveries."
+          },
+          "earliest_source_through": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "eligible": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Mature candidates, including gaps.",
+            "minimum": 0
+          },
+          "incomplete": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "measured": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Mature candidates with complete observation. The rate denominator.",
+            "minimum": 0
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pending_hits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Subset of pending, never included in affected.",
+            "minimum": 0
+          },
+          "per_100": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "stale": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "QualitySample": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "sample_size",
+          "untracked",
+          "unknown_author",
+          "unknown_model",
+          "ci_failure",
+          "ci_new",
+          "ci_inherited",
+          "ci_origin_unknown",
+          "ci_shared_sha",
+          "ci_recovered",
+          "confirmed_regression",
+          "seven_day_revert"
+        ],
+        "properties": {
+          "ci_failure": {
+            "$ref": "#/components/schemas/QualityRate"
+          },
+          "ci_inherited": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ci_new": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Partition of measured red revisions by exact first-parent comparison.",
+            "minimum": 0
+          },
+          "ci_origin_unknown": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ci_recovered": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Overlaps the origin partition.",
+            "minimum": 0
+          },
+          "ci_shared_sha": {
+            "type": "integer",
+            "format": "int32",
+            "description": "PRs excluded from CI for a non-unique revision.",
+            "minimum": 0
+          },
+          "confirmed_regression": {
+            "$ref": "#/components/schemas/QualityRate"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sample_size": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "seven_day_revert": {
+            "$ref": "#/components/schemas/QualityRate"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "unknown_author": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unknown_model": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "untracked": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "QualitySamples": {
+        "type": "string",
+        "enum": [
+          "affected",
+          "measured",
+          "exclusions"
+        ]
+      },
+      "QualitySeries": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "as_of",
+          "bucket",
+          "evaluated",
+          "truncated",
+          "buckets",
+          "contributors"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Single observation cutoff for the summary, buckets and contributor page."
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/ActiveBucketUnit"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityBucket"
+            }
+          },
+          "contributors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityContributor"
+            }
+          },
+          "evaluated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rolling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QualitySample"
+              }
+            ]
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Narrow the window on overflow. No partial aggregates are returned."
+          },
+          "unverified_merge_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "QualitySignal": {
+        "type": "string",
+        "enum": [
+          "ci_failure",
+          "confirmed_regression",
+          "seven_day_revert"
+        ]
+      },
+      "QualityState": {
+        "type": "string",
+        "enum": [
+          "affected",
+          "covered_negative",
+          "pending",
+          "pending_hit",
+          "unknown",
+          "stale",
+          "incomplete"
+        ]
       },
       "RepoConwipCapacity": {
         "type": "object",

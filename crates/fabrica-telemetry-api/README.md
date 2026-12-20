@@ -45,5 +45,6 @@ estimated_reading_time: 1
   * `store_conformance/merge_ci.rs` exercises migration, retry and replay of default-branch CI observations against synthetic GitHub REST responses.
   * `store_conformance/regressions.rs` checks maintainer authorization, evidence commits, withdrawals, coverage gaps and backfill of previously verified deliveries.
   * `store_conformance/reversals.rs` checks first-parent and inverse tree proof, landing windows, corrections and restartable history backfill.
+  * `store_conformance/quality.rs` compares [post-merge quality](../../docs/operations.md#post-merge-quality) rates, coverage and contributor pages across stores, including corrections and observation deadlines.
   * `store_conformance/active_throughput.rs` compares verified completions and overlapping agent effort across stores, including the differences from legacy elapsed-time throughput.
   * `store_conformance/requirement_cost.rs` checks cross-window [original requirement costs](../fabrica-telemetry/README.md#original-requirement-costs), nested and retained parents, evidence conflicts and coverage.

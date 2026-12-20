@@ -121,10 +121,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0021_reversals",
         sql: include_str!("../migrations/0021_reversals.sql"),
     },
+    Migration {
+        version: 22,
+        name: "0022_quality",
+        sql: include_str!("../migrations/0022_quality.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 21;
+pub const LATEST_SCHEMA_VERSION: u32 = 22;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
