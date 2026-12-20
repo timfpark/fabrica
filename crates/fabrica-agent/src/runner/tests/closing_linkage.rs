@@ -8,7 +8,10 @@ fn manually_linked_pr(number: u64, author: &str, sha: &str) -> AgentPullRequest 
     pr
 }
 
-async fn poll_owned_issue(mut state: FakeGitHubState) -> CycleOutcome {
+fn owned_issue_runner(
+    mut state: FakeGitHubState,
+    default_branch: &str,
+) -> (IssueAgentRunner, Arc<FakeGitHub>) {
     state
         .issues
         .insert(42, base_issue(42, &["agent-alpha"], &[]));
@@ -18,9 +21,11 @@ async fn poll_owned_issue(mut state: FakeGitHubState) -> CycleOutcome {
             vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
         );
     }
-    let mut runner = make_runner(
+    let github = FakeGitHub::new(state);
+    let runner = make_runner_with_default_branch(
         FabricaConfig::default(),
-        FakeGitHub::new(state),
+        default_branch,
+        github.clone(),
         FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
         FakeGitWorkspace::new(),
         FakeStageRunner::new(vec![]),
@@ -28,7 +33,34 @@ async fn poll_owned_issue(mut state: FakeGitHubState) -> CycleOutcome {
         FakeRuntime::new(),
         RecordingTelemetry::new(),
     );
+    (runner, github)
+}
+
+async fn poll_owned_issue(state: FakeGitHubState) -> CycleOutcome {
+    let (mut runner, _) = owned_issue_runner(state, "main");
     runner.run_once().await.unwrap()
+}
+
+#[tokio::test]
+async fn tier1c_checks_and_promotes_only_drafts_on_the_exact_default_branch() {
+    let mut state = FakeGitHubState::default();
+    for (number, base, head) in [(100, "main", "a"), (101, "Trunk", "b"), (102, "trunk", "c")] {
+        let mut pr = manually_linked_pr(number, "agent-alpha", &head.repeat(40));
+        pr.base_ref = base.into();
+        pr.is_draft = true;
+        pr.labels.push(LABEL_NEEDS_REVIEW.into());
+        state.open_prs.push(pr);
+    }
+    let (mut runner, github) = owned_issue_runner(state, "trunk");
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.draft_transitions, [(102, false)]);
+    let eligible_head = "c".repeat(40);
+    assert!(state.check_runs_calls.contains(&eligible_head));
+    for head in &state.check_runs_calls {
+        assert_eq!(head, &eligible_head, "filter the base before reading CI");
+    }
 }
 
 #[tokio::test]
