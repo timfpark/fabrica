@@ -354,9 +354,20 @@ async fn assert_submitted_without_removal(
             needs_review_removed: false,
         }
     );
-    let (conclusion, approvals) = match verdict {
-        ReviewVerdict::Approve => ("success", 1),
-        ReviewVerdict::RequestChanges => ("failure", 0),
+    assert_submission_recorded(&github, &telemetry, verdict);
+    github
+}
+
+fn assert_submission_recorded(
+    github: &FakeGitHub,
+    telemetry: &RecordingTelemetry,
+    verdict: ReviewVerdict,
+) {
+    use fabrica_core::telemetry::METRIC_REVIEW_FINDINGS_COUNT;
+
+    let (conclusion, approvals, severity) = match verdict {
+        ReviewVerdict::Approve => ("success", 1, "non_blocking"),
+        ReviewVerdict::RequestChanges => ("failure", 0, "blocking"),
     };
     let state = github.0.lock().unwrap();
     assert_single_release(&state);
@@ -377,12 +388,92 @@ async fn assert_submitted_without_removal(
     let mut submissions = events
         .iter()
         .filter(|e| e.event == events::REVIEW_SUBMITTED);
-    assert_eq!(
-        submissions.next().unwrap().fields["approvals_count"],
-        approvals
-    );
+    let submission = submissions.next().unwrap();
+    assert_eq!(submission.fields["approvals_count"], approvals);
+    assert_eq!(submission.fields["verdict"], verdict.as_str());
     assert!(submissions.next().is_none());
-    github
+    let metrics = telemetry.metrics.lock().unwrap();
+    let mut findings = metrics
+        .iter()
+        .filter(|m| m.name == METRIC_REVIEW_FINDINGS_COUNT);
+    let finding = findings.next().unwrap();
+    assert_eq!(finding.labels["severity"], severity);
+    assert_eq!(finding.labels["verdict"], verdict.as_str());
+    assert!((finding.value - 1.0).abs() < f64::EPSILON);
+    assert!(findings.next().is_none());
+}
+
+fn fail_queue_refresh(state: &mut FakeGitHubState) {
+    state
+        .get_pr_errors
+        .push_back(Some("refresh denied: synthetic-private-value".into()));
+}
+
+#[tokio::test]
+async fn stage4_queue_refresh_failure_preserves_submission_before_returning_error() {
+    for verdict in [ReviewVerdict::Approve, ReviewVerdict::RequestChanges] {
+        let mut state = stage4_final_check_state();
+        state.final_publish_error = None;
+        state.after_review_publication = Some(fail_queue_refresh);
+        let github = FakeGitHub::new(state);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = stage4_check_runner(&github, &telemetry, verdict, 1);
+        assert!(matches!(
+            runner.run_once().await,
+            Err(AgentError::Port(AgentPortError::GitHub(detail)))
+                if detail == "refresh denied: synthetic-private-value"
+        ));
+        assert_submission_recorded(&github, &telemetry, verdict);
+        assert_eq!(
+            github.0.lock().unwrap().open_prs[0].labels,
+            [LABEL_NEEDS_REVIEW]
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage4_queue_refresh_failure_does_not_mask_final_check_escalation() {
+    let mut state = stage4_final_check_state();
+    state.after_review_publication = Some(fail_queue_refresh);
+    let github = FakeGitHub::new(state);
+    let telemetry = RecordingTelemetry::new();
+    let mut runner = stage4_check_runner(&github, &telemetry, ReviewVerdict::Approve, 1);
+    runner
+        .ports
+        .redactor
+        .write()
+        .unwrap()
+        .register_str("synthetic-private-value");
+
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewFailed {
+            pr_number: 60,
+            escalated: true,
+            reason_code: "check_run_publish_failed".into(),
+        }
+    );
+    assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_submission_recorded(&github, &telemetry, ReviewVerdict::Approve);
+    let state = github.0.lock().unwrap();
+    assert_eq!(
+        state.open_prs[0].labels,
+        [LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN]
+    );
+    assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
+    let escalation = super::escalation_telemetry::only_escalation(&telemetry);
+    assert_eq!(escalation.fields["reason_code"], "check_run_publish_failed");
+    let events = telemetry.events();
+    let warning = events
+        .iter()
+        .find(|e| e.event == "review.queue_cleanup_failed")
+        .unwrap();
+    assert_eq!(warning.level, LogLevel::Warn);
+    assert_eq!(warning.pr_number, Some(60));
+    assert_eq!(warning.head_sha, Some("a".repeat(40)));
+    let error = warning.fields["error"].as_str().unwrap();
+    assert!(error.contains("refresh denied: [REDACTED]"));
+    assert!(!error.contains("synthetic-private-value"));
 }
 
 #[tokio::test]
