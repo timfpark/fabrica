@@ -11,6 +11,7 @@ use crate::projections::{
 use crate::topology;
 use chrono::{DateTime, Utc};
 use fabrica_core::merge_ci::{MERGE_CI_BATCH, MergeCi, MergeCiUpdate, MergeKey, VerifiedMerge};
+use fabrica_core::quality::{QualityContributor, QualityEvidence};
 use fabrica_core::regression::{REGRESSION_BATCH, RegressionEvidence, RegressionUpdate};
 use fabrica_core::reversal::{REVERSAL_BATCH, ReversalEvidence, ReversalUpdate};
 use fabrica_core::telemetry::{
@@ -1187,6 +1188,68 @@ impl TelemetryStore for SqliteTelemetryStore {
     {
         let scope = scope.clone();
         Box::pin(self.with_conn(move |conn| crate::active::read(conn, &scope)))
+    }
+
+    fn quality_evidence<'a>(
+        &'a self,
+        scope: &'a fabrica_core::active_throughput::ActiveScope,
+        model: Option<&'a str>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<QualityContributor>, TelemetryStoreError>> {
+        fn evidence<T: serde::de::DeserializeOwned>(
+            row: &Row<'_>,
+            col: &str,
+        ) -> Result<Option<T>, TelemetryStoreError> {
+            get_col::<Option<String>>(row, col)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(merge_ci_error)
+        }
+        let scope = scope.clone();
+        let model = model.map(str::to_owned);
+        Box::pin(self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM quality_deliveries
+                     WHERE (merged_at IS NULL OR (merged_at >= ?1 AND merged_at < ?2))
+                       AND (?3 IS NULL OR repo = ?3) AND (?4 IS NULL OR author = ?4)
+                       AND (?5 IS NULL OR model = ?5) LIMIT ?6",
+                )
+                .map_err(merge_ci_error)?;
+            let mut rows = stmt
+                .query(params![
+                    format_ts(scope.from),
+                    format_ts(scope.to),
+                    scope.repo,
+                    scope.agent,
+                    model,
+                    fabrica_core::telemetry_api::MAX_TOPOLOGY_UNITS + 1
+                ])
+                .map_err(merge_ci_error)?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next().map_err(merge_ci_error)? {
+                let delivery = QualityEvidence {
+                    key: MergeKey {
+                        repo: get_col(row, "repo")?,
+                        pr_number: get_col(row, "pr_number")?,
+                    },
+                    issue_number: get_col(row, "issue_number")?,
+                    author: get_col(row, "author")?,
+                    model: get_col(row, "model")?,
+                    untracked: get_col(row, "untracked")?,
+                    merged_at: parse_opt_ts(get_col(row, "merged_at")?, "merged_at")?,
+                    sha: get_col(row, "sha")?,
+                    shared_sha: get_col(row, "shared_sha")?,
+                    ci: evidence(row, "evidence")?,
+                    parent: evidence(row, "parent")?,
+                    regression: evidence(row, "regression_evidence")?,
+                    reversal: evidence(row, "reversal_evidence")?,
+                };
+                items.push(delivery.observe(now));
+            }
+            Ok(items)
+        }))
     }
 
     fn due_merge_ci<'a>(

@@ -2,6 +2,7 @@ pub mod active;
 mod attribution;
 mod capacity;
 mod phases;
+pub mod quality;
 mod summary;
 mod throughput;
 

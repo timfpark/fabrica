@@ -783,6 +783,34 @@ Use `window=24h|7d|30d|90d` (default `7d`) or RFC 3339 `[from,to)` bounds, up to
 
 For drill-down, repeat the returned `from`, `to` and `revision` with the same filters and `samples=merges|activity|exclusions`. Use `sample_from` and `sample_to` for a bucket or rolling point. Activity contributors show clipped intervals before union, in Unix milliseconds. A null start denotes a missing interval. Follow `next_cursor` with `cursor` (25 rows by default, `limit` up to 100). Changed evidence or a mismatched cursor returns `400`; refresh the series.
 
+### Post-merge quality
+
+Use read-authenticated `GET /v1/kpis/quality?repo=sample/widget&window=30d&bucket=day&rolling=7d`.
+The API reads stored evidence only. It makes no GitHub calls and does not use CI duration baselines.
+Each `feature_delivery` PR counts once per repository, including human-reconciled deliveries.
+Use the original GitHub merge time, not the report, repair or reversal date. Later observations and corrections update that original bucket.
+
+For each signal, `per_100` is `100 * affected / measured`. **Do not add the rates.** A single delivery can contribute to all three:
+
+* `ci_failure`: A [red default-branch revision](#default-branch-ci-evidence) in the first 24 hours counts once across jobs and reruns, even after recovery (`ci_recovered`). `ci_new`, `ci_inherited` and `ci_origin_unknown` split red revisions by exact first-parent comparison. A shared incident can turn multiple revisions red without establishing new defects. A SHA shared by multiple PRs (`ci_shared_sha`) cannot establish a measured CI outcome.
+* `confirmed_regression`: At least one standing [maintainer-confirmed incident](#maintainer-confirmed-regressions) within seven elapsed days. Duplicate reports count once. Withdrawals can revise an old result. A covered negative means no recorded confirmation, not proof of no defect.
+* `seven_day_revert`: At least one [verified reversal](#seven-day-default-branch-reversals) landed within seven elapsed days, even across a bucket or query boundary. Reapplication does not erase the hit.
+
+Each horizon is `[merge, merge + duration)`. The response's `as_of` applies to the whole snapshot.
+`sample_size` counts dated merges. `unverified_merge_time` counts undated candidates separately, never in a bucket.
+For each signal, `pending` includes immature merges, with `pending_hits` shown separately. `eligible` counts mature merges.
+`measured` excludes `unknown` (missing or ambiguous), `stale` (watermark short of the deadline) and `incomplete` (such as a failed refresh).
+`coverage` is the measured fraction of the full sample, null without candidates. `partial` flags unmeasured candidates.
+No measured merges means a null rate, not zero. For example, 20 measured merges with two red revisions, one confirmed regression and one timely reversal yield 10, 5 and 5 per 100. Five more three-day-old merges can inform CI but not the seven-day rates.
+
+Omit `repo` for all repositories. `agent` selects the original owner and `model` selects the first linked implementation invocation, including work before the window. Unknown attribution remains visible in unfiltered counts.
+Use `window=24h|7d|30d|90d` (default `7d`) or explicit RFC 3339 `[from,to)` bounds up to 90 days. For mature seven-day rates, select a window ending at least seven days ago.
+UTC `bucket=hour|day|week|month` defaults to day. Weeks start Monday and calendar months on the first. `is_partial` marks clipped edges. More than 366 buckets returns `400`.
+The summary and `rolling=7d|30d` points use counts, never averages of bucket rates. Rolling points are null until a complete trailing interval fits. Above 10,000 candidates `truncated` applies to the entire read and totals, buckets and contributors are withheld. Narrow the scope.
+
+To inspect a bucket or rolling point, repeat the returned `from`, `to`, `revision` and filters with that point's `sample_from` and `sample_to`. Pair `signal=ci_failure|confirmed_regression|seven_day_revert` with `samples=affected|measured|exclusions` to narrow the page without changing totals.
+Contributors include repository, PR, unambiguous issue number, source watermarks and representative run/job, confirmation comment and reversal references. Follow `next_cursor` as `cursor` (default 25, maximum `limit=100`). Changed evidence, maturity or mismatched scope returns `400`; refresh the series.
+
 ### Verify runner revisions in Fleet
 
 Check the **Build SHA** for each repository and agent, not just its package version or heartbeat. `GET /v1/fleet/agents` and `fleet.updated` expose `revision.build_sha` from the running binary's `fabrica version --json` metadata. A short SHA matches the corresponding prefix of the full commit. Neither the working checkout nor `--update-baseline-sha` identifies the binary.

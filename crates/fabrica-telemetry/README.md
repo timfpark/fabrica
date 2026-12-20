@@ -90,6 +90,7 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 | `/fleet/escalations`                                           | [Agents](./src/http/agents.rs)                               | [Outstanding Fleet handoffs](#work-level-escalations)                                      |
 | `/issues`, `/issues/{issue_number}/timeline`                   | [Issues](./src/http/issues.rs)                               | [Issue queries](./src/issues.rs)                                                           |
 | `/kpis/summary`, `/kpis/throughput`, `/kpis/active-throughput` | [KPIs](./src/http/kpis.rs)                                   | [KPI queries](./src/kpis.rs), [active throughput and its query type](./src/kpis/active.rs) |
+| `/kpis/quality`                                                | [KPIs](./src/http/kpis.rs)                                   | [Post-merge quality](./src/kpis/quality.rs)                                                |
 | `/kpis/conwip`                                                 | [KPIs](./src/http/kpis.rs)                                   | [Live capacity](./src/kpis/capacity.rs)                                                    |
 | `/reviews/effectiveness`                                       | [Reviews](./src/http/reviews.rs)                             | [Review effectiveness](./src/reviews.rs)                                                   |
 | `/baselines/commands`, `/baselines/ci`                         | [Baselines](./src/http/baselines.rs)                         | [Baseline queries](./src/baselines.rs)                                                     |
@@ -97,7 +98,7 @@ Each adapter below groups its HTTP request types, `utoipa` declarations and call
 
 [Shared query helpers](./src/query.rs) trim optional filters, normalize cursors and check inclusive bounds without depending on Axum.
 Services retain their own scope and validation rules. For example, inverted issue recency bounds produce `validation_error`, while the roster rejects them as `invalid_query`.
-Active throughput uses a half-open interval and rejects blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
+Active throughput and [post-merge quality](../../docs/operations.md#post-merge-quality) use half-open intervals and reject blank filters. The `wakeups` stream requires an exact repository and forbids even a blank agent filter.
 
 ### Issue pagination
 

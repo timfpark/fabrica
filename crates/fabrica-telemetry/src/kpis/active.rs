@@ -137,12 +137,76 @@ pub struct ActiveThroughputSeries {
     pub next_cursor: Option<String>,
 }
 
-fn invalid(message: &str) -> Error {
+pub(super) fn invalid(message: &str) -> Error {
     Error::Validation(message.into())
 }
 
 fn bounds_error() -> Error {
     invalid("use a nonempty UTC [from,to) interval of at most 90 days")
+}
+
+pub(super) fn merge_scope(
+    repo: Option<&str>,
+    agent: Option<&str>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    window: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ActiveScope, Error> {
+    let to = to.unwrap_or(now);
+    let from = match (from, window) {
+        (Some(from), None) => from,
+        (Some(_), Some(_)) => return Err(invalid("choose from or window, not both")),
+        (None, window) => to
+            .checked_sub_signed(Duration::days(match window {
+                Some("24h") => 1,
+                Some("7d") | None => 7,
+                Some("30d") => 30,
+                Some("90d") => 90,
+                _ => return Err(invalid("window must be 24h, 7d, 30d or 90d")),
+            }))
+            .ok_or_else(bounds_error)?,
+    };
+    if from >= to || to - from > Duration::days(90) || from.year() < 1 || to.year() > 9999 {
+        return Err(bounds_error());
+    }
+    if repo.into_iter().chain(agent).any(|s| s.trim().is_empty()) {
+        return Err(invalid("repo and agent filters cannot be blank"));
+    }
+    Ok(ActiveScope {
+        from,
+        to,
+        repo: repo.map(|r| r.trim().to_owned()),
+        agent: agent.map(|a| a.trim().to_ascii_lowercase()),
+    })
+}
+
+pub(super) fn contributor_range(
+    scope: &ActiveScope,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), Error> {
+    if !matches!(limit, None | Some(1..=100)) {
+        return Err(invalid("limit must be between 1 and 100"));
+    }
+    let lo = from.unwrap_or(scope.from);
+    let hi = to.unwrap_or(scope.to);
+    if lo < scope.from || hi > scope.to || lo >= hi {
+        return Err(invalid(
+            "contributor interval must be within the query window",
+        ));
+    }
+    Ok((lo, hi))
+}
+
+pub(super) fn trailing_duration(rolling: Option<&str>) -> Result<Option<Duration>, Error> {
+    match rolling {
+        None => Ok(None),
+        Some("7d") => Ok(Some(Duration::days(7))),
+        Some("30d") => Ok(Some(Duration::days(30))),
+        _ => Err(invalid("rolling must be 7d or 30d")),
+    }
 }
 
 impl ActiveThroughputQuery {
@@ -154,31 +218,14 @@ impl ActiveThroughputQuery {
         {
             return Err(invalid("active throughput only supports feature_delivery"));
         }
-        let to = self.to.unwrap_or(now);
-        let from = match (self.from, self.window.as_deref()) {
-            (Some(from), None) => from,
-            (Some(_), Some(_)) => return Err(invalid("choose from or window, not both")),
-            (None, window) => to
-                .checked_sub_signed(Duration::days(match window {
-                    Some("24h") => 1,
-                    Some("7d") | None => 7,
-                    Some("30d") => 30,
-                    Some("90d") => 90,
-                    _ => return Err(invalid("window must be 24h, 7d, 30d or 90d")),
-                }))
-                .ok_or_else(bounds_error)?,
-        };
-        if from >= to || to - from > Duration::days(90) || from.year() < 1 || to.year() > 9999 {
-            return Err(bounds_error());
-        }
-        if self
-            .repo
-            .iter()
-            .chain(&self.agent)
-            .any(|s| s.trim().is_empty())
-        {
-            return Err(invalid("repo and agent filters cannot be blank"));
-        }
+        let scope = merge_scope(
+            self.repo.as_deref(),
+            self.agent.as_deref(),
+            self.from,
+            self.to,
+            self.window.as_deref(),
+            now,
+        )?;
         if self.samples.is_none()
             && (self.cursor.is_some()
                 || self.limit.is_some()
@@ -187,32 +234,21 @@ impl ActiveThroughputQuery {
         {
             return Err(invalid("specify samples for contributor queries"));
         }
-        if !matches!(self.limit, None | Some(1..=100)) {
-            return Err(invalid("limit must be between 1 and 100"));
-        }
-        let lo = self.sample_from.unwrap_or(from);
-        let hi = self.sample_to.unwrap_or(to);
-        if lo < from || hi > to || lo >= hi {
-            return Err(invalid(
-                "contributor interval must be within the query window",
-            ));
-        }
-        Ok(ActiveScope {
-            from,
-            to,
-            repo: self.repo.as_deref().map(|r| r.trim().to_owned()),
-            agent: self.agent.as_deref().map(|a| a.trim().to_ascii_lowercase()),
-        })
+        contributor_range(&scope, self.sample_from, self.sample_to, self.limit)?;
+        Ok(scope)
     }
 }
 
-struct BucketBounds {
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    is_partial: bool,
+pub(super) struct BucketBounds {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub is_partial: bool,
 }
 
-fn calendar(scope: &ActiveScope, unit: ActiveBucketUnit) -> Result<Vec<BucketBounds>, Error> {
+pub(super) fn calendar(
+    scope: &ActiveScope,
+    unit: ActiveBucketUnit,
+) -> Result<Vec<BucketBounds>, Error> {
     let mut start = match unit {
         ActiveBucketUnit::Hour => checked_floor_utc_bucket(scope.from, ThroughputBucketUnit::Hour),
         ActiveBucketUnit::Day => checked_floor_utc_bucket(scope.from, ThroughputBucketUnit::Day),
@@ -291,10 +327,24 @@ fn sample(
     }
 }
 
-fn digest(value: &impl Serialize) -> Result<String, Error> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| Error::Query(format!("active evidence revision: {e}")))?;
+pub(super) fn digest(value: &impl Serialize) -> Result<String, Error> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| Error::Query(format!("evidence revision: {e}")))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(super) fn cursor_offset(cursor: Option<&str>, prefix: &str) -> Result<usize, Error> {
+    Ok(match cursor {
+        None => 0,
+        Some(c) => c
+            .split_once(':')
+            .filter(|(hash, _)| *hash == prefix)
+            .and_then(|(_, n)| n.parse::<usize>().ok())
+            .filter(|n| *n <= MAX_TOPOLOGY_UNITS)
+            .ok_or_else(|| {
+                invalid("stale or mismatched contributor cursor; refresh with pinned bounds")
+            })?,
+    })
 }
 
 impl ActiveThroughputSeries {
@@ -307,17 +357,7 @@ impl ActiveThroughputSeries {
         let from = query.sample_from.unwrap_or(self.from);
         let to = query.sample_to.unwrap_or(self.to);
         let prefix = digest(&(&self.revision, kind, from, to))?;
-        let offset = match &query.cursor {
-            None => 0,
-            Some(c) => c
-                .split_once(':')
-                .filter(|(hash, _)| *hash == prefix)
-                .and_then(|(_, n)| n.parse::<usize>().ok())
-                .filter(|n| *n <= MAX_TOPOLOGY_UNITS)
-                .ok_or_else(|| {
-                    invalid("stale or mismatched contributor cursor; refresh with pinned bounds")
-                })?,
-        };
+        let offset = cursor_offset(query.cursor.as_deref(), &prefix)?;
         let merges = evidence
             .merges
             .iter()
@@ -377,12 +417,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         let scope = query.scope(now)?;
         let unit = query.bucket.unwrap_or_default();
         let bounds = calendar(&scope, unit)?;
-        let trailing = match query.rolling.as_deref() {
-            None => None,
-            Some("7d") => Some(Duration::days(7)),
-            Some("30d") => Some(Duration::days(30)),
-            _ => return Err(invalid("rolling must be 7d or 30d")),
-        };
+        let trailing = trailing_duration(query.rolling.as_deref())?;
         let mut evidence = self.store.active_evidence(&scope).await?;
         let count = evidence.activity.len() + evidence.merges.len();
         let mut response = ActiveThroughputSeries {

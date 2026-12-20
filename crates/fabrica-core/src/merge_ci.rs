@@ -152,7 +152,7 @@ impl MergeCi {
         self.window_result(run)
     }
 
-    fn failures(&self) -> impl Iterator<Item = &CiJob> {
+    pub(crate) fn failures(&self) -> impl Iterator<Item = &CiJob> {
         self.jobs
             .iter()
             .filter(|j| j.outcome == CiOutcome::Failed && self.in_window(j))

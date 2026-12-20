@@ -3451,6 +3451,14 @@ pub trait TelemetryStore: Send + Sync {
         scope: &'a crate::active_throughput::ActiveScope,
     ) -> BoxFuture<'a, Result<crate::active_throughput::ActiveEvidence, TelemetryStoreError>>;
 
+    /// One original-merge snapshot, bounded to `MAX_TOPOLOGY_UNITS` plus a sentinel.
+    fn quality_evidence<'a>(
+        &'a self,
+        scope: &'a crate::active_throughput::ActiveScope,
+        model: Option<&'a str>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<crate::quality::QualityContributor>, TelemetryStoreError>>;
+
     /// At most `MERGE_CI_BATCH` due deliveries, across all repos if the allowlist is empty.
     fn due_merge_ci<'a>(
         &'a self,
@@ -4016,6 +4024,13 @@ macro_rules! delegate_telemetry_store {
             fn active_evidence<'a>(&'a $self, scope: &'a $crate::active_throughput::ActiveScope)
                 -> $crate::telemetry_api::BoxFuture<'a, Result<$crate::active_throughput::ActiveEvidence, $crate::telemetry_api::TelemetryStoreError>> {
                 $inner.active_evidence(scope)
+            }
+        });
+        $crate::delegate_telemetry_store!(@if_not_excluded quality_evidence [$($except)*] {
+            fn quality_evidence<'a>(&'a $self, scope: &'a $crate::active_throughput::ActiveScope,
+                model: Option<&'a str>, now: $crate::telemetry_api::__DelegateUtcDateTime)
+                -> $crate::telemetry_api::BoxFuture<'a, Result<Vec<$crate::quality::QualityContributor>, $crate::telemetry_api::TelemetryStoreError>> {
+                $inner.quality_evidence(scope, model, now)
             }
         });
         $crate::delegate_telemetry_store!(@if_not_excluded due_merge_ci [$($except)*] {
@@ -4885,6 +4900,9 @@ macro_rules! delegate_telemetry_store {
     (@validate_except active_evidence $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except quality_evidence $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except due_merge_ci $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -5067,6 +5085,7 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded checkpoint_github_sweep [checkpoint_github_sweep $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded insert_webhook [insert_webhook $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded active_evidence [active_evidence $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded quality_evidence [quality_evidence $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded due_merge_ci [due_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded record_merge_ci [record_merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded merge_ci [merge_ci $($rest:ident)*] { $($item:tt)* }) => {};
@@ -9447,6 +9466,16 @@ mod tests {
         }
 
         impl TelemetryStore for StubStore {
+            fn quality_evidence<'a>(
+                &'a self,
+                _: &'a crate::active_throughput::ActiveScope,
+                _: Option<&'a str>,
+                _: DateTime<Utc>,
+            ) -> BoxFuture<'a, Result<Vec<crate::quality::QualityContributor>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
             fn active_evidence<'a>(
                 &'a self,
                 _: &'a crate::active_throughput::ActiveScope,
