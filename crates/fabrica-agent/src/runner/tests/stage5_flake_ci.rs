@@ -104,15 +104,18 @@ fn awaiting(head_sha: String) -> CycleOutcome {
     }
 }
 
-async fn assert_retry_regression(mut state: FakeGitHubState, reruns: &[u64]) {
+async fn assert_retry_regression(mut state: FakeGitHubState, reruns: &[u64]) -> Arc<FakeGitHub> {
     state
         .failed_run_logs
-        .insert(100, "assertion failed: expected 42".into());
+        .entry(100)
+        .or_insert_with(|| "Rust CI\tTest\tassertion failed: expected 42".into());
     let regression: StageCallback = Box::new(|_, req, _| {
         assert_eq!(req.stage, Stage::CiFix);
-        assert!(
+        assert_eq!(
             req.rendered_prompt
-                .contains("assertion failed: expected 42")
+                .matches("assertion failed: expected 42")
+                .count(),
+            1
         );
         Ok(ok_stage_result(
             StageOutput::CiFix(CiFixOutput {
@@ -139,6 +142,74 @@ async fn assert_retry_regression(mut state: FakeGitHubState, reruns: &[u64]) {
     ))
     .await;
     assert_eq!(github.0.lock().unwrap().rerun_workflows, reruns);
+    github
+}
+
+#[tokio::test]
+async fn stage5b_flake_mixed_retry_waits_for_rust_and_fixes_without_rerunning() {
+    let mut state = flake_state("failure");
+    let checks = state.check_runs.get_mut(&"a".repeat(40)).unwrap();
+    checks.push(make_check(
+        20,
+        "Lint",
+        "completed",
+        Some("failure"),
+        Some(100),
+    ));
+    for check in checks {
+        check.run_attempt = 2;
+    }
+    state.failed_run_logs.insert(
+        100,
+        "Lint\tInstall\t503 Service Unavailable\nRust CI\tTest\tassertion failed: expected 42"
+            .into(),
+    );
+    // Only Rust needs a baseline. Lint is still pending when Rust passes.
+    let lint = make_check(2, "Lint", "in_progress", None, Some(90));
+    let rust = make_check(1, "Rust CI", "in_progress", None, Some(90));
+    state.check_runs_sequence.insert(
+        "main".into(),
+        VecDeque::from([vec![], vec![lint.clone(), rust]]),
+    );
+    state.check_runs.get_mut("main").unwrap().push(lint);
+    let github = assert_retry_regression(state, &[]).await;
+    let state = github.0.lock().unwrap();
+    assert_eq!(
+        state
+            .check_runs_calls
+            .iter()
+            .filter(|r| *r == "main")
+            .count(),
+        3,
+        "wait for Rust to pass, not for the Lint baseline to time out"
+    );
+}
+
+#[tokio::test]
+async fn stage5b_flake_reruns_shared_workflow_once_when_both_jobs_have_infra_markers() {
+    let sha = "a".repeat(40);
+    let mut state = flake_state("failure");
+    let checks = state.check_runs.get_mut(&sha).unwrap();
+    checks.push(make_check(
+        20,
+        "Lint",
+        "completed",
+        Some("failure"),
+        Some(100),
+    ));
+    state
+        .check_runs_sequence
+        .insert(sha.clone(), VecDeque::from(vec![checks.clone(); 3]));
+    for check in checks {
+        check.run_attempt = 2;
+        check.conclusion = Some("success".into());
+    }
+    state.failed_run_logs.insert(
+        100,
+        "Lint\tInstall\t503 Service Unavailable\nRust CI\tSetup\t502 Bad Gateway".into(),
+    );
+    let github = run_flake(state, vec![], awaiting(sha)).await;
+    assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![100]);
 }
 
 #[tokio::test]

@@ -22,8 +22,8 @@ use fabrica_core::completion::PrMergeFailureKind;
 use fabrica_core::config::{GitHubCheckRunsMode, LogLevel, MergeMode};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
-    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline, Stage5cRequirement, Stage5cSync,
-    actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
+    CiFailureClass, FailedJobLogs, MergeOriginMainResult, RerunCheckBaseline, Stage5cRequirement,
+    Stage5cSync, actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
     active_changes_requested_reviews, are_changes_requested_already_addressed,
     are_required_approvals_met, build_stage5a_feedback_entries, build_stage5a_prior_review_history,
     check_run_duration_ms, classify_ci_failure, count_distinct_peer_approvals,
@@ -1332,18 +1332,20 @@ impl IssueAgentRunner {
                 && ci_summary.status == CiCheckStatus::Failed
             {
                 let logs = self.stage_phase(&ci_corr, "logs");
-                // Fetch failed run logs (deduplicated per workflow run_id) for attribution & ci_fix context.
-                let mut logs_by_run_id: BTreeMap<u64, String> = BTreeMap::new();
-                for check in &ci_summary.failed_checks {
-                    if let Some(run_id) = check.run_id
-                        && !logs_by_run_id.contains_key(&run_id)
-                        && let Ok(log) = self
-                            .ports
-                            .github
-                            .get_failed_run_logs(&self.ctx.repo, run_id)
-                            .await
+                let mut job_logs = FailedJobLogs::default();
+                let run_ids: BTreeSet<_> = ci_summary
+                    .failed_checks
+                    .iter()
+                    .filter_map(|check| check.run_id)
+                    .collect();
+                for run_id in run_ids {
+                    if let Ok(log) = self
+                        .ports
+                        .github
+                        .get_failed_run_logs(&self.ctx.repo, run_id)
+                        .await
                     {
-                        logs_by_run_id.insert(run_id, log);
+                        job_logs.insert_run(run_id, &ci_summary.failed_checks, log);
                     }
                 }
 
@@ -1353,7 +1355,7 @@ impl IssueAgentRunner {
                 let (main_checks, main_baseline_error) = match self
                     .fetch_main_ci_baseline_waiting_if_pending(
                         &ci_summary.failed_checks,
-                        &logs_by_run_id,
+                        &job_logs,
                         &ci_corr,
                     )
                     .await
@@ -1382,10 +1384,7 @@ impl IssueAgentRunner {
                 let mut classifications = Vec::with_capacity(ci_summary.failed_checks.len());
                 let mut inherited_checks = Vec::new();
                 for check in &ci_summary.failed_checks {
-                    let log_opt = check
-                        .run_id
-                        .and_then(|id| logs_by_run_id.get(&id).map(String::as_str));
-                    let cls = classify_ci_failure(check, &main_checks, log_opt);
+                    let cls = classify_ci_failure(check, &main_checks, job_logs.get(check));
                     if cls.classification == CiFailureClass::InheritedFromMain {
                         inherited_checks.push(check);
                     }
@@ -1484,7 +1483,7 @@ impl IssueAgentRunner {
                         let failed_logs: Vec<FailedJobLog> = ci_summary
                             .failed_checks
                             .iter()
-                            .map(|check| self.failed_job_log(check, &logs_by_run_id))
+                            .map(|check| self.failed_job_log(check, &job_logs))
                             .collect();
 
                         let credits_before = issue_budget.spent();
@@ -3064,11 +3063,7 @@ impl IssueAgentRunner {
         }))
     }
 
-    fn failed_job_log(
-        &self,
-        check: &CheckRunInfo,
-        logs_by_run_id: &BTreeMap<u64, String>,
-    ) -> FailedJobLog {
+    fn failed_job_log(&self, check: &CheckRunInfo, job_logs: &FailedJobLogs) -> FailedJobLog {
         let log = if check.kind == CiCheckKind::CommitStatus && check.run_id.is_none() {
             self.redact(&format!(
                 "context: {}\nstate: {}\ndescription: {}\ntarget_url: {}",
@@ -3077,8 +3072,8 @@ impl IssueAgentRunner {
                 check.description.as_deref().unwrap_or("(none)"),
                 check.details_url.as_deref().unwrap_or("(none)"),
             ))
-        } else if let Some(log) = check.run_id.and_then(|id| logs_by_run_id.get(&id)) {
-            log.clone()
+        } else if let Some(log) = job_logs.get(check) {
+            log.to_owned()
         } else {
             self.redact(&format!(
                 "Check '{}' failed with conclusion {:?}.",
@@ -3316,7 +3311,7 @@ impl IssueAgentRunner {
     async fn fetch_main_ci_baseline_waiting_if_pending(
         &self,
         failed_checks: &[CheckRunInfo],
-        logs_by_run_id: &BTreeMap<u64, String>,
+        job_logs: &FailedJobLogs,
         corr: &CorrelationContext,
     ) -> MainBaselineWatchOutcome {
         let wait_start = self.ports.runtime.now_utc();
@@ -3327,7 +3322,7 @@ impl IssueAgentRunner {
         let empty_grace_window = poll_interval.saturating_mul(2).min(timeout);
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let empty_grace_ms = i64::try_from(empty_grace_window.as_millis()).unwrap_or(i64::MAX);
-        let has_non_infra = has_non_infra_ci_failures(failed_checks, logs_by_run_id);
+        let has_non_infra = has_non_infra_ci_failures(failed_checks, job_logs);
         let mut empty_wait_start: Option<DateTime<Utc>> = None;
         let mut slept = false;
 
@@ -3368,13 +3363,13 @@ impl IssueAgentRunner {
                         let still_pending = has_pending_main_baseline_for_failures(
                             failed_checks,
                             &main_checks,
-                            logs_by_run_id,
+                            job_logs,
                         );
                         if !still_pending || elapsed_ms >= timeout_ms {
                             if slept {
                                 let summary = summarize_main_baseline_checks(
                                     failed_checks,
-                                    logs_by_run_id,
+                                    job_logs,
                                     &main_checks,
                                 );
                                 self.emit_main_baseline_ci_run_completed(
@@ -3853,16 +3848,14 @@ fn missing_run_id_checks(checks: &[CheckRunInfo]) -> Vec<String> {
 /// default branch.
 fn summarize_main_baseline_checks(
     failed_checks: &[CheckRunInfo],
-    logs_by_run_id: &BTreeMap<u64, String>,
+    job_logs: &FailedJobLogs,
     main_checks: &[CheckRunInfo],
 ) -> CiChecksSummary {
     let non_infra_failed: Vec<&CheckRunInfo> = failed_checks
         .iter()
         .filter(|fc| {
-            let log_opt = fc
-                .run_id
-                .and_then(|id| logs_by_run_id.get(&id).map(String::as_str));
-            classify_ci_failure(fc, &[], log_opt).classification != CiFailureClass::InfraFlake
+            classify_ci_failure(fc, &[], job_logs.get(fc)).classification
+                != CiFailureClass::InfraFlake
         })
         .collect();
     let relevant: Vec<CheckRunInfo> = latest_check_runs_by_name(main_checks)
