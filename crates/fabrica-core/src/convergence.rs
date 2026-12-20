@@ -540,19 +540,59 @@ pub fn select_aggregate_ci_failure_class(
     CiFailureClass::Unknown
 }
 
+/// Failed-step output for one CI snapshot, scoped to the workflow and job.
+#[derive(Default)]
+pub struct FailedJobLogs {
+    by_job: BTreeMap<(u64, String), String>,
+}
+
+impl FailedJobLogs {
+    pub fn insert_run(&mut self, run_id: u64, failed_checks: &[CheckRunInfo], log: String) {
+        // `gh run view --log-failed` prefixes each line with job<TAB>step<TAB>.
+        // Unlabelled output is usable only when there is one possible failed job.
+        if !log.contains('\t') {
+            let mut jobs = failed_checks.iter().filter(|check| {
+                check.kind == CiCheckKind::CheckRun && check.run_id == Some(run_id)
+            });
+            if let Some(job) = jobs.next()
+                && jobs.next().is_none()
+                && !log.is_empty()
+            {
+                self.by_job
+                    .insert((run_id, job.name.trim().to_ascii_lowercase()), log);
+            }
+            return;
+        }
+        for line in log.split_inclusive('\n') {
+            if let Some((job, rest)) = line.split_once('\t')
+                && rest.contains('\t')
+            {
+                self.by_job
+                    .entry((run_id, job.trim().to_ascii_lowercase()))
+                    .or_default()
+                    .push_str(rest);
+            }
+        }
+    }
+
+    pub fn get(&self, check: &CheckRunInfo) -> Option<&str> {
+        if check.kind != CiCheckKind::CheckRun {
+            return None;
+        }
+        self.by_job
+            .get(&(check.run_id?, check.name.trim().to_ascii_lowercase()))
+            .map(String::as_str)
+    }
+}
+
 /// Returns `true` if any of the latest external PR failures require default-branch
 /// baseline attribution rather than being classified as infrastructure flakes.
-pub fn has_non_infra_ci_failures(
-    failed_pr_checks: &[CheckRunInfo],
-    failed_logs_by_run_id: &BTreeMap<u64, String>,
-) -> bool {
+pub fn has_non_infra_ci_failures(failed_pr_checks: &[CheckRunInfo], logs: &FailedJobLogs) -> bool {
     latest_check_runs_by_name(failed_pr_checks)
         .into_iter()
         .any(|check| {
-            let log_opt = check
-                .run_id
-                .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
-            classify_ci_failure(check, &[], log_opt).classification != CiFailureClass::InfraFlake
+            classify_ci_failure(check, &[], logs.get(check)).classification
+                != CiFailureClass::InfraFlake
         })
 }
 
@@ -563,16 +603,13 @@ pub fn has_non_infra_ci_failures(
 pub fn has_pending_main_baseline_for_failures(
     failed_pr_checks: &[CheckRunInfo],
     main_checks: &[CheckRunInfo],
-    failed_logs_by_run_id: &BTreeMap<u64, String>,
+    logs: &FailedJobLogs,
 ) -> bool {
     let main_all_terminal = summarize_check_runs(main_checks).all_terminal;
     latest_check_runs_by_name(failed_pr_checks)
         .into_iter()
         .any(|check| {
-            let log_opt = check
-                .run_id
-                .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
-            let cls = classify_ci_failure(check, main_checks, log_opt);
+            let cls = classify_ci_failure(check, main_checks, logs.get(check));
             cls.classification == CiFailureClass::Unknown
                 && (cls.main_status == "pending"
                     || (cls.main_status == "missing" && !main_all_terminal))
@@ -2635,7 +2672,7 @@ mod tests {
         assert!(has_pending_main_baseline_for_failures(
             &[failed],
             &pending,
-            &BTreeMap::new()
+            &FailedJobLogs::default()
         ));
         let run = check("ci/build", "completed", Some("failure"), 13);
         assert_eq!(
@@ -2645,7 +2682,7 @@ mod tests {
         assert!(!has_pending_main_baseline_for_failures(
             &[run],
             &pending,
-            &BTreeMap::new()
+            &FailedJobLogs::default()
         ));
     }
 
@@ -2780,7 +2817,7 @@ mod tests {
     #[test]
     fn has_pending_main_baseline_for_failures_detects_in_flight_main_checks() {
         let failed_pr = vec![check("Webapp validation", "completed", Some("failure"), 20)];
-        let no_logs = BTreeMap::new();
+        let no_logs = FailedJobLogs::default();
 
         // Matching check on main is still in_progress -> wait
         let pending_main = vec![check("Webapp validation", "in_progress", None, 10)];
@@ -2843,7 +2880,7 @@ mod tests {
     #[test]
     fn baseline_predicates_ignore_internal_runs_and_status_only_infra_failures() {
         let pending = [commit_status("build", None, 1)];
-        let no_logs = BTreeMap::new();
+        let no_logs = FailedJobLogs::default();
         for failure in [
             check("fabrica/local-check", "completed", Some("failure"), 2),
             CheckRunInfo {
@@ -2869,7 +2906,8 @@ mod tests {
                 ..check(" build ", "completed", Some("failure"), 2)
             },
         ];
-        let logs = BTreeMap::from([(101, "502 Bad Gateway".to_string())]);
+        let mut logs = FailedJobLogs::default();
+        logs.insert_run(101, &failures, "502 Bad Gateway".into());
         let pending = [commit_status("build", None, 3)];
         assert!(!has_non_infra_ci_failures(&failures, &logs));
         assert!(!has_pending_main_baseline_for_failures(
@@ -2890,17 +2928,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_run_does_not_assign_ambiguous_or_other_jobs_output_to_a_failure() {
+        let failures = [
+            check("Build", "completed", Some("failure"), 1),
+            check("Build (linux)", "completed", Some("failure"), 2),
+        ];
+        let mut logs = FailedJobLogs::default();
+        logs.insert_run(100, &failures, "503 Service Unavailable".into());
+        assert!(failures.iter().all(|job| logs.get(job).is_none()));
+
+        logs.insert_run(
+            100,
+            &failures,
+            "Build (linux)\tSetup\t503 Service Unavailable\nBuild\tTest\tpanicked\n".into(),
+        );
+        assert_eq!(logs.get(&failures[0]), Some("Test\tpanicked\n"));
+        assert!(has_non_infra_ci_failures(&failures, &logs));
+        assert!(!has_non_infra_ci_failures(&failures[1..], &logs));
+    }
+
+    #[test]
     fn has_non_infra_ci_failures_distinguishes_infra_flakes_from_real_failures() {
-        let no_logs = BTreeMap::new();
+        let no_logs = FailedJobLogs::default();
         assert!(!has_non_infra_ci_failures(&[], &no_logs));
 
         let startup_flake = vec![check("Rust CI", "completed", Some("startup_failure"), 1)];
         assert!(!has_non_infra_ci_failures(&startup_flake, &no_logs));
 
         let runner_lost_check = check("Rust CI", "completed", Some("failure"), 2);
-        let mut flake_logs = BTreeMap::new();
-        flake_logs.insert(
+        let mut flake_logs = FailedJobLogs::default();
+        flake_logs.insert_run(
             100,
+            std::slice::from_ref(&runner_lost_check),
             "The hosted runner: GitHub Actions 9 lost communication with the server.".to_string(),
         );
         assert!(!has_non_infra_ci_failures(
