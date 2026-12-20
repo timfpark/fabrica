@@ -1095,6 +1095,7 @@ pub mod events {
     pub const ESCALATION_TRIGGERED: &str = "escalation.triggered";
     pub const PR_HANDOFF_HUMAN_MERGE: &str = "pr.handoff_human_merge";
     pub const PR_MERGED: &str = "pr.merged";
+    pub const PR_BRANCH_CLEANUP_FAILED: &str = "pr.branch_cleanup_failed";
     pub const PR_MERGED_RECONCILED: &str = "pr.merged_reconciled";
     pub const ISSUE_COMPLETED: &str = "issue.completed";
     pub const ISSUE_COMPLETED_RECONCILED: &str = "issue.completed_reconciled";

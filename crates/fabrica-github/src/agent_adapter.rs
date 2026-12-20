@@ -1019,7 +1019,13 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
             self.gh
                 .merge_pull_request(repo, pr_number, strategy, expected_head_sha)
                 .await
-                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+                .map_err(|e| {
+                    if e.is_ambiguous_write() {
+                        AgentPortError::AmbiguousMerge(e.to_string())
+                    } else {
+                        AgentPortError::GitHub(e.to_string())
+                    }
+                })
         })
     }
 

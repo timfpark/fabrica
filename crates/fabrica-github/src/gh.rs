@@ -289,6 +289,20 @@ pub enum RulesetForbidden {
 }
 
 impl GhError {
+    pub(crate) fn is_ambiguous_write(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandFailed { .. }
+                | Self::SpawnFailed(_)
+                | Self::HttpParse(_)
+                | Self::Json(_)
+                | Self::ApiStatus {
+                    status_code: 408 | 500 | 502..=599,
+                    ..
+                }
+        )
+    }
+
     /// Classify Rulesets endpoint failures without losing the original HTTP diagnostic.
     pub fn ruleset_forbidden(&self) -> Option<RulesetForbidden> {
         let Self::ApiStatus {
@@ -1094,7 +1108,6 @@ struct RepoInfoResponse {
 struct MergePrResponse {
     #[serde(default)]
     sha: String,
-    #[serde(default)]
     merged: bool,
     #[serde(default)]
     message: String,
@@ -4347,18 +4360,7 @@ mutation($threadId: ID!) {
                 match self.write_check_run(repo, id, payload).await {
                     Ok(confirmed) => id = Some(confirmed),
                     Err(err) => {
-                        let ambiguous = matches!(
-                            err,
-                            GhError::CommandFailed { .. }
-                                | GhError::SpawnFailed(_)
-                                | GhError::HttpParse(_)
-                                | GhError::Json(_)
-                                | GhError::ApiStatus {
-                                    status_code: 408 | 500 | 502..=599,
-                                    ..
-                                }
-                        );
-                        if !ambiguous || retries >= MAX_RATE_LIMIT_RETRIES {
+                        if !err.is_ambiguous_write() || retries >= MAX_RATE_LIMIT_RETRIES {
                             return Err(err);
                         }
                         self.sleep(transient_backoff(retries)).await;
@@ -4570,7 +4572,7 @@ mutation($threadId: ID!) {
             .await?;
         let parsed: MergePrResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-        if !parsed.merged || parsed.sha.trim().is_empty() {
+        if !parsed.merged {
             return Err(GhError::ApiStatus {
                 status_code: resp.status_code,
                 message: self.redact(&format!(
@@ -4578,6 +4580,9 @@ mutation($threadId: ID!) {
                     parsed.message
                 )),
             });
+        }
+        if parsed.sha.trim().is_empty() {
+            return Err(GhError::Json("missing SHA in merge response".into()));
         }
 
         Ok(MergePullRequestResult {
@@ -5887,6 +5892,36 @@ X-RateLimit-Remaining: 4990\r\n\
             stdout: format!("HTTP/2.0 {status} Error\r\n\r\n{{\"message\":\"{message}\"}}"),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn stage6_adapter_distinguishes_ambiguous_merge_from_policy_rejection() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::{AgentPortError, GitHubAgentPort};
+
+        let client = Arc::new(check_client(vec![
+            pr_rejected(500, "server error"),
+            GhCommandOutput {
+                status_code: 0,
+                stdout: "HTTP/2.0 200 OK\r\n\r\n{\"merged\":true}".into(),
+                stderr: String::new(),
+            },
+            pr_rejected(405, "squash merges not allowed"),
+        ]));
+        let adapter = GitHubAgentAdapter::new(client.clone());
+        let head = "a".repeat(40);
+        let submit = || adapter.merge_pull_request("org/repo", 42, MergeStrategy::Squash, &head);
+        assert!(
+            matches!(submit().await, Err(AgentPortError::AmbiguousMerge(detail)) if detail.contains("HTTP 500"))
+        );
+        assert!(matches!(
+            submit().await,
+            Err(AgentPortError::AmbiguousMerge(_))
+        ));
+        assert!(
+            matches!(submit().await, Err(AgentPortError::GitHub(detail)) if detail.contains("HTTP 405"))
+        );
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

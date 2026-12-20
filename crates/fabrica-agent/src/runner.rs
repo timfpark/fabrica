@@ -13153,6 +13153,7 @@ mod tests {
             "permanent merge failure must not retry"
         );
         escalation_telemetry::assert_merge_escalation(&g, &telemetry, 72, 75, "pr_merge_failed");
+        assert_eq!(g.post_merge_reads, 0);
         assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
@@ -15355,10 +15356,10 @@ mod tests {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
                 write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
-                merge_pr_error: Some(
+                merge_pr_error: Some(AgentPortError::GitHub(
                     "HTTP 403: refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
                         .to_string(),
-                ),
+                )),
                 ..Default::default()
             };
             gh_state

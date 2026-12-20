@@ -290,7 +290,9 @@ pub(super) struct FakeGitHubState {
     pub(super) closed_issues: Vec<u64>,
     pub(super) merged_prs: Vec<(u64, MergeStrategy, String)>,
     pub(super) merge_clock: Option<Arc<FakeRuntime>>,
-    pub(super) merge_pr_error: Option<String>,
+    pub(super) merge_pr_error: Option<AgentPortError>,
+    pub(super) post_merge_reads: usize,
+    pub(super) post_merge_read: Option<Result<DeliveryPr, AgentPortError>>,
     /// Optional queued outcomes for `merge_pull_request` (`Some(err)` fails with `AgentPortError::GitHub(err)`).
     pub(super) merge_pr_errors: VecDeque<Option<String>>,
     pub(super) merge_pr_attempts: u32,
@@ -394,7 +396,13 @@ impl GitHubAgentPort for FakeGitHub {
     ) -> BoxFuture<'a, Result<DeliveryPr, AgentPortError>> {
         assert!(matches!(fields, NativeFields::All | NativeFields::None));
         Box::pin(async move {
-            let state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
+            if state.merge_pr_attempts > 0 {
+                state.post_merge_reads += 1;
+                if let Some(result) = &state.post_merge_read {
+                    return result.clone();
+                }
+            }
             if let Some(snapshot) = &state.delivery_pr {
                 assert_eq!(snapshot.pr.number, number);
                 return Ok(snapshot.clone());
@@ -1611,7 +1619,7 @@ impl GitHubAgentPort for FakeGitHub {
                 return Err(AgentPortError::GitHub(err_msg));
             }
             if let Some(err) = guard.merge_pr_error.clone() {
-                return Err(AgentPortError::GitHub(err));
+                return Err(err);
             }
             guard
                 .merged_prs

@@ -635,6 +635,10 @@ pub enum AgentPortError {
     #[error("GitHub operation failed: {0}")]
     GitHub(String),
 
+    /// The pinned merge may have succeeded. Reconcile against GitHub, never replay it.
+    #[error("GitHub merge outcome uncertain: {0}")]
+    AmbiguousMerge(String),
+
     #[error("GitHub rate pressure: backoff {0:?}")]
     GitHubBackoff(Duration),
 
