@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by start-api and start-caddy. Never put credential values in arguments.
+# Shared by the local launchers. Never put credential values in arguments.
 
 require_private_file() {
   local file="$1" mode
@@ -11,23 +11,29 @@ require_private_file() {
   fi
 }
 
-read_receiver_settings() {
-  local dir="$1" config="$1/start-api.json"
+read_receiver_config() {
+  local config="$1/start-api.json"
   local settings app_id repos
   if [[ ! -f "$config" ]] || ! settings="$(jq -ers '
     select(length == 1) | .[0]
     | select(.webhook_app_id | tostring | test("^[1-9][0-9]*$"))
     | select(.webhook_repos | type == "array" and length > 0 and
         all(.[]; test("^[1-9][0-9]*:[1-9][0-9]*:[^,[:space:]/]+/[^,[:space:]/]+$")))
-    | [.webhook_app_id, (.webhook_repos | join(","))] | @tsv
+    | select(.wakeup_url == null or (.wakeup_url | type == "string" and length > 0))
+    | [.webhook_app_id, (.webhook_repos | join(","))]
+      + (if .wakeup_url == null then [] else [.wakeup_url, .agent_log_format] end)
+    | @tsv
   ' "$config")"; then
-    err "Invalid $config: expected webhook_app_id and a nonempty webhook_repos array."
+    err "Invalid $config: expected webhook_app_id, a nonempty webhook_repos array and optional wakeup_url."
     exit 1
   fi
-  IFS=$'\t' read -r app_id repos <<< "$settings"
+  IFS=$'\t' read -r app_id repos RECEIVER_WAKEUP_URL RECEIVER_LOG_FORMAT <<< "$settings"
   RECEIVER_APP_ID="${FABRICA_TELEMETRY_WEBHOOK_APP_ID:-$app_id}"
   RECEIVER_REPOS="${FABRICA_TELEMETRY_WEBHOOK_REPOS:-$repos}"
+}
 
+read_receiver_token() {
+  local dir="$1"
   if [[ -n "${FABRICA_TELEMETRY_READ_TOKEN:-}" ]]; then
     RECEIVER_READ_TOKEN="$FABRICA_TELEMETRY_READ_TOKEN"
   else
@@ -38,4 +44,9 @@ read_receiver_settings() {
     err "Expected a nonempty receiver read token without whitespace."
     exit 1
   fi
+}
+
+read_receiver_settings() {
+  read_receiver_config "$1"
+  read_receiver_token "$1"
 }

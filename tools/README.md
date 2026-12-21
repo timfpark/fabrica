@@ -133,6 +133,7 @@ Build worktrees are removed after successful and failed builds. After a hard kil
 
 * `bash`, `git`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
 * Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to the freshly staged `fabrica` binary's `pool env` on each run so pooled credentials and telemetry settings stay current without relying on a global `fabrica` install on `PATH`)
+* `jq` when using [local webhook defaults](#local-webhook-defaults)
 
 ### Run-agent usage
 
@@ -150,6 +151,14 @@ eval "$(./tools/cli pool env --name alejandro)"
 # Develop from local files instead of the fetched branch (disables update restarts)
 ./tools/run-agent --agent beatriz --no-pull --log-format pretty
 ```
+
+### Automatic private wakeups
+
+To opt in, add `"wakeup_url": "https://private.example:8443"` to your [local receiver configuration](#local-webhook-defaults). Use a trusted, private HTTPS origin for the wakeup stream, not the public webhook URL. Optionally add `"agent_log_format": "pretty"` or `"json"`; `--log-format` and `FABRICA_LOG_FORMAT` take precedence.
+
+With the API and proxy running, `./tools/run-agent --agent alejandro` uses the current repository's `origin` (or `--repo`). On each launch, if the repository matches a receiver mapping, the supervisor supplies `--wakeup-url` and reads `read.token` for the runner only. `FABRICA_TELEMETRY_READ_TOKEN` overrides the file. The token grants API-wide read access; never store it in the JSON. Look for `Using private wakeups` and [verify the stream](../docs/operations.md#private-repository-wakeups).
+
+The launcher keeps polling-only behavior when `wakeup_url` is absent, the repository is unlisted, or you pass `--no-receiver-config`. `--once` and runs without `--agent` skip these defaults. An explicit `--wakeup-url` also skips them: supply `FABRICA_TELEMETRY_READ_TOKEN` separately so the saved credential is never sent to a different host.
 
 ## `tools/start-api`
 
@@ -188,7 +197,7 @@ Press Ctrl+C or send `SIGTERM` to stop the API. It closes live event streams and
 
 ### Local webhook defaults
 
-To reuse an [existing webhook setup](../docs/operations.md#optional-shared-app-webhook), create `start-api.json` in `${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/` beside `read.token` (dashboard read bearer) and `github.key` (shared App webhook secret). Keep the directory private (`0700`) and the files owner-only (`0600`). Put only the shared read-only App ID and `INSTALLATION_ID:REPOSITORY_ID:OWNER/NAME` mappings in the JSON:
+To reuse an [existing webhook setup](../docs/operations.md#optional-shared-app-webhook), create `start-api.json` in `${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/` beside `read.token` (dashboard read bearer) and `github.key` (shared App webhook secret). Keep the directory private (`0700`) and the files owner-only (`0600`). Set the shared read-only App ID and `INSTALLATION_ID:REPOSITORY_ID:OWNER/NAME` mappings in the JSON. [Runner wakeups](#automatic-private-wakeups) are optional:
 
 ```json
 {

@@ -56,8 +56,18 @@ if [[ "$1" == version ]]; then
   echo "fabrica ($SHORT_SHA, test)"
   exit 0
 fi
+if [[ "$1" == pool ]]; then
+  [[ "$*" == "pool env --name alejandro"* ]]
+  [[ "${FABRICA_TELEMETRY_READ_TOKEN:-}" != fixture-read-secret ]]
+  printf 'export FABRICA_REPO=%s\n' "${6:-demo/widget}"
+  exit 0
+fi
 [[ "$PWD" -ef "$CALLER" && "$CARGO_TARGET_DIR" == "build output" ]]
-[[ "$*" == "run --once" ]]
+[[ "$*" == "${EXPECTED_CMD:-run --once}" ]]
+if [[ -n "${EXPECTED_CMD:-}" ]]; then
+  [[ "${FABRICA_TELEMETRY_READ_TOKEN:-}" == "${EXPECTED_READ_TOKEN:-}" ]]
+  [[ "${FABRICA_LOG_FORMAT:-}" == "${EXPECTED_FORMAT:-}" ]]
+fi
 touch "$CALLER/ran"
 EOF
 
@@ -166,6 +176,33 @@ EXPECTED_ACTION=run "$proxy" 2>launcher.log
 [[ -f run ]]
 if FABRICA_TELEMETRY_WEBHOOK_REPOS='456:789:demo/*' "$proxy" 2>launcher.log; then exit 1; fi
 grep -q 'Invalid webhook repository' launcher.log
+
+unset FABRICA_LOG_FORMAT
+pooled=("$CHECKOUT/tools/run-agent" --agent alejandro --no-pull --max-runs 1)
+EXPECTED_CMD=run "${pooled[@]}" 2>launcher.log
+printf '%s\n' '{"webhook_app_id":123,"webhook_repos":["456:789:demo/widget"],"wakeup_url":"https://private.example:8443","agent_log_format":"pretty"}' > "$receiver/start-api.json"
+chmod 600 "$receiver/start-api.json"
+EXPECTED_CMD='run --wakeup-url https://private.example:8443' EXPECTED_FORMAT=pretty \
+  EXPECTED_READ_TOKEN=fixture-read-secret "${pooled[@]}" 2>launcher.log
+grep -q 'Using private wakeups for demo/widget' launcher.log
+if grep -q 'fixture-read-secret' launcher.log; then exit 1; fi
+FABRICA_LOG_FORMAT=json FABRICA_TELEMETRY_READ_TOKEN=override \
+  EXPECTED_CMD='run --wakeup-url https://private.example:8443' EXPECTED_FORMAT=json \
+  EXPECTED_READ_TOKEN=override "${pooled[@]}" 2>launcher.log
+
+mv "$receiver/read.token" "$receiver/saved.token"
+EXPECTED_CMD='run --repo demo/other' "${pooled[@]}" -- --repo demo/other 2>launcher.log
+EXPECTED_CMD='run --once' "${pooled[@]}" --once 2>launcher.log
+EXPECTED_CMD=run "${pooled[@]}" --no-receiver-config 2>launcher.log
+EXPECTED_CMD='run --wakeup-url=https://other.example' \
+  "${pooled[@]}" -- --wakeup-url=https://other.example 2>launcher.log
+if "${pooled[@]}" 2>launcher.log; then exit 1; fi
+grep -q 'read.token' launcher.log
+mv "$receiver/saved.token" "$receiver/read.token"
+
+printf '%s\n' '{"webhook_app_id":123,"webhook_repos":["456:789:demo/widget"],"wakeup_url":"http://private.example"}' > "$receiver/start-api.json"
+if "${pooled[@]}" 2>launcher.log; then exit 1; fi
+grep -q 'bare HTTPS wakeup_url' launcher.log
 
 printf '{}\n' > "$receiver/start-api.json"
 if "${api[@]}" --dry-run 2>launcher.log; then exit 1; fi
