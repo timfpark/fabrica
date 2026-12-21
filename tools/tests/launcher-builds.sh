@@ -65,6 +65,15 @@ cat > api-stub <<'EOF'
 set -euo pipefail
 [[ "$PWD" -ef "$CALLER" && "$CARGO_TARGET_DIR" == "build output" ]]
 [[ "$*" == *"--database-url local.db"* ]]
+if [[ -n "${EXPECTED_READ_TOKEN:-}" ]]; then
+  [[ "$*" != *"--allow-insecure-no-auth"* && "$*" != *"$EXPECTED_READ_TOKEN"* ]]
+  [[ "$FABRICA_TELEMETRY_READ_TOKEN" == "$EXPECTED_READ_TOKEN" ]]
+  [[ "$FABRICA_TELEMETRY_WEBHOOK_APP_ID" == 123 ]]
+  [[ "$FABRICA_TELEMETRY_WEBHOOK_REPOS" == "${EXPECTED_REPOS:-456:789:demo/widget,456:790:demo/tools}" ]]
+  [[ "$FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE" == "$XDG_CONFIG_HOME/fabrica/receiver/github.key" ]]
+else
+  [[ "$*" == *"--allow-insecure-no-auth"* && -z "${FABRICA_TELEMETRY_WEBHOOK_APP_ID:-}" ]]
+fi
 touch "$CALLER/ran"
 EOF
 
@@ -96,6 +105,8 @@ cmp clean-cache "$cache"
 rm built ran
 
 export FABRICA_TELEMETRY_INGEST_TOKEN=fixture
+unset FABRICA_TELEMETRY_READ_TOKEN FABRICA_TELEMETRY_WEBHOOK_APP_ID \
+  FABRICA_TELEMETRY_WEBHOOK_REPOS FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE
 api=("$CHECKOUT/tools/start-api" --no-ui --no-github-sync --bind 127.0.0.1:8090 --database-url local.db)
 "${api[@]}" --dry-run 2>launcher.log
 [[ ! -e built && ! -e ran ]]
@@ -105,3 +116,28 @@ rm built ran
 status=0
 FAIL_BUILD=1 "${api[@]}" 2>launcher.log || status=$?
 [[ "$status" == 42 && -f built && ! -e ran ]]
+rm built
+
+receiver="$XDG_CONFIG_HOME/fabrica/receiver"
+mkdir -p "$receiver"
+printf '%s\n' '{"webhook_app_id":123,"webhook_repos":["456:789:demo/widget","456:790:demo/tools"]}' > "$receiver/start-api.json"
+if "${api[@]}" 2>launcher.log; then exit 1; fi
+[[ ! -e built ]]
+grep -q 'read.token' launcher.log
+printf 'fixture-read-secret\n' > "$receiver/read.token"
+chmod 644 "$receiver/read.token"
+if "${api[@]}" --dry-run 2>launcher.log; then exit 1; fi
+grep -q 'owner-only' launcher.log
+chmod 600 "$receiver/read.token"
+"${api[@]}" --dry-run 2>launcher.log
+grep -q 'Read auth: *required' launcher.log
+if grep -q 'fixture-read-secret' launcher.log; then exit 1; fi
+EXPECTED_READ_TOKEN=fixture-read-secret "${api[@]}" 2>launcher.log
+FABRICA_TELEMETRY_READ_TOKEN=override EXPECTED_READ_TOKEN=override \
+  FABRICA_TELEMETRY_WEBHOOK_REPOS=456:999:demo/other EXPECTED_REPOS=456:999:demo/other \
+  "${api[@]}" 2>launcher.log
+
+printf '{}\n' > "$receiver/start-api.json"
+if "${api[@]}" --dry-run 2>launcher.log; then exit 1; fi
+grep -q 'Invalid .*start-api.json' launcher.log
+"${api[@]}" --no-receiver-config 2>launcher.log

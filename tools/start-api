@@ -6,7 +6,7 @@ set -euo pipefail
 # Reads telemetry settings (`telemetry.api_url`, `telemetry.ingest_token`) and shared
 # read-only GitHub App credentials (`read_only_app`) from `pool.json` so the API server
 # and local Issue Agents (`./tools/run-agent`) stay aligned on a single mode-0600 source
-# of truth outside Git.
+# of truth outside Git. Optional receiver defaults live separately from the pool.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -23,6 +23,8 @@ INIT_POOL="false"
 SKIP_WEBAPP_BUILD="false"
 NO_GITHUB_SYNC="false"
 REQUIRE_READ_AUTH="false"
+NO_RECEIVER_CONFIG="false"
+RECEIVER_READ_TOKEN=""
 NO_UI="false"
 DRY_RUN="false"
 FORWARDED_ARGS=()
@@ -33,7 +35,9 @@ Usage: tools/start-api [options] [-- <fabrica-telemetry-api args...>]
 
 Build the Observability Web UI bundle (`webapp/dist/`) and start `fabrica-telemetry-api`
 for local loopback use, reading `telemetry.api_url`, `telemetry.ingest_token`, and
-`read_only_app` credentials from `pool.json`.
+`read_only_app` credentials from `pool.json`. An optional
+${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/start-api.json enables
+webhooks and read authentication using sibling github.key and read.token files.
 
 Precedence (highest to lowest):
   1. Explicit CLI flags (--bind, --database-url, --pool-dir / --pool-file)
@@ -54,6 +58,7 @@ Options:
   --no-github-sync       Do not load read_only_app credentials from pool.json
   --require-read-auth    Require bearer auth on read routes (omits --allow-insecure-no-auth
                          and preserves FABRICA_TELEMETRY_READ_TOKEN)
+  --no-receiver-config   Ignore local receiver defaults for this run
   --no-ui                Start in headless API-only mode (skips webapp build)
   -n, --dry-run          Print resolved configuration and command without executing
   -h, --help             Show this help text
@@ -295,6 +300,10 @@ parse_args() {
         REQUIRE_READ_AUTH="true"
         shift
         ;;
+      --no-receiver-config)
+        NO_RECEIVER_CONFIG="true"
+        shift
+        ;;
       --no-ui)
         NO_UI="true"
         shift
@@ -324,6 +333,56 @@ parse_args() {
         ;;
     esac
   done
+}
+
+load_receiver_config() {
+  local config_base="${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}"
+  if [[ "$NO_RECEIVER_CONFIG" == "true" || -z "$config_base" ]]; then
+    return
+  fi
+  local dir="${config_base%/}/fabrica/receiver"
+  local config="$dir/start-api.json"
+  if [[ ! -e "$config" && ! -L "$config" ]]; then
+    return
+  fi
+
+  require_cmd jq
+  local settings app_id repos
+  if [[ ! -f "$config" ]] || ! settings="$(jq -ers '
+    select(length == 1) | .[0]
+    | select(.webhook_app_id | tostring | test("^[1-9][0-9]*$"))
+    | select(.webhook_repos | type == "array" and length > 0 and
+        all(.[]; test("^[1-9][0-9]*:[1-9][0-9]*:[^,[:space:]/]+/[^,[:space:]/]+$")))
+    | [.webhook_app_id, (.webhook_repos | join(","))] | @tsv
+  ' "$config")"; then
+    err "Invalid $config: expected webhook_app_id and a nonempty webhook_repos array."
+    exit 1
+  fi
+  IFS=$'\t' read -r app_id repos <<< "$settings"
+
+  local token_file="$dir/read.token" mode
+  if [[ -n "${FABRICA_TELEMETRY_READ_TOKEN:-}" ]]; then
+    RECEIVER_READ_TOKEN="$FABRICA_TELEMETRY_READ_TOKEN"
+  else
+    if [[ ! -f "$token_file" || ! -r "$token_file" ]] ||
+      ! mode="$(stat -Lc '%a' "$token_file" 2>/dev/null || stat -Lf '%Lp' "$token_file")" ||
+      [[ "$mode" != *00 ]]; then
+      err "Expected a readable, owner-only file at $token_file."
+      exit 1
+    fi
+    RECEIVER_READ_TOKEN="$(<"$token_file")"
+  fi
+  if [[ -z "$RECEIVER_READ_TOKEN" || "$RECEIVER_READ_TOKEN" == *[[:space:]]* ]]; then
+    err "Expected a nonempty receiver read token without whitespace."
+    exit 1
+  fi
+
+  # Use the API's environment defaults so flags forwarded after -- still win.
+  export FABRICA_TELEMETRY_WEBHOOK_APP_ID="${FABRICA_TELEMETRY_WEBHOOK_APP_ID:-$app_id}"
+  export FABRICA_TELEMETRY_WEBHOOK_REPOS="${FABRICA_TELEMETRY_WEBHOOK_REPOS:-$repos}"
+  export FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE="${FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE:-$dir/github.key}"
+  REQUIRE_READ_AUTH="true"
+  log "Receiver defaults: $config"
 }
 
 write_pool_telemetry() {
@@ -371,6 +430,7 @@ write_pool_telemetry() {
 
 main() {
   parse_args "$@"
+  load_receiver_config
 
   local pool_file
   pool_file="$(resolve_pool_file)"
@@ -623,6 +683,9 @@ main() {
   fi
 
   log "Starting fabrica-telemetry-api on ${api_url}..."
+  if [[ -n "$RECEIVER_READ_TOKEN" ]]; then
+    export FABRICA_TELEMETRY_READ_TOKEN="$RECEIVER_READ_TOKEN"
+  fi
   exec "$bin_path" "${server_args[@]}"
 }
 

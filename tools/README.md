@@ -29,7 +29,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 |------------------|--------------------------------|------------------------------------------------------------------------------------|
 | Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments    |
 | Development      | [run-agent](./run-agent)       | Runs a local agent and rebuilds between phases when the default branch advances    |
-| Development      | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials |
+| Development      | [start-api](./start-api)       | Runs the telemetry API and UI with pool credentials and optional webhook defaults  |
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
@@ -184,6 +184,21 @@ Press Ctrl+C or send `SIGTERM` to stop the API. It closes live event streams and
 # Reuse existing webapp/dist/ on a custom loopback port
 ./tools/start-api --bind 127.0.0.1:8095 --skip-webapp-build
 ```
+
+### Local webhook defaults
+
+To reuse an [existing webhook setup](../docs/operations.md#optional-shared-app-webhook), create `start-api.json` in `${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/` beside `read.token` (dashboard read bearer) and `github.key` (shared App webhook secret). Keep the directory private (`0700`) and the files owner-only (`0600`). Put only the shared read-only App ID and `INSTALLATION_ID:REPOSITORY_ID:OWNER/NAME` mappings in the JSON:
+
+```json
+{
+  "webhook_app_id": 123,
+  "webhook_repos": ["456:789:demo/widget"]
+}
+```
+
+Run `./tools/start-api --dry-run` to check for `Receiver defaults` and `Read auth:     required`, then `./tools/start-api` to start. The launcher enables `--require-read-auth` and passes the read token to the API, not on the command line. `FABRICA_TELEMETRY_READ_TOKEN` overrides `read.token`. Forwarded API flags after `--` take precedence over [webhook environment variables](../docs/cli.md#telemetry-api-webhook-configuration), which override the local defaults. The API validates the webhook secret and recovery credentials at startup. The HTTPS proxy and GitHub App subscription remain separate.
+
+Without `start-api.json`, or with `--no-receiver-config`, the launcher uses its original defaults (open loopback reads and polling unless explicitly configured). An invalid configuration or missing private read token stops startup rather than silently opening read access.
 
 ## `tools/start-webapp`
 
