@@ -60,7 +60,7 @@ http://127.0.0.1:18093 {
 	}
 
 	@blocked path /v1/ingest/* /v1/webhooks/*
-	@wakeups query topics=wakeups
+	@wakeups query topics=*wakeups*
 	@write not method GET HEAD
 	route {
 		respond @blocked 404
