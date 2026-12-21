@@ -347,39 +347,12 @@ load_receiver_config() {
   fi
 
   require_cmd jq
-  local settings app_id repos
-  if [[ ! -f "$config" ]] || ! settings="$(jq -ers '
-    select(length == 1) | .[0]
-    | select(.webhook_app_id | tostring | test("^[1-9][0-9]*$"))
-    | select(.webhook_repos | type == "array" and length > 0 and
-        all(.[]; test("^[1-9][0-9]*:[1-9][0-9]*:[^,[:space:]/]+/[^,[:space:]/]+$")))
-    | [.webhook_app_id, (.webhook_repos | join(","))] | @tsv
-  ' "$config")"; then
-    err "Invalid $config: expected webhook_app_id and a nonempty webhook_repos array."
-    exit 1
-  fi
-  IFS=$'\t' read -r app_id repos <<< "$settings"
-
-  local token_file="$dir/read.token" mode
-  if [[ -n "${FABRICA_TELEMETRY_READ_TOKEN:-}" ]]; then
-    RECEIVER_READ_TOKEN="$FABRICA_TELEMETRY_READ_TOKEN"
-  else
-    if [[ ! -f "$token_file" || ! -r "$token_file" ]] ||
-      ! mode="$(stat -Lc '%a' "$token_file" 2>/dev/null || stat -Lf '%Lp' "$token_file")" ||
-      [[ "$mode" != *00 ]]; then
-      err "Expected a readable, owner-only file at $token_file."
-      exit 1
-    fi
-    RECEIVER_READ_TOKEN="$(<"$token_file")"
-  fi
-  if [[ -z "$RECEIVER_READ_TOKEN" || "$RECEIVER_READ_TOKEN" == *[[:space:]]* ]]; then
-    err "Expected a nonempty receiver read token without whitespace."
-    exit 1
-  fi
+  source "$SCRIPT_DIR/receiver.sh"
+  read_receiver_settings "$dir"
 
   # Use the API's environment defaults so flags forwarded after -- still win.
-  export FABRICA_TELEMETRY_WEBHOOK_APP_ID="${FABRICA_TELEMETRY_WEBHOOK_APP_ID:-$app_id}"
-  export FABRICA_TELEMETRY_WEBHOOK_REPOS="${FABRICA_TELEMETRY_WEBHOOK_REPOS:-$repos}"
+  export FABRICA_TELEMETRY_WEBHOOK_APP_ID="$RECEIVER_APP_ID"
+  export FABRICA_TELEMETRY_WEBHOOK_REPOS="$RECEIVER_REPOS"
   export FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE="${FABRICA_TELEMETRY_WEBHOOK_SECRET_FILE:-$dir/github.key}"
   REQUIRE_READ_AUTH="true"
   log "Receiver defaults: $config"

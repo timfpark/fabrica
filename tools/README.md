@@ -30,6 +30,7 @@ publishing with `tools/pr` is for interactive contributors, not managed stages.
 | Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments    |
 | Development      | [run-agent](./run-agent)       | Runs a local agent and rebuilds between phases when the default branch advances    |
 | Development      | [start-api](./start-api)       | Runs the telemetry API and UI with pool credentials and optional webhook defaults  |
+| Development      | [start-caddy](./start-caddy)   | Proxies webhooks, private runner wakeups and the API-hosted dashboard              |
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Validates branch, commits, crate architecture, Markdown, ADRs, webapp, and Cargo   |
 | Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
@@ -199,6 +200,23 @@ To reuse an [existing webhook setup](../docs/operations.md#optional-shared-app-w
 Run `./tools/start-api --dry-run` to check for `Receiver defaults` and `Read auth:     required`, then `./tools/start-api` to start. The launcher enables `--require-read-auth` and passes the read token to the API, not on the command line. `FABRICA_TELEMETRY_READ_TOKEN` overrides `read.token`. Forwarded API flags after `--` take precedence over [webhook environment variables](../docs/cli.md#telemetry-api-webhook-configuration), which override the local defaults. The API validates the webhook secret and recovery credentials at startup. The HTTPS proxy and GitHub App subscription remain separate.
 
 Without `start-api.json`, or with `--no-receiver-config`, the launcher uses its original defaults (open loopback reads and polling unless explicitly configured). An invalid configuration or missing private read token stops startup rather than silently opening read access.
+
+## `tools/start-caddy`
+
+Run one foreground Caddy process alongside `./tools/start-api`. Install Caddy 2.11+ and `jq` on `PATH` (`brew install caddy jq` on macOS). Set up the [local webhook defaults](#local-webhook-defaults) and put a strong, single-line password in `dashboard.password` beside `read.token` (both mode `0600`). The launcher hashes the dashboard password at startup. It does not need the webhook secret.
+
+```bash
+./tools/start-caddy --dry-run  # Validate without listening
+./tools/start-caddy
+```
+
+The [local Caddyfile](../deploy/Caddyfile.local) forwards to `127.0.0.1:8090`. Set `FABRICA_TELEMETRY_PORT` to match a different API port. Both launchers honor `FABRICA_TELEMETRY_READ_TOKEN` and `FABRICA_TELEMETRY_WEBHOOK_REPOS`. Restart both after changing the receiver settings. Stop any previous proxies on these ports before starting Caddy.
+
+* `127.0.0.1:18091`: Only `POST /v1/webhooks/github`. This is the **only** listener to publish through public HTTPS (for example, Tailscale Funnel).
+* `127.0.0.1:18092`: Private runner wakeup stream for the configured repositories. Use private HTTPS (for example, Tailscale Serve) and the runner's own read bearer.
+* `http://127.0.0.1:18093`: Local dashboard. Sign in as `fabrica` with the dashboard password. Caddy supplies the API read bearer for dashboard queries; the API serves the UI.
+
+The launcher does not configure HTTPS, Tailscale or GitHub. Keep the API private and follow the [webhook rollout checks](../docs/operations.md#webhook-rollout-and-rollback). Press Ctrl+C to stop all three proxy listeners without stopping the API.
 
 ## `tools/start-webapp`
 

@@ -1,0 +1,77 @@
+# Loopback backends for an external HTTPS terminator. Run with tools/start-caddy.
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+		}
+	}
+}
+
+http://:18091 {
+	bind 127.0.0.1
+	@delivery {
+		method POST
+		expression `{http.request.uri} == "/v1/webhooks/github"`
+	}
+	handle @delivery {
+		request_body {
+			max_size 1048576
+		}
+		reverse_proxy 127.0.0.1:{$FABRICA_TELEMETRY_PORT} {
+			header_up -Authorization
+			header_up -Cookie
+			unhealthy_request_count 16
+			transport http {
+				max_conns_per_host 16
+				response_header_timeout 8s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+http://:18092 {
+	bind 127.0.0.1
+	@wakeups {
+		method GET
+		path /v1/stream/events
+		query topics=wakeups {$FABRICA_WAKEUP_QUERY}
+	}
+	handle @wakeups {
+		reverse_proxy 127.0.0.1:{$FABRICA_TELEMETRY_PORT} {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+http://127.0.0.1:18093 {
+	bind 127.0.0.1
+	basic_auth argon2id Fabrica {
+		fabrica {$FABRICA_DASHBOARD_HASH}
+	}
+
+	@blocked path /v1/ingest/* /v1/webhooks/*
+	@wakeups query topics=wakeups
+	@write not method GET HEAD
+	route {
+		respond @blocked 404
+		respond @wakeups 404
+		respond @write 405
+		reverse_proxy /v1/* 127.0.0.1:{$FABRICA_TELEMETRY_PORT} {
+			header_up Authorization "Bearer {env.FABRICA_TELEMETRY_READ_TOKEN}"
+			flush_interval -1
+		}
+		reverse_proxy 127.0.0.1:{$FABRICA_TELEMETRY_PORT} {
+			header_up -Authorization
+		}
+	}
+}

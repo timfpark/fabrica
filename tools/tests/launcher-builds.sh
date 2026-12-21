@@ -7,11 +7,12 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 
 export HOME="$TMP_ROOT/home" XDG_CONFIG_HOME="$TMP_ROOT/config"
 export CHECKOUT="$TMP_ROOT/fabrica"
-mkdir -p "$CHECKOUT/tools" "$TMP_ROOT/bin" "$TMP_ROOT/caller/build output"
-cp "$REPO_ROOT/tools/run-agent" "$REPO_ROOT/tools/start-api" "$CHECKOUT/tools/"
+mkdir -p "$CHECKOUT/tools" "$CHECKOUT/deploy" "$TMP_ROOT/bin" "$TMP_ROOT/caller/build output"
+cp "$REPO_ROOT/tools/"{run-agent,start-api,start-caddy,receiver.sh} "$CHECKOUT/tools/"
+cp "$REPO_ROOT/deploy/Caddyfile.local" "$CHECKOUT/deploy/"
 cp "$REPO_ROOT/rust-toolchain.toml" "$CHECKOUT/"
 git -C "$CHECKOUT" init -q
-git -C "$CHECKOUT" add tools rust-toolchain.toml
+git -C "$CHECKOUT" add tools deploy rust-toolchain.toml
 git -C "$CHECKOUT" -c user.name=Fixture -c user.email=fixture@example.com commit -qm "test: seed launcher fixture"
 sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
 export SHORT_SHA="${sha:0:12}"
@@ -136,6 +137,35 @@ EXPECTED_READ_TOKEN=fixture-read-secret "${api[@]}" 2>launcher.log
 FABRICA_TELEMETRY_READ_TOKEN=override EXPECTED_READ_TOKEN=override \
   FABRICA_TELEMETRY_WEBHOOK_REPOS=456:999:demo/other EXPECTED_REPOS=456:999:demo/other \
   "${api[@]}" 2>launcher.log
+
+cat > "$TMP_ROOT/bin/caddy" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" != *fixture-password* && "$*" != *fixture-read-secret* ]]
+if [[ "$1" == hash-password ]]; then
+  [[ "$(cat)" == fixture-password ]]
+  echo fixture-hash
+  exit 0
+fi
+[[ "$1" == "$EXPECTED_ACTION" && "$5" -ef "$CHECKOUT/deploy/Caddyfile.local" ]]
+[[ "$FABRICA_TELEMETRY_READ_TOKEN" == fixture-read-secret && "$FABRICA_DASHBOARD_HASH" == fixture-hash ]]
+[[ "$FABRICA_WAKEUP_QUERY" == "repo=demo/widget repo=demo/tools" ]]
+touch "$CALLER/$1"
+EOF
+chmod +x "$TMP_ROOT/bin/caddy"
+proxy="$CHECKOUT/tools/start-caddy"
+printf 'fixture-password\n' > "$receiver/dashboard.password"
+chmod 644 "$receiver/dashboard.password"
+if "$proxy" 2>launcher.log; then exit 1; fi
+grep -q 'owner-only' launcher.log
+chmod 600 "$receiver/dashboard.password"
+EXPECTED_ACTION=validate "$proxy" --dry-run >launcher.log 2>&1
+[[ -f validate && ! -e run ]]
+if grep -Eq 'fixture-(password|read-secret|hash)' launcher.log; then exit 1; fi
+EXPECTED_ACTION=run "$proxy" 2>launcher.log
+[[ -f run ]]
+if FABRICA_TELEMETRY_WEBHOOK_REPOS='456:789:demo/*' "$proxy" 2>launcher.log; then exit 1; fi
+grep -q 'Invalid webhook repository' launcher.log
 
 printf '{}\n' > "$receiver/start-api.json"
 if "${api[@]}" --dry-run 2>launcher.log; then exit 1; fi
