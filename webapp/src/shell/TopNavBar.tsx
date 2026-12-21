@@ -57,38 +57,7 @@ export function TopNavBar() {
             to={buildTabHref("/", searchParams)}
             className={styles["brand"]}
           >
-            <svg
-              viewBox="0 0 20 20"
-              className={styles["brandMark"]}
-              aria-hidden="true"
-            >
-              <rect
-                x="2.5"
-                y="2.5"
-                width="15"
-                height="15"
-                rx="3.5"
-                strokeWidth="1.5"
-                className={styles["brandStroke"]}
-              />
-              <rect
-                x="6"
-                y="6"
-                width="3.5"
-                height="8"
-                rx="1"
-                className={styles["brandFill"]}
-              />
-              <rect
-                x="11"
-                y="6"
-                width="3.5"
-                height="4.5"
-                rx="1"
-                className={styles["brandFill"]}
-              />
-            </svg>
-            <span>Fabrica</span>
+            Fabrica
           </Link>
 
           <nav className={styles["nav"]} aria-label="Primary">
