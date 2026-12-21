@@ -60,11 +60,14 @@ http://127.0.0.1:18093 {
 	}
 
 	@blocked path /v1/ingest/* /v1/webhooks/*
-	@wakeups query topics=*wakeups*
+	@blocked_stream {
+		path /v1/stream/events
+		expression `!{http.request.uri.query.topics}.matches("^(|(fleet|lifecycle|events)(,(fleet|lifecycle|events))*)$")`
+	}
 	@write not method GET HEAD
 	route {
 		respond @blocked 404
-		respond @wakeups 404
+		respond @blocked_stream 404
 		respond @write 405
 		reverse_proxy /v1/* 127.0.0.1:{$FABRICA_TELEMETRY_PORT} {
 			header_up Authorization "Bearer {env.FABRICA_TELEMETRY_READ_TOKEN}"
