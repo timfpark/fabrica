@@ -36,20 +36,13 @@
   padding: var(--space-1) 0;
 }
 
-.brandMark {
+.brand::before {
+  content: "";
   width: 1.125rem;
   height: 1.125rem;
   flex-shrink: 0;
-  color: var(--color-accent);
-}
-
-.brandStroke {
-  stroke: currentColor;
-  fill: none;
-}
-
-.brandFill {
-  fill: currentColor;
+  background-color: var(--color-accent);
+  mask: url("/favicon.svg") center / contain no-repeat;
 }
 
 .nav {

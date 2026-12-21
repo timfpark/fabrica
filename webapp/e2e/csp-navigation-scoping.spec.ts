@@ -28,6 +28,23 @@ import {
 } from "./harness.ts";
 
 test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
+  test("the favicon and navigation logo share a loadable SVG on deep links", async ({
+    page,
+  }) => {
+    await page.goto(`/agents/${AGENT_ALEJANDRO_ENCODED}`);
+    const icon = await page
+      .locator('link[rel="icon"]')
+      .evaluate((link: HTMLLinkElement) => link.href);
+    const brand = page.getByRole("link", { name: "Fabrica", exact: true });
+    const mask = await brand.evaluate(
+      (link) => getComputedStyle(link, "::before").maskImage,
+    );
+    expect(mask).toContain(icon);
+    const response = await page.request.get(icon);
+    expect(response.ok()).toBe(true);
+    expect(response.headers()["content-type"]).toContain("image/svg+xml");
+  });
+
   test("Fleet handoff wraps on narrow screens and supports keyboard navigation after reload", async ({
     page,
   }) => {
