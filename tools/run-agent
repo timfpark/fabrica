@@ -28,6 +28,7 @@ MAX_RUNS=0
 FORWARDED_ARGS=()
 USER_PASSED_ONCE="false"
 FORWARDED_REPO=""
+NO_RECEIVER_CONFIG="false"
 
 STOP_REQUESTED=0
 CHILD_PID=""
@@ -47,8 +48,12 @@ exits with code 75, and this wrapper fetches `main`, builds an isolated per-SHA
 release binary, and restarts the agent without interrupting in-flight work. Multiple
 concurrent agents may run from the same checkout safely.
 
+Continuous pooled agents can opt into private wakeups via wakeup_url in
+${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/start-api.json.
+
 Wrapper options:
   --agent <name>         Load pooled agent env via the staged fabrica binary (`pool env`)
+  --no-receiver-config   Ignore local wakeup and logging defaults for this run
   --remote <name>        Git remote to fetch from (default: origin)
   --branch <name>        Git branch to fetch (default: default branch, usually `main`)
   --no-pull              Build the local checkout instead; disable automatic updates
@@ -377,6 +382,10 @@ prepare_locked() {
 parse_args() {
   local passthrough=0
   while [[ $# -gt 0 ]]; do
+    # Never send the saved bearer to a different, explicitly supplied origin.
+    if [[ "$1" == --wakeup-url || "$1" == --wakeup-url=* ]]; then
+      NO_RECEIVER_CONFIG="true"
+    fi
     if [[ "$passthrough" -eq 1 ]]; then
       if [[ "$1" == "--once" ]]; then
         USER_PASSED_ONCE="true"
@@ -433,6 +442,10 @@ parse_args() {
         ;;
       --no-pull)
         NO_PULL="true"
+        shift
+        ;;
+      --no-receiver-config)
+        NO_RECEIVER_CONFIG="true"
         shift
         ;;
       --retry-delay)
@@ -495,6 +508,40 @@ parse_args() {
   done
 }
 
+load_agent_receiver() {
+  RECEIVER_WAKEUP_URL=""
+  if [[ "$USER_PASSED_ONCE" == "true" || "$NO_RECEIVER_CONFIG" == "true" ]]; then
+    return
+  fi
+
+  local config_base="${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}"
+  local dir="${config_base%/}/fabrica/receiver"
+  local config="$dir/start-api.json"
+  if [[ -z "$config_base" || ( ! -e "$config" && ! -L "$config" ) ]]; then
+    return
+  fi
+  if [[ "$config" != /* || ! -f "$config" ]]; then
+    err "Expected an absolute path to a local receiver configuration."
+    exit 1
+  fi
+
+  source "$SCRIPT_DIR/receiver.sh"
+  read_receiver_config "$dir"
+  if [[ -z "$RECEIVER_WAKEUP_URL" ]]; then
+    return
+  fi
+  require_private_file "$config"
+  if [[ ! "$RECEIVER_WAKEUP_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
+    err "Expected a bare HTTPS wakeup_url in $config."
+    exit 1
+  fi
+  case "$RECEIVER_LOG_FORMAT" in
+    ""|pretty|json) ;;
+    *) err "Expected pretty or json for agent_log_format in $config."; exit 1 ;;
+  esac
+  RECEIVER_DIR="$dir"
+}
+
 sleep_interruptible() {
   local remaining="$1"
   while [[ "$remaining" -gt 0 && "$STOP_REQUESTED" -eq 0 ]]; do
@@ -549,6 +596,7 @@ main() {
         exit 1
       fi
       log "Loaded pooled credentials for agent '${AGENT_NAME}' via $(basename "$STAGED_BIN")."
+      load_agent_receiver
     fi
 
     local cmd=("$STAGED_BIN" run)
@@ -570,6 +618,15 @@ main() {
       (
         trap - EXIT INT TERM
         eval "$agent_exports"
+        if [[ -n "$RECEIVER_WAKEUP_URL" && ",${RECEIVER_REPOS:-}," == *":${FABRICA_REPO},"* ]]; then
+          read_receiver_token "$RECEIVER_DIR"
+          cmd+=(--wakeup-url "$RECEIVER_WAKEUP_URL")
+          export FABRICA_TELEMETRY_READ_TOKEN="$RECEIVER_READ_TOKEN"
+          if [[ -n "$RECEIVER_LOG_FORMAT" && -z "${FABRICA_LOG_FORMAT:-}" ]]; then
+            export FABRICA_LOG_FORMAT="$RECEIVER_LOG_FORMAT"
+          fi
+          log "Using private wakeups for $FABRICA_REPO."
+        fi
         exec "${cmd[@]}"
       ) &
     else

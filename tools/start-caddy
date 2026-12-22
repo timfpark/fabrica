@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+source "$SCRIPT_DIR/receiver.sh"
+
+err() {
+  printf '[start-caddy] error: %s\n' "$*" >&2
+}
+
+usage() {
+  cat <<'EOF'
+Usage: tools/start-caddy [--dry-run]
+
+Run one foreground Caddy proxy for webhooks (18091), runner wakeups (18092)
+and the authenticated dashboard (18093). All listeners use 127.0.0.1.
+Requires Caddy 2.11+, jq and start-api.json, read.token and dashboard.password
+in ${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver/.
+Set FABRICA_TELEMETRY_PORT if the local API is not on port 8090.
+
+  -n, --dry-run   Validate the configuration without starting listeners
+  -h, --help      Show this help text
+EOF
+}
+
+main() {
+  local action=run
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n | --dry-run) action=validate ;;
+      -h | --help) usage; return ;;
+      *) err "Unexpected argument '$1'. Run with --help."; exit 1 ;;
+    esac
+    shift
+  done
+
+  local cmd
+  for cmd in caddy jq; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      err "Required command '$cmd' not found in PATH."
+      exit 1
+    fi
+  done
+
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/receiver"
+  read_receiver_settings "$dir"
+  require_private_file "$dir/dashboard.password"
+  if ! jq -eRs 'test("\\A[^\\r\\n]*\\S[^\\r\\n]*\\r?\\n?\\z")' "$dir/dashboard.password" >/dev/null; then
+    err "Expected a nonempty, single-line dashboard.password."
+    exit 1
+  fi
+
+  # Caddy expands these query terms before parsing the Caddyfile.
+  local port="${FABRICA_TELEMETRY_PORT:-8090}"
+  if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    err "Invalid FABRICA_TELEMETRY_PORT."
+    exit 1
+  fi
+  if ! FABRICA_WAKEUP_QUERY="$(jq -ner --arg repos "$RECEIVER_REPOS" '
+    $repos | split(",")
+    | select(all(.[]; test("^[1-9][0-9]*:[1-9][0-9]*:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z")))
+    | map("repo=" + split(":")[2]) | join(" ")
+  ')"; then
+    err "Invalid webhook repository mapping for wakeups."
+    exit 1
+  fi
+  FABRICA_DASHBOARD_HASH="$(caddy hash-password --algorithm argon2id < "$dir/dashboard.password")"
+  export FABRICA_DASHBOARD_HASH FABRICA_WAKEUP_QUERY
+  export FABRICA_TELEMETRY_PORT="$port" FABRICA_TELEMETRY_READ_TOKEN="$RECEIVER_READ_TOKEN"
+  exec caddy "$action" --adapter caddyfile --config "$SCRIPT_DIR/../deploy/Caddyfile.local"
+}
+
+main "$@"
