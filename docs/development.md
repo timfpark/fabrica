@@ -158,3 +158,42 @@ git checkout -b feat/short-description
 On `merge_group`, every job checks out and verifies the combined commit before building, testing or downloading artifacts. This does not enable a queue. See [merge queue verification](./operations.md#verify-merge-queue-ci-before-enforcement) before requiring one.
 
 For the authoritative four-kind Rust crate architecture (Kit, Contract, Implementation, and Binary dependency boundaries, workspace map, and composition-root testing), see [ADR 0012](./adrs/0012-rust-workspace-crate-architecture-and-testing.md) and [.github/instructions/rust.instructions.md](../.github/instructions/rust.instructions.md). For backlog locking and script usage, see [tools/README.md](../tools/README.md).
+
+### Regression check: authored Drafts must target the default branch
+
+Tier 1c must skip an authored Draft targeting another branch **before reading CI**.
+If the [linkage test](../crates/fabrica-agent/src/runner/tests/closing_linkage.rs) fails,
+apply `can_advance_owned_pr` before queue reconciliation and recheck the live PR before promotion.
+Compare `base_ref` exactly with the resolved default, not a literal `main` or a case-folded name.
+The test runs in `./tools/check` through the ordinary Rust suite, without a model call or any
+change to CI, independent review or protected-path sign-off. To isolate it:
+
+```bash
+cargo test --locked -p fabrica-agent --lib tier1c_checks_and_promotes_only_drafts_on_the_exact_default_branch
+```
+
+**Evidence.** The focused sample was five consecutive first-parent merges on 2026-12-17,
+`2e980a3c` through `1f67815f` inclusive. We matched recorded Stage 4 blockers to
+implemented Stage 5a dispositions, the commit diff and approving re-review. We counted
+the defect once per PR, excluding duplicate reports, disputed or stylistic
+comments and unrelated findings. Only two PRs qualified for this invariant:
+
+* [#1014, review 6401090707](https://github.com/timfpark/fabrica/pull/1014#pullrequestreview-6401090707): `ced3944f` checked the base too late, letting a retargeted queued PR hide work for the same issue. `d54fd8ff` filtered discovery before CI and rechecked the live Draft.
+* [#1022, review 6401698925](https://github.com/timfpark/fabrica/pull/1022#pullrequestreview-6401698925): on a separate branch predating #1014, `0425c2c7` omitted the base from the extracted decision policy. `486157ac` integrated the earlier fix and added `WrongBaseBranch` to the shared policy.
+
+Applying only the test diff to each snapshot reproduced both failures: both reviewed
+heads promoted all three green Drafts linked to one issue. Both corrections read CI
+and promoted only the Draft targeting `trunk`, not `main` or `Trunk`. This exercises
+observable reads and writes across two implementations, not source text. There were
+no false alarms on four later clean snapshots (`7248ea66`, `4ac14089`, `b80c300f`,
+`061f422d`). On the last snapshot the median paired increase was **0.29 ms** across
+31 pairs of warm, single-threaded `closing_linkage` runs, alternating which ran first
+with and without the new test (`--skip`), excluding compilation.
+
+**Measure adoption.** Compare equal 30-day merge windows before and after adoption,
+excluding the adoption PR. Include every distinct PR changing Tier 1c authored selection,
+shared eligibility or Draft promotion, including those with no blockers. Report confirmed
+repeats per relevant PR using the same exclusions, distinct corrective Stage 5a rounds
+per PR and [backward-loop credits](./adrs/0032-delivery-efficiency-analytics.md#4-waste-rework-and-other-expenditure)
+per cost- and pass-complete relevant PR. Report counts, missing coverage and false alarms
+alongside rates. Fixture success alone does not demonstrate savings.
