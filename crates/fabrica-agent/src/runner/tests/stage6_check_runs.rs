@@ -1098,3 +1098,92 @@ async fn stage6_gate_update_failure_preserves_manual_handoff_and_resumes_polling
             && body.contains("**manual merge is required**")
     }));
 }
+
+#[tokio::test]
+async fn stage6_requeues_needs_review_when_only_head_pusher_approved_then_merges_after_peer_approval()
+ {
+    let head = "d".repeat(40);
+    let mut state = direct_merge_state(&head);
+    state.human_owner = Some("maintainer".into());
+    state.write_permission_users.insert("maintainer".into());
+    state.open_prs[0]
+        .labels
+        .push(LABEL_REQUIRE_HUMAN_MERGE.into());
+    state.pr_head_pusher.insert(110, "maintainer".into());
+    state.pr_mergeable.insert(
+        110,
+        (
+            Some(true),
+            Some("blocked".into()),
+            Some("REVIEW_REQUIRED".into()),
+        ),
+    );
+    let github = FakeGitHub::new(state);
+    let mut runner = make_runner(
+        FabricaConfig::default(),
+        github.clone(),
+        FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+        FakeGitWorkspace::new(),
+        FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups".into(),
+                    proposals: vec![],
+                }),
+                0.0,
+            ))
+        })]),
+        FakeLocalChecks::new(vec![]),
+        FakeRuntime::new(),
+        RecordingTelemetry::new(),
+    );
+
+    assert_eq!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 13,
+            pr_number: 110,
+            head_sha: head.clone(),
+        }
+    );
+    {
+        let mut state = github.0.lock().unwrap();
+        assert_eq!(state.merge_pr_attempts, 0);
+        assert!(has_any_label_ci(
+            &state.open_prs[0].labels,
+            &[LABEL_NEEDS_REVIEW]
+        ));
+
+        // Independent peer bot approves head and clears needs-review; maintainer's approval
+        // remains pinned to head to satisfy the Stage 6 human merge gate.
+        state.open_prs[0]
+            .labels
+            .retain(|label| !label.eq_ignore_ascii_case(LABEL_NEEDS_REVIEW));
+        state.pr_reviews.get_mut(&110).unwrap().push(PrReview {
+            id: 2,
+            author: "peer[bot]".into(),
+            author_association: AuthorAssociation::Contributor,
+            state: "APPROVED".into(),
+            commit_id: Some(head.clone()),
+            body: "Approved".into(),
+            submitted_at: None,
+        });
+        state.pr_mergeable.insert(
+            110,
+            (Some(true), Some("clean".into()), Some("APPROVED".into())),
+        );
+    }
+
+    assert!(matches!(
+        runner.run_once().await.unwrap(),
+        CycleOutcome::PrMergedAndCompleted {
+            issue_number: 13,
+            pr_number: 110,
+            ..
+        }
+    ));
+    assert_eq!(github.0.lock().unwrap().merge_pr_attempts, 1);
+}

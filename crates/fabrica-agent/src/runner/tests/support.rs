@@ -230,6 +230,7 @@ pub(super) struct FakeGitHubState {
     pub(super) newly_opened: Vec<AgentPullRequest>,
     pub(super) pr_get_error: Option<String>,
     pub(super) pr_mergeable: HashMap<u64, PrMergeableMeta>,
+    pub(super) pr_head_pusher: HashMap<u64, String>,
     pub(super) mergeability_after_push: VecDeque<PrMergeableMeta>,
     pub(super) pr_reviews: HashMap<u64, Vec<PrReview>>,
     pub(super) pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
@@ -1150,12 +1151,14 @@ impl GitHubAgentPort for FakeGitHub {
                 .get(&pr_number)
                 .cloned()
                 .unwrap_or((Some(true), Some("clean".to_string()), None));
+            let head_pusher = guard.pr_head_pusher.get(&pr_number).cloned();
             Ok(AgentPullRequestDetail {
                 base_sha: guard.pr_base_sha.clone().unwrap_or_else(|| "a".repeat(40)),
                 pr,
                 mergeable,
                 mergeable_state,
                 review_decision,
+                head_pusher,
                 created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
             })
         })

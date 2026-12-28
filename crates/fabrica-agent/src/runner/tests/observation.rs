@@ -278,6 +278,7 @@ impl ObservationPort for Reads {
                         Some("prior_head_request" | "current_head_request")
                     )
                     .then(|| "CHANGES_REQUESTED".into()),
+                    head_pusher: None,
                     created_at: None,
                 },
                 default_branch: "main".into(),

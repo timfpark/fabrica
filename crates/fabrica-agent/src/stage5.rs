@@ -424,8 +424,13 @@ impl IssueAgentRunner {
                     &self.config.trusted_actor_policy(&self.ctx.agent_login),
                 )
                 .is_empty();
-                let peer_approvals_on_head =
-                    count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
+                let peer_approvals_on_head = count_distinct_peer_approvals(
+                    &pr_author,
+                    live_detail.head_pusher.as_deref(),
+                    &current_head_sha,
+                    &reviews,
+                )
+                .len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
                 if addressed && (has_active_bot_cr || peer_approvals_on_head_met) {
@@ -1093,8 +1098,13 @@ impl IssueAgentRunner {
                 // on a head SHA that already satisfies required peer approvals and only human
                 // `CHANGES_REQUESTED` reviews remain, do not re-apply
                 // `needs-review` for another redundant peer review; escalate cleanly instead.
-                let peer_approvals_on_head =
-                    count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
+                let peer_approvals_on_head = count_distinct_peer_approvals(
+                    &pr_author,
+                    live_detail.head_pusher.as_deref(),
+                    &new_head_sha,
+                    &reviews,
+                )
+                .len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
                 if !actual_commits_created
@@ -1134,6 +1144,7 @@ impl IssueAgentRunner {
                     || changes_requested
                     || !are_required_approvals_met(
                         &pr_author,
+                        live_detail.head_pusher.as_deref(),
                         &new_head_sha,
                         self.config.review.required_approvals,
                         live_detail.review_decision.as_deref(),
@@ -1168,6 +1179,7 @@ impl IssueAgentRunner {
             let awaiting_review = has_needs_review
                 || !are_required_approvals_met(
                     &pr_author,
+                    live_detail.head_pusher.as_deref(),
                     &current_head_sha,
                     self.config.review.required_approvals,
                     live_detail.review_decision.as_deref(),
@@ -3047,6 +3059,7 @@ impl IssueAgentRunner {
                 .await?;
             if are_required_approvals_met(
                 &self.ctx.agent_login,
+                detail.head_pusher.as_deref(),
                 new_head_sha,
                 self.config.review.required_approvals,
                 detail.review_decision.as_deref(),

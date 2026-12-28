@@ -202,6 +202,7 @@ impl IssueAgentRunner {
         &self,
         issue_number: u64,
         pr: &AgentPullRequest,
+        head_pusher: Option<&str>,
         base_sha: &str,
         reviews: &[PrReview],
         total_checks: usize,
@@ -221,7 +222,8 @@ impl IssueAgentRunner {
 
         let human = self.resolve_human_owner(issue_number).await?;
 
-        let approvals_count = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
+        let approvals_count =
+            count_distinct_peer_approvals(pr_author, head_pusher, head_sha, reviews).len();
         let handoff_comment = self.redact(&format_human_merge_handoff_comment(
             issue_number,
             pr_number,
@@ -386,6 +388,7 @@ impl IssueAgentRunner {
         let author = &self.ctx.agent_login;
         if !are_required_approvals_met(
             author,
+            detail.head_pusher.as_deref(),
             &pr.head_sha,
             self.config.review.required_approvals,
             detail.review_decision.as_deref(),
@@ -626,6 +629,7 @@ impl IssueAgentRunner {
                     .handoff_for_human_merge(
                         s6.issue.number,
                         &s6.merge_detail.pr,
+                        s6.merge_detail.head_pusher.as_deref(),
                         &base_sha,
                         &evidence.reviews,
                         evidence.checks.len(),
@@ -740,6 +744,7 @@ impl IssueAgentRunner {
                     .handoff_for_human_merge(
                         live_issue.number,
                         live_pr,
+                        s6.merge_detail.head_pusher.as_deref(),
                         &base_sha,
                         &evidence.reviews,
                         evidence.checks.len(),

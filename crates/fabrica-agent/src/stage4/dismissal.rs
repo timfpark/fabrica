@@ -78,11 +78,18 @@ impl IssueAgentRunner {
 
         let github = &self.ports.github;
         let reviews = github.get_pr_reviews(&self.ctx.repo, pr.number).await?;
-        let count = count_distinct_peer_approvals(author, &pr.head_sha, &reviews).len();
         let ControlFlow::Continue(live) = self.check_review_freshness(pr, true, progress).await?
         else {
+            let count = count_distinct_peer_approvals(author, None, &pr.head_sha, &reviews).len();
             return Ok((count, false));
         };
+        let count = count_distinct_peer_approvals(
+            author,
+            live.head_pusher.as_deref(),
+            &pr.head_sha,
+            &reviews,
+        )
+        .len();
         if let Some((request, outcome)) = failure {
             let note = format!(
                 "PR #{}: `{}` could not confirm dismissal after submitting review {} on `{}`. Target: `{}` review {} ({outcome}). Check the current head and outstanding reviews before recovery.",
@@ -113,6 +120,7 @@ impl IssueAgentRunner {
         let remove = !requests.is_empty()
             && are_required_approvals_met(
                 author,
+                live.head_pusher.as_deref(),
                 &pr.head_sha,
                 self.config.review.required_approvals,
                 live.decision.as_deref(),

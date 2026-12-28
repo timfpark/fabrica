@@ -115,6 +115,7 @@ fn map_pr_detail(raw: GhPullRequest, repo: &str) -> AgentPullRequestDetail {
     let mergeable = raw.mergeable;
     let mergeable_state = raw.mergeable_state.clone();
     let review_decision = raw.review_decision.clone();
+    let head_pusher = raw.head_pusher.clone();
     let created_at = raw.created_at;
     AgentPullRequestDetail {
         base_sha: raw.base.sha.clone(),
@@ -122,6 +123,7 @@ fn map_pr_detail(raw: GhPullRequest, repo: &str) -> AgentPullRequestDetail {
         mergeable,
         mergeable_state,
         review_decision,
+        head_pusher,
         created_at,
     }
 }
@@ -1914,6 +1916,7 @@ mod tests {
                 mergeable: None,
                 mergeable_state: None,
                 review_decision: None,
+                head_pusher: None,
                 closing_issues: None,
                 created_at: None,
             };

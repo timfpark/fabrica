@@ -1187,3 +1187,62 @@ async fn stage4_lost_claim_is_not_renewed_or_retried() {
         1
     );
 }
+
+#[tokio::test]
+async fn tier2_reviews_pr_when_head_pusher_self_approved_instead_of_stripping_needs_review() {
+    let mut state = stage4_final_check_state();
+    let head = state.open_prs[0].head_sha.clone();
+    state.comment_author = Some("alpha[bot]".into());
+    state.pr_head_pusher.insert(60, "human-owner".into());
+    state.pr_mergeable.insert(
+        60,
+        (
+            Some(true),
+            Some("blocked".into()),
+            Some("REVIEW_REQUIRED".into()),
+        ),
+    );
+    state.pr_reviews.insert(
+        60,
+        vec![PrReview {
+            id: 501,
+            author: "human-owner".into(),
+            author_association: AuthorAssociation::Owner,
+            state: "APPROVED".into(),
+            commit_id: Some(head.clone()),
+            body: String::new(),
+            submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 28, 1, 30, 0).unwrap()),
+        }],
+    );
+    let github = FakeGitHub::new(state);
+    let mut peer = reviewer(&github, "alpha[bot]");
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 60,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+    {
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 1);
+        assert_eq!(state.open_prs[0].labels, Vec::<String>::new());
+    }
+
+    // Negative control: a peer that pushed the head commit itself must not claim or strip needs-review.
+    let mut self_pushed_state = stage4_final_check_state();
+    self_pushed_state.comment_author = Some("alpha[bot]".into());
+    self_pushed_state
+        .pr_head_pusher
+        .insert(60, "alpha[bot]".into());
+    let self_pushed_gh = FakeGitHub::new(self_pushed_state);
+    let mut self_pushed_peer = reviewer(&self_pushed_gh, "alpha[bot]");
+    assert_eq!(
+        self_pushed_peer.run_once().await.unwrap(),
+        CycleOutcome::Idle
+    );
+    let state = self_pushed_gh.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews, []);
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+}

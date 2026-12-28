@@ -278,6 +278,7 @@ fn parse(data: &Value, repo: &str, backlog: Option<u64>) -> Option<PromotionSnap
             },
             mergeable_state: Some(pr["mergeStateStatus"].as_str()?.into()),
             review_decision: pr.get("reviewDecision")?.as_str().map(str::to_owned),
+            head_pusher: None,
             created_at: None,
         },
         default_branch: branch.into(),
