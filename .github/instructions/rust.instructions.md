@@ -87,6 +87,21 @@ The dependency column governs dependencies on other workspace crates.
 * Keep business rules, domain calculations, protocol handlers, storage queries,
   adapter decorators, and background polling loops in library crates.
 
+## JSON and Serde boundary parsing
+
+* When deferring or isolating typed deserialization of untrusted JSON, keep
+  each item as `Box<serde_json::value::RawValue>` (`serde_json` feature
+  `raw_value`) and parse it with `serde_json::from_str::<T>(item.get())`.
+  This lets `T` reject duplicate fields. Parsing through `serde_json::Value`
+  keeps only the last value for each key before `serde_json::from_value` runs.
+  Test duplicate keys with raw JSON strings, not `serde_json::json!`, which
+  also collapses duplicates.
+* When OpenAPI requires an HTTP request envelope to be a JSON object, use
+  `deserialize_map` with a map-only `serde::de::Visitor` instead of
+  `#[derive(Deserialize)]`. Derived structs also accept arrays as positional
+  fields. Test that inputs such as `[[]]` and `[[null]]` return
+  `422 Unprocessable Entity` rather than matching an `{"events": [...]}` envelope.
+
 ## Testing
 
 * Put unit and adapter tests with the implementation they exercise, using
