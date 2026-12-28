@@ -1187,3 +1187,146 @@ async fn stage4_lost_claim_is_not_renewed_or_retried() {
         1
     );
 }
+
+#[tokio::test]
+async fn tier2_reviews_pr_when_head_pusher_self_approved_instead_of_stripping_needs_review() {
+    let mut state = stage4_final_check_state();
+    let head = state.open_prs[0].head_sha.clone();
+    state.comment_author = Some("alpha[bot]".into());
+    state.pr_head_pusher.insert(60, "human-owner".into());
+    state.pr_mergeable.insert(
+        60,
+        (
+            Some(true),
+            Some("blocked".into()),
+            Some("REVIEW_REQUIRED".into()),
+        ),
+    );
+    state.pr_reviews.insert(
+        60,
+        vec![PrReview {
+            id: 501,
+            author: "human-owner".into(),
+            author_association: AuthorAssociation::Owner,
+            state: "APPROVED".into(),
+            commit_id: Some(head.clone()),
+            body: String::new(),
+            submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 28, 1, 30, 0).unwrap()),
+        }],
+    );
+    let github = FakeGitHub::new(state);
+    let mut peer = reviewer(&github, "alpha[bot]");
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 60,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+    {
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.submitted_reviews.len(), 1);
+        assert_eq!(state.open_prs[0].labels, Vec::<String>::new());
+    }
+
+    // Negative control: a peer that pushed the head commit itself must not claim or strip needs-review.
+    let mut self_pushed_state = stage4_final_check_state();
+    self_pushed_state.comment_author = Some("alpha[bot]".into());
+    self_pushed_state
+        .pr_head_pusher
+        .insert(60, "alpha[bot]".into());
+    let self_pushed_gh = FakeGitHub::new(self_pushed_state);
+    let mut self_pushed_peer = reviewer(&self_pushed_gh, "alpha[bot]");
+    assert_eq!(
+        self_pushed_peer.run_once().await.unwrap(),
+        CycleOutcome::Idle
+    );
+    let state = self_pushed_gh.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews, []);
+    assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+}
+
+#[tokio::test]
+async fn tier2_trusted_substitute_reviews_when_head_pusher_self_approved_over_blocking_bot() {
+    let mut state = stage4_final_check_state();
+    let head = state.open_prs[0].head_sha.clone();
+    let prior_sha = "1".repeat(40);
+    state.comment_author = Some("alpha[bot]".into());
+    state.pr_head_pusher.insert(60, "human-owner".into());
+    state.pr_mergeable.insert(
+        60,
+        (
+            Some(true),
+            Some("blocked".into()),
+            Some("CHANGES_REQUESTED".into()),
+        ),
+    );
+    state.pr_reviews.insert(
+        60,
+        vec![
+            PrReview {
+                id: 500,
+                author: "beta[bot]".into(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".into(),
+                commit_id: Some(prior_sha),
+                body: "## Findings\n\n- **[blocking]** `src/lib.rs:2`: Fix edge case.".into(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 28, 1, 0, 0).unwrap()),
+            },
+            PrReview {
+                id: 501,
+                author: "human-owner".into(),
+                author_association: AuthorAssociation::Owner,
+                state: "APPROVED".into(),
+                commit_id: Some(head.clone()),
+                body: String::new(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 28, 1, 30, 0).unwrap()),
+            },
+        ],
+    );
+    let github = FakeGitHub::new(state);
+    let mut peer = reviewer(&github, "alpha[bot]");
+    let pool = vec!["alpha[bot]".into(), "beta[bot]".into()];
+    peer.config.agents.trusted_logins = pool.clone();
+    peer.ctx.env_overrides.trusted_agent_logins = Some(pool);
+    let expected_head = head.clone();
+    peer.ports.stage_runner = FakeStageRunner::new(vec![Box::new(move |_, _, _| {
+        let output: ReviewOutput = serde_json::from_value(json!({
+            "schema_version": 1,
+            "stage": "review",
+            "summary": "Verified fix",
+            "verdict": "approve",
+            "review_body": "Verified the edge-case fix on the new head.",
+            "findings": [],
+            "verification": {
+                "repo": "example-org/example-repo",
+                "pr_number": 60,
+                "head_sha": expected_head,
+                "items": [{
+                    "review_id": 500,
+                    "finding_id": "body:3",
+                    "outcome": "addressed",
+                    "path": "src/lib.rs",
+                    "line": 2,
+                    "side": "RIGHT",
+                    "explanation": "Verified the updated implementation handles the edge case.",
+                    "regression_check": "Checked surrounding diff for regressions."
+                }]
+            }
+        }))
+        .unwrap();
+        Ok(ok_stage_result(StageOutput::Review(output), 0.1))
+    })]);
+    let outcome = peer.run_once().await.unwrap();
+    assert_eq!(
+        outcome,
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 60,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: false,
+        }
+    );
+    let state = github.0.lock().unwrap();
+    assert_eq!(state.submitted_reviews.len(), 1);
+}

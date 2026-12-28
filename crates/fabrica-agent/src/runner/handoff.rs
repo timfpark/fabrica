@@ -108,6 +108,7 @@ impl Handoff<'_> {
             let reviews = gh.get_pr_reviews(repo, pr.number).await?;
             if !are_required_approvals_met(
                 self.pair.agent,
+                self.detail.head_pusher.as_deref(),
                 self.pair.head,
                 runner.config.review.required_approvals,
                 self.detail.review_decision.as_deref(),
@@ -126,6 +127,7 @@ impl Handoff<'_> {
             && live.pr == *pr
             && live.base_sha == self.detail.base_sha
             && live.review_decision == self.detail.review_decision
+            && live.head_pusher == self.detail.head_pusher
             && state(&live) == Some(self.state))
     }
 }

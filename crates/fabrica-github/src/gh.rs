@@ -408,6 +408,8 @@ pub struct GhPullRequest {
     #[serde(skip)]
     pub review_decision: Option<String>,
     #[serde(skip)]
+    pub head_pusher: Option<String>,
+    #[serde(skip)]
     pub closing_issues: Option<Vec<u64>>,
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
@@ -617,7 +619,75 @@ struct GraphqlReviewDecision {
     head_ref_oid: String,
     review_decision: Option<String>,
     #[serde(default)]
+    commits: Option<GraphqlHeadCommitConnection>,
+    #[serde(default)]
     closing_issues_references: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlHeadCommitConnection {
+    #[serde(default)]
+    nodes: Vec<GraphqlPullRequestCommitNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlPullRequestCommitNode {
+    commit: Option<GraphqlHeadCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlHeadCommit {
+    oid: String,
+    #[serde(default)]
+    committed_via_web: bool,
+    #[serde(default)]
+    committer: Option<GraphqlGitActor>,
+    #[serde(default)]
+    author: Option<GraphqlGitActor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlGitActor {
+    user: Option<GraphqlActorLogin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlActorLogin {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRepoActivity {
+    #[serde(default)]
+    activity_type: String,
+    #[serde(default)]
+    after: String,
+    #[serde(default)]
+    actor: Option<GhUser>,
+}
+
+fn extract_head_commit_actor(
+    commits: Option<&GraphqlHeadCommitConnection>,
+    head_sha: &str,
+) -> Option<String> {
+    let commit = commits?.nodes.last()?.commit.as_ref()?;
+    if !commit.oid.eq_ignore_ascii_case(head_sha) {
+        return None;
+    }
+    let actor_login = |actor: Option<&GraphqlGitActor>| {
+        actor
+            .and_then(|a| a.user.as_ref())
+            .map(|u| u.login.trim())
+            .filter(|login| !login.is_empty())
+            .map(ToString::to_string)
+    };
+    if commit.committed_via_web {
+        return actor_login(commit.author.as_ref());
+    }
+    actor_login(commit.committer.as_ref())
+        .filter(|login| !login.eq_ignore_ascii_case("web-flow"))
+        .or_else(|| actor_login(commit.author.as_ref()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3611,12 +3681,39 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    async fn get_branch_head_pusher(
+        &self,
+        repo: &str,
+        head_ref: &str,
+        head_sha: &str,
+    ) -> Option<String> {
+        let encoded_ref = url_encode_query_component(head_ref);
+        let endpoint = format!("/repos/{repo}/activity?ref={encoded_ref}&per_page=10");
+        let resp = self.api_request("GET", &endpoint, None, false).await.ok()?;
+        let entries: Vec<GhRepoActivity> = serde_json::from_str(&resp.body).ok()?;
+        entries.into_iter().find_map(|entry| {
+            if matches!(
+                entry.activity_type.as_str(),
+                "push" | "force_push" | "branch_creation"
+            ) && entry.after.eq_ignore_ascii_case(head_sha)
+            {
+                entry
+                    .actor
+                    .map(|actor| actor.login.trim().to_string())
+                    .filter(|login| !login.is_empty())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Fetches uncached REST mergeability and GraphQL review and closing data for the same head.
     pub async fn get_pr_uncached(
         &self,
         repo: &str,
         pr_number: u64,
     ) -> Result<GhPullRequest, GhError> {
+        const HEAD_COMMIT_FIELD: &str = "commits(last: 1) { nodes { commit { oid committedViaWeb committer { user { login } } author { user { login } } } } }";
         let (owner, name) = repo
             .split_once('/')
             .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
@@ -3625,7 +3722,7 @@ impl<E: GhExecutor> GhClient<E> {
             serde_json::json!({
                 "query": format!("query($owner: String!, $name: String!, $number: Int!) {{
                     repository(owner: $owner, name: $name) {{
-                        pullRequest(number: $number) {{ headRefOid reviewDecision {extra} }}
+                        pullRequest(number: $number) {{ headRefOid reviewDecision {HEAD_COMMIT_FIELD} {extra} }}
                     }}
                 }}"),
                 "variables": { "owner": owner, "name": name, "number": pr_number }
@@ -3656,6 +3753,7 @@ impl<E: GhExecutor> GhClient<E> {
         })?;
         let linkage = if decision.head_ref_oid.eq_ignore_ascii_case(&pr.head.sha) {
             pr.review_decision = decision.review_decision;
+            pr.head_pusher = extract_head_commit_actor(decision.commits.as_ref(), &pr.head.sha);
             if linkage_error {
                 Err("graphql_error")
             } else {
@@ -3664,6 +3762,22 @@ impl<E: GhExecutor> GhClient<E> {
         } else {
             Err("head_mismatch")
         };
+        let is_fork = pr
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(repo));
+        if !is_fork
+            && pr.review_decision.as_deref().is_some_and(|d| {
+                d.eq_ignore_ascii_case("REVIEW_REQUIRED")
+                    || d.eq_ignore_ascii_case("CHANGES_REQUESTED")
+            })
+            && let Some(actor) = self
+                .get_branch_head_pusher(repo, &pr.head.ref_name, &pr.head.sha)
+                .await
+        {
+            pr.head_pusher = Some(actor);
+        }
         self.set_closing_issues(repo, &mut pr, linkage);
         Ok(pr)
     }
@@ -6538,6 +6652,7 @@ X-RateLimit-Remaining: 4990\r\n\
                 "headRefOid":"abc","reviewDecision":"CHANGES_REQUESTED"
             }}}}"#,
             ),
+            http_200_with_headers("", "[]"),
         ]);
         let pr = client.get_pr_uncached("octo/demo", 7).await.unwrap();
         assert_eq!(pr.review_decision.as_deref(), Some("CHANGES_REQUESTED"));
@@ -6626,7 +6741,137 @@ X-RateLimit-Remaining: 4990\r\n\
         );
         let query = payload["query"].as_str().unwrap();
         assert!(query.contains("reviewDecision") && query.contains("headRefOid"));
+        assert!(query.contains("commits(last: 1)"));
         assert!(query.contains("closingIssuesReferences(first: 100)"));
+    }
+
+    #[tokio::test]
+    async fn get_pr_uncached_resolves_head_pusher_from_activity_and_graphql_commits() {
+        let rest = || {
+            http_200_with_headers(
+                "",
+                r#"{"number":321,"node_id":"PR_321","draft":false,"title":"ADR","state":"open",
+                    "head":{"ref":"issue/305-adr","sha":"ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                            "repo":{"full_name":"example-org/example-repo"}},
+                    "base":{"ref":"main","sha":"1c640cd059642831f2b330baa6a8c328a02125ba"},
+                    "mergeable":true,"mergeable_state":"blocked"}"#,
+            )
+        };
+        let graphql_commit = |decision: &str,
+                              oid: &str,
+                              web: bool,
+                              committer: Option<&str>,
+                              author: Option<&str>| {
+            let actor = |login: Option<&str>| {
+                login.map_or_else(
+                    || serde_json::json!({"user": null}),
+                    |l| serde_json::json!({"user": {"login": l}}),
+                )
+            };
+            http_200_with_headers(
+                "",
+                &serde_json::json!({"data":{"repository":{"pullRequest":{
+                    "headRefOid":"ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                    "reviewDecision":decision,
+                    "commits":{"nodes":[{"commit":{
+                        "oid":oid,
+                        "committedViaWeb":web,
+                        "committer":actor(committer),
+                        "author":actor(author)
+                    }}]},
+                    "closingIssuesReferences":{"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}
+                }}}})
+                .to_string(),
+            )
+        };
+        let mock = MockGhExecutor::new(vec![
+            // 1. REVIEW_REQUIRED: /activity actor overrides commit committer (e.g. pushing another author's commit).
+            rest(),
+            graphql_commit(
+                "REVIEW_REQUIRED",
+                "ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                false,
+                Some("agent-beatriz[bot]"),
+                Some("agent-beatriz[bot]"),
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"activity_type":"push","after":"ee9ff019c35fd823a2d8a41e54494ef828aa229a","actor":{"login":"human-owner"}}]"#,
+            ),
+            // 2. REVIEW_REQUIRED with 404 /activity: falls back to GraphQL commit author when committedViaWeb=true.
+            rest(),
+            graphql_commit(
+                "REVIEW_REQUIRED",
+                "ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                true,
+                Some("web-flow"),
+                Some("human-owner"),
+            ),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2 404\r\n\r\n{\"message\":\"Not Found\"}".to_string(),
+                stderr: String::new(),
+            },
+            // 3. APPROVED: does not call /activity, populates head_pusher from GraphQL committer.
+            rest(),
+            graphql_commit(
+                "APPROVED",
+                "ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                false,
+                Some("human-owner"),
+                Some("agent-beatriz[bot]"),
+            ),
+            // 4. Mismatched commit OID is ignored.
+            rest(),
+            graphql_commit(
+                "APPROVED",
+                "0000000000000000000000000000000000000000",
+                false,
+                Some("human-owner"),
+                Some("human-owner"),
+            ),
+            // 5. CHANGES_REQUESTED: /activity still resolves bot/human pusher even when GraphQL user is null.
+            rest(),
+            graphql_commit(
+                "CHANGES_REQUESTED",
+                "ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                false,
+                None,
+                None,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"activity_type":"push","after":"ee9ff019c35fd823a2d8a41e54494ef828aa229a","actor":{"login":"agent-carlos[bot]"}}]"#,
+            ),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+        let repo = "example-org/example-repo";
+
+        let pr1 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr1.head_pusher.as_deref(), Some("human-owner"));
+
+        let pr2 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr2.head_pusher.as_deref(), Some("human-owner"));
+
+        let pr3 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr3.head_pusher.as_deref(), Some("human-owner"));
+
+        let pr4 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr4.head_pusher, None);
+
+        let pr5 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr5.head_pusher.as_deref(), Some("agent-carlos[bot]"));
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 13);
+        assert!(
+            calls[2].args.iter().any(|arg| arg
+                == "/repos/example-org/example-repo/activity?ref=issue%2F305-adr&per_page=10")
+        );
+        assert!(
+            calls[12].args.iter().any(|arg| arg
+                == "/repos/example-org/example-repo/activity?ref=issue%2F305-adr&per_page=10")
+        );
     }
 
     #[tokio::test]

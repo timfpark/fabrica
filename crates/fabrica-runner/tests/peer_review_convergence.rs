@@ -1142,6 +1142,11 @@ impl GhExecutor for MultiAgentMockGh {
             return Ok(http_ok(json!({ "permission": permission })));
         }
 
+        // GET /repos/{repo}/activity
+        if method == "GET" && endpoint.starts_with("/repos/example-org/example-repo/activity") {
+            return Ok(http_ok(json!([])));
+        }
+
         panic!("unhandled mock gh request: {method} {endpoint} (args={args:?})");
     }
 }

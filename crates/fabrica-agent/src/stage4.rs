@@ -66,6 +66,7 @@ struct LiveReview {
     claim_age: Duration,
     comments: Vec<PrConversationComment>,
     decision: Option<String>,
+    head_pusher: Option<String>,
 }
 
 fn review_file_slice(root: &Path, relative: &str, start: u32, end: u32) -> Option<String> {
@@ -320,6 +321,7 @@ impl IssueAgentRunner {
                     claim_age,
                     comments,
                     decision: detail.review_decision,
+                    head_pusher: detail.head_pusher,
                 }));
             }
         }
@@ -521,25 +523,6 @@ impl IssueAgentRunner {
                 return Err(err);
             }
         };
-        // The claim may have raced another peer's approval after Tier 2 discovery.
-        if !history.targets.is_empty()
-            && evaluate_peer_review_routing(
-                &self.config.trusted_actor_policy(&self.ctx.agent_login),
-                &pr_author,
-                &reviewed_head_sha,
-                self.config.review.required_approvals,
-                &history.reviews,
-            )
-            .decision
-                != PeerReviewRoutingDecision::Proceed
-        {
-            let _ = review_wt.cleanup();
-            return Ok(CycleOutcome::PeerReviewDiscardedStale {
-                pr_number: pr.number,
-                reviewed_head_sha,
-                live_head_sha: pr.head_sha.clone(),
-            });
-        }
         let prior_comments = if history.targets.is_empty() {
             self.ports
                 .github
@@ -548,7 +531,28 @@ impl IssueAgentRunner {
                 .map_err(AgentError::from)
         } else {
             match self.check_review_freshness(pr, true, progress).await {
-                Ok(ControlFlow::Continue(live)) => Ok(live.comments),
+                Ok(ControlFlow::Continue(live)) => {
+                    // The claim may have raced another peer's approval after Tier 2 discovery.
+                    if evaluate_peer_review_routing(
+                        &self.config.trusted_actor_policy(&self.ctx.agent_login),
+                        &pr_author,
+                        live.head_pusher.as_deref(),
+                        &reviewed_head_sha,
+                        self.config.review.required_approvals,
+                        &history.reviews,
+                    )
+                    .decision
+                        != PeerReviewRoutingDecision::Proceed
+                    {
+                        let _ = review_wt.cleanup();
+                        return Ok(CycleOutcome::PeerReviewDiscardedStale {
+                            pr_number: pr.number,
+                            reviewed_head_sha,
+                            live_head_sha: pr.head_sha.clone(),
+                        });
+                    }
+                    Ok(live.comments)
+                }
                 Ok(ControlFlow::Break(stale)) => {
                     let _ = review_wt.cleanup();
                     return Ok(stale);
@@ -752,7 +756,7 @@ impl IssueAgentRunner {
 
         // 4. Recheck freshness before each commit-pinned submission, including the 422 retry.
         let mut inline_error = None;
-        let (review_id, submitted_body, submitted_comments) = loop {
+        let (review_id, submitted_body, submitted_comments, submitted_head_pusher) = loop {
             let mut request = build_review_submission_with_suggestions(
                 &review_output,
                 &reviewed_head_sha,
@@ -775,9 +779,9 @@ impl IssueAgentRunner {
                     Err(err) => return Err(err),
                 }
             };
-            let comments = match self.check_review_freshness(pr, true, progress).await? {
+            let live = match self.check_review_freshness(pr, true, progress).await? {
                 ControlFlow::Break(stale) => return Ok(stale),
-                ControlFlow::Continue(live) => live.comments,
+                ControlFlow::Continue(live) => live,
             };
             if history_changed
                 || (!history.targets.is_empty()
@@ -785,7 +789,7 @@ impl IssueAgentRunner {
                         &pr_author,
                         &history.threads,
                         &history.reviews,
-                        &comments,
+                        &live.comments,
                         &comment_policy,
                     ) != prompt_ctx.review_threads)
             {
@@ -802,7 +806,7 @@ impl IssueAgentRunner {
                 .await?
             {
                 ReviewSubmissionOutcome::Submitted { review_id } => {
-                    break (review_id, request.body, comments);
+                    break (review_id, request.body, live.comments, live.head_pusher);
                 }
                 ReviewSubmissionOutcome::UnprocessableEntity { message } => {
                     if let Some(first) = inline_error {
@@ -894,6 +898,7 @@ impl IssueAgentRunner {
                     let (count, met) = evaluate_post_approval_needs_review(
                         &self.config.trusted_actor_policy(&self.ctx.agent_login),
                         &pr_author,
+                        submitted_head_pusher.as_deref(),
                         &reviewed_head_sha,
                         required_approvals,
                         &reviews,
