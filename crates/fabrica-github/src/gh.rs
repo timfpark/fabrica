@@ -3768,10 +3768,10 @@ impl<E: GhExecutor> GhClient<E> {
             .as_ref()
             .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(repo));
         if !is_fork
-            && pr
-                .review_decision
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case("REVIEW_REQUIRED"))
+            && pr.review_decision.as_deref().is_some_and(|d| {
+                d.eq_ignore_ascii_case("REVIEW_REQUIRED")
+                    || d.eq_ignore_ascii_case("CHANGES_REQUESTED")
+            })
             && let Some(actor) = self
                 .get_branch_head_pusher(repo, &pr.head.ref_name, &pr.head.sha)
                 .await
@@ -6652,6 +6652,7 @@ X-RateLimit-Remaining: 4990\r\n\
                 "headRefOid":"abc","reviewDecision":"CHANGES_REQUESTED"
             }}}}"#,
             ),
+            http_200_with_headers("", "[]"),
         ]);
         let pr = client.get_pr_uncached("octo/demo", 7).await.unwrap();
         assert_eq!(pr.review_decision.as_deref(), Some("CHANGES_REQUESTED"));
@@ -6829,6 +6830,19 @@ X-RateLimit-Remaining: 4990\r\n\
                 Some("human-owner"),
                 Some("human-owner"),
             ),
+            // 5. CHANGES_REQUESTED: /activity still resolves bot/human pusher even when GraphQL user is null.
+            rest(),
+            graphql_commit(
+                "CHANGES_REQUESTED",
+                "ee9ff019c35fd823a2d8a41e54494ef828aa229a",
+                false,
+                None,
+                None,
+            ),
+            http_200_with_headers(
+                "",
+                r#"[{"activity_type":"push","after":"ee9ff019c35fd823a2d8a41e54494ef828aa229a","actor":{"login":"agent-carlos[bot]"}}]"#,
+            ),
         ]);
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
         let repo = "example-org/example-repo";
@@ -6845,10 +6859,17 @@ X-RateLimit-Remaining: 4990\r\n\
         let pr4 = client.get_pr_uncached(repo, 321).await.unwrap();
         assert_eq!(pr4.head_pusher, None);
 
+        let pr5 = client.get_pr_uncached(repo, 321).await.unwrap();
+        assert_eq!(pr5.head_pusher.as_deref(), Some("agent-carlos[bot]"));
+
         let calls = client.executor.calls.lock().unwrap();
-        assert_eq!(calls.len(), 10);
+        assert_eq!(calls.len(), 13);
         assert!(
             calls[2].args.iter().any(|arg| arg
+                == "/repos/example-org/example-repo/activity?ref=issue%2F305-adr&per_page=10")
+        );
+        assert!(
+            calls[12].args.iter().any(|arg| arg
                 == "/repos/example-org/example-repo/activity?ref=issue%2F305-adr&per_page=10")
         );
     }

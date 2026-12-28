@@ -1961,14 +1961,14 @@ impl IssueAgentRunner {
         let required_approvals = self.config.review.required_approvals;
         let release_claim = mode == PeerReviewReconcileMode::Tier1aLiveClaimed;
         let pr_author = pr.author.as_deref().unwrap_or("");
-        let reviews = self
+        let mut reviews = self
             .ports
             .github
             .get_pr_reviews(&self.ctx.repo, pr.number)
             .await
             .map_err(CycleError::read)?;
         let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
-        let routing = evaluate_peer_review_routing(
+        let mut routing = evaluate_peer_review_routing(
             &policy,
             pr_author,
             head_pusher,
@@ -1976,58 +1976,42 @@ impl IssueAgentRunner {
             required_approvals,
             &reviews,
         );
+        if mode == PeerReviewReconcileMode::Tier2Snapshot
+            && (routing.decision == PeerReviewRoutingDecision::SkipAndRemoveNeedsReview
+                || (matches!(
+                    routing.decision,
+                    PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
+                        | PeerReviewRoutingDecision::DeferToBlockingBotReviewers
+                ) && !routing.active_blocking_bot_reviewers.is_empty()))
+        {
+            let live_detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, pr.number)
+                .await
+                .map_err(CycleError::read)?;
+            if !is_current_peer_pr_candidate(&live_detail.pr, &self.ctx.agent_login, &pr.head_sha) {
+                return Ok(None);
+            }
+            let live_reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, pr.number)
+                .await
+                .map_err(CycleError::read)?;
+            routing = evaluate_peer_review_routing(
+                &policy,
+                live_detail.pr.author.as_deref().unwrap_or(pr_author),
+                live_detail.head_pusher.as_deref(),
+                &live_detail.pr.head_sha,
+                required_approvals,
+                &live_reviews,
+            );
+            reviews = live_reviews;
+        }
         match routing.decision {
             PeerReviewRoutingDecision::Proceed => Ok(Some(reviews)),
             PeerReviewRoutingDecision::SkipAndRemoveNeedsReview => {
-                if mode == PeerReviewReconcileMode::Tier2Snapshot {
-                    let live_detail = self
-                        .ports
-                        .github
-                        .get_pr_uncached(&self.ctx.repo, pr.number)
-                        .await
-                        .map_err(CycleError::read)?;
-                    if !is_current_peer_pr_candidate(
-                        &live_detail.pr,
-                        &self.ctx.agent_login,
-                        &pr.head_sha,
-                    ) {
-                        return Ok(None);
-                    }
-                    let live_reviews = self
-                        .ports
-                        .github
-                        .get_pr_reviews(&self.ctx.repo, pr.number)
-                        .await
-                        .map_err(CycleError::read)?;
-                    let live_routing = evaluate_peer_review_routing(
-                        &policy,
-                        live_detail.pr.author.as_deref().unwrap_or(pr_author),
-                        live_detail.head_pusher.as_deref(),
-                        &live_detail.pr.head_sha,
-                        required_approvals,
-                        &live_reviews,
-                    );
-                    if live_routing.decision != PeerReviewRoutingDecision::SkipAndRemoveNeedsReview
-                    {
-                        if !live_routing.active_blocking_bot_reviewers.is_empty()
-                            && live_routing.decision != PeerReviewRoutingDecision::Proceed
-                        {
-                            self.emit_deferred_to_blocking_reviewer(
-                                pr,
-                                mode,
-                                live_routing.decision,
-                                live_routing.approvals_count,
-                                required_approvals,
-                                &live_routing.active_blocking_bot_reviewers,
-                            )
-                            .await;
-                        }
-                        return Ok(
-                            (live_routing.decision == PeerReviewRoutingDecision::Proceed)
-                                .then_some(live_reviews),
-                        );
-                    }
-                }
                 if let Err(err) = self
                     .ports
                     .github
